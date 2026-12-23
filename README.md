@@ -1,89 +1,176 @@
-# UniXNU 设备适配 · 一加平板 Pro（OPD2404 / caihong）
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<div align="center">
 
-本仓库是 UniXNU 的 `caihong` 设备适配仓库，面向一加平板 Pro（OPD2404 / OP5D77L1，Qualcomm SM8650 / Adreno 750v2）。这里维护板级配置、UEFI / Project Mu 引导适配、内核侧硬件驱动、XNU 补丁以及零 Vulkan 的 Adreno 750 `NativeMetal` 前端源码。其他机型的适配由各自的设备仓库维护，可从 UniXNU 的设备列表查找。 [UniXNU 主项目](https://github.com/UniXNU/UniXNU) · [设备列表](https://unixnu.com/devices/) · [NativeMetal 上游](https://github.com/UniXNU/NativeMetal)
+# 一加平板 Pro 运行原生 macOS
 
-## 当前主线
+一加平板 Pro（`OPD2404` / 骁龙 8 Gen 3）裸机原生运行 macOS 27.3，采用原生 16 KiB 内存页与零 Vulkan Adreno 750 Metal 硬件加速，支持 144 Hz 内屏、USB-C 外接双屏显示、磁吸双模键盘与压感手写笔。
 
-当前选定主线为 **macOS 27.3（26C5035r）· 原生 16 KiB 页 · NativeMetal Route 3（`native-metal-r3-v206`）**，运行于 arm64e、原生 16 KiB CPU 页、8 核（6P + 2E）与 14.33 GiB 真实可用物理内存（`15,386,345,472` B，16 GiB LPDDR5X 扣除高通固件与 UEFI 保留区），通过 300 GiB 直连 UFS 4.0 分区启动，完全保留 Apple 原装 System / Preboot / Cryptex 镜像（零 Apple 用户态修改）。当前主线的核心能力如下：
+不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-- **零 Vulkan 原生 Adreno 750 Metal V2 栈（NativeMetal Route 3）**：基于上游 `UniXNU/NativeMetal` 构建纯 `AIR → NIR → IR3` 与 `PM4` 渲染管线（零 Vulkan / Turnip / `metal2vulkan` 依赖，通过 arm64e PAC 审计），原生支持 Adreno 750（`0x43051401`）硬件 VSC Tile Binning、GMEM/SYSMEM 与 UBWC 4.0、PM4 FastSync 精简屏障、双提交环 / BO 池 / Slab 分配、`PassCache`、`SubmitManifestFlex`、`LargeStackWorker`、RW 主机一致导入校验及跨进程 `IOSurfaceSharedEvent`。
-- **完整 Apple Metal 性能叠层（`MTL_HUD_ENABLED=1`）全链路打通**：用户态 `NativeAdrenoMetalV2` 向 `FramePacing.framework` 上报命令缓冲区完整生命周期（仅在非 `WindowServer` 且开启指标时生效，空闲零开销）；内核侧修复 `IOMobileFramebuffer` `FrameInfo` 通道协商（`supportedFrameInfo` `*mask = 0` + 覆写 `finfoSupportIOSharedQueue() -> false`），使 `FrameInfo` 与 `RelbufInfo` 按 1:1 投递，`SkyLight` / `QuartzCore` 正常回调 `didPresentAtTime:`，原生 Metal HUD 实时显示准确 `FPS`、`GPU ms` 与 `Frame Interval` 双曲线波形。
-- **内屏扫描与硬件合成**。双 DSI 面板分辨率为 `3000×2120`，默认 120 Hz。支持 30、48、50、60、90、120、144 Hz 七档原机时序，八个扫描映射槽，BGRA、NV12 和 P010 缩放，以及按表面等待 GPU 写入和显示释放。四个分片各有 VIG 和 DMA 两条取数通路，可按覆盖范围分配最多四个图层。见[内屏与 NativeMetal 的实机记录](docs/caihong-dpu.md)。
-- **CPU / DDR / LLCC 调频与内核调度优化**：SM8650 4 域 CPU EPSS + L3 DVFS（`PadCpuFreq.cpp`，P/Prime 核稳定 2.96–3.30 GHz、L3 2.04 GHz）配合 **DDR/LLCC 动态带宽投票**（`lvl=9/9`, `16.5 GB/s`）、真实 CCIDX 缓存上报（L1I/L1D 64 KB、L2 12 MB）、Adreno 750 GPU DCVS（稳态 903 MHz）、`sched_clutch` / `conn_tg` 调度增强，以及默认关闭后台 `tailspind` ktrace 采样（`opd2404-ktrace-bg=1` 可按需开启）。
-- **零拷贝流水线 UFS 4.0 DMA**：直连 UFS 4.0 启用零拷贝流水线一致 DMA 并加固并发写入、超时与诊断保护，完整支持双系统共存与在线 APFS 数据持久化。
-- **原生 6 扬声器音频、44 路温控与充电旁路**：ADSP `adsp_apps` GPR + AudioReach Secondary TDM 直驱 6 颗 AW88261 功放接入 CoreAudio；全量 44 路 SM8650 TSENS v2 传感器接入 `AppleSMCSensorDispatcher`；`PadPmicGlink` 支持满电及高负载高温（SoC ≥ 72 °C 且电量 ≥ 90%）充电旁路（保持壁插直供 VSYS、将电池 FCC 降至 0 μA 降低机身发热）。
-- **WCN7850 Wi-Fi / 原生蓝牙与官方键盘双模**：WCN7850 PCIe/MHI Wi-Fi（`en0` / CoreWLAN）加固启动、异常恢复重训练与看门狗；原装 `bluetoothd` + `BlueTool` 驱动 WCN7850 蓝牙，`unixnu-coverd` 实现官方一加键盘磁吸 Pogo <-> 无线 BLE 约 1 秒自动双模切换（含 5 指原生 Apple MT2 触控板及电量上报）。
-- **媒体与系统安全集成**：完整接入 `NativeAES`、`FairPlayIOKit`、`IOTextEncryptionFamily`、`AppleKeyStore`、`AppleCredentialManager` 与 SM8650 `Iris33` VideoToolbox 硬件编解码，保持 SIP 开启同时对齐 `vm.cs_library_validation=0`。
+![version](https://img.shields.io/badge/version-0.1.0-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-## 实机基准与验收表现（`v206`）
+[亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
-以下均为 `native-metal-r3-v206` 在一加平板 Pro 真机 macOS 27.3 上按 [GPU 与性能验收标准](docs/gpu-acceptance-criteria.md) 实测通过的数据（全程 `hw.opd2404_gpu_fault_reset = 0`，`WindowServer` 零命令缓冲区错误）：
+</div>
 
-| 验收 / 实测项 | 实测结果 | 备注 |
-| --- | --- | --- |
-| **《赛博朋克 2077》`-benchmark`** | **平均 `29.04 FPS`**（Min `20.03` / Max `41.60`） | `1024×724`，FSR2 Quality 3，Custom/Low，酒吧与室外场景清晰无破面/无撕裂，退出后桌面完好 |
-| **《原神》（PlayCover）** | 60 帧档 **`60.25 FPS`**（GPU `7.59 ms`）；`iPad13,8` 120 帧档野外 **`78.27 FPS`**（GPU `9.20 ms`） | 原生 Apple Metal HUD 完整显示 `FPS`、`GPU ms` 与 `Frame Interval` 实时双曲线 |
-| **Geekbench 6.7.1** | Metal GPU **8/8** 全过；CPU 单核 **16/16** + 多核 **16/16** 全过 | 零 `failed validation`，正确识别 Adreno 750 与 L1/L2 缓存容量 |
-| **`llama.cpp`（Qwen2.5-1.5B Q4_K_M）** | Metal `fa=0`: `pp512 15.13 t/s` / `tg128 7.68 t/s`；`fa=1`: `pp512 15.04 t/s` / `tg64 6.28 t/s`；CPU 6T `31.34 t/s` | 全部 kernel 零 AIR 编译错误、零 GPU fault，长批次后桌面零退化 |
-| **7-Zip 26.06** | 单核 **`6,337 MIPS`**；8 核 **`38,720 MIPS`**（CPU 利用率 **`761%`**） | DDR/LLCC 满档 `16.5 GB/s`，Dict 22→25 无带宽断崖 |
-| **桌面渲染与动画** | 负载前后 Desktop / Finder / Safari / Mission Control 全部清晰流畅 | 毛玻璃、窗口动画与多窗口缩放无花屏，零 `IQDidPresent` 积压超时 |
+> **预览版**：部分功能仍在完善中。涉及分区调整与底层引导操作存在数据丢失风险，操作前请务必全量备份平板数据，并阅读文末[免责声明](#免责声明)。
 
-## 板载硬件适配状态
+当前已完整实机验证的机型为 **一加平板 Pro 国行版（`OPD2404`，16 GB + 512 GB，骁龙 8 Gen 3 / `SM8650`）**；同型号其他内存与存储配置及海外版 **OnePlus Pad 2（`OPD2403`）** 尚未经维护者实机验证。
 
-以下状态限于一加平板 Pro（OPD2404 / `caihong`）的 macOS 27.3（26C5035r）原生 16 KiB 页适配。
+## 亮点
 
-| 硬件 | 当前状态 | 待验证 / 限制 |
-| --- | --- | --- |
-| 启动、CPU 与内存 | 主线实机直启 macOS 桌面并可正常重启回 Android。原生 16 KiB 页（`hw.pagesize=16384`），8 核（2×A520 + 2×A720-low + 1×X4 + 3×A720-high）4 域 EPSS + L3 DVFS（2.96–3.30 GHz）+ DDR/LLCC 动态投票（`16.5 GB/s`），真实 CCIDX 缓存上报，可用物理内存 14.33 GiB。 | 系统深度休眠与唤醒（`sleep-disabled = 1`）。 |
-| UFS 4.0 与 APFS | 300 GiB 直连 UFS LUN 0（1 GiB Boot FAT + 17 GiB Verified System + 282 GiB 可写 APFS Data，无 RAM disk），零拷贝流水线一致 UFS DMA 已启用，原生系统卷挂载、APFS 数据持久化与双系统共存已实机验证。 | 极端意外断电长期持久性。 |
-| 屏幕与 Adreno 750 | 双 DSI `3000×2120@120 Hz` DPU 分片合成、七档时序切换、DSC 恢复、DSPP 颜色变换、双路并发回写、硬件 VBlank、`FrameInfo`/`RelbufInfo` 1:1 投递与双 KTZ8866 11-bit 背光已在内屏专项场景验证。零 Vulkan `NativeMetal V2`（`v206`）已通过赛博朋克 2077、原神（含完整 Metal HUD）、Geekbench Metal 8/8 与 `llama.cpp` 全套验收。 | 更多第三方专业 Metal 软件与复杂着色器边缘特性。 |
-| 触摸、手写笔、键盘与按键 | Novatek 面板触控与手写笔（已消除触控黑屏与卡顿延迟）、SPMI 电源键及音量加/减键、官方磁吸 Pogo 键盘（含亮度键与原生 Apple MT2 触控板手势）均已实机验证。 | 极端多指与更多第三方应用手势细节。 |
-| WCN7850 Wi-Fi | PCIe0 + 128 MiB DMA + MHI mission mode 及异常重训练/看门狗加固就绪，`en0` 支持 WPA2-PSK/CCMP 联网、DHCP、SSH 与双向传输。 | 系统设置图形界面切网、热点与休眠后重连。 |
-| 蓝牙与键盘双模 | 原装 `bluetoothd` + `BlueTool` 驱动 WCN7850 UART 蓝牙，Classic BR/EDR 与 BLE SMP 绑定可跨重启保持；`unixnu-coverd` 实现官方键盘有线 Pogo <-> 无线 BLE 自动双模切换。 | 蓝牙音频（A2DP/HFP）与更多 BLE 外设。 |
-| 音频（6 扬声器） | ADSP `adsp_apps` GPR + Secondary TDM + 6×AW88261 功放与 `OPD2404Audio.driver` 已实机验证 48 kHz CoreAudio 播放与 5 s 空闲下电。 | 板载麦克风（WCD939x SoundWire TX）与 USB-C 音频配件。 |
-| 视频硬编解码（Iris33） | SM8650 `Iris33` VPU 已接入 macOS VideoToolbox，实机验证 H.264/HEVC 解码（最高 4K 10-bit）、8-bit 编码（最高 1080p）及 MVS0C 自动挂起/恢复。 | VP9 / AV1 硬解与 4K 10-bit 硬编。 |
-| 相机（前后双摄） | 前摄 SC820CS（`0xd154`）与后摄 SC1320CS（`0xc658`）已通过 Apps SMMU bypass + 双 10 MiB ping-pong DMA 实机验证连续四轮前后切换采帧（101 帧零溢出、零 SMMU 故障）。 | 桌面端 TCC 授权后的完整 AVFoundation / UVCAssistant 端到端录像。 |
-| 温控、电池与充电 | 44 路 SM8650 TSENS v2 传感器接入 `AppleSMCSensorDispatcher` 并由 `thermalmonitord` 实时轮询；电量计、充电遥测、配件电量以及满电/高负载高温充电旁路已接入。 | 屏幕低功耗细节与控制中心电池 UI 完善。 |
-| USB（DWC31） | DWC31 控制器探针、QMP PHY、供电轨与 SMMU 路径已实机零故障验证。 | 单 Type-C 口脱机 Host 外设热插拔枚举与桌面端 Device 模式。 |
+- **原生 16 KiB 内存页裸机运行**：XNU 内核以原生 16 KiB CPU 页直接驱动硬件，不经过虚拟化层；八颗 CPU 核心（6 性能 + 2 能效）全部启用，保留 Apple 原装 System / Preboot / Cryptex 卷零用户态修改。
+- **零 Vulkan 原生图形加速**：基于上游 `NativeMetal V2` 构建纯原生 Adreno 750 图形管线（不经过 Vulkan 转译层），支持硬件压缩直扫、Apple Metal 性能浮层（`MTL_HUD_ENABLED=1`）与 3D 硬件渲染。
+- **144 Hz 高刷内屏与 USB-C 外接双屏**：12.1 英寸 3K（`3000×2120`）内屏支持 30 / 48 / 50 / 60 / 90 / 120 / 144 Hz 七档原生刷新率切换与原生亮度调节；支持经 USB-C DisplayPort AltMode 输出外接显示器与外接音频。
+- **完整键鼠笔外设生态**：支持多点触控屏、压感与倾斜主动手写笔及磁吸无线充电；官方磁吸键盘支持有线 Pogo 触点与无线蓝牙约 1 秒双模自动切换，触控板以原生五指多点触控板工作。
+- **影音与系统生态齐备**：支持 6 扬声器外放与双麦克风立体声录音、全格式 4K 视频硬件解码与 H.264/HEVC 硬件编码、前后双系统摄像头（后摄支持自动对焦），可登录 Apple 账户使用 App Store、iCloud 与 Apple Music。
+- **直连 UFS 4.0 双系统共存**：启用 UFS 4.0 多队列并发读写与内联加密加速，与原厂 Android 双系统共存于内置闪存；源码全部开源，可在本地完整构建。
 
-## 仓库目录结构
+## 支持状态
 
-- [board.toml](board.toml)、[porting.toml](porting.toml)、[feeds.toml](feeds.toml)：板级配置（Format 2）、结构化移植记录与上游组件源定义；本地机器路径通过被忽略的 `local.toml` 覆盖（模板见 [local.toml.example](local.toml.example)）。
-- [configs/](configs/)、[dts/](dts/)：macOS 27.3 原生 16 KiB 内核配置（`opd2404_macos_defconfig`）与板级设备树（`opd2404.dts`）。
-- [firmware/](firmware/)：Project Mu / UEFI `caihongPkg` 引导平台源码与 DarwinBoot / 内存窗口补丁。
-- [package/](package/)：纯内核侧板级驱动源码，涵盖 Adreno 750 KMD 与 DCVS（`PadA750*.inc`）、CPU 4 域 EPSS + L3 + DDR/LLCC 调频（`PadCpuFreq.cpp`）、DPU 多层扫描输出、VBlank、DSC、颜色和回写（`PadDpu*`）、PMIC GLINK 充电与旁路（`PadPmicGlink.cpp`）、直连 UFS 4.0 存储、WCN7850 Wi-Fi/蓝牙、6 扬声器 AudioReach/AW88261、44 路 TSENS 温控、KTZ8866 背光、触控/手写笔与 Pogo 键盘触控板。
-- [patches/](patches/)：面向 XNU 内核与共享组件的增量补丁序列（`patches/xnu/series` 与 `patches/xnu/edge-series`）。
-- [drivers/PadNativeMetal/](drivers/PadNativeMetal/)：零 Vulkan 原生 Adreno 750 Metal V2 前端插件（`air-to-nir`、`pm4-a740`、`metal-plan`、`backend-xnu-adreno`、`native-metal-v2-ffi` 与 `NativeAdrenoMetalV2.mm`），以独立只读 GPU addon 挂载加载。
-- [scripts/](scripts/)、[toolchain/](toolchain/)、[tools/](tools/)：Linux 跨平台 arm64e 内核/驱动构建脚本、双模启动打包与远端部署脚本（`build_pad_storage_kernel.py`、`build_pad_native_metal_r3.py`、`stage_pad_dualmode.py`、`pad_remote_boot.py` 等）。
-- [docs/](docs/)：实机调试与验收手册，包含 [GPU 与性能验收标准](docs/gpu-acceptance-criteria.md)、[USB 有线调试与实机排查手册](docs/usb-and-device-debugging.md) 与 [无线调试与双系统远程重启排查手册](docs/wireless-debugging.md)。
-- 许可证见 [LICENSE](LICENSE)。
+✅ 支持　🟡 部分支持　❌ 暂不支持
 
-完整重建需要匹配的 Linux arm64e 工具链、上游 UniXNU 源码以及自行准备的 Apple 系统输入与本机厂商固件。Apple 系统镜像、XNU 原厂源码、编译产物、本地构建记录（`evidence/`）、固件二进制与设备私有密钥均保存在 Git 之外（见 [.gitignore](.gitignore)）。
+### 系统与性能
 
-## 主线构建产物与本地核对
+| 状态 | 功能 | 说明 |
+| :---: | --- | --- |
+| ✅ | 系统 | macOS 27.3（`26C62`），原生 16 KiB 页，开机直达桌面；支持运行 arm64 应用及 ad-hoc 签名应用 |
+| ✅ | 处理器与内存 | 八核全开，支持 4 域 CPU / L3 / DDR 动态调频；16 GB 机型可用物理内存约 14.33 GiB |
+| ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
+| ✅ | Apple 账户与服务 | 可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music；不支持依赖 Apple 安全芯片的高级数据保护 |
+| 🟡 | 多系统切换 | 支持与原厂 Android 共存；当前通过主机临时引导切入 macOS，重启自动回到原厂 Android，暂不支持开机启动菜单与 Ubuntu 共存 |
+| ❌ | 一键触控安装与在线更新 | 暂不支持；当前需通过 Linux 主机构建部署 |
+| ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新、全盘加密与 Rosetta x86 转译 |
 
-当前选定主线（`native-metal-r3-v206`）的关键构建与校验摘要：
+### 显示与输入
 
-- **内核（`kernel.macho`）**：SHA-256 `09891526338231a1a741385d05c5a0976138bea31f92fadf975620b77c490e56`
-- **Metal 前端（`NativeAdrenoMetal.bundle`）**：`CDHash ab55bc11df4146a45a69b1898eff8dac8fcf05d0`（`14,657,184` B，SHA-256 `05ccf591a5b3fc7938ecfaa5eab55e88a0f5315e5c6fd860df8966e2be333b0f`，PAC 审计通过，零 Vulkan）
-- **Boot FAT（`boot.fat`）**：SHA-256 `16dd6cf5bd709a5e697c65942bf098101798dcabc8f005ec0b5d562cb58c153b`
+| 状态 | 功能 | 说明 |
+| :---: | --- | --- |
+| ✅ | 内屏与图形 | Adreno 750 零 Vulkan `NativeMetal V2` 硬件加速，3000×2120 支持 30~144 Hz 七档刷新率 |
+| ✅ | 外接显示器 | 支持 USB-C DisplayPort AltMode 双屏画面输出、热插拔恢复、分辨率切换与 DP 外接音频 |
+| ✅ | 亮度与合盖 | 原生控制中心与快捷键 11-bit 背光调节；支持霍尔磁吸皮套合盖熄屏与开盖唤醒 |
+| ✅ | 触控屏与手写笔 | 多点触控与主动手写笔（压感、倾斜识别、侧键），支持手写笔磁吸无线充电 |
+| ✅ | 官方键盘与触控板 | 支持有线 Pogo 触点与无线蓝牙双模约 1 秒自动切换、五指原生触控板手势及配件电量上报 |
+| ❌ | 自动屏幕软键盘与状态栏 | 暂不支持脱离实体键盘时自动弹出的屏幕虚拟键盘及顶栏快捷状态控制面板 |
+| ❌ | 自动亮度与自动旋屏 | 底层传感器传输链路已就绪，尚缺传感器注册表服务对接，当前需手动调光并固定横屏 |
 
-本地典型构建与部署流程（Linux 主机）：
+### 网络与外设
+
+| 状态 | 功能 | 说明 |
+| :---: | --- | --- |
+| 🟡 | Wi-Fi | WCN7850 原生 `en0` 支持 2.4 GHz / 5 GHz 联网与稳定高速传输；系统设置图形界面自由切网与休眠唤醒后自动重连待完善 |
+| 🟡 | 蓝牙 | 原生蓝牙栈支持经典蓝牙、低功耗蓝牙配对与键盘双模；蓝牙耳机音频（A2DP / HFP）待实机收尾 |
+| ✅ | USB-C 外设 | 支持 USB-C OTG / DRP 主机模式、5 V 对外供电及常规 USB 键鼠、存储与扩展坞枚举 |
+| ✅ | 震动反馈 | 板载线性马达驱动已接入 |
+| ❌ | AirDrop | 隔空投送暂未适配 |
+
+### 电源
+
+| 状态 | 功能 | 说明 |
+| :---: | --- | --- |
+| ✅ | 温控与休眠 | 44 路片上温控传感器接入系统；已支持处理器深度空闲节能与平台级深度睡眠（`s2idle`） |
+| 🟡 | 电池与充电 | 支持电量上报、普通 9 V PD / QC 充电及满电/高负载高温充电旁路（壁插直供降低发热）；暂不支持 67 W SUPERVOOC / PPS 快充与充电上限保护 |
+| ❌ | 低电量模式联动 | 系统设置中的“低电量模式”开关尚未联动至处理器与显卡降频策略 |
+
+### 影音
+
+| 状态 | 功能 | 说明 |
+| :---: | --- | --- |
+| ✅ | 扬声器与麦克风 | 6 扬声器 48 kHz 原生外放 + 内置双麦克风立体声录音 + DisplayPort 外接音频输出；USB-C 模拟耳机待物理实测 |
+| ✅ | 视频硬解与硬编 | 支持 H.264、HEVC（含 4K 10-bit）、VP9、AV1 硬件解码，以及 H.264 / HEVC 硬件编码 |
+| 🟡 | 相机与手电筒 | 前后双摄像头已接入系统 UVC 且后摄支持自动对焦，支持 4 通道后置闪光灯；自带 Photo Booth 因滤镜编译插件差异仍会闪退 |
+
+## 实机性能参考
+
+基于上游 `v505` 基线在一加平板 Pro（`OPD2404`，16 GB + 512 GB，macOS 27.3 `26C62`）上的实机验收表现（全程零 GPU 硬件故障、零 WindowServer 报错，完整细则见 [GPU 与性能验收标准](docs/gpu-acceptance-criteria.md)）：
+
+| 实测项 | 实机参考结果 |
+| --- | --- |
+| 7-Zip 基准测试 | 单核约 `6,569 MIPS`，8 核约 `35,856 ~ 38,267 MIPS` |
+| Geekbench 6.7.1 | Metal GPU `8/8`、CPU 单核与多核全项通过校验 |
+| 本地大模型推理（`llama.cpp`） | Metal 推理与 CPU 多线程均零报错稳定运行 |
+| 3D 游戏渲染（《赛博朋克 2077》基准） | 常温约 `38.3 FPS`、低温峰值 `41.7+ FPS`，支持原生 Metal HUD |
+
+## 构建与部署
+
+> **当前状态说明**：当前版本未提供预编译的平板端一键安装包，需通过 Linux 主机交叉编译、提取本机固件并通过 USB 引导部署。
+
+完整构建准备与调试说明请分别查阅：
+
+- **交叉编译工具链与签名工具**：[toolchain/README.md](toolchain/README.md)
+- **USB 有线部署、日志采集与恢复**：[docs/usb-and-device-debugging.md](docs/usb-and-device-debugging.md)
+- **无线调试与远程切换**：[docs/wireless-debugging.md](docs/wireless-debugging.md)
+- **内屏显示与图形栈记录**：[docs/caihong-dpu.md](docs/caihong-dpu.md)
+
+当前主机端核心构建与临时引导流程概览（首次连接平板先运行探测脚本生成本地配置 `device.local.json`）：
 
 ```sh
-# 1. 编译原生 16 KiB arm64e 内核（使用隔离的 pad-toolchain）
-UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py
+# 1. 自动探测已连接的一加平板 Pro（核对型号、内存、分区边界并保存本地配置）
+python3 scripts/detect_pad_device.py --save
 
-# 2. 编译零 Vulkan 原生 Adreno 750 Metal V2 插件（含 PAC 审计与签名）
+# 2. 构建隔离版 Linux arm64e 交叉编译器与签名工具
+python3 toolchain/build.py --jobs 16
+python3 toolchain/prepare_macos_boot_tools.py
+
+# 3. 编译原生 16 KiB 页内核与零 Vulkan Adreno 750 Metal 驱动包
+UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py
 python3 scripts/build_pad_native_metal_r3.py
 
-# 3. 打包双模启动镜像（Boot FAT + TrustCache + GPU addon）
-python3 scripts/stage_pad_dualmode.py \
-  --parent out/power-caihong/native-metal-r3-v205 \
-  --kernel-build evidence/direct-ufs-edge-kernel-build.json \
-  --gpu-bundle out/gpu-a750-inputs/linux-native-metal-r3 \
-  --output out/power-caihong/native-metal-r3-v206
-
-# 4. 刷入 Boot 分区并启动 macOS（USB 或 Android 无线调试）
-python3 scripts/pad_remote_boot.py --boot-build out/power-caihong/native-metal-r3-v206
+# 4. 打包双系统启动载荷并通过临时 Fastboot 引导进入 macOS（不覆盖原厂 boot 分区）
+python3 scripts/stage_pad_dualmode.py --kernel-build <kernel-json> --gpu-bundle <gpu-dir> --output <out-dir>
+python3 scripts/pad_remote_boot.py --boot-build <out-dir> --uefi <uefi-carrier-img>
 ```
+
+## 工作原理
+
+```text
+一加平板 Pro（OPD2404 / 骁龙 8 Gen 3）
+│  原厂引导程序 XBL → ABL（已解锁）
+│
+└─▶ fastboot boot 临时引导（不改写原厂 boot 分区）
+     ├─▶ 重启默认回到原厂 Android
+     └─▶ 板级 UEFI（Mu-Silicium caihongPkg）→ DarwinBoot
+          └─▶ 读取 UFS unixnu-boot 载荷（内核集合、Apple 设备树、信任缓存、NativeMetal 驱动包）
+               └─▶ XNU（原生 16 KiB 页 arm64e）+ Apple 保留内核扩展 + OPD2404 板级驱动
+                    └─▶ 挂载直连 UFS APFS（unixnu-root + unixnu-data）→ macOS 27.3 桌面
+```
+
+### 仓库分层与目录说明
+
+| 层级 | 路径 | 职责 |
+| --- | --- | --- |
+| 板级配置与记录 | `board.toml`、`feeds.toml`、`porting.toml`、`configs/`、`dts/` | 设备配置、上游源锁定、内核配置与板级设备树 |
+| 引导固件 | `firmware/` | Project Mu / `caihongPkg` UEFI 平台源码与 DarwinBoot 补丁 |
+| 内核驱动与补丁 | `package/`、`patches/`、`drivers/` | SM8650 / OPD2404 内核驱动、XNU 补丁序列及原生音频/图形组件 |
+| 工具链与主机脚本 | `toolchain/`、`scripts/`、`tools/`、`tests/` | 隔离版 Linux arm64e 编译器、构建打包、部署与主机测试 |
+| 文档与合规 | `docs/`、`LICENSES/`、`NOTICE`、`CONTRIBUTING.md`、`SECURITY.md` | 验收标准、调试手册、开源归属、贡献规范与安全说明 |
+
+参与贡献请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；安全边界与漏洞报告请见 [SECURITY.md](SECURITY.md)。
+
+## 致谢
+
+本项目站在开源社区多位开发者的成果之上，特此致谢：
+
+- [**breezeczz/UniXNU-caihong**](https://github.com/breezeczz/UniXNU-caihong)：提供一加平板 Pro（`OPD2404`）原生 16 KiB 页 macOS 27.3、Adreno 750 `NativeMetal V2`、DPU 10.0、USB-C 外接显示与全套核心硬件驱动底座；
+- [**UniXNU**](https://github.com/UniXNU/UniXNU) 与 [**NativeMetal**](https://github.com/UniXNU/NativeMetal)：提供跨设备通用框架、XNU 补丁、DarwinBoot 与零 Vulkan Metal 编译器栈；
+- [**yzddmr6/onepluspad-2pro-macos**](https://github.com/yzddmr6/onepluspad-2pro-macos)：提供成熟的工程文档范式、一加平板外设参考及多系统一键安装器设计参照；
+- [**limingerf/UniXNU-tb710fu**](https://github.com/limingerf/UniXNU-tb710fu)、[**Axiang-dev/UniXNU-caihong**](https://github.com/Axiang-dev/UniXNU-caihong) 与 [**Project-Silicium/Mu-Silicium**](https://github.com/Project-Silicium/Mu-Silicium)。
+
+完整第三方源码归属与版本记录见 [NOTICE](NOTICE)。
+
+## 许可
+
+本项目原创代码与板级整合采用 `BSD-2-Clause-Patent` 许可；XNU 相关内核补丁采用 `APSL-2.0`；源自 Linux 内核的部分高通视频驱动代码采用 `GPL-2.0-only`；部分图形与平台辅助代码采用 `MIT`。以各源码文件的 SPDX 标识为准，全部协议全文见 [LICENSES/](LICENSES/)，详细清单见 [NOTICE](NOTICE)。
+
+本仓库仅分发源码与构建脚本，不包含也不分发任何 Apple 系统文件；包含 Apple 文件或混合链接后的最终镜像产物仅限用户在本地为自有设备构建使用，严禁二次分发。
+
+## 免责声明
+
+<details>
+<summary>下载、构建、安装或使用本项目前，请仔细阅读以下条款（点击展开）</summary>
+
+- 本项目属于开源技术探索与预览版本，按“现状”提供，不附带任何明示或默示担保，包括但不限于适销性、特定用途适用性及不侵权担保。
+- 解锁 Bootloader、调整分区表与刷入第三方引导均存在风险，可能导致个人数据全部丢失、设备无法开机、失去官方保修或其他损失，操作前请自行做好完整备份并独立承担风险。
+- 本项目与 Apple、Qualcomm 及 OnePlus 均无任何关联，亦未获得其官方认可或授权。macOS 是 Apple Inc. 的注册商标。用户自行从 Apple 获取并使用的系统文件须遵守 Apple 相关软件许可协议。
+
+</details>

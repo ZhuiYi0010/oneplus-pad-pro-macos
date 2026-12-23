@@ -1,0 +1,99 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+oneplus-pad-pro-macos: native macOS on the OnePlus Pad Pro (OPD2404 / caihong)
+Copyright (c) 2026 UniXNU contributors, breezeczz and oneplus-pad-pro-macos contributors
+
+This project is not affiliated with Apple, Qualcomm or OnePlus.
+It contains and distributes no Apple files and no device-private vendor binaries.
+
+Licences
+  Original code and board integration          BSD-2-Clause-Patent
+  patches/xnu/ (XNU-derived kernel patches)    APSL-2.0
+  Linux-derived Iris33 video driver headers    GPL-2.0-only
+    and buffer/HFI/clock sources
+  Adreno 750 / platform helper files &         MIT
+    graphics patches
+The SPDX identifier in each file is authoritative. LICENSES/ holds the full
+text of each open-source licence referenced in this repository.
+
+Source only; build outputs must not be distributed
+  This repository distributes source code, board descriptions and build
+  tooling only. The following GPL-2.0-only files are compiled into the kernel
+  image, where they are linked alongside the APSL-2.0 XNU kernel and Apple's
+  stock kernel extensions during local host builds:
+    package/iris33/iris_hfi_gen1_defines.h
+    package/iris33/iris_hfi_gen2_defines.h
+    package/iris33/PadIrisClock.c
+    package/iris33/PadIrisClock.h
+    package/iris33/vendor/hfi_buffer_iris33.h
+    package/iris33/vendor/hfi_property.h
+    package/PadIrisBuffers.c
+    package/PadIrisBuffers.h
+    package/PadIrisHfi.c
+    package/PadIrisHfi.h
+
+  The following files carry MIT SPDX headers:
+    package/PadA750CacheRanges.inc
+    package/PadA750Segments.inc
+    package/PadPlatformPower.cpp
+
+  Final build outputs (prelinked kernel images, boot.fat payloads, system
+  volumes and complete disk images) contain Apple files and combine code
+  under APSL-2.0 and GPL-2.0-only. Each user builds them locally for their
+  own tablet; combined outputs must not be redistributed.
+
+Third-party and upstream sources
+  Each major upstream dependency and reference is recorded below. New imports
+  must record their upstream repository, revision and licence in the same
+  commit that introduces them.
+
+breezeczz/UniXNU-caihong (BSD-2-Clause-Patent, with per-file SPDX tags)
+  Base repository and full git history up to commit fef30ed (v505, 2026-12-22):
+  OnePlus Pad Pro (OPD2404 / SM8650) native 16 KiB XNU kernel adaptation,
+  Adreno 750 KMD & DCVS, SM8650 DPU 10.0 UBWC 4.0 dual-DSI scanout, USB-C
+  DisplayPort AltMode dual-display output, UFS 4.0 MCQ/ICE storage, 6-speaker
+  AW88261 AudioReach playback, WCD939x dual-mic capture, WCN7850 Wi-Fi and
+  Bluetooth, Tinno Pogo/BLE dual-mode cover keyboard, NT36532 touch/stylus
+  with CPS8601 charger, Iris33 video encode/decode, dual cameras with rear
+  autofocus, 44-channel TSENS thermal telemetry, PSCI C4 idle and S2idle sleep.
+
+UniXNU/UniXNU (BSD-2-Clause-Patent)
+  https://github.com/UniXNU/UniXNU
+  Shared build system, macOS 27 OS profile, ArmDTPlatform, ArmCpu,
+  DarwinBoot, XnuPrelink, AppleKeyStoreState, SoftwareAES, VerifiedRoot and
+  reusable ARM64/UEFI support components.
+
+UniXNU/NativeMetal & UniXNU/Adreno740 (BSD-2-Clause-Patent / MIT)
+  https://github.com/UniXNU/NativeMetal
+  https://github.com/UniXNU/Adreno740
+  Zero-Vulkan native Metal to Adreno 740/750 compiler and runtime stack
+  (AIR -> NIR -> IR3 -> PM4) and shared GPU VM/submission layers.
+
+UniXNU/UniXNU-sm8550-common & UniXNU/UniXNU-sheng (BSD-2-Clause-Patent)
+  https://github.com/UniXNU/UniXNU-sm8550-common
+  https://github.com/UniXNU/UniXNU-sheng
+  Shared Qualcomm platform descriptions (feeds.toml) and storage/root policy
+  integration patterns.
+
+Project-Silicium/Mu-Silicium & Microsoft Project Mu (BSD-2-Clause-Patent)
+  https://github.com/Project-Silicium/Mu-Silicium
+  UEFI firmware base and caihongPkg platform integration.
+
+Apple Open Source XNU (APSL-2.0)
+  https://github.com/apple-oss-distributions/xnu
+  Upstream XNU kernel source (xnu-12377.121.6), fetched externally at build
+  time and patched by patches/xnu/.
+
+yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
+  https://github.com/yzddmr6/onepluspad-2pro-macos
+  Reference for repository documentation structure, engineering contribution
+  standards, and security disclosure format.
+
+limingerf/UniXNU-tb710fu (BSD-2-Clause-Patent)
+  https://github.com/limingerf/UniXNU-tb710fu
+  Cross-reference for Snapdragon 8 Gen 3 (SM8650) macOS 27.3 peripheral
+  bring-up (sensors, WCN7850 Wi-Fi/BT and power modes).
+
+Axiang-dev/UniXNU-caihong (BSD-2-Clause-Patent)
+  https://github.com/Axiang-dev/UniXNU-caihong
+  Early archival OnePlus Pad Pro (caihong) UEFI bring-up reference.
