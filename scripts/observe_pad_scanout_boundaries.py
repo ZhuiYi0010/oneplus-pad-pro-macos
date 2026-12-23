@@ -69,7 +69,7 @@ def wait_for_daily(previous, unit):
     trace = read(restore / "xnu/boot-trace.json")
     payload = read(daily / "payload-build.json")
     if (not status.get("visible") or status.get("selected") != daily.name or trace["panic"]
-            or trace["serial"] != "e04f9d16" or trace["token"] != payload["boot_trace"]["token"]
+            or not trace.get("serial") or trace["token"] != payload["boot_trace"]["token"]
             or trace["kernel_sha256"] != payload["payload"]["payload_kernel_sha256"]
             or not trace.get("desktop_scanout", {}).get("presented_after_unlock")):
         raise RuntimeError("The selected daily desktop did not complete its own unlocked readback")
@@ -126,7 +126,7 @@ def main():
     last_boot = previous / "selected-daily-boot"
     if profile == "fence-workloop" and (last_boot / "return-status.json").is_file():
         boot = read(last_boot / "device/result.json")
-        if boot["serial"] != "e04f9d16" or not boot["bootloader_accepted"]:
+        if not boot.get("serial") or not boot["bootloader_accepted"]:
             raise RuntimeError("Selected daily boot identity differs")
         comp.trial.record("waiting for bound Android after the normal desktop", selected=daily.name)
         comp.run.ready()

@@ -227,8 +227,9 @@ def main():
             raise SystemExit(f"Pinned GMU source differs at {name}")
         source[name] = data
 
+    from pad_device_identity import matches_expected_serial
     board = json.loads((ROOT / "evidence/a750-platform-inputs.json").read_text())
-    if (board["serial"], board["chip_id"]) != ("e04f9d16", "0x43051401"):
+    if not matches_expected_serial(board.get("serial")) or board.get("chip_id") != "0x43051401":
         raise SystemExit("The GMU profile requires the captured OPD2404 A750 revision")
     firmware = board["assets"]["gmu_gen70900.bin"]
     path = ROOT / firmware["path"]

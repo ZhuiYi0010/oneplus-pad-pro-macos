@@ -8,5 +8,9 @@ build/
 drivers/*/target/
 local.toml
 unixnu.local.toml
+device.local.json
+ROADMAP.local.md
+tools/PadFirmware/obj/
+tools/PadFirmware/bin/
 *.pyc
 .DS_Store

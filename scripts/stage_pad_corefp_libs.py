@@ -121,7 +121,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--apk", type=Path, default=None, help="Path to Apple Music Android .apk/.apkm/.xapk")
-    ap.add_argument("--adb", type=str, default=None, help="ADB target (e.g. 192.168.2.73:<port>)")
+    ap.add_argument("--adb", type=str, default=None, help="ADB target (e.g. <ANDROID_IP>:<port>)")
     ap.add_argument("--push-macos", action="store_true", help="Push staged .so files to OPD2404 macOS")
     args = ap.parse_args()
 

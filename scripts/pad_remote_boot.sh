@@ -1,22 +1,29 @@
 #!/system/bin/sh
-# Runs under Magisk on the bound OPD2404. The next Android boot restores recovery_a.
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Runs under root on a OnePlus Pad Pro (OPD2404 / OPD2403). Restores recovery_a on next Android boot.
 set -eu
 set -o pipefail
 umask 077
 base=/data/adb/caihong-remote-boot
-recovery=/dev/block/sde28
-misc=/dev/block/sda3
-boot=/dev/block/sda15
-stock=329fe065b099d1072c8425e572699f3fba6c2fca26c29bbf8a0753808646ee66
 fail() { echo "caihong: $*" >&2; exit 1; }
 digest() { sha256sum "$1" | cut -d ' ' -f 1; }
 verified() { [ "$(digest "$1")" = "$2" ] || fail "SHA-256 mismatch on $1"; }
 
-[ "$(getprop ro.serialno)" = e04f9d16 ] && [ "$(getprop ro.product.model)" = OPD2404 ] || fail 'wrong tablet'
-[ "$(getprop ro.boot.slot_suffix)" = _a ] && [ "$(getprop ro.boot.flash.locked)" = 0 ] || fail 'stock unlocked slot A required'
-[ "$(readlink -f /dev/block/by-name/recovery_a)" = "$recovery" ] && [ "$(blockdev --getsize64 "$recovery")" = 104857600 ] &&
-    [ "$(cat /sys/class/block/sde28/start)" = 3003440 ] || fail 'wrong recovery geometry'
-[ "$(readlink -f /dev/block/by-name/misc)" = "$misc" ] && [ "$(blockdev --getsize64 "$misc")" = 1048576 ] || fail 'wrong misc partition'
+model=$(getprop ro.product.model)
+case "$model" in OPD2404|OPD2403) ;; *) fail "unsupported tablet model: $model" ;; esac
+if [ -n "${EXPECTED_SERIAL:-}" ]; then
+    [ "$(getprop ro.serialno)" = "$EXPECTED_SERIAL" ] || fail 'tablet serial mismatch'
+fi
+[ "$(getprop ro.boot.slot_suffix)" = _a ] && [ "$(getprop ro.boot.flash.locked)" = 0 ] || fail 'unlocked slot A required'
+
+recovery=$(readlink -f /dev/block/by-name/recovery_a) || fail 'missing recovery_a partition'
+misc=$(readlink -f /dev/block/by-name/misc) || fail 'missing misc partition'
+boot=$(readlink -f /dev/block/by-name/unixnu-boot) || fail 'missing unixnu-boot partition'
+boot_name=${boot##*/}
+
+[ -b "$recovery" ] && [ "$(blockdev --getsize64 "$recovery")" = 104857600 ] || fail 'unexpected recovery_a geometry'
+[ -b "$misc" ] && [ "$(blockdev --getsize64 "$misc")" = 1048576 ] || fail 'unexpected misc geometry'
+mkdir -p "$base"
 cd "$base"
 exec 0>lock
 flock -xn 0 || fail 'another update is running'
@@ -27,6 +34,8 @@ bcb_template() {
 }
 restore() {
     [ -f armed ] || return 0
+    [ -f stock.sha256 ] || fail 'missing stock.sha256 backup record'
+    stock=$(cat stock.sha256)
     verified stock.img "$stock"
     if [ "$(digest "$recovery")" != "$stock" ]; then
         dd if=stock.img of="$recovery" bs=4M conv=notrunc,fsync status=none
@@ -42,12 +51,13 @@ restore() {
     echo 'Stock recovery_a restored and verified.'
 }
 case "$1" in
+    boot-ready)
+        [ -b "$boot" ] && [ "$(blockdev --getsize64 "$boot")" = 1073741824 ] || fail 'wrong macOS Boot geometry'
+        verified "$boot" "$2"
+        exit 0 ;;
     reboot)
         [ -f armed ] && [ "$(cat armed)" = "$2" ] || fail 'launch receipt has changed'
         dd if="$misc" bs=2048 count=1 status=none | cmp - bcb.once
-        # Clear Qualcomm DLOAD/ramdump destination (note: do NOT write to
-        # /sys/module/qcom_dload_mode/parameters/download_mode as Qualcomm's
-        # param_set_download_mode ignores 0 and calls msm_enable_dump_mode(true)!).
         echo 0 > /sys/kernel/dload/emmc_dload 2>/dev/null || true
         setprop sys.powerctl reboot,recovery
         exit 0 ;;
@@ -63,9 +73,9 @@ case "$stage" in "$base"/upload-*) ;; *) fail 'invalid upload path' ;; esac
 [ "$(dirname "$stage")" = "$base" ] || fail 'invalid upload directory'
 expected=$3
 launcher=${4:-}
-[ "$(readlink -f /dev/block/by-name/unixnu-boot)" = "$boot" ] && [ "$(blockdev --getsize64 "$boot")" = 1073741824 ] &&
-    [ "$(cat /sys/class/block/sda15/start)" = 214341632 ] && [ -z "$(ls /sys/class/block/sda15/holders)" ] || fail 'wrong macOS Boot geometry'
-dev=$(cat /sys/class/block/sda15/dev)
+[ -b "$boot" ] && [ "$(blockdev --getsize64 "$boot")" = 1073741824 ] &&
+    [ -z "$(ls "/sys/class/block/$boot_name/holders")" ] || fail 'wrong macOS Boot geometry'
+dev=$(cat "/sys/class/block/$boot_name/dev")
 [ -z "$(awk -v dev="$dev" '$3 == dev { print }' /proc/self/mountinfo)" ] || fail 'macOS Boot is mounted'
 [ "$(cat /sys/class/power_supply/battery/capacity)" -ge 10 ] || fail 'charge the tablet before flashing'
 if [ -f "$stage/boot.gz" ]; then
@@ -86,25 +96,25 @@ fi
 [ "$1" != update ] || exit 0
 verified "$stage/launcher.img" "$launcher"
 [ "$(stat -c %s "$stage/launcher.img")" = 104857600 ] || fail 'wrong launcher size'
-verified "$recovery" "$stock"
-if [ ! -e stock.img ]; then
+if [ ! -e stock.img ] || [ ! -e stock.sha256 ]; then
     dd if="$recovery" of=stock.new bs=4M conv=fsync status=none
-    verified stock.new "$stock"
+    stock=$(digest stock.new)
+    printf '%s\n' "$stock" > stock.sha256.new
     mv stock.new stock.img
+    mv stock.sha256.new stock.sha256
 fi
+stock=$(cat stock.sha256)
 verified stock.img "$stock"
+verified "$recovery" "$stock"
 bcb_template bcb.empty ''
 bcb_template bcb.old bootonce-bootloader
 bcb_template bcb.once caihong-once
 dd if="$misc" of=bcb.current bs=2048 count=1 status=none
 cmp -s bcb.current bcb.empty || cmp -s bcb.current bcb.old || fail 'pending Android bootloader request'
-# Journal the original recovery before changing either partition.
 echo "${stage##*/}" > armed
 sync
 dd if="$stage/launcher.img" of="$recovery" bs=4M conv=notrunc,fsync status=none
 verified "$recovery" "$launcher"
-# A printable private command keeps Android init from writing persistent
-# boot-recovery. Qualcomm's PMIC recovery reason selects recovery for this boot.
 dd if=bcb.once of="$misc" bs=32 count=1 conv=notrunc,fsync status=none
 dd if="$misc" bs=2048 count=1 status=none | cmp - bcb.once
 rm -rf "$stage"

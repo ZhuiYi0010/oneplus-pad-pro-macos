@@ -14,49 +14,47 @@ from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 DUAL_SYS = ROOT / 'sources/UniXNU/scripts/dual_sys'
+sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(0, str(DUAL_SYS))
 from gpt import GPT, require
 from partition import ADB, identity, prepare, snapshot
+from pad_device_identity import load_identity, resolve_serial, supported_models
 
-ORANGEFOX_PROPERTIES = {
+RECOVERY_PROPERTIES = {
     'ro.bootmode': 'recovery',
     'ro.boot.slot_suffix': '_a',
     'init.svc.recovery': 'running',
-    'ro.orangefox.boot': '1',
-    'ro.build.fox_id': '421ba5a3-ac7a-438a-b980-8b5728095b5a',
-    'ro.orangefox.release.version': 'R12.0',
-    'twrp.all.users.decrypted': 'true',
 }
-RECOVERY_BINARY_SHA256 = 'd899af60cd2c0b3ae660f200dc1e86c366aec9ad8da457ccffa9f0b4dedd96cf'
 
 
-def recovery_guard():
+def recovery_guard(strict_sha256=None):
     checks = [f'[ "$(getprop {name})" = {shlex.quote(value)} ]'
-              for name, value in ORANGEFOX_PROPERTIES.items()]
-    checks.append(f'[ "$(sha256sum /system/bin/recovery | cut -d " " -f 1)" = {RECOVERY_BINARY_SHA256} ]')
+              for name, value in RECOVERY_PROPERTIES.items()]
+    if strict_sha256:
+        checks.append(f'[ "$(sha256sum /system/bin/recovery | cut -d " " -f 1)" = {shlex.quote(strict_sha256)} ]')
     return ' && '.join(checks)
 
 
-def recovery_version(adb):
+def recovery_version(adb, strict_sha256=None):
     require(adb.run('get-state', capture_output=True, text=True).stdout.strip() == 'recovery',
             'selected tablet is not in ADB recovery')
-    require(adb.shell(recovery_guard() + ' && printf ready') == 'ready',
-            'wrong recovery build or Android /data is not decrypted')
+    require(adb.shell(recovery_guard(strict_sha256) + ' && printf ready') == 'ready',
+            'recovery environment check failed (unlocked slot A recovery required)')
     require(adb.shell('grep -w f2fs_ioc_resize_fs /proc/kallsyms'), 'recovery kernel does not expose the F2FS resize handler')
-    return 'OrangeFox R12.0'
+    return adb.shell('getprop ro.orangefox.release.version || getprop ro.twrp.version || echo recovery').strip() or 'recovery'
 
 
-def board_recovery_script():
+def board_recovery_script(strict_sha256=None):
     text = (DUAL_SYS / 'twrp.sh').read_text()
     guard = '[ -n "$(getprop ro.twrp.version)" ] || stop \'TWRP required\''
     require(text.count(guard) == 1, 'review the changed project recovery identity guard')
-    return text.replace(guard, recovery_guard() + " || stop 'pinned, decrypted OPD2404 recovery required'")
+    return text.replace(guard, recovery_guard(strict_sha256) + " || stop 'decrypted OPD2404 recovery required'")
 
 
 class PadRecoveryADB(ADB):
-    def __init__(self):
+    def __init__(self, serial=None):
         self.executable = 'adb'
-        self.serial = 'e04f9d16'
+        self.serial = resolve_serial('adb', explicit=serial, autodetect=True)
 
 
 class PadSplitPlan(GPT):
@@ -152,11 +150,15 @@ def stage_recovery(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--serial', help='target tablet USB serial')
+    parser.add_argument('--plan', type=Path, default=ROOT / 'evidence/ufs-100g-plan.json',
+                        help='path to UFS partition plan JSON')
+    parser.add_argument('--strict-recovery-sha256', help='optional exact SHA-256 of /system/bin/recovery to enforce')
     recovery = parser.add_mutually_exclusive_group()
     recovery.add_argument('--stage-recovery', type=Path, metavar='OUTPUT',
                           help='Stage the project workflow in recovery before applying it')
     recovery.add_argument('--continue-after-resize', type=Path, metavar='PLAN_DIRECTORY',
-                          help='Complete an already verified resize stopped by the OrangeFox /sdcard bind mount')
+                          help='Complete an already verified resize stopped by the recovery /sdcard bind mount')
     args = parser.parse_args()
     if args.stage_recovery:
         stage_recovery(args.stage_recovery)
@@ -164,14 +166,16 @@ def main():
     if args.continue_after_resize:
         continue_after_resize(args.continue_after_resize)
         return
-    binding = json.loads((ROOT / 'device.json').read_text())
-    plan = json.loads((ROOT / 'evidence/ufs-100g-plan.json').read_text())
-    require(plan['serial'] == binding['adb_serial'] == 'e04f9d16'
-            and plan['device'] == binding['label'] == 'OPD2404', 'wrong tablet or partition plan')
+    binding = load_identity()
+    plan = json.loads(args.plan.read_text())
+    expected_ser = resolve_serial('adb', explicit=args.serial, autodetect=False, identity=binding)
+    if expected_ser:
+        require(plan['serial'] == expected_ser, 'partition plan serial differs from configured tablet')
+    require(plan['device'] in supported_models(binding), 'wrong tablet model in partition plan')
     require(plan['device_node'] == '/dev/block/sda' and plan['logical_block_bytes'] == 4096
             and plan['lun'] == 0, 'wrong UFS geometry')
     sector = plan['logical_block_bytes']
-    total = 123786240
+    total = int(plan.get('total_sectors', 123786240))
     folder = ROOT / 'out/ufs-100g/split'
     primary = (folder / 'gpt-primary-full.live').read_bytes()
     backup = (folder / 'gpt-backup.live').read_bytes()
@@ -226,7 +230,7 @@ def main():
                        ('gpt-primary.after', new_primary), ('gpt-backup.after', new_backup)):
         (output / name).write_bytes(data)
         checksums[name] = hashlib.sha256(data).hexdigest()
-    report = dict(serial=binding['adb_serial'], disk=plan['device_node'], disk_bytes=total * sector,
+    report = dict(serial=plan['serial'], disk=plan['device_node'], disk_bytes=total * sector,
                   sector_bytes=sector, primary_lba=0, primary_blocks=len(primary) // sector,
                   backup_lba=total - len(backup) // sector, backup_blocks=len(backup) // sector,
                   partition_table_sha256=checksums, resize_required=True, partition_write_performed=False)

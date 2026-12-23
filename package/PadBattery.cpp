@@ -1,13 +1,37 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <string.h>
 #include "PadBattery.h"
+
+namespace {
+const char *padBatterySerial() {
+    static char cached[32] = {};
+    if (cached[0]) return cached;
+    if (auto *root = IORegistryEntry::fromPath("/", gIODTPlane)) {
+        if (auto *prop = OSDynamicCast(OSData, root->getProperty("serial-number"))) {
+            const unsigned len = prop->getLength();
+            if (len > 0 && len < sizeof(cached)) {
+                memcpy(cached, prop->getBytesNoCopy(), len);
+                cached[sizeof(cached) - 1] = '\0';
+            }
+        }
+        root->release();
+    }
+    if (!cached[0]) {
+        strlcpy(cached, "OPD2404BATT", sizeof(cached));
+    }
+    return cached;
+}
+} // namespace
 
 class AppleSmartBatteryPack : public IOService {
     OSDeclareDefaultStructors(AppleSmartBatteryPack)
@@ -29,8 +53,9 @@ public:
         setProperty("PackIndex", 0ULL, 32);
         setProperty("PackID", 0ULL, 32);
         setProperty("BankCount", 0ULL, 32);
-        setProperty("Serial", "OPDE04F9D16");
-        setProperty("BatterySerialNumber", "OPDE04F9D16");
+        const char *battSerial = padBatterySerial();
+        setProperty("Serial", battSerial);
+        setProperty("BatterySerialNumber", battSerial);
         setProperty("CurrentCapacity", cap, 32);
         setProperty("MaxCapacity", 100ULL, 32);
         setProperty("RemainingCapacity", rawCap, 32);
@@ -49,7 +74,7 @@ public:
             auto putU32 = [&](const char *k, uint32_t val) {
                 if (OSNumber *n = OSNumber::withNumber(val, 32)) { bd->setObject(k, n); n->release(); }
             };
-            if (OSString *s = OSString::withCString("OPDE04F9D16")) { bd->setObject("Serial", s); s->release(); }
+            if (OSString *s = OSString::withCString(battSerial)) { bd->setObject("Serial", s); s->release(); }
             putU32("CycleCount", 0);
             putU32("DesignCapacity", designCap);
             putU32("AppleRawMaxCapacity", fullCap);
@@ -135,13 +160,14 @@ public:
         if (valid & (1u << UsbLimit)) setExternalChargeCapable(online && v[UsbLimit] > 0);
         number("CycleCount", 0);
         number("BatteryPackCount", 1);
-        string("Serial", "OPDE04F9D16");
-        string("BatterySerialNumber", "OPDE04F9D16");
+        const char *battSerial = padBatterySerial();
+        string("Serial", battSerial);
+        string("BatterySerialNumber", battSerial);
         if (OSDictionary *bd = OSDictionary::withCapacity(8)) {
             auto putU32 = [&](const char *k, uint32_t val) {
                 if (OSNumber *n = OSNumber::withNumber(val, 32)) { bd->setObject(k, n); n->release(); }
             };
-            if (OSString *s = OSString::withCString("OPDE04F9D16")) { bd->setObject("Serial", s); s->release(); }
+            if (OSString *s = OSString::withCString(battSerial)) { bd->setObject("Serial", s); s->release(); }
             putU32("CycleCount", 0);
             if (designCap) putU32("DesignCapacity", designCap);
             if (fullCap) {

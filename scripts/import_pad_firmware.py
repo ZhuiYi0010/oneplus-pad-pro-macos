@@ -19,9 +19,11 @@ def main():
     uefi = args.uefi.resolve()
     sections = ROOT / ".cache/firmware/sections"
     document = json.loads((sections / "index.json").read_text())
-    origin = json.loads((ROOT / "evidence/stock-firmware.json").read_text())
-    if document["stock_image_sha256"] != origin["sha256"]:
-        raise SystemExit("Firmware sections do not match the recorded tablet image")
+    origin_path = ROOT / "evidence/stock-firmware.json"
+    if origin_path.is_file():
+        origin = json.loads(origin_path.read_text())
+        if document["stock_image_sha256"] != origin["sha256"]:
+            raise SystemExit("Firmware sections do not match the recorded tablet image")
     platform = ROOT / "firmware/Platforms/OnePlus/caihongPkg"
     required = set()
     for path in (platform / "Include").glob("*.inc"):
@@ -89,9 +91,10 @@ def main():
         raise SystemExit("Refusing to replace an existing caihong firmware directory")
     else:
         link.symlink_to(destination.resolve(), target_is_directory=True)
-    report = {"device": "OPD2404", "image_sha256": origin["sha256"],
+    report = {"device": "OPD2404", "image_sha256": document["stock_image_sha256"],
               "firmware_build": document["firmware_build"], "references": len(required),
               "parser_revision": "fc2e9e3a1877cdcc7fe48d10a72a1a5845ce0850", "files": records}
+    (ROOT / "evidence").mkdir(parents=True, exist_ok=True)
     (ROOT / "evidence/firmware-inputs.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"Imported {len(required)} stock firmware references; original payload bytes preserved.")
 

@@ -20,9 +20,8 @@ ADDRESS_FIELD = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
 
 
 def capture_address():
-    serial = json.loads((ROOT / "device.json").read_bytes())["adb_serial"]
-    if serial != "e04f9d16":
-        raise ValueError("Bluetooth capture requires the bound OPD2404")
+    from pad_device_identity import resolve_serial
+    serial = resolve_serial("adb", autodetect=True)
 
     def query(command):
         return subprocess.check_output(["adb", "-s", serial, "shell", "su -c '" + command + "'"],

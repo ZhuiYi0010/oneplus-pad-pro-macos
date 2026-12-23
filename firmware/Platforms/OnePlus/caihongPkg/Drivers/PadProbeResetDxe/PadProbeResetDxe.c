@@ -1501,7 +1501,8 @@ ReadUfsGpt (VOID)
     State = MAX (State, PadGptHeaderInvalid);
     if ((Header->Header.Signature != EFI_PTAB_HEADER_ID) || (Header->Header.HeaderSize != 92) ||
         (Header->MyLBA != 1) || (Header->AlternateLBA != PAD_UFS_LAST_BLOCK) ||
-        (Header->FirstUsableLBA != 6) || (Header->LastUsableLBA != 123786234ULL) ||
+        (Header->FirstUsableLBA != 6) || (Header->LastUsableLBA < Header->FirstUsableLBA) ||
+        (Header->LastUsableLBA >= Header->AlternateLBA) ||
         (Header->PartitionEntryLBA != 2) || (Header->NumberOfPartitionEntries != 32) ||
         (Header->SizeOfPartitionEntry != 128)) {
       continue;

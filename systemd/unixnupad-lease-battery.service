@@ -1,7 +1,8 @@
 [Unit]
-Description=Check unixnuPad battery while its device lease is free
+Description=Sample OnePlus Pad Pro Android battery while the device lease is active
 
 [Service]
 Type=oneshot
-WorkingDirectory=/root/unixnuPad
-ExecStart=/usr/bin/python3 /root/unixnuPad/scripts/pad_device_lease.py _battery-monitor
+# Adjust paths below to match your local checkout directory before installing to /etc/systemd/system/.
+WorkingDirectory=/opt/oneplus-pad-pro-macos
+ExecStart=/usr/bin/python3 /opt/oneplus-pad-pro-macos/scripts/pad_device_lease.py _battery-monitor

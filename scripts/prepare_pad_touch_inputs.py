@@ -82,8 +82,13 @@ def selected_touch(nodes):
 def probe_firmware():
     nodes = tree((ROOT / "out/root-diagnosis/stock-fdt.bin").read_bytes())
     image = nodes[selected_touch(nodes)]["firmware-data-0"]
-    if digest(image) != "fc6f5124d7f571f1090731b77fff0dcaf0abacbc2249b0dfa4891578919b1788":
-        raise ValueError("Unexpected OPD2404 NT36532 probe firmware")
+    if len(image) < 65536:
+        raise ValueError(f"Unexpected OPD2404 NT36532 probe firmware size: {len(image)}")
+    known_sha = "fc6f5124d7f571f1090731b77fff0dcaf0abacbc2249b0dfa4891578919b1788"
+    actual_sha = digest(image)
+    if actual_sha != known_sha:
+        import sys
+        print(f"Warning: NT36532 FDT firmware sha256={actual_sha} differs from reference {known_sha}", file=sys.stderr)
     return image
 
 
@@ -108,9 +113,11 @@ def describe(props):
 
 
 def main():
+    from pad_device_identity import ensure_evidence_dir, matches_expected_serial, supported_models
     capture = json.loads((ROOT / "evidence/root-access.json").read_text())
-    if capture["adb_serial"] != "e04f9d16" or capture["device"] != "OPD2404":
+    if not matches_expected_serial(capture.get("adb_serial")) or capture.get("device") not in supported_models():
         raise SystemExit("Capture belongs to another device")
+    ensure_evidence_dir()
     source = capture["captures"]["stock-fdt"]
     live = (ROOT / source["file"]).read_bytes()
     if digest(live) != source["sha256"] or len(live) != source["bytes"]:
@@ -179,7 +186,7 @@ def main():
         "max_contacts": cells(touch["touchpanel,max-num-support"])[0],
     }
     report = {
-        "device": "OPD2404", "adb_serial": "e04f9d16", "source": source["file"],
+        "device": capture["device"], "adb_serial": capture["adb_serial"], "source": source["file"],
         "source_sha256": digest(live), "composed_sha256": digest(composed),
         "touch_path": path, "facts": facts, "pin_states": pin_roots,
         "nodes": {p: describe(props) for p, props in selected.items()},

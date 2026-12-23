@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Generate package/PadSensorsRegistryData.h from complete OPD2404 stock sensor registry + ODM configs."""
+import argparse
 from pathlib import Path
 import sys
 
-REG_DIR = Path("/root/unixnuPad/out/sensors-opd2404/extracted/mnt/vendor/persist/sensors/registry/registry")
-ODM_DIR = Path("/root/unixnuPad/out/sensors-opd2404/odm-config")
-META_DIR = Path("/root/unixnuPad/out/sensors-opd2404/persist-meta")
-OUT_H = Path("/root/unixnuPad/package/PadSensorsRegistryData.h")
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_REG_DIR = ROOT / "out/sensors-opd2404/extracted/mnt/vendor/persist/sensors/registry/registry"
+DEFAULT_ODM_DIR = ROOT / "out/sensors-opd2404/odm-config"
+DEFAULT_META_DIR = ROOT / "out/sensors-opd2404/persist-meta"
+DEFAULT_OUT_H = ROOT / "package/PadSensorsRegistryData.h"
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reg-dir", type=Path, default=DEFAULT_REG_DIR)
+    parser.add_argument("--odm-dir", type=Path, default=DEFAULT_ODM_DIR)
+    parser.add_argument("--meta-dir", type=Path, default=DEFAULT_META_DIR)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUT_H)
+    args = parser.parse_args()
+    REG_DIR, ODM_DIR, META_DIR, OUT_H = args.reg_dir, args.odm_dir, args.meta_dir, args.output
     if not REG_DIR.is_dir() or not ODM_DIR.is_dir() or not META_DIR.is_dir():
         print(f"Missing sensor input dir(s): {REG_DIR} / {ODM_DIR} / {META_DIR}", file=sys.stderr)
         return 1

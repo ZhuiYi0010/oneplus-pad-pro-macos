@@ -125,7 +125,7 @@
 
 ### 5. `llama.cpp` Compute 验收（`Qwen2.5-1.5B-Instruct-Q4_K_M.gguf`）
 
-- **参考命令**（二进制与模型缓存于主机 `/root/unixnuPad/.cache/bench/`）：
+- **参考命令**（二进制与模型缓存于仓库 `.cache/bench/`）：
   ```bash
   # Metal GPU Compute（同时验证 fa=0 与长批次 fa=1）
   llama-bench -m qwen2.5-1.5b-q4_k_m.gguf -ngl 99 -p 512 -n 128 -r 2

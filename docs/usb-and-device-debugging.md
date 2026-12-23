@@ -6,17 +6,17 @@
 
 ## 1. 设备身份强绑定与防误连规则
 
-所有 USB 与网络脚本都必须严格绑定到 [device.json](../device.json) 中声明的平板身份，**严禁在平板失联或重启窗口期内回退连接主机上其他设备（如 `ea5d37f8` / `XIGUADBG001`）**。
+所有 USB 与网络脚本都必须严格绑定到 [device.json](../device.json) 中声明的平板身份，**严禁在平板失联或重启窗口期内回退连接主机上其他设备（如 `<OTHER_SERIAL>` / `<OTHER_CDC_SERIAL>`）**。
 
 | 字段 | 绑定值 | 用途与校验方式 |
 | --- | --- | --- |
 | `label` | `OPD2404` | `getprop ro.product.model` |
-| `adb_serial` | `e04f9d16` | `adb -s e04f9d16` / `getprop ro.serialno` |
-| `fastboot_serial` | `e04f9d16` | `fastboot -s e04f9d16` / `getvar serialno` |
+| `adb_serial` | `<SERIAL>` | `adb -s <SERIAL>` / `getprop ro.serialno` |
+| `fastboot_serial` | `<SERIAL>` | `fastboot -s <SERIAL>` / `getvar serialno` |
 | `reserved_cdc_serial` | `UNIXNUPADDBG001` | UEFI USB Bulk 日志设备序列号（VID:PID `1209:0001`） |
-| `excluded_serials` | `ea5d37f8`, `XIGUADBG001` | 显式排除的其他测试机，禁止任何访问 |
-| Android 无线调试 IP | `192.168.2.73` | TLS mDNS 端口或 TCP `5555` |
-| macOS SSH 入口 | `ssh -F /root/unixnuPad/private/opd2404-ssh.conf caihong` | 主机 IP `192.168.2.10` |
+| `excluded_serials` | `<OTHER_SERIAL>`, `<OTHER_CDC_SERIAL>` | 显式排除的其他测试机，禁止任何访问 |
+| Android 无线调试 IP | `<ANDROID_IP>` | TLS mDNS 端口或 TCP `5555` |
+| macOS SSH 入口 | `ssh -F private/opd2404-ssh.conf caihong` | 主机 IP `<MACOS_IP>` |
 
 ---
 
@@ -24,29 +24,29 @@
 
 ### 2.1 USB ADB 刷入 Boot 分区并临时 Fastboot 启动 macOS（首选有线方式）
 
-核心入口为 [scripts/pad_remote_boot.py](../scripts/pad_remote_boot.py)（配合 [scripts/pad_remote_boot.sh](../scripts/pad_remote_boot.sh)）。不传 `--host` 时自动走 **USB 绑定路径**：校验 USB sysfs 路由、`ro.product.model=OPD2404`、`ro.boot.serialno=e04f9d16`、`sys.boot_completed=1` 与 UFS GPT 几何，然后写入 `sda15`（`unixnu-boot`）并通过临时 `fastboot boot` 引导 UEFI 载体（**不改动 `recovery_a`**）：
+核心入口为 [scripts/pad_remote_boot.py](../scripts/pad_remote_boot.py)（配合 [scripts/pad_remote_boot.sh](../scripts/pad_remote_boot.sh)）。不传 `--host` 时自动走 **USB 绑定路径**：校验 USB sysfs 路由、`ro.product.model=OPD2404`、`ro.boot.serialno=<SERIAL>`、`sys.boot_completed=1` 与 UFS GPT 几何，然后写入 `sda15`（`unixnu-boot`）并通过临时 `fastboot boot` 引导 UEFI 载体（**不改动 `recovery_a`**）：
 
 ```bash
 # 1. 刷入新构建的 Boot FAT 并通过 USB 临时 Fastboot 启动 macOS
-python3 /root/unixnuPad/scripts/pad_remote_boot.py \
-  --boot-build /root/unixnuPad/out/power-caihong/<build-dir>
+python3 scripts/pad_remote_boot.py \
+  --boot-build out/power-caihong/<build-dir>
 
 # 2. 不重传 1 GiB boot.fat，直接用 USB 临时 Fastboot 启动当前驻留的 macOS 镜像
-python3 /root/unixnuPad/scripts/pad_remote_boot.py --usb-resident
+python3 scripts/pad_remote_boot.py --usb-resident
 
 # 3. 仅刷入并校验 sda15 SHA-256，停留在 Android 不重启
-python3 /root/unixnuPad/scripts/pad_remote_boot.py \
-  --boot-build /root/unixnuPad/out/power-caihong/<build-dir> \
+python3 scripts/pad_remote_boot.py \
+  --boot-build out/power-caihong/<build-dir> \
   --update-only
 
 # 4. 通过已绑定 USB 为当前 Android 启动周期开启无线调试
-python3 /root/unixnuPad/scripts/pad_remote_boot.py --setup-wireless
+python3 scripts/pad_remote_boot.py --setup-wireless
 
 # 5. 若此前无线启动中途失败导致残留 /data/adb/caihong-remote-boot/armed，先恢复原厂 recovery_a 与 misc
-python3 /root/unixnuPad/scripts/pad_remote_boot.py --restore
+python3 scripts/pad_remote_boot.py --restore
 ```
 
-> **原理说明（`temporary_usb_boot()`）**：脚本在 `adb -s e04f9d16 reboot bootloader` 后，会依次校验 `fastboot -s e04f9d16 getvar serialno/product/unlocked`（`e04f9d16` / `pineapple` / `yes`）以及 USB sysfs 物理端口路由未漂移，再执行 `fastboot -s e04f9d16 boot <carrier>`；若 `fastboot boot` 失败会自动尝试 `fastboot reboot` 回 Android。
+> **原理说明（`temporary_usb_boot()`）**：脚本在 `adb -s <SERIAL> reboot bootloader` 后，会依次校验 `fastboot -s <SERIAL> getvar serialno/product/unlocked`（`<SERIAL>` / `pineapple` / `yes`）以及 USB sysfs 物理端口路由未漂移，再执行 `fastboot -s <SERIAL> boot <carrier>`；若 `fastboot boot` 失败会自动尝试 `fastboot reboot` 回 Android。
 
 ### 2.2 抓取 USB UEFI 早期固件日志（`OPD2404 UEFI Log`）
 
@@ -61,10 +61,10 @@ python3 /root/unixnuPad/scripts/pad_remote_boot.py --restore
 macOS 内核在启动后会将早期日志、TCR_EL1、图形控制台采样与 panic 记录写入 `sda15`（`unixnu-boot`）末尾 1 MiB 保留区（偏移 `1023 MiB`，即 `bs=4096 skip=261888 count=256`，魔数 `PADBTINI` + 每次 stage 随机 64-bit token）：
 
 ```bash
-# 使用标准解析脚本（USB 模式不传 --host，无线模式加 --host 192.168.2.73）
-python3 /root/unixnuPad/scripts/read_pad_boot_trace.py \
-  --output /root/unixnuPad/out/boot-trace-diag \
-  --manifest /root/unixnuPad/out/power-caihong/<build-dir>/payload-build.json
+# 使用标准解析脚本（USB 模式不传 --host，无线模式加 --host <ANDROID_IP>）
+python3 scripts/read_pad_boot_trace.py \
+  --output out/boot-trace-diag \
+  --manifest out/power-caihong/<build-dir>/payload-build.json
 ```
 
 **快速判断技巧**：
@@ -79,14 +79,14 @@ python3 /root/unixnuPad/scripts/read_pad_boot_trace.py \
 
 - **Root 权限**：Magisk 31.1 已对 `com.android.shell`（UID 2000）授权。普通 `adb shell cat /sys/class/power_supply/battery/capacity` 会报 `Permission denied`，**必须通过 `su -c`（或 `pad_remote_boot.bound(...)`）读取**：
   ```bash
-  adb -s e04f9d16 shell 'su -c "cat /sys/class/power_supply/battery/capacity"'
+  adb -s <SERIAL> shell 'su -c "cat /sys/class/power_supply/battery/capacity"'
   ```
 - **Android 14+ 静音命令**：旧命令 `media volume` 不存在（返回 exit 127），必须使用 `cmd media_session`：
   ```bash
-  adb -s e04f9d16 shell 'su -c "cmd media_session volume --stream 3 --set 0; cmd media_session volume --stream 5 --set 0"'
+  adb -s <SERIAL> shell 'su -c "cmd media_session volume --stream 3 --set 0; cmd media_session volume --stream 5 --set 0"'
   ```
 - **无线 TCP `5555` 端口与免重传 `boot.fat` 技巧**：
-  - `pad_remote_boot.connect(host, port)` 会校验 `persist.adb.wifi.guid` 与 `service.adb.tls.port`（面向随机端口 TLS 无线调试）；若 Android 当前监听固定 TCP `192.168.2.73:5555`，应直接构造 `PadRecoveryADB` 绑定 `192.168.2.73:5555`，手动校验 `ro.serialno == e04f9d16`、`ro.product.model == OPD2404`、`id -u == 0` 后再调用 `run_update()`；
+  - `pad_remote_boot.connect(host, port)` 会校验 `persist.adb.wifi.guid` 与 `service.adb.tls.port`（面向随机端口 TLS 无线调试）；若 Android 当前监听固定 TCP `<ANDROID_IP>:5555`，应直接构造 `PadRecoveryADB` 绑定 `<ANDROID_IP>:5555`，手动校验 `ro.serialno == <SERIAL>`、`ro.product.model == OPD2404`、`id -u == 0` 后再调用 `run_update()`；
   - 若 `sda15` 已校验为目标镜像但上一次 `reboot,recovery` 未进入 macOS，可向 `launcher.sh` 传入 `launch <stage> resident <launcher_sha>`，跳过 1 GiB `boot.fat` 上传，仅约 5 秒即可重新 arm 并重启进入 macOS。
 
 ---
@@ -98,7 +98,7 @@ python3 /root/unixnuPad/scripts/read_pad_boot_trace.py \
 当新构建的 `NativeAdrenoMetal.bundle` 导致 macOS 桌面黑屏（例如 `WindowServer` CPU 飙高但无画面、`CPStampedJobs` 停滞）时，**无需 Xcode 或 `python3`**，直接用系统自带 `osascript -l JavaScript`（JXA）触发一次 Metal 设备/命令缓冲提交，1 秒即可暴露底层 `nm_v2_batch_commit` / `pm4-a740` 错误码（例如此前据此一举捕获 `status=-11 NM_EMIT_ERR_OUT_OF_CAPACITY`）：
 
 ```bash
-ssh -F /root/unixnuPad/private/opd2404-ssh.conf caihong '
+ssh -F private/opd2404-ssh.conf caihong '
 NATIVE_METAL_DIAG=1 NATIVE_METAL_DUMP_COMMIT=1 osascript -l JavaScript -e "
 ObjC.import(\"Metal\");
 var d = \$.MTLCreateSystemDefaultDevice();
@@ -151,7 +151,7 @@ ioreg -r -c IOAccelerator -d 1 | grep -iE "CaihongGpuTiming|CaihongFenceTiming"
 ### 3.5 重启与等待定时器建议
 
 - 从 macOS 重启回 Android：约 30–45 秒；
-- 从 Android 启动进入 macOS SSH（`192.168.2.10`）：约 75–90 秒；建议首次等待 75–85 秒，未就绪则按 15 秒短步长探测，同时用 `ping 192.168.2.73` 判断是否已提前回退到 Android，切勿设置过长的单次定时器。
+- 从 Android 启动进入 macOS SSH（`<MACOS_IP>`）：约 75–90 秒；建议首次等待 75–85 秒，未就绪则按 15 秒短步长探测，同时用 `ping <ANDROID_IP>` 判断是否已提前回退到 Android，切勿设置过长的单次定时器。
 
 ---
 
@@ -159,22 +159,22 @@ ioreg -r -c IOAccelerator -d 1 | grep -iE "CaihongGpuTiming|CaihongFenceTiming"
 
 ```bash
 # 1. 编译零 Vulkan arm64e NativeAdrenoMetal.bundle（含 Rust PAC 认证与签名）
-python3 /root/unixnuPad/scripts/build_pad_native_metal_r3.py
+python3 scripts/build_pad_native_metal_r3.py
 
 # 2. 基于已验证基线打包双模 Boot FAT + TrustCache + GPU addon
-python3 /root/unixnuPad/scripts/stage_pad_dualmode.py \
-  --parent /root/unixnuPad/out/power-caihong/native-metal-r3-v66-final \
-  --gpu-bundle /root/unixnuPad/out/gpu-a750-inputs/linux-native-metal-r3 \
-  --output /root/unixnuPad/out/power-caihong/<new-build-name>
+python3 scripts/stage_pad_dualmode.py \
+  --parent out/power-caihong/native-metal-r3-v66-final \
+  --gpu-bundle out/gpu-a750-inputs/linux-native-metal-r3 \
+  --output out/power-caihong/<new-build-name>
 
 # 3A. USB 有线刷入并临时 Fastboot 启动 macOS
-python3 /root/unixnuPad/scripts/pad_remote_boot.py \
-  --boot-build /root/unixnuPad/out/power-caihong/<new-build-name>
+python3 scripts/pad_remote_boot.py \
+  --boot-build out/power-caihong/<new-build-name>
 
 # 3B. 或无线刷入并一次性启动 macOS（详见 docs/wireless-debugging.md）
-python3 /root/unixnuPad/scripts/pad_remote_boot.py \
-  --host 192.168.2.73 \
-  --boot-build /root/unixnuPad/out/power-caihong/<new-build-name>
+python3 scripts/pad_remote_boot.py \
+  --host <ANDROID_IP> \
+  --boot-build out/power-caihong/<new-build-name>
 ```
 
 ---

@@ -3,22 +3,30 @@
 
 AppleARMPlatform / macOS 27.3 reads root-node ``serial-number`` as a
 NUL-terminated ASCII C-string and publishes it as IOPlatformSerialNumber.
-We derive that string strictly from the bound tablet's genuine hardware serial
-in device.json ("OPD" + uppercase 8-char adb_serial -> "OPDE04F9D16"), never
-fabricating an Apple factory serial.
+We derive that string strictly from the local tablet's genuine hardware serial
+(e.g. "OPD" + uppercase hardware serial), never fabricating an Apple factory serial.
 """
 import json
 import re
 import struct
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from pad_device_identity import resolve_serial
 
 
-def bound_board_serial(device_path=ROOT / "device.json"):
-    info = json.loads(Path(device_path).read_bytes())
-    raw = str(info["adb_serial"]).strip().upper()
-    if not re.fullmatch(r"[0-9A-F]{8}", raw):
+def bound_board_serial(device_path=None):
+    if device_path is not None and Path(device_path).resolve() != (ROOT / "device.json").resolve():
+        info = json.loads(Path(device_path).read_bytes())
+        raw_val = info.get("adb_serial")
+    else:
+        raw_val = resolve_serial("adb", autodetect=False)
+    if not raw_val:
+        raise ValueError("No local tablet serial configured; run scripts/detect_pad_device.py --save or set OPD2404_SERIAL")
+    raw = str(raw_val).strip().upper()
+    if not re.fullmatch(r"[0-9A-Z]{6,13}", raw):
         raise ValueError(f"Unexpected bound hardware serial {raw!r}")
     return f"OPD{raw}"
 

@@ -33,11 +33,14 @@ with tempfile.TemporaryDirectory(dir=storage, prefix=".userdata-build-") as dire
     target = destination / image.name
     # A generic unbound flash command is not an executable installation plan.
     result.pop("flash_command", None)
-    result.update(image=str(target.relative_to(ROOT)), device="OPD2404", adb_serial="e04f9d16",
+    from pad_device_identity import ensure_evidence_dir, expected_serial, load_identity
+    identity = load_identity()
+    result.update(image=str(target.relative_to(ROOT)), device=identity.get("label", "OPD2404"),
+                  adb_serial=expected_serial(identity=identity),
                   installation_authorized=False, device_writes_performed=False,
                   fastboot_serial_verified=False, android_userdata_preserved_so_far=True,
                   installation_effect="Writing this image to userdata would replace Android userdata.")
     image.replace(target)
     (destination / report.name).write_text(json.dumps(result, indent=2) + "\n")
-    (ROOT / "evidence/userdata-image-build.json").write_text(json.dumps(result, indent=2) + "\n")
+    (ensure_evidence_dir() / "userdata-image-build.json").write_text(json.dumps(result, indent=2) + "\n")
 print("Prepared the host root-window image; no installation or physical access performed.")

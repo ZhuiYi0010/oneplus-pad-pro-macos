@@ -20,18 +20,18 @@ import pad_lease_battery as battery
 class TabletIdentity(unittest.TestCase):
     def setUp(self):
         self.config = {"device_key": "unixnupad", "adb_serial": None,
-                       "fastboot_serial": None, "excluded_serials": []}
+                       "fastboot_serial": None, "excluded_serials": ["excluded_dev_1", "EXCLUDEDDBG001"]}
 
     def test_discovery_selects_tablet_among_phone_and_tablet(self):
         serial, transports = runner.select_device({"adb": [
-            {"serial": "ea5d37f8", "state": "device"},
+            {"serial": "excluded_dev_1", "state": "device"},
             {"serial": "tablet123", "state": "device"},
         ]}, self.config)
         self.assertEqual(serial, "tablet123")
         self.assertEqual(transports["adb"]["state"], "device")
 
     def test_ambiguous_or_missing_tablet_is_rejected(self):
-        for records in ([], [{"serial": "ea5d37f8"}],
+        for records in ([], [{"serial": "excluded_dev_1"}],
                         [{"serial": "tablet123"}, {"serial": "another456"}]):
             with self.assertRaisesRegex(RuntimeError, "expected one"):
                 runner.select_device({"adb": records}, self.config)
@@ -42,7 +42,7 @@ class TabletIdentity(unittest.TestCase):
             runner.select_device({"adb": [{"serial": "other456"}]}, self.config)
 
     def test_phone_and_network_serial_cannot_be_bound(self):
-        for serial in ("ea5d37f8", "XIGUADBG001", "192.168.1.2:5555", "", None):
+        for serial in ("excluded_dev_1", "EXCLUDEDDBG001", "192.168.1.2:5555", "", None):
             with self.assertRaises(RuntimeError):
                 identity.validate_serial(serial, self.config)
 
@@ -66,10 +66,10 @@ class TabletIdentity(unittest.TestCase):
         with patch.object(runner, "bound_serial", return_value="tablet123"):
             self.assertEqual(runner.device_argv("adb", ["shell", "getprop", "ro.product.model"]),
                              ["adb", "-s", "tablet123", "shell", "getprop", "ro.product.model"])
-            for args in (["getvar", "product", "-s", "ea5d37f8"],
-                         ["getvar", "product", "-sea5d37f8"],
-                         ["getvar", "product", "--serial=ea5d37f8"],
-                         ["devices"], ["-s", "ea5d37f8", "getvar", "product"]):
+            for args in (["getvar", "product", "-s", "excluded_dev_1"],
+                         ["getvar", "product", "-sexcluded_dev_1"],
+                         ["getvar", "product", "--serial=excluded_dev_1"],
+                         ["devices"], ["-s", "excluded_dev_1", "getvar", "product"]):
                 with self.assertRaises(RuntimeError):
                     runner.device_argv("fastboot", args)
 

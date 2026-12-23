@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Inspect a connected OnePlus Pad Pro (OPD2404 / OPD2403) and optionally save local bindings."""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from pad_device_identity import (
+    ensure_evidence_dir,
+    load_identity,
+    resolve_serial,
+    save_local_identity,
+    supported_models,
+)
+
+
+def adb_shell(serial, command, timeout=15):
+    result = subprocess.run(
+        ["adb", "-s", serial, "shell", command],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def adb_root_bytes(serial, command, timeout=30):
+    wrapped = f'PATH="$PATH:/debug_ramdisk" su -c {json.dumps(command)}'
+    result = subprocess.run(
+        ["adb", "-s", serial, "exec-out", wrapped],
+        capture_output=True,
+        timeout=timeout,
+    )
+    return result.returncode, result.stdout, result.stderr.decode("utf-8", errors="replace").strip()
+
+
+def read_board_userdata():
+    board_path = ROOT / "board.toml"
+    if not board_path.is_file():
+        return None
+    data = tomllib.loads(board_path.read_text(encoding="utf-8"))
+    return data.get("userdata")
+
+
+def parse_ram_gib(meminfo_text):
+    m = re.search(r"MemTotal:\s+(\d+)\s+kB", meminfo_text)
+    if not m:
+        return None
+    kib = int(m.group(1))
+    gib = kib / (1024.0 * 1024.0)
+    for tier in (8, 12, 16, 24):
+        if abs(gib - tier) < 2.2:
+            return tier
+    return round(gib, 1)
+
+
+def detect_panel_nodes(fdt_bytes):
+    # Quick marker check inside FDT binary without external dtc dependency
+    return {
+        "nt36532_touch": b"novatek,nf_nt36532" in fdt_bytes,
+        "ktz8866_backlight": b"ktz8866" in fdt_bytes,
+        "wcn7850_wifi": b"wcn7850" in fdt_bytes or b"qcom,cnss" in fdt_bytes,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", help="Explicit ADB USB serial (auto-detects single connected tablet if omitted)")
+    parser.add_argument("--save", action="store_true", help="Save binding to device.local.json and capture live FDT when root is available")
+    args = parser.parse_args()
+
+    identity = load_identity()
+    serial = resolve_serial("adb", explicit=args.serial, autodetect=True, identity=identity)
+    allowed = supported_models(identity)
+
+    props_cmd = (
+        "for k in ro.product.model ro.product.device ro.boot.serialno "
+        "ro.boot.slot_suffix ro.boot.flash.locked ro.soc.model "
+        "ro.build.display.id persist.adb.wifi.guid; do "
+        "printf '%s=%s\\n' \"$k\" \"$(getprop $k)\"; done"
+    )
+    rc, out, err = adb_shell(serial, props_cmd)
+    if rc != 0:
+        raise SystemExit(f"ADB property query failed: {err}")
+    props = {}
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+
+    model = props.get("ro.product.model", "")
+    device = props.get("ro.product.device", "")
+    unlocked = props.get("ro.boot.flash.locked") == "0"
+    slot = props.get("ro.boot.slot_suffix", "")
+
+    _, meminfo, _ = adb_shell(serial, "head -n 3 /proc/meminfo")
+    ram_gib = parse_ram_gib(meminfo)
+
+    _, root_id, _ = adb_shell(serial, 'su -c "id -u" 2>/dev/null || echo no-root')
+    has_root = root_id.strip() == "0"
+
+    storage_info = {}
+    fdt_info = None
+    if has_root:
+        rc_blk, blk_out, _ = adb_shell(
+            serial,
+            'su -c "cat /sys/class/block/sda/queue/logical_block_size; '
+            'cat /sys/class/block/sda/size; '
+            'cat /sys/class/block/sda14/start; '
+            'cat /sys/class/block/sda14/size"',
+        )
+        if rc_blk == 0:
+            nums = [int(x) for x in blk_out.splitlines() if x.strip().isdigit()]
+            if len(nums) == 4:
+                lba_bytes, total_512, ud_start_512, ud_size_512 = nums
+                factor = lba_bytes // 512
+                first_lba = ud_start_512 // factor
+                last_lba = (ud_start_512 + ud_size_512) // factor - 1
+                storage_info = {
+                    "lba_bytes": lba_bytes,
+                    "total_gib": round((total_512 * 512) / (1024**3), 1),
+                    "userdata_first_lba": first_lba,
+                    "userdata_last_lba": last_lba,
+                }
+        rc_fdt, fdt_bytes, _ = adb_root_bytes(serial, "cat /sys/firmware/fdt")
+        if rc_fdt == 0 and fdt_bytes.startswith(b"\xd0\x0d\xfe\xed"):
+            fdt_sha = hashlib.sha256(fdt_bytes).hexdigest()
+            fdt_info = {
+                "bytes": len(fdt_bytes),
+                "sha256": fdt_sha,
+                "markers": detect_panel_nodes(fdt_bytes),
+            }
+            if args.save:
+                diag_dir = ROOT / "out/root-diagnosis"
+                diag_dir.mkdir(parents=True, exist_ok=True)
+                fdt_path = diag_dir / "stock-fdt.bin"
+                fdt_path.write_bytes(fdt_bytes)
+                ev = ensure_evidence_dir() / "root-access.json"
+                ev.write_text(
+                    json.dumps(
+                        {
+                            "observed_at": datetime.now(timezone.utc).isoformat(),
+                            "device": model or "OPD2404",
+                            "adb_serial": serial,
+                            "captures": {
+                                "stock-fdt": {
+                                    "file": str(fdt_path.relative_to(ROOT)).replace("\\", "/"),
+                                    "bytes": len(fdt_bytes),
+                                    "sha256": fdt_sha,
+                                }
+                            },
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+    board_ud = read_board_userdata()
+    warnings = []
+    if model not in allowed:
+        warnings.append(f"Unexpected model '{model}' (expected one of {allowed})")
+    if not unlocked:
+        warnings.append("Bootloader appears locked (ro.boot.flash.locked != 0)")
+    if slot and slot != "_a":
+        warnings.append(f"Active slot is '{slot}' (slot '_a' is recommended)")
+    if storage_info and board_ud:
+        if (
+            storage_info["userdata_first_lba"] != board_ud.get("first_lba")
+            or storage_info["userdata_last_lba"] != board_ud.get("last_lba")
+        ):
+            warnings.append(
+                "Live userdata LBA range differs from board.toml; update board.toml before partitioning"
+            )
+    if fdt_info and not fdt_info["markers"].get("nt36532_touch"):
+        warnings.append("NT36532 touchscreen node was not detected in live FDT (check panel second-source)")
+
+    summary = {
+        "serial": serial,
+        "model": model,
+        "device": device,
+        "soc": props.get("ro.soc.model", ""),
+        "build": props.get("ro.build.display.id", ""),
+        "slot": slot,
+        "bootloader_unlocked": unlocked,
+        "ram_gib": ram_gib,
+        "root_available": has_root,
+        "storage": storage_info,
+        "fdt": fdt_info,
+        "warnings": warnings,
+    }
+
+    if args.save:
+        saved = save_local_identity(
+            {
+                "label": model or "OPD2404",
+                "adb_serial": serial,
+                "fastboot_serial": serial,
+                "wifi_guid": props.get("persist.adb.wifi.guid") or None,
+            }
+        )
+        summary["saved_local_config"] = str(saved.relative_to(ROOT)).replace("\\", "/")
+
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

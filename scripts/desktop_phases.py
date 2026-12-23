@@ -21,7 +21,7 @@ def phase_report(run):
     app = json.loads((run / "data-observation.json").read_text())
     written = json.loads((run / "boot-update.json").read_text())
     payload = json.loads((run / "payload-build.json").read_text())
-    if (any(item["serial"] != "e04f9d16" for item in (boot, app, written))
+    if (len({item.get("serial") for item in (boot, app, written)}) != 1 or not boot.get("serial")
             or not written["readback_verified"] or written["target"] != "/dev/block/sda15"
             or written["sha256"] != payload["payload"]["payload_sha256"]
             or boot["kernel_sha256"] != written["kernel_sha256"]

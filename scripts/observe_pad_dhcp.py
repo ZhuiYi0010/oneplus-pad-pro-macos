@@ -17,7 +17,8 @@ CONTROL = BASE / 'wifi-connected-window'
 sys.path.insert(0, str(BASE / 'gpu-fence-corewlan-join'))
 import local_ap as ap
 
-SERIAL = 'e04f9d16'
+from pad_device_identity import resolve_serial
+SERIAL = resolve_serial('adb', autodetect=False) or ''
 
 
 def read(path):

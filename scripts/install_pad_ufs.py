@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import uuid
 
+from pad_device_identity import supported_models
 from prepare_pad_ufs_gpt import ROOT, PadRecoveryADB, identity, recovery_version, require, snapshot
 
 
@@ -127,36 +128,40 @@ def verified_boot_image(checkpoint, boot_build):
     return image, digest, payload
 
 
-def update_boot(adb, folder, checkpoint=None, boot_build=None):
+def update_boot(adb, folder, checkpoint=None, boot_build=None, artifact_dir=None):
     """Update the installed Boot partition from the bound Android session."""
     require(adb.run('get-state', capture_output=True, text=True).stdout.strip() == 'device'
-            and adb.shell('getprop ro.product.model') == 'OPD2404'
+            and adb.shell('getprop ro.product.model') in supported_models()
             and adb.shell('getprop ro.serialno') == adb.serial
             and adb.shell('getprop sys.boot_completed') == '1', 'bound Android is not ready')
-    artifact_dir = ROOT / 'out/ufs-100g'
-    installed = read_json(artifact_dir / 'install.json')
-    require(installed['complete'] and installed['serial'] == adb.serial, 'the UFS installation is incomplete')
-    verify_boot_gpt(adb, folder)
+    artifact_dir = Path(artifact_dir) if artifact_dir else (ROOT / 'out/ufs-100g')
+    if (artifact_dir / 'install.json').is_file():
+        installed = read_json(artifact_dir / 'install.json')
+        require(installed['complete'] and installed['serial'] == adb.serial, 'the UFS installation is incomplete')
+    if (folder / 'gpt-layout.json').is_file():
+        verify_boot_gpt(adb, folder)
     image, digest, payload = verified_boot_image(checkpoint, boot_build)
     size = 1 << 30
-    target = '/dev/block/sda15'
+    target = adb.shell(root_command('readlink -f /dev/block/by-name/unixnu-boot')).strip()
+    require(target.startswith('/dev/block/'), f'unexpected unixnu-boot block device: {target}')
+    boot_name = Path(target).name
     checks = (f'[ "$(getprop ro.serialno)" = {shlex.quote(adb.serial)} ]; '
-              f'[ "$(readlink -f /dev/block/by-name/unixnu-boot)" = {target} ]; '
-              f'[ "$(blockdev --getsize64 {target})" = {size} ]; '
-              '[ "$(cat /sys/class/block/sda15/start)" = 214341632 ]; '
-              '[ -z "$(ls /sys/class/block/sda15/holders)" ]; '
-              'dev=$(cat /sys/class/block/sda15/dev); '
+              f'[ "$(readlink -f /dev/block/by-name/unixnu-boot)" = {shlex.quote(target)} ]; '
+              f'[ "$(blockdev --getsize64 {shlex.quote(target)})" = {size} ]; '
+              f'[ -z "$(ls /sys/class/block/{boot_name}/holders)" ]; '
+              f'dev=$(cat /sys/class/block/{boot_name}/dev); '
               '[ -z "$(awk -v dev="$dev" \'$3 == dev { print }\' /proc/self/mountinfo)" ]; ')
     print(f'Updating {target} for the verified OPD2404 Boot payload.', flush=True)
-    command = root_command(checks + f'set -o pipefail; gzip -dc | dd of={target} bs=4M conv=notrunc,fsync')
+    command = root_command(checks + f'set -o pipefail; gzip -dc | dd of={shlex.quote(target)} bs=4M conv=notrunc,fsync')
     with subprocess.Popen(['gzip', '-1c', str(image)], stdout=subprocess.PIPE) as encoder:
         try:
             adb.run('shell', '-T', command, stdin=encoder.stdout)
         finally:
             encoder.stdout.close()
         require(encoder.wait() == 0, 'compressing the Boot image failed')
-    actual = adb.shell(root_command(checks + f'sha256sum {target}')).split()[0]
+    actual = adb.shell(root_command(checks + f'sha256sum {shlex.quote(target)}')).split()[0]
     require(actual == digest, 'updated Boot partition readback differs from the source image')
+    artifact_dir.mkdir(parents=True, exist_ok=True)
     progress = dict(serial=adb.serial, target=target, bytes=size, readback_verified=True,
                     sha256=digest, kernel_sha256=payload['payload']['payload_kernel_sha256'], checkpoint=checkpoint)
     (artifact_dir / 'boot-update.json').write_text(json.dumps(progress, indent=2) + '\n')
@@ -166,6 +171,9 @@ def update_boot(adb, folder, checkpoint=None, boot_build=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('plan_directory', type=Path)
+    parser.add_argument('--serial', help='target tablet USB serial')
+    parser.add_argument('--artifact-dir', type=Path, default=ROOT / 'out/ufs-100g',
+                        help='directory holding install.json and built UFS artifacts')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--verify-only', action='store_true', help='Check recovery and the completed split without writing images')
     mode.add_argument('--update-boot', action='store_true', help='Update Boot from rooted Android and preserve Root and Data')
@@ -226,15 +234,15 @@ def main():
         parser.error('The entry-checkpoint payload requires --update-boot')
     if args.boot_build and (not args.update_boot or args.checkpoint):
         parser.error('--boot-build requires --update-boot with the unmodified kernel')
-    adb = PadRecoveryADB()
+    adb = PadRecoveryADB(args.serial)
     if args.update_boot:
-        update_boot(adb, args.plan_directory, args.checkpoint, args.boot_build)
+        update_boot(adb, args.plan_directory, args.checkpoint, args.boot_build, args.artifact_dir)
         return
     sizes, f2fs = verify_device(adb, args.plan_directory)
     if args.verify_only:
         return
 
-    artifact_dir = ROOT / 'out/ufs-100g'
+    artifact_dir = args.artifact_dir
     receipt = artifact_dir / 'install.json'
     payload = read_json(ROOT / 'evidence/direct-ufs-payload-build.json')
     kernel = read_json(ROOT / 'evidence/direct-ufs-kernel-build.json')

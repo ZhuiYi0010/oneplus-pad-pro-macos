@@ -1,11 +1,12 @@
 {
   "device_key": "unixnupad",
   "label": "OPD2404",
-  "adb_serial": "e04f9d16",
-  "fastboot_serial": "e04f9d16",
+  "supported_models": [
+    "OPD2404",
+    "OPD2403"
+  ],
+  "adb_serial": null,
+  "fastboot_serial": null,
   "reserved_cdc_serial": "UNIXNUPADDBG001",
-  "excluded_serials": [
-    "ea5d37f8",
-    "XIGUADBG001"
-  ]
+  "excluded_serials": []
 }

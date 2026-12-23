@@ -1559,7 +1559,7 @@ def main():
                 payload_record["base_kernel_sha256"] == expected == payload_record["payload"]["payload_kernel_sha256"] and
                 saved["data_volume_uuid"].upper() == ctx.config["XNU_OWNER_DATA_VOLUME_UUID"].upper() and
                 written["readback_verified"] and written["target"] == "/dev/block/sda15" and
-                written["serial"] == boot["serial"] == "e04f9d16" and
+                written["serial"] == boot["serial"] and bool(written["serial"]) and
                 written["sha256"] == payload_record["payload"]["payload_sha256"] and
                 boot["kernel_sha256"] == expected and boot.get("desktop_scanout", {}).get("presented_after_unlock") and
                 boot["ram_latest"]["page_bytes"] == 16384 and boot["cpu_latest"]["user_online"] == 8 and not boot["panic"]):

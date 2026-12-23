@@ -141,9 +141,11 @@ def match_android_gpu_levels(tables):
 
 
 def main():
+    from pad_device_identity import ensure_evidence_dir, matches_expected_serial, supported_models
     capture = json.loads((ROOT / "evidence/root-access.json").read_text())
-    if capture["device"] != "OPD2404" or capture["adb_serial"] != "e04f9d16":
+    if capture.get("device") not in supported_models() or not matches_expected_serial(capture.get("adb_serial")):
         raise ValueError("FDT capture belongs to another tablet")
+    ensure_evidence_dir()
     original = capture["captures"]["stock-fdt"]
     fdt = (ROOT / original["file"]).read_bytes()
     if len(fdt) != original["bytes"] or digest(fdt) != original["sha256"]:

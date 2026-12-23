@@ -92,7 +92,7 @@ def main():
             raise RuntimeError('Preceding boot owner stopped before it completed the readback')
         time.sleep(20)
     boot = read(current / 'xnu/boot-trace.json')
-    if (boot['serial'] != 'e04f9d16' or boot['panic'] or boot['token'] != read(stable/'payload-build.json')['boot_trace']['token']
+    if (not boot.get('serial') or boot['panic'] or boot['token'] != read(stable/'payload-build.json')['boot_trace']['token']
             or not boot.get('desktop_scanout', {}).get('presented_after_unlock')):
         raise ValueError('Prior daily desktop readback incomplete')
     base_measure = comp.measure

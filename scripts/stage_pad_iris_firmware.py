@@ -11,10 +11,11 @@ from prepare_pad_touch_inputs import ROOT, cells, digest, tree
 
 
 def stage(output, source):
+    from pad_device_identity import matches_expected_serial, supported_models
     inputs = json.loads((ROOT / "evidence/root-access.json").read_bytes())
     live = inputs["captures"]["stock-fdt"]
     fdt = (ROOT / live["file"]).read_bytes()
-    if inputs["adb_serial"] != "e04f9d16" or inputs["device"] != "OPD2404" or digest(fdt) != live["sha256"]:
+    if not matches_expected_serial(inputs.get("adb_serial")) or inputs.get("device") not in supported_models() or digest(fdt) != live["sha256"]:
         raise ValueError("Unexpected board FDT")
     nodes = tree(fdt)
     phandles = {cells(props["phandle"])[0]: path for path, props in nodes.items() if "phandle" in props}

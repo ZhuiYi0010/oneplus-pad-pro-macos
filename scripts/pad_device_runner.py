@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from pad_device_identity import CONFIG, LOCK, bound_serial, load_identity, validate_serial
+from pad_device_identity import CONFIG, LOCAL_CONFIG, LOCK, bound_serial, load_identity, save_local_identity, validate_serial
 from pad_device_lease import LOCK_FD_ENV, inherited_lease
 
 
@@ -88,10 +88,8 @@ def identify(output, lock):
     # Never infer the other transport's serial before observing it in that mode.
     output.mkdir(parents=True, exist_ok=False)
     (output / "identity.json").write_text(json.dumps(evidence, indent=2) + "\n")
-    temporary = CONFIG.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(identity, indent=2) + "\n")
-    temporary.replace(CONFIG)
-    print(json.dumps({"identity": identity, "evidence": str(output / "identity.json")}, indent=2))
+    saved = save_local_identity(identity)
+    print(json.dumps({"identity": identity, "local_config": str(saved), "evidence": str(output / "identity.json")}, indent=2))
 
 
 def device_argv(transport, arguments):
