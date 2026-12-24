@@ -8,11 +8,13 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 from urllib.parse import urlsplit
+import urllib.request
 from uuid import uuid4
 import zipfile
 import zlib
@@ -23,6 +25,43 @@ from installer import baseline, executor, f2fs_shrink, host, layout, macos_seed,
 from installer.state import file_sha256
 from scripts import pad_device_identity
 from tools.build_installer_img import clone_with_extra_cmdline, extract_ramdisk_file, inspect_installer_img
+
+# 主线 Linux 7.4 ath12k 所需公开上游 linux-firmware WCN7850 固件（仅在用户本机临时注入内存启动镜像）。
+UPSTREAM_WCN7850_BASE = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/ath12k/WCN7850/hw2.0/"
+UPSTREAM_WCN7850_FILES = (
+    ("amss.bin", "fw_amss", "43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68"),
+    ("m3.bin", "fw_m3", "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055"),
+    ("board-2.bin", "fw_b2", "1480382c72a15c07bfd49881e50260150418f40459955662921e42198ec0d3ee"),
+)
+
+
+def _fetch_upstream_wcn7850(cache_dir: Path, proxy: str | None = None) -> dict[str, tuple[int, bytes]]:
+    """按精确 SHA-256 缓存公开上游 WCN7850 无线固件，离线时优雅降级返回空字典。"""
+    folder = Path(cache_dir) / "linux-firmware-wcn7850"
+    handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
+    opener = urllib.request.build_opener(*handlers)
+    staged = {}
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for remote_name, staged_name, expected_sha in UPSTREAM_WCN7850_FILES:
+            local = folder / staged_name
+            if not (local.is_file() and file_sha256(local) == expected_sha):
+                with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                    part = Path(tmp) / staged_name
+                    req = urllib.request.Request(
+                        UPSTREAM_WCN7850_BASE + remote_name,
+                        headers={"User-Agent": "curl/8.5.0"},
+                    )
+                    with opener.open(req, timeout=60) as resp, part.open("wb") as out:
+                        shutil.copyfileobj(resp, out)
+                    if file_sha256(part) != expected_sha:
+                        raise ValueError(f"{remote_name} SHA-256 校验失败")
+                    part.replace(local)
+            staged["run/upstream-ath12k/" + staged_name] = (0o644, local.read_bytes())
+    except (OSError, ValueError) as exc:
+        print(f"提示：未能缓存上游 WCN7850 无线固件（{exc}），将回退使用平板原厂固件", file=sys.stderr)
+        return {}
+    return staged
 
 
 def _bootstrap_options(sub):
@@ -393,16 +432,18 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     return f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token}"
 
 
-def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None):
+def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=None):
     info = plan["info"]
     serial = info["serial"]
     if file_sha256(plan["image"]) != digest:
         raise ValueError("安装镜像已改变")
     with ExitStack() as stack:
         image = plan["image"]
-        if extra_cmdline is not None:
+        if extra_cmdline is not None or extra_files:
             folder = stack.enter_context(tempfile.TemporaryDirectory())
-            image = clone_with_extra_cmdline(image, Path(folder) / "installer-boot.img", extra_cmdline)
+            image = clone_with_extra_cmdline(
+                image, Path(folder) / "installer-boot.img",
+                extra_cmdline or "", extra_files=extra_files)
         if info["mode"] != "fastboot":
             _tool("adb", adb, serial, "reboot", "bootloader")
         live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
@@ -458,7 +499,10 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                       ipsw=args.ipsw, release_base=args.release_base)
     digest, uploads = _cache_inputs(args, plan)
     extra = prepare_encrypted_userdata_online(info, args, plan, adb=adb)
-    _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra)
+    extra_files = None
+    if args.mode in ("tablet-wizard", "tablet-wifi") and args.action != "restore":
+        extra_files = _fetch_upstream_wcn7850(args.cache_dir, proxy=args.proxy) or None
+    _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra, extra_files=extra_files)
     if args.mode == "tablet-wizard":
         print("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")
         return plan

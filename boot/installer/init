@@ -20,9 +20,6 @@ mount -t tmpfs tmpfs /dev/shm
 mount -t configfs configfs /sys/kernel/config
 mkdir -p /run/caihong
 . /etc/installer-board
-for ko in /lib/modules/*.ko; do
-    [ -f "$ko" ] && insmod "$ko" 2>/dev/null || :
-done
 DISK=/dev/sda
 restart() {
     sync
@@ -78,6 +75,29 @@ for entry in /sys/class/block/*/uevent; do
     case "$name" in ''|.*|*[!A-Za-z0-9_.-]*) continue ;; esac
     ln -s "/dev/$dev" "/dev/disk/by-partlabel/$name"
 done
+# 从本机只读分区动态提取触控、显卡与无线固件至内存 /run/fw，再按拓扑多轮加载内核模块。
+mkdir -p /run/fw
+PYTHONPATH=/opt/caihong python3 -m installer.device_firmware --stage-linux /run/fw >/run/caihong/firmware.log 2>&1 || :
+printf '%s' /run/fw >/sys/module/firmware_class/parameters/path 2>/dev/null || :
+pass=0
+while [ "$pass" -lt 5 ]; do
+    loaded=0
+    for ko in /lib/modules/*.ko; do
+        [ -f "$ko" ] || continue
+        if insmod "$ko" 2>/dev/null; then
+            loaded=$((loaded+1))
+        fi
+    done
+    [ "$loaded" -gt 0 ] || break
+    pass=$((pass+1))
+done
+if [ -x /bin/pad-installer-ui ]; then
+    i=0
+    until [ -e /dev/fb0 ] || [ "$i" -ge 5 ]; do
+        i=$((i+1))
+        sleep 1
+    done
+fi
 if [ -x /bin/pad-installer-ui ] && [ -e /dev/fb0 ]; then
     python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1 &
 elif grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||

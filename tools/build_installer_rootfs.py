@@ -471,6 +471,9 @@ def main(argv=None):
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--dtb", type=Path)
     parser.add_argument("--installer-img", type=Path)
+    parser.add_argument("--header-version", type=int, choices=(2, 4),
+                        help="Android 启动镜像头版本（提供 --dtb 时默认 2，否则默认 4）")
+    parser.add_argument("--cmdline", default="", help="写入安装器启动镜像的内核启动参数")
     args = parser.parse_args(argv)
     if args.check_lock:
         print(f"已校验 {len(load_lockfile())} 个 Ubuntu noble ARM64 运行时包")
@@ -499,7 +502,10 @@ def main(argv=None):
         print(f"已生成 {dest}")
         if args.kernel:
             image = args.installer_img or args.output / "installer.img"
-            build_installer_img(args.kernel, image, dtb=args.dtb, base_ramdisk=dest, gzip_overlay=True)
+            header_version = args.header_version if args.header_version is not None else (2 if args.dtb else 4)
+            build_installer_img(args.kernel, image, dtb=args.dtb, base_ramdisk=dest,
+                                gzip_overlay=True, cmdline=args.cmdline,
+                                header_version=header_version)
             print(f"已生成 {image}")
 
 

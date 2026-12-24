@@ -18,7 +18,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import apple_inputs, assemble, baseline, executor, f2fs_shrink, layout, macos_seed, prebuilt
+from installer import apple_inputs, assemble, baseline, device_firmware, executor, f2fs_shrink, layout, macos_seed, prebuilt
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -557,6 +557,8 @@ class TabletRuntime:
             executor._verify_backup(self.disk, self.backup, self.device, self.before)
             if erase:
                 self.disk.node("metadata")
+            with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                device_firmware.stage_macos_vendor_addon(self.backup / "addon", slot=self.slot, labels_dir=LABELS)
         else:
             esp = self.work / "boot.fat"
             self.disk.dump_esp(esp)
@@ -567,6 +569,9 @@ class TabletRuntime:
             for name in (*executor.GPT_FILES, *executor.slot_boot_files(self.slot)):
                 _run("mcopy", "-i", esp, prefix + name, self.backup)
             executor._verify_backup(self.disk, self.backup, self.device, self.before)
+            if action == "upgrade":
+                with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    device_firmware.stage_macos_vendor_addon(self.backup / "addon", slot=self.slot, labels_dir=LABELS)
         self.release = self.work / "release"
         self.cache = self.work / "apple"
         self.release.mkdir(parents=True)
@@ -719,7 +724,8 @@ class TabletRuntime:
             if subprocess.run(["mdir", "-i", esp, directory], capture_output=True).returncode:
                 _run("mmd", "-i", esp, directory)
         for item in self.backup.iterdir():
-            _run("mcopy", "-o", "-i", esp, item, "::/EFI/CAIHONG/backup/")
+            if item.is_file():
+                _run("mcopy", "-o", "-i", esp, item, "::/EFI/CAIHONG/backup/")
         self.hashes = {p.name: file_sha256(p) for p in (boot, esp)}
         self.assembled = True
 

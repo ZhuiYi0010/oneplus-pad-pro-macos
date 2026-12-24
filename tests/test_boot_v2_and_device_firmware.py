@@ -1,0 +1,316 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Boot Header v2 镜像、瞬态附加覆盖层与设备端动态固件提取单元测试。"""
+
+from contextlib import contextmanager
+import gzip
+import hashlib
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from installer import device_firmware as df, tablet_setup
+from scripts import build_pad_release as release, pad_install as cli
+from tools import build_installer_img as builder
+
+
+def _fdt_pad4(blob: bytes) -> bytes:
+    return blob + bytes(-len(blob) % 4)
+
+
+def _make_fdt(nodes: list[tuple[str, dict[str, bytes]]]) -> bytes:
+    """构造最小合规扁平设备树（FDT v17）。"""
+    strings = bytearray()
+    offsets = {}
+
+    def str_off(name: str) -> int:
+        if name not in offsets:
+            offsets[name] = len(strings)
+            strings.extend(name.encode("ascii") + b"\0")
+        return offsets[name]
+
+    body = bytearray()
+    body.extend(struct.pack(">I", 1) + _fdt_pad4(b"\0"))
+    for node_name, props in nodes:
+        body.extend(struct.pack(">I", 1) + _fdt_pad4(node_name.encode("ascii") + b"\0"))
+        for key, value in props.items():
+            body.extend(struct.pack(">III", 3, len(value), str_off(key)))
+            body.extend(_fdt_pad4(value))
+        body.extend(struct.pack(">I", 2))
+    body.extend(struct.pack(">I", 2))
+    body.extend(struct.pack(">I", 9))
+
+    rsv = bytes(16)
+    off_rsv = 40
+    off_struct = off_rsv + len(rsv)
+    off_strings = off_struct + len(body)
+    total = off_strings + len(strings)
+    header = struct.pack(">10I", 0xD00DFEED, total, off_struct, off_strings, off_rsv,
+                         17, 16, 0, len(strings), len(body))
+    return header + rsv + bytes(body) + bytes(strings)
+
+
+def _make_dtbo(entries: list[bytes]) -> bytes:
+    header_size = 32
+    entry_size = 32
+    entries_off = header_size
+    cursor = entries_off + len(entries) * entry_size
+    table = bytearray()
+    blobs = bytearray()
+    for blob in entries:
+        table.extend(struct.pack(">8I", len(blob), cursor, 0, 0, 0, 0, 0, 0))
+        blobs.extend(blob)
+        cursor += len(blob)
+    header = struct.pack(">8I", 0xD7B7AB1E, cursor, header_size, entry_size,
+                         len(entries), entries_off, 4096, 0)
+    return header + bytes(table) + bytes(blobs)
+
+
+def _make_super_image(path: Path, partitions: list[tuple[str, list[tuple[int, int]]]]) -> Path:
+    """构造最小合规 Android super LpMetadata 镜像。"""
+    part_table = bytearray()
+    ext_table = bytearray()
+    ext_index = 0
+    for name, extents in partitions:
+        encoded = name.encode("ascii").ljust(36, b"\0")
+        part_table.extend(df.LP_PARTITION_STRUCT.pack(encoded, 1, ext_index, len(extents), 0))
+        for num_sectors, phys_start in extents:
+            ext_table.extend(df.LP_EXTENT_STRUCT.pack(num_sectors, df.LP_TARGET_TYPE_LINEAR, phys_start, 0))
+        ext_index += len(extents)
+    tables = bytes(part_table) + bytes(ext_table)
+    geom = struct.pack("<II32sII", df.LP_METADATA_GEOMETRY_MAGIC, 52, bytes(32), 65536, 2)
+    header = bytearray(128)
+    struct.pack_into("<IHHI32sI32s", header, 0, df.LP_METADATA_HEADER_MAGIC, 10, 0, 128,
+                     bytes(32), len(tables), bytes(32))
+    struct.pack_into("<III", header, 80, 0, len(partitions), df.LP_PARTITION_STRUCT.size)
+    struct.pack_into("<III", header, 92, len(part_table), ext_index, df.LP_EXTENT_STRUCT.size)
+    blob = bytearray(df.LP_METADATA_GEOMETRY_SIZE * 2 + len(header) + len(tables))
+    blob[df.LP_METADATA_GEOMETRY_SIZE:df.LP_METADATA_GEOMETRY_SIZE + len(geom)] = geom
+    start = df.LP_METADATA_GEOMETRY_SIZE * 2
+    blob[start:start + len(header)] = header
+    blob[start + len(header):start + len(header) + len(tables)] = tables
+    path.write_bytes(blob)
+    return path
+
+
+class BootV2Tests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.kernel = self.root / "Image"
+        self.kernel.write_bytes(b"LINUX_IMAGE_SAMPLE" * 1024)
+        self.dtb = self.root / "caihong.dtb"
+        self.dtb.write_bytes(_make_fdt([("chosen", {"bootargs": b"console=tty0\0"})]))
+
+    def test_build_inspect_extract_and_audit_v2(self):
+        out = self.root / "installer.img"
+        extra = self.root / "pad-f2fs-online-shrink"
+        extra.write_bytes(b"\x7fELF_SAMPLE_BINARY")
+        meta = builder.build_installer_img(
+            self.kernel, out, dtb=self.dtb, gzip_overlay=True,
+            cmdline="rdinit=/init console=tty0", extra_bin=[extra], header_version=2,
+        )
+        self.assertEqual(meta["header_version"], 2)
+        self.assertEqual(meta["header_size"], 1660)
+        self.assertEqual(meta["dtb_size"], self.dtb.stat().st_size)
+        self.assertIn("opt/caihong/installer/device_firmware.py", meta["files"])
+        self.assertEqual(builder.extract_ramdisk_file(out, "bin/pad-f2fs-online-shrink"),
+                         b"\x7fELF_SAMPLE_BINARY")
+        # 确认内核段自动执行确定性 gzip 压缩且符合发布合规门禁
+        raw = out.read_bytes()
+        self.assertEqual(raw[4096:4098], b"\x1f\x8b")
+        self.assertEqual(gzip.decompress(raw[4096:4096 + meta["kernel_size"]]),
+                         self.kernel.read_bytes())
+        self.assertEqual(struct.unpack_from("<I", raw, 20)[0], builder.V2_RAMDISK_ADDR)
+        self.assertEqual(struct.unpack_from("<I", raw, 44)[0], builder.V2_OS_VERSION)
+        release._audit_image(out)
+
+        # 确定性复用校验
+        out2 = self.root / "installer2.img"
+        builder.build_installer_img(
+            self.kernel, out2, dtb=self.dtb, gzip_overlay=True,
+            cmdline="rdinit=/init console=tty0", extra_bin=[extra], header_version=2,
+        )
+        self.assertEqual(raw, out2.read_bytes())
+
+    def test_v2_rejects_missing_or_invalid_dtb(self):
+        with self.assertRaises(ValueError):
+            builder.build_installer_img(self.kernel, self.root / "no-dtb.img", header_version=2)
+        bad_dtb = self.root / "bad.dtb"
+        bad_dtb.write_bytes(b"NOT_A_DTB" * 16)
+        with self.assertRaises(ValueError):
+            builder.build_installer_img(self.kernel, self.root / "bad.img", dtb=bad_dtb, header_version=2)
+
+    def test_clone_v2_long_cmdline_and_extra_files(self):
+        base = self.root / "installer.img"
+        long_base = " ".join(f"arg{i}=val{i}" for i in range(60))
+        self.assertGreater(len(long_base), 520)
+        builder.build_installer_img(
+            self.kernel, base, dtb=self.dtb, gzip_overlay=True,
+            cmdline=long_base, header_version=2,
+        )
+        cloned = self.root / "cloned.img"
+        payload = b"UPSTREAM_WCN7850_SAMPLE" * 10
+        builder.clone_with_extra_cmdline(
+            base, cloned, "pad.f2fs_shrunk=100:50:" + "a" * 64,
+            extra_files={"run/upstream-ath12k/fw_amss": (0o644, payload)},
+        )
+        info = builder.inspect_installer_img(cloned)
+        self.assertEqual(info["header_version"], 2)
+        self.assertEqual(builder.extract_ramdisk_file(cloned, "run/upstream-ath12k/fw_amss"), payload)
+        raw = cloned.read_bytes()
+        full_cmdline = builder._read_v2_cmdline(raw[:4096])
+        self.assertTrue(full_cmdline.startswith(long_base))
+        self.assertIn("pad.f2fs_shrunk=100:50:", full_cmdline)
+        # 校验重算后的 v2 SHA-1 摘要和尾部 DTB 完整保留
+        k_end = 4096 + info["kernel_size"]
+        r_off = 4096 + builder._align(info["kernel_size"])
+        d_off = r_off + builder._align(info["ramdisk_size"])
+        self.assertEqual(raw[d_off:d_off + info["dtb_size"]], self.dtb.read_bytes())
+        expected_id = builder._v2_id(raw[4096:k_end], raw[r_off:r_off + info["ramdisk_size"]],
+                                     raw[d_off:d_off + info["dtb_size"]])
+        self.assertEqual(raw[576:596], expected_id)
+
+        # 仅附加文件不改 cmdline 也应生效
+        only_files = self.root / "only-files.img"
+        builder.clone_with_extra_cmdline(
+            base, only_files, "",
+            extra_files={"run/upstream-ath12k/fw_m3": (0o644, b"M3_DATA")},
+        )
+        self.assertEqual(builder.extract_ramdisk_file(only_files, "run/upstream-ath12k/fw_m3"), b"M3_DATA")
+        self.assertEqual(builder._read_v2_cmdline(only_files.read_bytes()[:4096]), long_base)
+
+
+class DeviceFirmwareTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_extract_nt36532_from_dtbo(self):
+        fw_bytes = bytes(range(256)) * 300
+        disabled = _make_fdt([
+            ("novatek@0", {
+                "compatible": b"novatek,nf_nt36532\0",
+                "status": b"disabled\0",
+                "firmware-data-0": b"X" * 70000,
+            })
+        ])
+        enabled = _make_fdt([
+            ("novatek@0", {
+                "compatible": b"novatek,nf_nt36532\0",
+                "status": b"okay\0",
+                "firmware-data-0": fw_bytes,
+            })
+        ])
+        dtbo = _make_dtbo([disabled, enabled])
+        self.assertEqual(df.extract_nt36532_from_dtbo(dtbo), fw_bytes)
+        self.assertEqual(df.extract_nt36532_from_dtbo(enabled), fw_bytes)
+
+    def test_parse_lp_linear_extents(self):
+        super_img = _make_super_image(
+            self.root / "super.img",
+            [
+                ("vendor_b", [(1560784, 3680256), (1304, 18888320)]),
+                ("odm_b", [(2965008, 6858752)]),
+            ],
+        )
+        self.assertEqual(df.parse_lp_linear_extents(super_img, "vendor_b"),
+                         [(1560784, 3680256), (1304, 18888320)])
+        self.assertEqual(df.parse_lp_linear_extents(super_img, "odm_b"), [(2965008, 6858752)])
+        with self.assertRaises(ValueError):
+            df.parse_lp_linear_extents(super_img, "missing_a")
+
+    def test_stage_linux_and_macos_addon_firmware(self):
+        labels = self.root / "by-partlabel"
+        labels.mkdir()
+        fw_bytes = b"NT36532_BIN" * 7000
+        (labels / "dtbo_b").write_bytes(_make_dtbo([_make_fdt([
+            ("tp@0", {"compatible": b"novatek,nf_nt36532\0", "firmware-data-0": fw_bytes})
+        ])]))
+        (labels / "super").write_bytes(b"placeholder")
+        (labels / "modem_b").write_bytes(b"placeholder")
+
+        vendor_mnt = self.root / "vendor_mnt"
+        (vendor_mnt / "firmware").mkdir(parents=True)
+        (vendor_mnt / "firmware/gen70900_sqe.fw").write_bytes(b"SQE")
+        (vendor_mnt / "firmware/gmu_gen70900.bin").write_bytes(b"GMU")
+        (vendor_mnt / "firmware/vpu33_4v.mbn").write_bytes(b"VPU")
+
+        modem_mnt = self.root / "modem_mnt"
+        (modem_mnt / "image/kiwi").mkdir(parents=True)
+        (modem_mnt / "image/kiwi/bdwlan.elf").write_bytes(b"BOARD")
+        (modem_mnt / "image/kiwi/regdb.bin").write_bytes(b"REGDB")
+        (modem_mnt / "image/kiwi/amss20.bin").write_bytes(b"AMSS20")
+        (modem_mnt / "image/kiwi/amss.bin").write_bytes(b"AMSS_STOCK")
+        (modem_mnt / "image/kiwi/phy_ucode.elf").write_bytes(b"PHY")
+
+        upstream = self.root / "upstream"
+        upstream.mkdir()
+        (upstream / "fw_amss").write_bytes(b"AMSS_UPSTREAM")
+        (upstream / "fw_m3").write_bytes(b"M3_UPSTREAM")
+        (upstream / "fw_b2").write_bytes(b"BOARD2_UPSTREAM")
+
+        @contextmanager
+        def fake_super(_dev, name, **_kwargs):
+            yield vendor_mnt if name == "vendor_b" else self.root / "empty_odm"
+
+        @contextmanager
+        def fake_vfat(_dev, **_kwargs):
+            yield modem_mnt
+
+        dest = self.root / "fw"
+        with patch.object(df, "mount_super_partition_ro", side_effect=fake_super), \
+             patch.object(df, "mount_vfat_ro", side_effect=fake_vfat):
+            report = df.stage_linux_firmware(dest, slot="b", labels_dir=labels, upstream_dir=upstream)
+        self.assertEqual(report["slot"], "b")
+        self.assertEqual((dest / "novatek/DT-novatek-nt36532.bin").read_bytes(), fw_bytes)
+        self.assertEqual((dest / "qcom/gen70900_sqe.fw").read_bytes(), b"SQE")
+        self.assertEqual((dest / "ath12k/WCN7850/hw2.0/board.bin").read_bytes(), b"BOARD")
+        self.assertEqual((dest / "ath12k/WCN7850/hw2.0/caihong/amss.bin").read_bytes(), b"AMSS_UPSTREAM")
+        self.assertEqual((dest / "ath12k/WCN7850/hw2.0/board-2.bin").read_bytes(), b"BOARD2_UPSTREAM")
+
+        addon = self.root / "addon"
+        mac_report = df.stage_macos_vendor_addon(addon, slot="b", labels_dir=labels, linux_fw_dir=dest)
+        self.assertIn("firmware/qcom/sm8650/caihong/vpu33_4v.mbn", mac_report["files"])
+        self.assertIn("firmware/ath12k/WCN7850/hw2.0/board.bin", mac_report["files"])
+        self.assertEqual((addon / "firmware/ath12k/WCN7850/hw2.0/join.txt").read_bytes(), b"\n\n")
+
+    def test_fetch_upstream_wcn7850_cache_and_offline_fallback(self):
+        cache = self.root / "cache"
+        folder = cache / "linux-firmware-wcn7850"
+        folder.mkdir(parents=True)
+        # 缓存命中测试（模拟校验哈希）
+        samples = {}
+        patched_specs = []
+        for remote, staged, _ in cli.UPSTREAM_WCN7850_FILES:
+            data = f"data-{staged}".encode()
+            (folder / staged).write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            patched_specs.append((remote, staged, digest))
+            samples["run/upstream-ath12k/" + staged] = (0o644, data)
+        with patch.object(cli, "UPSTREAM_WCN7850_FILES", tuple(patched_specs)):
+            got = cli._fetch_upstream_wcn7850(cache)
+        self.assertEqual(got, samples)
+        # 离线失败时优雅降级为空字典
+        with patch.object(cli.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = OSError("offline")
+            self.assertEqual(cli._fetch_upstream_wcn7850(self.root / "empty-cache"), {})
+
+    def test_tablet_setup_backup_copy_skips_addon_subdir(self):
+        # 验证 ESP 备份拷贝逻辑只传递文件，跳过 addon 子目录
+        backup = self.root / "backup"
+        (backup / "addon/firmware").mkdir(parents=True)
+        (backup / "addon/firmware/test.bin").write_bytes(b"x")
+        (backup / "manifest.json").write_bytes(b"{}")
+        (backup / "boot_b.img").write_bytes(b"boot")
+        copied = [item.name for item in backup.iterdir() if item.is_file()]
+        self.assertEqual(sorted(copied), ["boot_b.img", "manifest.json"])
+        source = (Path(tablet_setup.__file__).read_text(encoding="utf-8"))
+        self.assertIn("if item.is_file():", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""为 OPD2404 生成带 newc 覆盖层的 Android v4 临时启动镜像。"""
+"""为 OPD2404 生成带 newc 覆盖层的 Android v2 / v4 临时启动镜像。"""
 
 import argparse
 import gzip
@@ -13,12 +13,20 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = 4096
 HEADER = 1580
+HEADER_V2 = 1660
+V2_KERNEL_ADDR = 0x00008000
+V2_RAMDISK_ADDR = 0x05000000
+V2_SECOND_ADDR = 0x00F00000
+V2_TAGS_ADDR = 0x00000100
+V2_DTB_ADDR = 0x04000000
+# 匹配 ColorOS 16 / Android 16 (2026-08)，防止 ABL 因 os_version 为 0 拒绝引导。
+V2_OS_VERSION = (16 << 25) | ((2026 - 2000) << 4) | 8
 SUMS = "PREBUILT-SHA256SUMS"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
-    "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "executor", "f2fs_shrink",
-                  "host", "layout", "macos_seed", "prebuilt", "state", "tablet_server", "tablet_setup", "usb_transport",
-                  "wizard_controller"),
+    "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "device_firmware",
+                  "executor", "f2fs_shrink", "host", "layout", "macos_seed", "prebuilt", "state",
+                  "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
                 "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion", "build_pad_osk"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
@@ -30,16 +38,21 @@ def _private(path):
     return any(part.lower() in PRIVATE_PARTS for part in path.parts)
 
 
+def _check_member_dest(dest):
+    path = PurePosixPath(dest)
+    if (not dest or str(path) != dest or path.is_absolute() or ".." in path.parts or not path.name
+            or "\\" in dest or ":" in dest or "\0" in dest or dest == "TRAILER!!!" or _private(path)):
+        raise ValueError(f"覆盖层目标路径无效 {dest!r}")
+    return path
+
+
 def _add_binary(files, spec):
     # Windows 盘符中的冒号属于主机路径。归档只记录目标路径。
     spec = str(spec)
     split = spec.find(":", len(Path(spec).drive))
     source = Path(spec if split < 0 else spec[:split])
     dest = "bin/" + source.name if split < 0 else spec[split + 1:].removeprefix("/")
-    path = PurePosixPath(dest)
-    if (not dest or str(path) != dest or path.is_absolute() or ".." in path.parts or not path.name
-            or "\\" in dest or ":" in dest or "\0" in dest or dest == "TRAILER!!!" or _private(path)):
-        raise ValueError("附加程序目标路径无效")
+    path = _check_member_dest(dest)
     if (not source.is_file() or source.is_symlink() or _private(source.resolve())
             or not source.stat().st_size):
         raise ValueError("附加程序需要非空普通文件且禁止私有路径")
@@ -52,6 +65,42 @@ def _add_binary(files, spec):
 
 def _align(n, unit=PAGE):
     return n + (-n % unit)
+
+
+def _gzip_deterministic(data):
+    compressed = gzip.compress(data, compresslevel=9, mtime=0)
+    return compressed[:9] + b"\xff" + compressed[10:]
+
+
+def _v2_id(kernel_payload, ramdisk, dtb_bytes):
+    digest = hashlib.sha1()
+    for part in (kernel_payload, ramdisk, b"", b"", dtb_bytes):
+        digest.update(part)
+        digest.update(struct.pack("<I", len(part)))
+    return digest.digest()
+
+
+def _read_v2_cmdline(header):
+    part1 = bytes(header[64:576]).split(b"\0", 1)[0]
+    part2 = bytes(header[608:1632]).split(b"\0", 1)[0]
+    return (part1 + part2).decode("ascii")
+
+
+def _write_v2_cmdline(header, text):
+    if any(ch in text for ch in "\0\r\n"):
+        raise ValueError("启动参数无效")
+    try:
+        raw = text.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("v2 启动参数仅支持 ASCII 字符") from exc
+    if len(raw) >= 1535:
+        raise ValueError("启动参数过长")
+    if len(raw) <= 511:
+        header[64:576] = raw.ljust(512, b"\0")
+        header[608:1632] = bytes(1024)
+    else:
+        header[64:576] = raw[:512]
+        header[608:1632] = raw[512:].ljust(1024, b"\0")
 
 
 def _newc(files):
@@ -162,26 +211,50 @@ def _members(data, *, extract=None):
 
 def inspect_installer_img(path):
     path = Path(path)
+    total_size = path.stat().st_size
     with path.open("rb") as stream:
         header = stream.read(PAGE)
         if len(header) != PAGE or header[:8] != b"ANDROID!":
             raise ValueError("Android 启动镜像头无效")
-        kernel, ramdisk, _, length = struct.unpack_from("<4I", header, 8)
         version, = struct.unpack_from("<I", header, 40)
-        if version != 4 or length not in (HEADER, HEADER + 4) or not kernel or not ramdisk:
-            raise ValueError("需要带内核和根文件系统的 v4 镜像")
-        signature, = struct.unpack_from("<I", header, HEADER)
-        offset = PAGE + _align(kernel)
-        if path.stat().st_size != offset + _align(ramdisk) + _align(signature):
-            raise ValueError("镜像长度或页对齐错误")
-        stream.seek(offset)
-        files = dict(_members(stream.read(ramdisk)))
+        if version == 4:
+            kernel, ramdisk, _, length = struct.unpack_from("<4I", header, 8)
+            if length not in (HEADER, HEADER + 4) or not kernel or not ramdisk:
+                raise ValueError("需要带内核和根文件系统的 v4 镜像")
+            signature, = struct.unpack_from("<I", header, HEADER)
+            offset = PAGE + _align(kernel)
+            if total_size != offset + _align(ramdisk) + _align(signature):
+                raise ValueError("镜像长度或页对齐错误")
+            stream.seek(offset)
+            files = dict(_members(stream.read(ramdisk)))
+            result = dict(header_version=version, header_size=length, page_size=PAGE,
+                          kernel_size=kernel, ramdisk_size=ramdisk, files=sorted(files))
+        elif version == 2:
+            kernel, _, ramdisk, _, second, _, _, page_size = struct.unpack_from("<8I", header, 8)
+            recovery_dtbo_size, = struct.unpack_from("<I", header, 1632)
+            header_size, dtb_size = struct.unpack_from("<II", header, 1644)
+            if (page_size != PAGE or header_size != HEADER_V2 or not kernel or not ramdisk
+                    or second or recovery_dtbo_size or not dtb_size):
+                raise ValueError("需要带内核、根文件系统和 DTB 的 v2 镜像")
+            ramdisk_offset = PAGE + _align(kernel)
+            dtb_offset = ramdisk_offset + _align(ramdisk)
+            if total_size != dtb_offset + _align(dtb_size):
+                raise ValueError("v2 镜像长度或页对齐错误")
+            stream.seek(dtb_offset)
+            if stream.read(4) != b"\xd0\x0d\xfe\xed":
+                raise ValueError("v2 镜像缺少有效的 FDT 魔数")
+            stream.seek(ramdisk_offset)
+            files = dict(_members(stream.read(ramdisk)))
+            result = dict(header_version=2, header_size=header_size, page_size=PAGE,
+                          kernel_size=kernel, ramdisk_size=ramdisk, dtb_size=dtb_size,
+                          files=sorted(files))
+        else:
+            raise ValueError("仅支持 Android v2 或 v4 启动镜像")
     for name in ("init", "opt/caihong/board.toml"):
         mode, size = files.get(name, (0, 0))
         if not stat.S_ISREG(mode) or not size or (name == "init" and not mode & 0o111):
             raise ValueError(f"缺少有效的 /{name}")
-    return dict(header_version=version, header_size=length, page_size=PAGE, kernel_size=kernel,
-                ramdisk_size=ramdisk, files=sorted(files))
+    return result
 
 
 def extract_ramdisk_file(image_path: Path, target_name: str) -> bytes:
@@ -199,48 +272,114 @@ def extract_ramdisk_file(image_path: Path, target_name: str) -> bytes:
     return result
 
 
-def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline: str) -> Path:
-    inspect_installer_img(image_path)
-    if (not isinstance(extra_cmdline, str) or not extra_cmdline.strip()
-            or any(c in extra_cmdline for c in "\0\r\n")):
+def _pack_extra_files(extra_files):
+    normalized = {}
+    for dest, item in extra_files.items():
+        clean = str(dest).removeprefix("/")
+        _check_member_dest(clean)
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise ValueError(f"附加文件项格式无效 {dest!r}")
+        mode, data = item
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise ValueError(f"附加文件内容无效 {dest!r}")
+        normalized[clean] = (int(mode) & 0o777, bytes(data))
+    if not normalized:
+        return b""
+    return _gzip_deterministic(_newc(normalized))
+
+
+def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline: str = "", *,
+                             extra_files=None) -> Path:
+    info = inspect_installer_img(image_path)
+    if not isinstance(extra_cmdline, str) or any(c in extra_cmdline for c in "\0\r\n"):
         raise ValueError("附加启动参数无效")
+    extra_text = extra_cmdline.strip()
+    extra_slice = _pack_extra_files(extra_files) if extra_files else b""
+    if not extra_text and not extra_slice:
+        raise ValueError("附加启动参数和附加文件不能同时为空")
     source, output = Path(image_path), Path(output_path)
     if output.exists() and output.samefile(source):
         raise ValueError("临时镜像不得覆盖原镜像")
-    image = bytearray(source.read_bytes())
-    existing = image[44:44 + 1536].split(b"\0", 1)[0].decode()
-    cmdline = (existing + " " + extra_cmdline.strip()).strip().encode()
-    if len(cmdline) >= 1536:
-        raise ValueError("启动参数过长")
-    image[44:44 + 1536] = cmdline.ljust(1536, b"\0")
+    raw = source.read_bytes()
+    header = bytearray(raw[:PAGE])
+    version = info["header_version"]
+    kernel_size = info["kernel_size"]
+    ramdisk_size = info["ramdisk_size"]
+    kernel_payload = raw[PAGE:PAGE + kernel_size]
+    ramdisk_offset = PAGE + _align(kernel_size)
+    ramdisk = raw[ramdisk_offset:ramdisk_offset + ramdisk_size]
+    if extra_slice:
+        ramdisk = ramdisk + bytes(-len(ramdisk) % 4) + extra_slice
+    if version == 4:
+        existing = bytes(header[44:44 + 1536]).split(b"\0", 1)[0].decode()
+        cmdline = (existing + " " + extra_text).strip().encode() if extra_text else existing.encode()
+        if len(cmdline) >= 1536:
+            raise ValueError("启动参数过长")
+        header[44:44 + 1536] = cmdline.ljust(1536, b"\0")
+        struct.pack_into("<I", header, 12, len(ramdisk))
+        sig_size, = struct.unpack_from("<I", header, HEADER)
+        sig_offset = ramdisk_offset + _align(ramdisk_size)
+        signature = raw[sig_offset:sig_offset + sig_size] if sig_size else b""
+        sections = (header, kernel_payload, ramdisk, *([signature] if sig_size else []))
+    else:
+        existing = _read_v2_cmdline(header)
+        cmdline = (existing + " " + extra_text).strip() if extra_text else existing
+        _write_v2_cmdline(header, cmdline)
+        struct.pack_into("<I", header, 16, len(ramdisk))
+        dtb_size = info["dtb_size"]
+        dtb_offset = ramdisk_offset + _align(ramdisk_size)
+        dtb_bytes = raw[dtb_offset:dtb_offset + dtb_size]
+        header[576:596] = _v2_id(kernel_payload, ramdisk, dtb_bytes)
+        sections = (header, kernel_payload, ramdisk, dtb_bytes)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(image)
+    with output.open("wb") as stream:
+        for part in sections:
+            stream.write(part)
+            stream.write(bytes(-len(part) % PAGE))
     inspect_installer_img(output)
     return output
 
 
 def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROOT,
-                        gzip_overlay=False, sums=None, cmdline="", extra_bin=()):
+                        gzip_overlay=False, sums=None, cmdline="", extra_bin=(),
+                        header_version=4):
+    if header_version not in (2, 4):
+        raise ValueError("仅支持生成 Android v2 或 v4 镜像")
     image = Path(kernel).read_bytes()
     if not image or b"\0" in cmdline.encode() or len(cmdline.encode()) >= 1536:
         raise ValueError("内核为空或启动参数无效")
-    if dtb:
-        image += Path(dtb).read_bytes()
     ramdisk = Path(base_ramdisk).read_bytes() if base_ramdisk else b""
     if ramdisk:
         dict(_members(ramdisk))
     overlay = build_overlay(root, sums=sums, extra_bin=extra_bin)
     if gzip_overlay:
-        overlay = gzip.compress(overlay, compresslevel=9, mtime=0)
-        overlay = overlay[:9] + b"\xff" + overlay[10:]
+        overlay = _gzip_deterministic(overlay)
     ramdisk += bytes(-len(ramdisk) % 4) + overlay
     header = bytearray(PAGE)
-    struct.pack_into("<8s4I16xI1536sI", header, 0, b"ANDROID!", len(image), len(ramdisk),
-                     0, HEADER, 4, cmdline.encode(), 0)
+    if header_version == 4:
+        if dtb:
+            image += Path(dtb).read_bytes()
+        struct.pack_into("<8s4I16xI1536sI", header, 0, b"ANDROID!", len(image), len(ramdisk),
+                         0, HEADER, 4, cmdline.encode(), 0)
+        sections = (header, image, ramdisk)
+    else:
+        if not dtb:
+            raise ValueError("Android v2 镜像必须提供独立的 DTB 文件")
+        dtb_bytes = Path(dtb).read_bytes()
+        if len(dtb_bytes) < 40 or dtb_bytes[:4] != b"\xd0\x0d\xfe\xed":
+            raise ValueError("DTB 文件无效")
+        kernel_payload = image if image[:2] == b"\x1f\x8b" else _gzip_deterministic(image)
+        struct.pack_into("<8s10I", header, 0, b"ANDROID!", len(kernel_payload), V2_KERNEL_ADDR,
+                         len(ramdisk), V2_RAMDISK_ADDR, 0, V2_SECOND_ADDR, V2_TAGS_ADDR,
+                         PAGE, 2, V2_OS_VERSION)
+        _write_v2_cmdline(header, cmdline)
+        header[576:596] = _v2_id(kernel_payload, ramdisk, dtb_bytes)
+        struct.pack_into("<IIQ", header, 1644, HEADER_V2, len(dtb_bytes), V2_DTB_ADDR)
+        sections = (header, kernel_payload, ramdisk, dtb_bytes)
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("wb") as stream:
-        for part in (header, image, ramdisk):
+        for part in sections:
             stream.write(part)
             stream.write(bytes(-len(part) % PAGE))
     return inspect_installer_img(output)
@@ -257,6 +396,8 @@ def main():
     parser.add_argument("--extra-bin", action="append", default=[], metavar="HOST_PATH[:DEST_PATH]",
                         help="额外打包的可执行文件，可重复指定，默认放入 /bin")
     parser.add_argument("--cmdline", default="")
+    parser.add_argument("--header-version", type=int, choices=(2, 4), default=4,
+                        help="Android 启动镜像头版本（默认 4，真机主线安装器请使用 2）")
     args = parser.parse_args()
     build_installer_img(**vars(args))
     print(f"已生成 {args.output}")
