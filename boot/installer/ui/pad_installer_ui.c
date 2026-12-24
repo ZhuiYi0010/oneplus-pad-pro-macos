@@ -419,37 +419,67 @@ static void render_network(void)
 
 static void render_confirm(void)
 {
-    char line[256];
+    char line[512];
+    int is_install = (strcmp(g_st.action, "install") == 0);
     draw_header(L("步骤 3 / 3 · 确认操作摘要", "Step 3 / 3 · Review & Confirm"));
 
-    draw_round_box_px(sx(240), sy(300), sx(2520), sy(1120), COL_SURFACE, COL_BORDER, COL_BG, 1);
+    draw_round_box_px(sx(240), sy(240), sx(2520), sy(is_install ? 540 : 1120), COL_SURFACE, COL_BORDER, COL_BG, 1);
     snprintf(line, sizeof(line), "%s：%s", L("执行模式", "Action"),
              strcmp(g_st.action, "upgrade") == 0 ? L("无损升级 macOS", "Upgrade macOS")
              : (strcmp(g_st.action, "restore") == 0 ? L("恢复原厂 Android", "Restore Android")
                                                     : L("安装 macOS 双系统", "Install macOS Dual-Boot")));
-    draw_text_px(sx(320), sy(380), sx(2680), line, 1, COL_FG, COL_SURFACE);
+    draw_text_px(sx(320), sy(290), sx(2680), line, 1, COL_FG, COL_SURFACE);
 
     snprintf(line, sizeof(line), "%s：%s", L("Android 数据", "Android Data"),
              g_st.keep_android ? L("保留原有数据（无损缩容）", "Keep existing data (lossless shrink)")
                                : L("清空用户数据重新分盘", "Erase user data"));
-    draw_text_px(sx(320), sy(520), sx(2680), line, 0, g_st.keep_android ? COL_SUCCESS : COL_AMBER, COL_SURFACE);
+    draw_text_px(sx(320), sy(410), sx(2680), line, 0, g_st.keep_android ? COL_SUCCESS : COL_AMBER, COL_SURFACE);
 
     snprintf(line, sizeof(line), "%s：Android %d GB  ·  macOS %d GB",
              L("容量分配", "Storage"), g_st.android_gib, g_st.macos_gib);
-    draw_text_px(sx(320), sy(640), sx(2680), line, 0, COL_FG, COL_SURFACE);
+    draw_text_px(sx(320), sy(520), sx(2680), line, 0, COL_FG, COL_SURFACE);
 
-    snprintf(line, sizeof(line), "%s：%s%s%s", L("输入来源", "Source"),
+    snprintf(line, sizeof(line), "%s：%.63s%s%.79s", L("输入来源", "Source"),
              strcmp(g_st.network_mode, "usb") == 0 ? L("电脑 USB 推送", "PC USB Push") : g_st.selected_ssid,
              g_st.proxy_buf[0] ? "  ·  " : "", g_st.proxy_buf);
-    draw_text_px(sx(320), sy(760), sx(2680), line, 0, COL_MUTED, COL_SURFACE);
+    draw_text_px(sx(320), sy(630), sx(2680), line, 0, COL_MUTED, COL_SURFACE);
 
-    draw_text_px(sx(320), sy(940), sx(2680),
-                 L("提示：开始写入前会自动备份原厂分区表与启动分区；过程中请勿断电或拔线。",
-                   "Note: Stock GPT and boot partitions are backed up before any write. Keep power connected."),
-                 0, COL_AMBER, COL_SURFACE);
+    if (is_install) {
+        draw_round_box_px(sx(240), sy(816), sx(2520), sy(336), COL_SURFACE, COL_BORDER, COL_BG, 1);
+        draw_text_px(sx(300), sy(848), sx(2700),
+                     L("初始管理员账户（默认开启自动屏幕软键盘与简体中文拼音）",
+                       "Initial Admin Account (Auto On-Screen Keyboard & Pinyin Enabled)"),
+                     0, COL_FG, COL_SURFACE);
 
-    draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回修改", "Back"), 0, 1);
-    draw_pill_btn("btn_confirm", 2240, 1880, 520, 108, L("确认并开始执行", "Start Now"), 1, 1);
+        snprintf(line, sizeof(line), "%s：%.35s", L("账户名", "User"),
+                 g_st.account_user[0] ? g_st.account_user : "pad");
+        draw_card_btn("field_user", 290, 944, 780, 152, line, L("轻触编辑", "Tap to edit"),
+                      g_st.active_field == FIELD_USER, 1, COL_ACCENT);
+
+        snprintf(line, sizeof(line), "%s：%.63s", L("密码", "Password"),
+                 g_st.account_pass[0] ? g_st.account_pass : "oneplus");
+        draw_card_btn("field_pass", 1110, 944, 860, 152, line, L("轻触编辑", "Tap to edit"),
+                      g_st.active_field == FIELD_PASS, 1, COL_ACCENT);
+
+        snprintf(line, sizeof(line), "%s：%s", L("自动登录", "Auto Login"),
+                 g_st.auto_login ? L("开启", "On") : L("关闭", "Off"));
+        draw_card_btn("btn_autologin", 2010, 944, 700, 152, line,
+                      g_st.auto_login ? L("开机直入桌面", "Direct to desktop")
+                                      : L("登录界面软键盘输入", "Login with OSK"),
+                      g_st.auto_login, 1, COL_SUCCESS);
+    }
+
+    if (is_install && g_st.active_field != FIELD_NONE) {
+        render_virtual_keyboard();
+    } else {
+        draw_text_px(sx(320), sy(is_install ? 1240 : 940), sx(2680),
+                     L("提示：开始写入前会自动备份原厂分区表与启动分区；过程中请勿断电或拔线。",
+                       "Note: Stock GPT and boot partitions are backed up before any write. Keep power connected."),
+                     0, COL_AMBER, COL_BG);
+
+        draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回修改", "Back"), 0, 1);
+        draw_pill_btn("btn_confirm", 2240, 1880, 520, 108, L("确认并开始执行", "Start Now"), 1, 1);
+    }
 }
 
 static void render_progress(void)
@@ -702,6 +732,19 @@ static void activate_button(const char *id)
     }
     if (strcmp(id, "field_psk") == 0) { g_st.active_field = FIELD_PSK; render_all(); return; }
     if (strcmp(id, "field_proxy") == 0) { g_st.active_field = FIELD_PROXY; render_all(); return; }
+    if (strcmp(id, "field_user") == 0) { g_st.active_field = FIELD_USER; render_all(); return; }
+    if (strcmp(id, "field_pass") == 0) { g_st.active_field = FIELD_PASS; render_all(); return; }
+    if (strcmp(id, "btn_autologin") == 0) {
+        g_st.auto_login = !g_st.auto_login;
+        json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
+        json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
+        snprintf(buf, sizeof(buf),
+                 "{\"event\":\"set_account\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d}",
+                 e1, e2, g_st.auto_login);
+        emit_json(buf);
+        render_all();
+        return;
+    }
     if (strcmp(id, "btn_join_wifi") == 0) {
         g_st.active_field = FIELD_NONE;
         json_escape(g_st.selected_ssid, e1, sizeof(e1));
@@ -716,25 +759,55 @@ static void activate_button(const char *id)
         emit_json("{\"event\":\"use_host_usb\"}");
         return;
     }
-    if (strcmp(id, "btn_confirm") == 0) { emit_json("{\"event\":\"confirm\"}"); return; }
+    if (strcmp(id, "btn_confirm") == 0) {
+        g_st.active_field = FIELD_NONE;
+        if (strcmp(g_st.action, "install") == 0) {
+            json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
+            json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
+            snprintf(buf, sizeof(buf),
+                     "{\"event\":\"confirm\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d}",
+                     e1, e2, g_st.auto_login);
+            emit_json(buf);
+        } else {
+            emit_json("{\"event\":\"confirm\"}");
+        }
+        return;
+    }
 
     /* Virtual keyboard handling */
     if (strncmp(id, "kb_", 3) == 0) {
-        char *dst = (g_st.active_field == FIELD_PROXY) ? g_st.proxy_buf : g_st.psk_buf;
+        char *dst = g_st.psk_buf;
         size_t cap = sizeof(g_st.psk_buf);
+        if (g_st.active_field == FIELD_PROXY) {
+            dst = g_st.proxy_buf; cap = sizeof(g_st.proxy_buf);
+        } else if (g_st.active_field == FIELD_USER) {
+            dst = g_st.account_user; cap = sizeof(g_st.account_user);
+            if (cap > 32U) cap = 32U;
+        } else if (g_st.active_field == FIELD_PASS) {
+            dst = g_st.account_pass; cap = sizeof(g_st.account_pass);
+        }
         size_t len = strlen(dst);
         if (strcmp(id, "kb_shift") == 0) {
             g_st.kb_layer = (g_st.kb_layer == KB_LAYER_UPPER) ? KB_LAYER_LOWER : KB_LAYER_UPPER;
         } else if (strcmp(id, "kb_sym") == 0) {
             g_st.kb_layer = (g_st.kb_layer == KB_LAYER_SYM) ? KB_LAYER_LOWER : KB_LAYER_SYM;
-        } else if (strcmp(id, "kb_space") == 0 && len + 1 < cap) {
+        } else if (strcmp(id, "kb_space") == 0 && g_st.active_field != FIELD_USER && len + 1 < cap) {
             dst[len] = ' '; dst[len + 1] = '\0';
         } else if (strcmp(id, "kb_bksp") == 0 && len > 0) {
             dst[len - 1] = '\0';
         } else if (strcmp(id, "kb_clear") == 0) {
             dst[0] = '\0';
         } else if (strcmp(id, "kb_done") == 0) {
+            int was_acct = (g_st.active_field == FIELD_USER || g_st.active_field == FIELD_PASS);
             g_st.active_field = FIELD_NONE;
+            if (was_acct && g_st.screen == SCREEN_CONFIRM) {
+                json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
+                json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
+                snprintf(buf, sizeof(buf),
+                         "{\"event\":\"set_account\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d}",
+                         e1, e2, g_st.auto_login);
+                emit_json(buf);
+            }
         } else if (strncmp(id, "kb_c_", 5) == 0 && len + 1 < cap) {
             static const char *rl[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm.-:" };
             static const char *ru[3] = { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM_/@" };
@@ -742,7 +815,11 @@ static void activate_button(const char *id)
             const char **rows = (g_st.kb_layer == KB_LAYER_UPPER) ? ru : ((g_st.kb_layer == KB_LAYER_SYM) ? rs : rl);
             int r = 0, c = 0;
             if (sscanf(id + 5, "%d_%d", &r, &c) == 2 && r >= 0 && r < 3 && c >= 0 && c < (int)strlen(rows[r])) {
-                dst[len] = rows[r][c];
+                char ch = rows[r][c];
+                if (g_st.active_field == FIELD_USER && isupper((unsigned char)ch)) {
+                    ch = (char)tolower((unsigned char)ch);
+                }
+                dst[len] = ch;
                 dst[len + 1] = '\0';
             }
         }
@@ -837,8 +914,12 @@ static int apply_stdin_line(const char *line)
     if (json_get_str(line, "ssid", tmp, sizeof(tmp)) && tmp[0]) {
         snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%.63s", tmp);
     }
+    if (json_get_str(line, "account_user", tmp, sizeof(tmp)) && tmp[0]) {
+        snprintf(g_st.account_user, sizeof(g_st.account_user), "%.35s", tmp);
+    }
 
     if (json_get_int(line, "ram_gb", &v)) g_st.ram_gb = v;
+    if (json_get_int(line, "auto_login", &v)) g_st.auto_login = v;
     if (json_get_int(line, "disk_gb", &v)) g_st.disk_gb = v;
     if (json_get_int(line, "battery", &v)) g_st.battery = v;
     if (json_get_int(line, "charging", &v)) g_st.charging = v;
@@ -921,7 +1002,10 @@ int main(int argc, char **argv)
     memset(&g_st, 0, sizeof(g_st));
     g_st.lang = UI_LANG_ZH;
     g_st.keep_android = 1;
+    g_st.auto_login = 1;
     snprintf(g_st.model, sizeof(g_st.model), "OPD2404");
+    snprintf(g_st.account_user, sizeof(g_st.account_user), "pad");
+    snprintf(g_st.account_pass, sizeof(g_st.account_pass), "oneplus");
 
     if (init_display(headless, req_w, req_h) != 0) {
         fprintf(stderr, "pad-installer-ui: display init failed\n");

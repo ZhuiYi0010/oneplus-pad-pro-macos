@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+set -eu
+set -f
+
+case "$1" in
+    deconfig)
+        ip -4 addr flush dev "$interface"
+        ip route del default dev "$interface" 2>/dev/null || :
+        ip link set "$interface" up
+        dns=
+        ;;
+    bound|renew)
+        ip -4 addr flush dev "$interface"
+        ip addr add "$ip/${mask:-24}" ${broadcast:+broadcast "$broadcast"} dev "$interface"
+        ip route del default dev "$interface" 2>/dev/null || :
+        for gateway in ${router:-}; do
+            ip route add default via "$gateway" dev "$interface"
+            break
+        done
+        ;;
+    *) exit 0 ;;
+esac
+
+tmp=$(mktemp /run/resolv.conf.XXXXXX)
+trap 'rm -f "$tmp"' 0
+for server in ${dns:-}; do
+    printf 'nameserver %s\n' "$server"
+done >"$tmp"
+chmod 644 "$tmp"
+mv -f "$tmp" /run/resolv.conf

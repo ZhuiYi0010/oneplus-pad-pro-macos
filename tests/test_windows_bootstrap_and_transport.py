@@ -114,7 +114,7 @@ class ProtocolTests(TemporaryCase):
 class ImageTests(TemporaryCase):
     def test_deterministic_v4_and_private_exclusion(self):
         tree = self.base / "tree"
-        for path in ("board.toml", "VERSION", "boot/installer/init"):
+        for path in ("board.toml", "VERSION", "boot/installer/init", "boot/installer/udhcpc.script"):
             (tree / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, tree / path)
         for directory, modules in builder.RUNTIME.items():
@@ -135,6 +135,8 @@ class ImageTests(TemporaryCase):
         self.assertEqual(raw[4096 + 6144:4096 + 6148], b"\xd0\x0d\xfe\xed")
         self.assertNotIn(b"PRIVATE_MARKER", raw)
         names = meta["files"]
+        self.assertTrue({"etc/udhcpc.script", "usr/share/udhcpc/default.script",
+                         "opt/caihong/installer/macos_seed.py", "opt/caihong/scripts/build_pad_osk.py"} <= set(names))
         self.assertTrue({"init", "etc/installer-board", "opt/caihong/board.toml",
                          "opt/caihong/PREBUILT-SHA256SUMS", "opt/caihong/installer/tablet_server.py"} <= set(names))
         self.assertFalse(any("device.local.json" in p or "evidence/" in p for p in names))

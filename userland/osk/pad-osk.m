@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// 登录窗口与 Aqua 各自监听键盘及辅助功能设置，所有状态在主线程上更新。
+#import <Foundation/Foundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDUsageTables.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <os/log.h>
+#include <stdio.h>
+#include <unistd.h>
+#include "OskPolicy.h"
+
+_Static_assert(OPD2404_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
+               OPD2404_OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard, "HID 键盘用法不匹配");
+
+#define APP_ID "org.opd2404.osk"
+#ifndef kIOHIDDeviceKey
+#define kIOHIDDeviceKey "IOHIDDevice"
+#endif
+#define COVER_CLASS "PadPogoKeyboard"
+#define COVER_ATTACH_KEY "opd2404-keyboard-attached"
+#define UA_CHANGED CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+typedef Boolean (*UaGet)(void);
+typedef void (*UaSet)(Boolean, Boolean, Boolean, Boolean);
+static struct {
+    UaGet isEnabled, switchControl, outsideLoginWindow;
+    UaSet setEnabled;
+} gUa;
+
+typedef struct {
+    uint64_t regId;
+    io_service_t service;
+    io_object_t interest;
+    bool attached;
+} Cover;
+
+static Cover gCovers[8];
+static uint64_t gExternals[32];
+static unsigned gExternalCount;
+static PadOskPolicy gPolicy;
+static IONotificationPortRef gPort;
+static os_log_t gLog;
+static bool gStderr, gRunning;
+
+static void note(const char *message) {
+    os_log(gLog, "%{public}s", message);
+    if (gStderr) fprintf(stderr, "pad-osk: %s\n", message);
+}
+
+static bool loadUa(void) {
+    const char *libraries[] = {
+        "/System/Library/PrivateFrameworks/UniversalAccess.framework/Frameworks/UniversalAccessCore.framework/UniversalAccessCore",
+        "/System/Library/PrivateFrameworks/UniversalAccess.framework/UniversalAccess",
+        "/usr/lib/libUniversalAccess.dylib",
+    };
+    for (size_t i = 0; i < COUNT(libraries); ++i) {
+        void *handle = dlopen(libraries[i], RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) continue;
+        gUa.isEnabled = (UaGet)dlsym(handle, "UAVirtualKeyboardIsEnabled");
+        gUa.setEnabled = (UaSet)dlsym(handle, "UAVirtualKeyboardSetEnabled");
+        if (gUa.isEnabled && gUa.setEnabled) {
+            gUa.switchControl = (UaGet)dlsym(handle, "UASwitchControlIsEnabled");
+            gUa.outsideLoginWindow = (UaGet)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
+            return true;
+        }
+        dlclose(handle);
+    }
+    note("无法加载 UniversalAccessCore 键盘接口");
+    return false;
+}
+
+static unsigned coverCount(void) {
+    unsigned count = 0;
+    for (size_t i = 0; i < COUNT(gCovers); ++i) count += gCovers[i].attached;
+    return count;
+}
+
+static void reconcile(void) {
+    if (!gRunning) return;
+    PadOskDecision d = opd2404_osk_evaluate(&gPolicy, coverCount(), gExternalCount, gUa.isEnabled(),
+                                           gUa.switchControl && gUa.switchControl());
+    if (d.action != PAD_OSK_NONE) gUa.setEnabled(d.action == PAD_OSK_SHOW, false, true, true);
+    note(d.reason);
+}
+
+static NSNumber *number(io_service_t service, CFStringRef key) {
+    id value = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, key, NULL, 0));
+    return [value isKindOfClass:[NSNumber class]] ? value : nil;
+}
+
+static void releaseCover(Cover *cover) {
+    if (cover->interest) IOObjectRelease(cover->interest);
+    IOObjectRelease(cover->service);
+    *cover = (Cover){0};
+}
+
+static void coverChanged(void *context, io_service_t service, natural_t message, void *argument) {
+    @autoreleasepool {
+        Cover *cover = context;
+        if (!cover->service || !IOObjectIsEqualTo(service, cover->service)) return;
+        if (message == kIOMessageServiceIsTerminated) {
+            releaseCover(cover);
+        } else if (message == kIOMessageServicePropertyChange) {
+            NSNumber *value = number(service, CFSTR(COVER_ATTACH_KEY));
+            cover->attached = !value || value.boolValue;
+        } else {
+            return;
+        }
+        reconcile();
+    }
+}
+
+static void trackCover(io_service_t service, uint64_t regId) {
+    Cover *slot = NULL;
+    for (size_t i = 0; i < COUNT(gCovers); ++i) {
+        if (gCovers[i].regId == regId) return;
+        if (!gCovers[i].service) slot = &gCovers[i];
+    }
+    if (!slot) {
+        note("键盘保护套服务数量超限");
+        return;
+    }
+    IOObjectRetain(service);
+    slot->regId = regId;
+    slot->service = service;
+    // 槽位地址固定，旧连接的终止事件只释放自己的服务。HID 终止通知同时兜底。
+    if (IOServiceAddInterestNotification(gPort, service, kIOGeneralInterest, coverChanged,
+                                         slot, &slot->interest) != KERN_SUCCESS)
+        note("无法监听保护套属性变化");
+    NSNumber *value = number(service, CFSTR(COVER_ATTACH_KEY));
+    slot->attached = opd2404_osk_is_cover_keyboard(COVER_CLASS, 0, 0, value != nil, value.boolValue);
+}
+
+static void matched(io_service_t service, uint64_t regId) {
+    io_name_t cls = {0};
+    IOObjectGetClass(service, cls);
+    uint32_t vendor = number(service, CFSTR(kIOHIDVendorIDKey)).unsignedIntValue;
+    uint32_t product = number(service, CFSTR(kIOHIDProductIDKey)).unsignedIntValue;
+    if (opd2404_osk_is_cover_keyboard(cls, vendor, product, false, false)) {
+        trackCover(service, regId);
+        return;
+    }
+    id transport = CFBridgingRelease(IORegistryEntrySearchCFProperty(
+        service, kIOServicePlane, CFSTR(kIOHIDTransportKey), NULL,
+        kIORegistryIterateRecursively | kIORegistryIterateParents));
+    const char *name = [transport isKindOfClass:[NSString class]] ? [transport UTF8String] : NULL;
+    if (!opd2404_osk_is_external_keyboard(cls, number(service, CFSTR(kIOHIDBuiltInKey)).boolValue,
+                                          vendor, product, name,
+                                          number(service, CFSTR(kIOHIDPrimaryUsagePageKey)).unsignedIntValue,
+                                          number(service, CFSTR(kIOHIDPrimaryUsageKey)).unsignedIntValue)) return;
+    for (unsigned i = 0; i < gExternalCount; ++i)
+        if (gExternals[i] == regId) return;
+    if (gExternalCount < COUNT(gExternals)) gExternals[gExternalCount++] = regId;
+    else note("外接键盘数量超限");
+}
+
+static void terminated(uint64_t regId) {
+    for (size_t i = 0; i < COUNT(gCovers); ++i) {
+        if (gCovers[i].regId == regId) {
+            releaseCover(&gCovers[i]);
+            return;
+        }
+    }
+    for (unsigned i = 0; i < gExternalCount; ++i) {
+        if (gExternals[i] == regId) {
+            gExternals[i] = gExternals[--gExternalCount];
+            return;
+        }
+    }
+}
+
+static void drain(void *removing, io_iterator_t iterator) {
+    @autoreleasepool {
+        unsigned covers = coverCount(), external = gExternalCount;
+        for (io_service_t s; (s = IOIteratorNext(iterator));) {
+            uint64_t regId = 0;
+            if (IORegistryEntryGetRegistryEntryID(s, &regId) == KERN_SUCCESS && regId) {
+                if (removing) terminated(regId);
+                else matched(s, regId);
+            }
+            IOObjectRelease(s);
+        }
+        if (covers != coverCount() || external != gExternalCount) reconcile();
+    }
+}
+
+static void uaChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                      const void *object, CFDictionaryRef userInfo) {
+    @autoreleasepool {
+        id pid = ((__bridge NSDictionary *)userInfo)[@"pid"];
+        if ([pid respondsToSelector:@selector(intValue)] && [pid intValue] == getpid()) return;
+        CFPreferencesAppSynchronize(CFSTR("com.apple.universalaccess"));
+        reconcile();
+    }
+}
+
+static bool watchKeyboards(void) {
+    static io_iterator_t added, removed;
+    gPort = IONotificationPortCreate(kIOMainPortDefault);
+    if (!gPort) return false;
+    IONotificationPortSetDispatchQueue(gPort, dispatch_get_main_queue());
+    // 先订阅终止事件再读取快照，覆盖枚举中途拔出的情况。PadPogoKeyboard 继承 IOHIDDevice。
+    if (IOServiceAddMatchingNotification(gPort, kIOTerminatedNotification, IOServiceMatching(kIOHIDDeviceKey),
+                                         drain, &removed, &removed) != KERN_SUCCESS) return false;
+    drain(&removed, removed);
+    if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(kIOHIDDeviceKey),
+                                         drain, NULL, &added) != KERN_SUCCESS) return false;
+    drain(NULL, added);
+    return true;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        bool probe = false, once = false, toggle = false;
+        for (int i = 1; i < argc; ++i) {
+            if (!strcmp(argv[i], "--stderr")) gStderr = true;
+            else if (!strcmp(argv[i], "--probe")) probe = true;
+            else if (!strcmp(argv[i], "--once")) once = true;
+            else if (!strcmp(argv[i], "--toggle")) toggle = true;
+            else return 2;
+        }
+        if (probe + once + toggle > 1) return 2;
+        gLog = os_log_create(APP_ID, "agent");
+        bool ready = loadUa();
+        if (!ready && !probe) return 1;
+        if (toggle) {
+            bool cur = gUa.isEnabled();
+            gUa.setEnabled(!cur, false, true, true);
+            return 0;
+        }
+        opd2404_osk_init(&gPolicy);
+        if (!watchKeyboards()) {
+            note("无法订阅 HID 设备通知");
+            return 1;
+        }
+        if (probe) {
+            const char *session = !gUa.outsideLoginWindow ? "unknown" :
+                                   gUa.outsideLoginWindow() ? "aqua" : "loginwindow";
+            printf("{\"session\":\"%s\",\"ua_ready\":%s,\"cover_count\":%u,\"external_count\":%u,"
+                   "\"osk_enabled\":%s,\"has_keyboard\":%s}\n", session, ready ? "true" : "false",
+                   coverCount(), gExternalCount, ready && gUa.isEnabled() ? "true" : "false",
+                   coverCount() || gExternalCount ? "true" : "false");
+            return ready ? 0 : 1;
+        }
+        if (!once) CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &gPolicy,
+                                                  uaChanged, UA_CHANGED, NULL,
+                                                  CFNotificationSuspensionBehaviorDeliverImmediately);
+        gRunning = true;
+        reconcile();
+        if (!once) CFRunLoopRun();
+    }
+    return 0;
+}

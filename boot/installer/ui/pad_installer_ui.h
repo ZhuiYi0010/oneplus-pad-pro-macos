@@ -39,7 +39,9 @@ enum pad_ui_kb_layer {
 enum pad_ui_input_field {
     FIELD_NONE  = 0,
     FIELD_PSK   = 1,
-    FIELD_PROXY = 2
+    FIELD_PROXY = 2,
+    FIELD_USER  = 3,
+    FIELD_PASS  = 4
 };
 
 struct pad_wifi_item {
@@ -94,6 +96,9 @@ struct pad_ui_state {
 
     /* Confirm & progress */
     char network_mode[16];
+    char account_user[36];
+    char account_pass[64];
+    int  auto_login;
     int  percent;
     int  step_index;
     int  eta_s;

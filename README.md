@@ -7,7 +7,7 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.4.1-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![version](https://img.shields.io/badge/version-0.5.0-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
@@ -39,7 +39,7 @@
 | ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
 | ✅ | Apple 账户与服务 | 可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music；不支持依赖 Apple 安全芯片的高级数据保护 |
 | 🟡 | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，已提供 `Stage 0` 音量下直通 Android、UEFI 3K 双语大卡片启动菜单（音量键/电源键/键盘选卡）、`EFI/PREV/` 双槽自动回退守卫及 macOS 顶部状态栏一键切换应用（`PadCompanion`） |
-| 🟡 | 装机、升级与恢复 | 已提供平板端屏幕触控安装向导（含虚拟软键盘与容量调节）、首次装机默认保留原厂 Android 数据的 F2FS 自动无损缩容、Windows 原生免 Linux 一键引导（主机代理缓存 USB 推送与平板 Wi-Fi 独立拉取双模式）及原厂防回滚预检（发布资产尚需配合编译产物上传） |
+| 🟡 | 装机、升级与恢复 | 已提供平板端屏幕触控安装向导（含虚拟软键盘、容量调节与初始账户配置）、首次装机默认保留原厂 Android 数据的 F2FS 自动无损缩容、裸机免键盘自动初始化与简体中文拼音预置、Windows 原生免 Linux 一键引导（主机代理缓存 USB 推送与平板 Wi-Fi 独立拉取双模式）、ARM64 安装器根文件系统与发布打包脚本及原厂防回滚预检（预编译发布资产待配合实机联调上传） |
 | ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新、全盘加密与 Rosetta x86 转译 |
 
 ### 显示与输入
@@ -51,7 +51,7 @@
 | ✅ | 亮度与合盖 | 原生控制中心与快捷键 11-bit 背光调节；支持霍尔磁吸皮套合盖熄屏与开盖唤醒 |
 | ✅ | 触控屏与手写笔 | 多点触控与主动手写笔（压感、倾斜识别、侧键），支持手写笔磁吸无线充电 |
 | ✅ | 官方键盘与触控板 | 支持有线 Pogo 触点与无线蓝牙双模约 1 秒自动切换、五指原生触控板手势及配件电量上报 |
-| 🟡 | 屏幕软键盘与顶栏切换 | 已提供 macOS 右上角状态栏一键切系统应用（`PadCompanion`，无需终端即可重启回 Android / 启动菜单 / Fastboot）；脱离实体键盘自动弹出的系统级屏幕虚拟键盘暂未集成 |
+| ✅ | 屏幕软键盘与顶栏切换 | 已提供事件驱动自动屏幕软键盘（`pad-osk`），覆盖登录界面、锁屏与桌面会话，无实体键盘时自动弹出、连接官方触点/蓝牙键盘或外置键鼠键盘时自动隐藏；支持 macOS 右上角状态栏（`PadCompanion`）一键切换系统与手动呼出/收起软键盘 |
 | ❌ | 自动亮度与自动旋屏 | 底层传感器传输链路已就绪，尚缺传感器注册表服务对接，当前需手动调光并固定横屏 |
 
 ### 网络与外设
@@ -93,7 +93,7 @@
 
 ## 构建与部署
 
-> **当前状态说明**：仓库已提供平板端屏幕触控安装向导、默认保留原有 Android 数据的 F2FS 无损缩容、Windows 免 Linux 一键引导脚本、零 Apple 合规预编译包校验/拉取与本机自动修补组装链路，以及 macOS 状态栏一键切系统工具。预编译 Release 资产发布前，仍需先在 Linux 环境编译一次基础固件与内核产出或提供本地镜像路径。
+> **当前状态说明**：仓库已提供平板端屏幕触控安装向导、默认保留原有 Android 数据的 F2FS 无损缩容、无实体键盘裸机首启与自动屏幕软键盘（`pad-osk`）、Windows 免 Linux 一键引导脚本、零 Apple 合规预编译包打包/审计工具（`scripts/build_pad_release.py`、`tools/build_installer_rootfs.py`）以及 macOS 状态栏一键切系统工具。预编译 Release 资产发布前，仍需在 Linux 环境产出 `OPD2404` 固件/内核与 SM8650 内存安装核并完成实机联调。
 
 完整安装、降级准备、多系统切换与调试说明请分别查阅：
 
@@ -121,8 +121,10 @@ pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -TabletProxy http
 python3 scripts/pad_install.py inspect
 python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 
-# 预编译包合规审计、打包与校验（严禁包含任何 Apple 文件或私有设备数据）
+# 预编译包打包、合规审计与校验（严禁包含任何 Apple 文件或私有设备数据）
+python3 scripts/build_pad_release.py --help
 python3 scripts/pad_prebuilt.py verify <release-dir>
+python3 tools/build_installer_rootfs.py --check-lock
 
 # 跨平台一键引导、无损升级与一键恢复原厂 Android（详见 docs/INSTALL.md）
 python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run

@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Build ARM64 installer components
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_rootfs:
+        description: "Fetch pinned Ubuntu noble ARM64 packages and assemble base initramfs"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64-components:
+    name: Build Stage 0 and ARM64 installer binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ARM64 cross-toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu zstd
+      - name: Build Stage 0 bootloader
+        run: |
+          mkdir -p out/ci-release
+          make -C boot/stage0 OUT="$(pwd)/out/ci-release/stage0-work"
+          cp out/ci-release/stage0-work/stage0.bin out/ci-release/stage0.bin
+          rm -rf out/ci-release/stage0-work
+      - name: Build static ARM64 installer binaries
+        run: |
+          python3 tools/build_installer_rootfs.py --build-binaries-only --output out/ci-release/bin --cross-prefix aarch64-linux-gnu-
+      - name: Validate rootfs lockfile
+        run: python3 tools/build_installer_rootfs.py --check-lock
+      - name: Assemble ARM64 installer base initramfs (optional)
+        if: ${{ inputs.build_rootfs }}
+        run: |
+          python3 tools/build_installer_rootfs.py --output out/ci-release/rootfs --cross-prefix aarch64-linux-gnu-
+      - name: Generate SHA-256 manifest
+        run: |
+          (cd out/ci-release && find . -maxdepth 2 -type f ! -name 'SHA256SUMS' | sort | sed 's|^\./||' | xargs sha256sum > SHA256SUMS)
+          cat out/ci-release/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opd2404-arm64-installer-components
+          path: out/ci-release
+          if-no-files-found: error

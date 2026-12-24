@@ -71,8 +71,8 @@ static int status(void)
 }
 
 #define BOOT_SOCKET "/private/var/run/opd2404-boot.sock"
-#define AGENT "/Library/LaunchAgents/org.opd2404.companion.plist"
-#define SOURCE_AGENT "/private/var/ngpu" AGENT
+#define COMPANION_AGENT "/Library/LaunchAgents/org.opd2404.companion.plist"
+#define OSK_AGENT "/Library/LaunchAgents/org.opd2404.osk.plist"
 
 static int write_all(int fd, const char *bytes, size_t size)
 {
@@ -86,12 +86,12 @@ static int write_all(int fd, const char *bytes, size_t size)
     return 0;
 }
 
-static int sync_agent(void)
+static int sync_agent(const char *source, const char *agent)
 {
-    int src = open(SOURCE_AGENT, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int src = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (src < 0) return -1;
     struct stat st;
-    char tmp[] = AGENT ".XXXXXX";
+    char tmp[] = "/Library/LaunchAgents/.opd2404.XXXXXX";
     int result = -1;
     if (fstat(src, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022))
         goto done;
@@ -107,7 +107,7 @@ static int sync_agent(void)
     while ((n = read(src, buf, sizeof(buf))) > 0)
         if (write_all(dest, buf, (size_t)n)) { n = -1; break; }
     int failed = n < 0 || fchown(dest, 0, 0) || fchmod(dest, 0644) || fsync(dest);
-    if (!close(dest) && !failed) result = rename(tmp, AGENT);
+    if (!close(dest) && !failed) result = rename(tmp, agent);
     if (result) unlink(tmp);
 done:
     close(src);
@@ -120,25 +120,36 @@ static uid_t console_owner(void)
     return stat("/dev/console", &st) ? (uid_t)-1 : st.st_uid;
 }
 
+static int bootstrap_agent(const char *domain, const char *agent)
+{
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (!pid) {
+        execl("/bin/launchctl", "launchctl", "bootstrap", domain, agent, (char *)NULL);
+        _exit(127);
+    }
+    return 0;
+}
+
 static void refresh_agent(void)
 {
     static uid_t previous;
-    static int synced;
+    static int osk_done, companion_done;
     uid_t uid = console_owner();
-    if (synced && uid == previous) return;
-    if (sync_agent()) return;
-    if (uid != (uid_t)-1 && uid >= 500) {
-        pid_t pid = fork();
-        if (pid < 0) return;
-        if (!pid) {
-            char domain[32];
-            snprintf(domain, sizeof(domain), "gui/%u", (unsigned)uid);
-            execl("/bin/launchctl", "launchctl", "bootstrap", domain, AGENT, (char *)NULL);
-            _exit(127);
-        }
+    // 登录窗口可能先后由多个系统账号持有，统一按同一会话处理。
+    if (uid == (uid_t)-1 || uid < 500) uid = 0;
+    if (uid != previous) {
+        osk_done = companion_done = 0;
+        previous = uid;
     }
-    previous = uid;
-    synced = 1;
+    if (osk_done && companion_done) return;
+    char domain[32] = "loginwindow";
+    if (uid) snprintf(domain, sizeof(domain), "gui/%u", (unsigned)uid);
+    if (!osk_done && !sync_agent("/private/var/ngpu" OSK_AGENT, OSK_AGENT))
+        osk_done = !bootstrap_agent(domain, OSK_AGENT);
+    if (!companion_done && !sync_agent("/private/var/ngpu" COMPANION_AGENT, COMPANION_AGENT)) {
+        companion_done = !uid || !bootstrap_agent(domain, COMPANION_AGENT);
+    }
 }
 
 static int authorized(int fd)
@@ -397,6 +408,10 @@ int main(int argc, char **argv)
         }
     } else if (argc == 2 && !strcmp(argv[1], "clear-attempts")) {
         rc = guard(1);
+    } else if (argc == 3 && !strcmp(argv[1], "set-next")) {
+        unsigned id = target_id(argv[2]);
+        if (id > STAGE0_ID_FASTBOOT) goto usage;
+        rc = next_target(id);
     } else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--no-reboot"))) &&
                !strcmp(argv[1], "next")) {
         unsigned id = target_id(argv[2]);
@@ -405,7 +420,7 @@ int main(int argc, char **argv)
         if (!rc && argc == 3) rc = reboot(RB_AUTOBOOT);
     } else {
 usage:
-        fputs("boot-switch status | clear-attempts | next none --no-reboot | next android|macos|menu|fastboot [--no-reboot]\n", stderr);
+        fputs("boot-switch status | clear-attempts | set-next TARGET | next none --no-reboot | next android|macos|menu|fastboot [--no-reboot]\n", stderr);
         return 2;
     }
     if (rc) perror("boot-switch");

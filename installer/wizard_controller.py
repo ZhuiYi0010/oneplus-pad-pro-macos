@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import f2fs_shrink, layout, tablet_setup
+from installer import f2fs_shrink, layout, macos_seed, tablet_setup
 from installer.tablet_server import heartbeat
 
 GIB = layout.GIB
@@ -88,6 +88,9 @@ class WizardController:
         self.host_connected = False
         self.networks = []
         self.ssid = self.proxy = ""
+        self.account_user = macos_seed.DEFAULT_USER
+        self.account_password = macos_seed.DEFAULT_PASSWORD
+        self.auto_login = True
         self.lock = threading.RLock()
 
     def show(self, screen, **fields):
@@ -213,7 +216,19 @@ class WizardController:
         local = self.action == "restore"
         self.show("confirm", action=self.action, keep_android=int(self.keep),
                   android_gib=self.android, macos_gib=self.macos, network_mode="local" if local else "wifi",
-                  ssid="" if local else self.ssid, proxy="" if local else self.proxy)
+                  ssid="" if local else self.ssid, proxy="" if local else self.proxy,
+                  account_user=self.account_user, account_password_set=int(bool(self.account_password)),
+                  auto_login=int(self.auto_login))
+
+    def set_account(self, event):
+        settings = macos_seed.normalize_settings({
+            "user": event.get("account_user", self.account_user),
+            "password": event.get("account_password", self.account_password),
+            "auto_login": event.get("auto_login", self.auto_login),
+        })
+        self.account_user = settings["user"]
+        self.account_password = settings["password"]
+        self.auto_login = settings["auto_login"]
 
     def progress(self, step, done=0, total=0):
         # 预编译包和 IPSW 各按清单内的字节数加权，保留最后一段给写入和回读。
@@ -237,7 +252,8 @@ class WizardController:
                       version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
                       keep_android_data=self.keep, erase_userdata=not self.keep, proxy=self.proxy)
         if self.action == "install":
-            params["android_gib"] = self.android
+            params.update(android_gib=self.android, account_user=self.account_user,
+                          account_password=self.account_password, auto_login=self.auto_login)
         with self.lock:
             if self.check_host():
                 return
@@ -288,8 +304,13 @@ class WizardController:
                 self.scan()
             elif name == "join_wifi" and self.screen == "network":
                 self.join(event)
-            elif name == "confirm" and self.screen == "confirm":
-                self.apply()
+            elif name in ("set_account", "confirm") and self.screen == "confirm":
+                if self.action == "install":
+                    self.set_account(event)
+                if name == "set_account":
+                    self.review()
+                else:
+                    self.apply()
             elif name == "back":
                 if self.screen == "confirm" and self.action != "restore":
                     self.network()

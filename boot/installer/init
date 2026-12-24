@@ -20,6 +20,9 @@ mount -t tmpfs tmpfs /dev/shm
 mount -t configfs configfs /sys/kernel/config
 mkdir -p /run/caihong
 . /etc/installer-board
+for ko in /lib/modules/*.ko; do
+    [ -f "$ko" ] && insmod "$ko" 2>/dev/null || :
+done
 DISK=/dev/sda
 restart() {
     sync

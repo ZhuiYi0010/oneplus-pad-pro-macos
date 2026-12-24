@@ -1,4 +1,5 @@
 *.patch text eol=lf
 *.sh text eol=lf
 boot/installer/init text eol=lf
+boot/installer/udhcpc.script text eol=lf
 *.bat text eol=crlf

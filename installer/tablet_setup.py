@@ -14,12 +14,11 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import apple_inputs, assemble, executor, f2fs_shrink, layout, prebuilt
+from installer import apple_inputs, assemble, executor, f2fs_shrink, layout, macos_seed, prebuilt
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -63,9 +62,12 @@ def connect_wifi(ssid, psk=None, *, runner=subprocess.run, interface="wlan0", di
         config = Path(tmp.name)
         tmp.write(content)
     try:
+        dhcp = ["udhcpc", "-q", "-n", "-t", "15", "-i", interface]
+        if Path("/etc/udhcpc.script").is_file():
+            dhcp.extend(["-s", "/etc/udhcpc.script"])
         for command in (["ip", "link", "set", interface, "up"],
                         ["wpa_supplicant", "-B", "-D", "nl80211", "-i", interface, "-c", str(config)],
-                        ["udhcpc", "-q", "-n", "-t", "15", "-i", interface]):
+                        dhcp):
             runner(command, check=True, timeout=90)
     finally:
         config.unlink(missing_ok=True)
@@ -307,24 +309,8 @@ def _verify_roots(plan):
                 raise ValueError(f"{window.name} 根窗口回读摘要错误")
 
 
-def _seed(os_device, target):
-    from scripts import make_pad_data_linux as seed
-    _run("mkapfs", "-L", "Data", "-u", str(uuid.uuid4()), target)
-    with tempfile.TemporaryDirectory(dir=RUN) as tmp:
-        system, mount = Path(tmp) / "os", Path(tmp) / "data"
-        system.mkdir()
-        mount.mkdir()
-        _run("mount", "-t", "apfs", "-o", "ro,cknodes", os_device, system)
-        try:
-            _run("mount", "-t", "apfs", "-o", "readwrite,cknodes", target, mount)
-            try:
-                seed.copy_tree(system / seed.project.TEMPLATE, mount)
-                seed.apply_links(mount)
-            finally:
-                _run("umount", mount)
-        finally:
-            _run("umount", system)
-    _run("apfsck", target)
+def _seed(os_device, target, settings=None):
+    macos_seed.format_and_seed_data(os_device, target, settings, runner=_run, run_dir=RUN)
 
 
 def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=None):
@@ -437,12 +423,22 @@ class TabletRuntime:
             if mode == "fastboot":
                 _run("reboot-bootloader")
             else:
+                if mode in ("android", "macos") and shutil.which("boot-switch"):
+                    subprocess.run(["boot-switch", "set-next", mode], check=False, stdin=subprocess.DEVNULL)
                 _run("reboot", "-f")
 
     def _begin(self, params):
         if self.session is not None or params.get("confirmed") is not True:
             raise ValueError("需要明确确认安装事务")
         action = params["action"]
+        self.seed_settings = {}
+        if action == "install":
+            self.seed_settings = macos_seed.normalize_settings({
+                "user": params.get("account_user", macos_seed.DEFAULT_USER),
+                "password": params.get("account_password", macos_seed.DEFAULT_PASSWORD),
+                "auto_login": params.get("auto_login", True),
+                "language": params.get("language", macos_seed.DEFAULT_LANGUAGE),
+            })
         erase = params.get("erase_userdata", False)
         keep = params.get("keep_android_data", erase is not True)
         if type(erase) is not bool or type(keep) is not bool or keep == erase:
@@ -529,12 +525,14 @@ class TabletRuntime:
         for tool in tools:
             if not shutil.which(tool):
                 raise ValueError(f"基础系统缺少 {tool}")
-        core = ROOT / "sources/UniXNU"
-        for item in ("scripts/make-macos-data-seed.py", "kits/XnuPrelink/fileset_segmented.py"):
-            if not (core / item).is_file():
-                raise ValueError(f"基础系统缺少 {item}")
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
             stage = Path(tmp)
+            item = "kits/XnuPrelink/fileset_segmented.py"
+            if not (ROOT / "sources/UniXNU" / item).is_file():
+                prebuilt.extract_archive(self.release / manifest["archives"]["kernel"]["filename"],
+                                         stage / "kernel", kind="kernel")
+                if not (stage / "kernel/prelink" / item).is_file():
+                    raise ValueError(f"内核包和基础系统均缺少 {item}")
             prebuilt.extract_archive(self.release / manifest["archives"]["boot"]["filename"],
                                      stage / "boot", kind="boot")
             for name in ("stage0.bin", "uefi.bin", "unixnu.toml", "kernel.macho.adt", "identity-offsets.json"):
@@ -600,7 +598,8 @@ class TabletRuntime:
             devices["root_device"] = self.windows.enter_context(_loop(self.after.partitions[17]))
             devices["data_device"] = self.scratch_device
         plan = assemble.plan_assembly(self.release, self.cache, self.work, mode=self.action,
-                                      serial=self.device["serial"], firmware_dir=self.backup, **devices)
+                                      serial=self.device["serial"], firmware_dir=self.backup,
+                                      seed_settings=self.seed_settings, **devices)
         if plan.manifest["version"] != self.params["version"]:
             raise ValueError("发布版本不匹配")
         with ExitStack() as stack:
@@ -614,7 +613,7 @@ class TabletRuntime:
                     with (_loop(self.after.partitions[18]) as data,
                           _loop(self.after.partitions[17], offset=os_window.offset,
                                 size=os_window.size, read_only=True) as system):
-                        _seed(system, data)
+                        _seed(system, data, settings=current.seed_settings)
                 else:
                     local(name, current)
 

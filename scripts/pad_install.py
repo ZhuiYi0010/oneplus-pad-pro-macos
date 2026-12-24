@@ -15,7 +15,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer import executor, layout, prebuilt, tablet_setup, usb_transport
+from installer import executor, layout, macos_seed, prebuilt, tablet_setup, usb_transport
 from installer.state import file_sha256
 from scripts import pad_device_identity
 from tools.build_installer_img import inspect_installer_img
@@ -34,6 +34,9 @@ def _bootstrap_options(sub):
     sub.add_argument("--port", help="安装器串口")
     sub.add_argument("--wifi-ssid")
     sub.add_argument("--wifi-psk")
+    sub.add_argument("--account-user", default=macos_seed.DEFAULT_USER)
+    sub.add_argument("--account-password", default=macos_seed.DEFAULT_PASSWORD)
+    sub.add_argument("--no-auto-login", action="store_true")
     sub.add_argument("--tablet-proxy", help="平板可访问的下载代理")
     capacity = sub.add_mutually_exclusive_group()
     capacity.add_argument("--data-gib", type=int, help="macOS 数据分区容量")
@@ -130,6 +133,9 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
 
 def plan_bootstrap(args, info):
     _check_device(info)
+    if args.action == "install":
+        macos_seed.normalize_settings(dict(user=args.account_user, password=args.account_password,
+                                           auto_login=not args.no_auto_login))
     if args.action == "restore" and args.keep_android_data:
         raise ValueError("恢复原厂布局需要清空数据")
     if args.action == "upgrade" and args.erase_userdata:
@@ -259,6 +265,9 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     params = dict(action=args.action, version=plan["version"], serial=serial, confirmed=True,
                   keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
                   android_gib=plan["android_gib"], data_gib=plan["data_gib"])
+    if args.action == "install":
+        params.update(account_user=args.account_user, account_password=args.account_password,
+                      auto_login=not args.no_auto_login)
     if plan["wifi"]:
         ssid = args.wifi_ssid or (None if args.yes else input("Wi-Fi 名称  ").strip())
         if not ssid:

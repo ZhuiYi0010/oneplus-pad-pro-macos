@@ -296,6 +296,13 @@ class RuntimeTests(TemporaryCase):
 
     def command(self, *args):
         self.events.append(args)
+        # 模拟挂载和卸载时的目录切换，真实执行 Data 模板复制和账户初始化。
+        if args[:3] == ("mount", "-t", "apfs") and "ro,cknodes" in args:
+            (args[-1] / tablet.macos_seed.TEMPLATE).mkdir(parents=True)
+        if args[0] == "umount" and args[1] != tablet.INPUT:
+            point = args[1]
+            point.rename(self.base / ("apfs-" + point.name))
+            point.mkdir()
         if args[:2] == ("blockdev", "--getro"):
             return "1"
         if args[0] == "losetup" and "--find" in args:
@@ -368,10 +375,9 @@ class RuntimeTests(TemporaryCase):
             for name in ("stage0.bin", "uefi.bin", "unixnu.toml", "kernel.macho.adt", "identity-offsets.json"):
                 (directory / name).touch()
 
-        for item in ("scripts/make-macos-data-seed.py", "kits/XnuPrelink/fileset_segmented.py"):
-            path = self.base / "sources/UniXNU" / item
-            path.parent.mkdir(parents=True)
-            path.touch()
+        path = self.base / "sources/UniXNU/kits/XnuPrelink/fileset_segmented.py"
+        path.parent.mkdir(parents=True)
+        path.touch()
         manifest = dict(version="0.4.0", archives={"boot": {"filename": "boot"}, "kernel": {}, "userland": {}})
         self.enterContext(patch.object(tablet.prebuilt, "verify_release_dir", return_value=manifest))
         self.enterContext(patch.object(assemble, "verify_release_dir", return_value=manifest))
@@ -411,16 +417,17 @@ class RuntimeTests(TemporaryCase):
             if name == "hook_boot_a":
                 (runtime.work / "boot_a.img").write_bytes(self.disk.parts["boot_a"])
 
-        seed = Mock()
-        seed.project.TEMPLATE = "template"
+        seed = tablet.macos_seed
         with (patch.object(assemble, "_LocalRunner", return_value=Mock(side_effect=stage)),
-              patch.dict(sys.modules, {"scripts.make_pad_data_linux": seed}),
-              patch("scripts.make_pad_data_linux", seed, create=True),
+              patch.object(seed, "copy_tree", wraps=seed.copy_tree) as copy_tree,
               patch.object(tablet.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(tablet, "_stage_partition")):
             runtime.execute("run-assemble", self.params)
             runtime.execute("run-apply", self.params)
-        seed.copy_tree.assert_called_once()
+        copy_tree.assert_called_once()
+        data = self.base / "apfs-data"
+        self.assertTrue((data / "Users/pad/.skipbuddy").is_file())
+        self.assertEqual((data / "private/etc/kcpassword").read_bytes(), seed.encode_kcpassword("oneplus"))
 
     def test_no_tail_writes_after_shrink_failure(self):
         with self.assertRaisesRegex(fs.F2fsShrinkError, "模拟缩容失败"):

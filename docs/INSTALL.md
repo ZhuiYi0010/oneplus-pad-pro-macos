@@ -99,6 +99,7 @@ Windows 电脑无需安装 Linux 或配置 APFS 驱动，即可通过 [install-w
 - **欢迎与设备概览**：自动展示机型、内存/闪存、电量与当前分区状态，一键选择安装、无损升级、恢复原厂或进入 Fastboot；
 - **存储与数据策略**：可切换“保留原有 Android 数据（无损缩容）”或“清空重分盘”，并直观调节 Android 与 macOS 各自容量；
 - **网络与内置触控虚拟键盘**：支持扫描周边 Wi-Fi 列表、通过内置屏幕全键盘直接输入 Wi-Fi 密码和局域网 HTTP 代理地址，或一键切至“等待电脑 USB 推送”（当电脑端脚本通过 USB 连接时，向导会自动切换为电脑接管提示页）；
+- **无实体键盘裸机首启与初始账户配置**：确认页内置初始 macOS 管理员账户设置卡片（默认用户名 `pad`、密码 `oneplus`、默认开启自动登录），可直接用触控虚拟键盘修改账户名/密码或切换登录方式；安装器在初始化 Data 卷时自动跳过设置助理，预置简体中文界面、北京时间与简体中文拼音输入法，并在登录界面与桌面双会话默认启用系统原生屏幕软键盘；
 - **电脑端代理缓存 + USB 推送（默认，推荐国内网络环境）**：
   Windows 脚本自动继承系统代理或 `-Proxy` 参数，在电脑端完成 GitHub 预编译包与苹果官方镜像成员的断点续传缓存和哈希校验，再通过 USB 串口流式推送至平板内存安装器执行组装与写入。
   ```powershell
@@ -106,6 +107,9 @@ Windows 电脑无需安装 Linux 或配置 APFS 驱动，即可通过 [install-w
   .\install-windows.bat
   pwsh -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897 -DryRun
   pwsh -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897
+
+  # 如需自定义初始 macOS 管理员账户，或关闭自动登录改为登录界面软键盘输入密码
+  pwsh -File scripts\win_install.ps1 -Action install -AccountUser pad -AccountPassword "你的密码" -Proxy http://127.0.0.1:7897
 
   # 如需显式清空 Android 数据并指定分配给 Android 的容量（单位 GiB）
   pwsh -File scripts\win_install.ps1 -Action install -EraseAndroidData -AndroidGib 128 -Proxy http://127.0.0.1:7897
@@ -209,6 +213,7 @@ UEFI 启动菜单已集成 3K 高分屏暗色极简双语大卡片图形界面�
 
 ### 2. 在 macOS 内切换系统
 
+- **无实体键盘自动屏幕软键盘**：系统后台常驻事件驱动代理（`pad-osk`），同时覆盖登录界面、锁屏密码框与 macOS 桌面。当平板未连接官方触点/蓝牙键盘且未接入外置 USB 或蓝牙键盘时，屏幕软键盘会自动弹出（即使在无键盘状态下误关也会自动弹回，避免无法输入密码）；一旦吸上官方磁吸键盘或连上外接物理键盘，软键盘会自动隐藏，也可随时通过右上角状态栏图标手动点击 **显示 / 隐藏屏幕软键盘**。
 - **状态栏一键切换（推荐）**：登录 macOS 桌面后，屏幕右上角菜单栏会自动常驻 **一加平板 Pro 启动切换图标（`PadCompanion`）**。点击图标可查看当前电量与下次启动项，直接点击 **重启至 Android…**、**重启至启动菜单…** 或 **重启至 Fastboot…**，二次确认后由系统自动保存已打开的文档并优雅重启切换，无需打开终端或输入密码。
 - **命令行方式**：
 
@@ -290,3 +295,12 @@ python3 scripts/pad_install.py restore-android \
 ```
 
 恢复过程按防断电顺序执行：先刷回并校验原厂 `init_boot_a`、`vendor_boot_a`、`boot_a`，再还原安装前主备 GPT，最后擦除 `userdata` 与 `metadata`。完成后重启即可回到原厂 Android 开机向导（Bootloader 保持解锁状态）。
+
+---
+
+## 八、维护者预编译包与 `installer.img` 自动化构建
+
+面向维护者或自行在 Linux 上构建发布资产的用户，仓库提供两套可复现打包工具（均执行零 Apple 合规检查）：
+
+- **ARM64 内存安装器根文件系统构建**：使用 [pins/installer-rootfs.lock.toml](../pins/installer-rootfs.lock.toml) 与 [tools/build_installer_rootfs.py](../tools/build_installer_rootfs.py) 无 root 权限解包锁定版 Ubuntu 24.04 ARM64 软件包、交叉编译静态 ARM64 安装向导前端与切换工具，并在打包前执行纯 Python ELF 依赖完整性门禁；
+- **一键发布目录打包与合规审计**：使用 [scripts/build_pad_release.py](../scripts/build_pad_release.py) 将 `Stage 0`、UEFI、未预链接原生 16 KiB 内核与预链接套件、用户态组件（含 `coverd`、`boot-switch`、`PadCompanion`、`pad-osk`）及 `installer.img` 打包为标准 `out/release/v<VERSION>/` 目录并通过 `PREBUILT-SHA256SUMS` 与零 Apple 审计。

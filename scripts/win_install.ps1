@@ -25,6 +25,9 @@ param(
     [string]$WifiSsid = "",
     [string]$WifiPsk = "",
     [string]$TabletProxy = "",
+    [string]$AccountUser = "",
+    [string]$AccountPassword = "",
+    [switch]$NoAutoLogin,
     [switch]$DryRun,
     [switch]$Yes,
     [switch]$Help
@@ -53,6 +56,9 @@ function Show-Usage {
     Write-Host "  -Ipsw <路径或地址>   使用本地 macOS 镜像文件或自定义下载地址"
     Write-Host "  -InstallerImg <路径> 使用本地平板内存安装镜像"
     Write-Host "  -Serial <序列号>     多台设备同时连接时指定目标平板序列号"
+    Write-Host "  -AccountUser <名称>  首次安装预置的 macOS 管理员用户名（默认 pad）"
+    Write-Host "  -AccountPassword <密> 首次安装预置的 macOS 管理员密码（默认 oneplus）"
+    Write-Host "  -NoAutoLogin         关闭首次开机自动登录，改为在登录界面使用屏幕软键盘输入密码"
     Write-Host "  -DryRun              仅检查设备并预览执行步骤，不重启也不写入存储"
     Write-Host "  -Yes                 预览后直接执行，跳过交互确认"
 }
@@ -231,6 +237,9 @@ if ($DataGib -gt 0)   { $argsList += @("--data-gib", [string]$DataGib) }
 if ($WifiSsid)        { $argsList += @("--wifi-ssid", $WifiSsid) }
 if ($WifiPsk)         { $argsList += @("--wifi-psk", $WifiPsk) }
 if ($TabletProxy)     { $argsList += @("--tablet-proxy", $TabletProxy) }
+if ($AccountUser)     { $argsList += @("--account-user", $AccountUser) }
+if ($AccountPassword) { $argsList += @("--account-password", $AccountPassword) }
+if ($NoAutoLogin)     { $argsList += "--no-auto-login" }
 if ($DryRun)          { $argsList += "--dry-run" }
 if ($Yes)             { $argsList += "--yes" }
 

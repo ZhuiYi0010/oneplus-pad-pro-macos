@@ -64,6 +64,11 @@ def stage_companion_into_addon(files, extra_cdhashes, companion_dir, required=Fa
                          (companion.INFO, companion.PLIST))
 
 
+def stage_osk_into_addon(files, extra_cdhashes, osk_dir, required=False):
+    import build_pad_osk as osk
+    return _stage_signed(files, extra_cdhashes, osk_dir, required, osk, (osk.PLIST,))
+
+
 def upgrade_nvram_proxy(data):
     """Expand volatile CHRP NVRAM bank to 32 KiB with both common and system partitions.
 
@@ -170,6 +175,8 @@ def main() -> None:
     ap.add_argument("--require-boot-switch", action="store_true")
     ap.add_argument("--companion", type=Path, default=ROOT / "out/power-caihong/pad-companion")
     ap.add_argument("--require-companion", action="store_true")
+    ap.add_argument("--osk", type=Path, default=ROOT / "out/power-caihong/pad-osk")
+    ap.add_argument("--require-osk", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
@@ -334,6 +341,9 @@ def main() -> None:
         companion = stage_companion_into_addon(files, extra_cdhashes, args.companion, args.require_companion)
         if companion:
             payload.update(companion_sha256=companion["sha256"], companion_cdhash=companion["cdhash"])
+        osk = stage_osk_into_addon(files, extra_cdhashes, args.osk, args.require_osk)
+        if osk:
+            payload.update(osk_sha256=osk["sha256"], osk_cdhash=osk["cdhash"])
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")

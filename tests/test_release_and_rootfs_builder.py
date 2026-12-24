@@ -1,0 +1,365 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""安装器解包、ELF 依赖、确定性归档与完整发布门禁。"""
+
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import struct
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from installer import prebuilt
+from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
+from scripts import build_pad_osk as osk, build_pad_release as release
+from tests.test_osk_and_bare_tablet_seed import signed_package
+from tools import build_installer_img as image, build_installer_rootfs as fs
+
+
+def elf64(interpreter="/lib/ld-linux-aarch64.so.1", needed=("libone.so.1", "libtwo.so.2")):
+    # 把字符串表放在文件偏移和虚拟地址不同的加载段中。
+    data = bytearray(1024)
+    struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\x02\x01\x01", 3, 183, 1,
+                     0, 64, 0, 0, 64, 56, 3 if interpreter else 2, 0, 0, 0)
+
+    def header(index, kind, offset, va, size):
+        struct.pack_into("<II6Q", data, 64 + index * 56, kind, 4, offset, va, 0, size, size, 8)
+
+    strings = bytearray(b"\0")
+    entries = []
+    for name in needed:
+        entries.append((1, len(strings)))
+        strings.extend(name.encode() + b"\0")
+    entries.extend([(5, 0x400080), (10, len(strings)), (0, 0)])
+    header(0, 1, 512, 0x400000, 512)
+    header(1, 2, 320, 0, len(entries) * 16)
+    for i, entry in enumerate(entries):
+        struct.pack_into("<qQ", data, 320 + i * 16, *entry)
+    data[640:640+len(strings)] = strings
+    if interpreter:
+        text = interpreter.encode() + b"\0"
+        header(2, 3, 256, 0, len(text))
+        data[256:256+len(text)] = text
+    return bytes(data)
+
+
+def deb(root, compression, name="usr/bin/tool", link=None):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w" if compression == "zst" else "w:" + compression) as tar:
+        directory = tarfile.TarInfo("./usr/bin")
+        directory.type = tarfile.DIRTYPE
+        tar.addfile(directory)
+        if link:
+            info = tarfile.TarInfo("./usr/bin/alias")
+            info.type, info.linkname = tarfile.SYMTYPE, link
+            tar.addfile(info)
+        member = tarfile.TarInfo(name)
+        member.mode, member.size = 0o755, 3
+        tar.addfile(member, io.BytesIO(b"abc"))
+    data = raw.getvalue()
+    if compression == "zst":
+        (root / "payload.tar").write_bytes(data)
+        prebuilt._zstd(root / "payload.tar", root / "payload.zst")
+        data = (root / "payload.zst").read_bytes()
+
+    def ar(filename, content):
+        header = f"{filename + '/':<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(content):<10}" + chr(96) + "\n"
+        return header.encode() + content + b"\n" * (len(content) % 2)
+
+    path = root / "test.deb"
+    path.write_bytes(b"!<arch>\n" + ar("debian-binary", b"2.0\n") + ar("control.tar.gz", b"odd")
+                     + ar("data.tar." + compression, data))
+    return path
+
+
+class TempCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def put(self, name, data=b"sample", mode=0o644):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(mode)
+        return path
+
+
+class RootfsTests(TempCase):
+    def test_lock(self):
+        packages = fs.load_lockfile()
+        self.assertEqual(len(packages), 61)
+        self.assertEqual(len({d["filename"] for d in packages}), 61)
+        expected = set(("busybox-static ca-certificates cpio dosfstools e2fsprogs gcc-14-base gdisk "
+                        "libacl1 libblkid1 libbz2-1.0 libc6 libcap2 libcom-err2 libcrypt1 libdb5.3t64 "
+                        "libdbus-1-3 libexpat1 libext2fs2t64 libffi8 libgcc-s1 libgcrypt20 libgpg-error0 "
+                        "liblz4-1 liblzfse1 liblzma5 libmount1 libncursesw6 libnl-3-200 libnl-genl-3-200 "
+                        "libnl-route-3-200 libpcre2-8-0 libpcsclite1 libpopt0 libpython3.12-minimal "
+                        "libpython3.12-stdlib libreadline8t64 libselinux1 libsmartcols1 libsqlite3-0 "
+                        "libssl3t64 libstdc++6 libsystemd0 libtinfo6 libudev1 libuuid1 libzstd1 mount "
+                        "python3-cffi-backend python3-cryptography python3.12-minimal tar util-linux "
+                        "wpasupplicant zlib1g zstd f2fs-tools dmsetup libdevmapper1.02.1 mtools iw lzfse").split())
+        self.assertEqual(expected, {d["name"] for d in packages})
+        for row in packages:
+            self.assertRegex(row["sha256"], "^[0-9a-f]{64}$")
+            self.assertEqual(row["url"].split("/")[-1], row["filename"])
+        text = (fs.ROOT / "pins/installer-rootfs.lock.toml").read_text(encoding="utf-8")
+        for old, new in (('name = "iw"', 'name = "unused"'), ('name = "iw"', 'name = "mtools"'),
+                         ("https://", "http://"), ("version =", "unknown ="),
+                         (packages[0]["sha256"], "A" * 64), (packages[0]["filename"], packages[1]["filename"])):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                fs.load_lockfile(self.put("bad.toml", text.replace(old, new).encode()))
+
+    def test_deb_formats_and_relative_links(self):
+        for suffix in ("gz", "zst", "xz", "bz2"):
+            with self.subTest(suffix=suffix):
+                folder = self.root / suffix
+                fs.extract_deb(deb(self.root, suffix, link="tool"), folder)
+                self.assertEqual((folder / "usr/bin/tool").read_bytes(), b"abc")
+                self.assertEqual((folder / "usr/bin/alias").read_bytes(), b"abc")
+                if os.name == "posix":
+                    self.assertEqual(os.readlink(folder / "usr/bin/alias"), "tool")
+                    self.assertTrue((folder / "usr/bin/tool").stat().st_mode & 0o111)
+
+    def test_dpkg_only_on_request(self):
+        package = deb(self.root, "gz")
+        dest = self.root / "sysroot"
+        with patch.object(fs.subprocess, "run") as run:
+            fs.extract_deb(package, dest)
+            run.assert_not_called()
+            if os.name == "posix":
+                link = dest / "usr/lib/python3.12/sitecustomize.py"
+                link.parent.mkdir(parents=True)
+                link.symlink_to("/etc/python3.12/sitecustomize.py")
+            fs.extract_deb(package, dest, use_dpkg_deb=True)
+            run.assert_called_once_with(["dpkg-deb", "-x", package.resolve(), dest.resolve()], check=True)
+            if os.name == "posix":
+                self.assertEqual(link.resolve(), dest.resolve() / "etc/python3.12/sitecustomize.py")
+
+    def test_cross_compile_commands(self):
+        def find(name):
+            return name if name == "mock-strip" else None
+        with patch.object(fs.shutil, "which", side_effect=find), patch.object(fs.subprocess, "run") as run:
+            fs.main(["--build-binaries-only", "--output", str(self.root), "--cross-prefix", "mock-"])
+        compiled = {}
+        stripped = set()
+        for call in run.call_args_list:
+            cmd, = call.args
+            self.assertTrue(call.kwargs["check"])
+            if cmd[0] == "mock-strip":
+                stripped.add(cmd[-1].name)
+            else:
+                self.assertEqual(cmd[:7], ["mock-gcc", "-std=c11", "-O2", "-Wall", "-Wextra",
+                                           "-Werror", "-static"])
+                compiled[cmd[-1].name] = call.kwargs["input"]
+        self.assertEqual(stripped, {"pad-installer-ui", "boot-switch", "reboot-bootloader"})
+        self.assertEqual(compiled.keys(), stripped)
+        self.assertIn(b"LINUX_REBOOT_CMD_RESTART2", compiled["reboot-bootloader"])
+
+    def test_reject_unsafe_deb(self):
+        for name, target in (("../escape", None), ("/escape", None), ("C:/escape", None),
+                             ("..\\escape", None), ("usr/bin/tool", "../../../escape"),
+                             ("usr/bin/tool", "/etc/shadow"), ("usr/bin/alias/escape", "tool")):
+            with self.subTest(name=name, target=target), self.assertRaises(ValueError):
+                fs.extract_deb(deb(self.root, "gz", name, target), self.root / "dest")
+        self.assertFalse((self.root / "escape").exists())
+        for broken in (b"invalid", b"!<arch>\nshort", deb(self.root, "gz").read_bytes()[:-10]):
+            with self.assertRaises(ValueError):
+                fs.extract_deb(self.put("bad.deb", broken), self.root / "dest")
+
+    def test_elf(self):
+        blob = elf64()
+        self.assertEqual(fs.inspect_elf64_deps(blob),
+                         ("/lib/ld-linux-aarch64.so.1", ("libone.so.1", "libtwo.so.2")))
+        self.assertEqual(fs.inspect_elf64_deps(elf64(None, ())), (None, ()))
+        for broken in (blob[:32], blob[:660], blob.replace(b"ELF\x02", b"ELF\x01"),
+                       blob.replace(b"ELF\x02\x01", b"ELF\x02\x02"),
+                       blob.replace(struct.pack("<Q", 0x400080), struct.pack("<Q", 0x500000))):
+            with self.assertRaises(ValueError):
+                fs.inspect_elf64_deps(broken)
+
+    def test_rootfs_dependencies(self):
+        self.put("bin/program", elf64(), 0o755)
+        self.put("bin/env-script", b"#!/usr/bin/env python3\n", 0o755)
+        self.put("bin/script", b"#!/bin/sh\n", 0o755)
+        self.put("lib/modules/test.ko", b"\x7fELF")
+        self.put("opt/caihong/module.py", b"#!/missing\n")
+        items = [self.put("usr/bin/env", mode=0o755), self.put("bin/python3", mode=0o755),
+                 self.put("bin/sh", mode=0o755), self.put("lib/ld-linux-aarch64.so.1", mode=0o755),
+                 self.put("lib/aarch64-linux-gnu/libone.so.1", elf64(None, ("libhelper.so",))),
+                 self.put("usr/lib/aarch64-linux-gnu/libtwo.so.2"), self.put("lib/libhelper.so")]
+        fs.verify_rootfs_runnable(self.root)
+        for path in items:
+            with self.subTest(missing=path.name):
+                old = path.rename(path.with_suffix(".disabled"))
+                with self.assertRaises(ValueError):
+                    fs.verify_rootfs_runnable(self.root)
+                old.rename(path)
+        if os.name == "posix":
+            items[3].chmod(0o644)
+            with self.assertRaises(ValueError):
+                fs.verify_rootfs_runnable(self.root)
+            items[3].chmod(0o755)
+            (self.root / "bin/dangling").symlink_to("missing")
+            with self.assertRaises(ValueError):
+                fs.verify_rootfs_runnable(self.root)
+
+    def test_reproducible_ramdisk(self):
+        for name in ["busybox", *fs.PROGRAMS]:
+            self.put("sys/usr/bin/" + name, elf64(None, ()))
+        for name in fs.STATIC:
+            self.put("static/" + name, elf64(None, ()))
+        for tool in ("mkapfs", "apfsck"):
+            self.put("apfs/" + tool, elf64(None, ()))
+        self.put("sys/usr/lib/python3.12/os.py")
+        self.put("sys/usr/lib/python3.12/test/unused.py")
+        self.put("sys/usr/share/ca-certificates/mozilla/root.crt", b"cert")
+        self.put("sys/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", elf64(None, ()))
+        module = self.put("tablet.ko")
+        def build(folder):
+            return fs.assemble_rootfs(self.root / "sys", self.root / folder / "root",
+                                      binaries_dir=self.root / "static", apfs_tools_dir=self.root / "apfs",
+                                      kmods=[module]).read_bytes()
+        first = build("one")
+        self.assertEqual(first, build("two"))
+        self.assertEqual(first[4:8], bytes(4))
+        entries = dict(image._members(gzip.decompress(first)))
+        for name in ("bin/sh", "bin/mkfs.ext4", "etc/resolv.conf", "lib/ld-linux-aarch64.so.1"):
+            self.assertTrue(stat.S_ISLNK(entries[name][0]))
+        for name in ("bin/mkapfs", "bin/apfsck", "bin/boot-switch", "bin/busybox", "bin/iw"):
+            self.assertEqual(entries[name][0], stat.S_IFREG | 0o755)
+        self.assertIn("lib/modules/tablet.ko", entries)
+        self.assertNotIn("usr/lib/python3.12/test/unused.py", entries)
+        self.assertEqual((self.root / "one/root/etc/ssl/certs/ca-certificates.crt").read_bytes(), b"cert\n")
+
+    def test_overlay(self):
+        entries = dict(image._members(image.build_overlay()))
+        for name in ("opt/caihong/installer/macos_seed.py", "opt/caihong/scripts/build_pad_osk.py"):
+            self.assertGreater(entries[name][1], 0)
+        for name in ("etc/udhcpc.script", "usr/share/udhcpc/default.script"):
+            self.assertEqual(entries[name][0], stat.S_IFREG | 0o755)
+
+
+class ReleaseTests(TempCase):
+    def setUp(self):
+        super().setUp()
+        slots = dict(wifi_mac=[0], bt_mac=[6], board_serial=[12], mlb=[24], system_uuid=[48])
+        self.put("addon/bin/coverd", mode=0o755)
+        self.put("core/" + release.KIT + "/fileset_segmented.py")
+        self.put("core/" + release.KIT + "/unrelated.o")
+        self.put("core/" + release.PROFILE, b"[kernel.prelink]\nroots=[]\n")
+        for name in ("OS", "App", "SystemOS"):
+            self.put("boot/" + name + ".vroot")
+        for tool in ("mkapfs", "apfsck", "lzfse"):
+            self.put("host/" + tool, mode=0o755)
+        for module, folder in ((switch, "boot-switch"), (companion, "pad-companion"), (osk, "pad-osk")):
+            signed_package(module, self.root / folder)
+        img = self.root / "installer.img"
+        image.build_installer_img(self.put("Image"), img, gzip_overlay=True)
+        self.output = self.root / "release"
+        self.args = dict(output=self.output, version="v1.2.3", stage0=self.put("stage0.bin"),
+                         uefi=self.put("uefi.bin"), adt=self.put("kernel.macho.adt", bytes(128)),
+                         identity_offsets=self.put("identity-offsets.json", json.dumps(slots).encode()),
+                         unixnu_toml=self.put("unixnu.toml", b"[boot]\n"),
+                         root_policies=self.put("boot/root-policies.bin", b"VROOTB01" + bytes(16)
+                                                + struct.pack("<Q", 32)),
+                         kernel=self.put("mach.release"), startup_json=self.put("startup.o.json", b"{}"),
+                         unixnu_root=self.root / "core", userland_addon=self.root / "addon",
+                         cdhashes=self.put("cdhashes.json", json.dumps(["ab" * 20]).encode()),
+                         boot_switch=self.root / "boot-switch", companion=self.root / "pad-companion",
+                         osk=self.root / "pad-osk", host_tools=self.root / "host", installer_img=img)
+
+    def test_complete_release(self):
+        manifest = release.build_release(**self.args)
+        self.assertEqual(manifest["version"], "1.2.3")
+        self.assertEqual(prebuilt.verify_release_dir(self.output, audit=True), manifest)
+        self.assertEqual(json.loads((self.output / "prebuilt-manifest.json").read_bytes()), manifest)
+        self.assertEqual(set(manifest["archives"]), set(prebuilt.ARCHIVE_NAMES))
+        self.assertEqual(len((self.output / "PREBUILT-SHA256SUMS").read_bytes().splitlines()), 6)
+        with patch("builtins.print"):
+            release.main(["--verify-only", str(self.output)])
+        for kind, name in prebuilt.ARCHIVE_NAMES.items():
+            prebuilt.extract_archive(self.output / name, self.root / "files" / kind, kind=kind)
+        dest = self.root / "files"
+        for name in ("boot/stage0.bin", "boot/uefi.bin", "boot/root-policies.bin", "boot/OS.vroot",
+                     "boot/kernel.macho.adt", "kernel/mach.release", "kernel/startup.o.json",
+                     "kernel/prelink/" + release.KIT + "/fileset_segmented.py",
+                     "kernel/prelink/" + release.PROFILE, "userland/addon/bin/coverd",
+                     "userland/boot-switch/" + switch.BINARY, "userland/pad-companion/" + companion.BINARY,
+                     "userland/pad-osk/" + osk.BINARY, "host_tools/lzfse", "host_tools/mkapfs", "host_tools/apfsck"):
+            self.assertTrue((dest / name).is_file(), name)
+        self.assertFalse(list(dest.rglob("unrelated.o")))
+        self.put("release/test.dmg")
+        with self.assertRaises(prebuilt.ComplianceError):
+            release.verify_release(self.output)
+
+    def test_forbidden_inputs(self):
+        with patch.object(release, "_publish") as publish:
+            for name, content in (("addon/test.dmg", b"bad"), ("addon/firmware/radio.bin", b"bad"),
+                                  ("addon/bin/renamed", b"com.apple.kec.corecrypto"),
+                                  ("mach.release", b"com.apple.kec.corecrypto"),
+                                  ("kernel.macho.adt", b"private" + bytes(121))):
+                path = self.root / name
+                original = path.read_bytes() if path.exists() else None
+                self.put(name, content)
+                with self.subTest(name=name), self.assertRaises(prebuilt.ComplianceError):
+                    release.build_release(**self.args, publish=True)
+                if original is not None:
+                    path.write_bytes(original)
+                else:
+                    path.unlink()
+                    if path.parent.name == "firmware":
+                        path.parent.rmdir()
+            publish.assert_not_called()
+
+    def test_stage0_and_publish_commands(self):
+        def make(cmd, *, check):
+            self.assertTrue(check)
+            self.assertEqual(cmd[:3], ["make", "-C", release.ROOT / "boot/stage0"])
+            self.assertIn("CROSS=mock-", cmd)
+            out = Path(next(v[4:] for v in cmd if isinstance(v, str) and v.startswith("OUT=")))
+            out.mkdir()
+            (out / "stage0.bin").write_bytes(b"stage0")
+
+        self.args.update(stage0=None, build_stage0=True, cross_prefix="mock-")
+        # 限定模拟范围，保留归档编解码器的真实 subprocess 调用。
+        with patch.object(release, "subprocess") as commands:
+            commands.run.side_effect = make
+            manifest = release.build_release(**self.args)
+            commands.run.assert_called_once()
+        for status, verb in ((0, "upload"), (1, "create")):
+            with patch.object(release, "subprocess") as commands:
+                commands.run.return_value.returncode = status
+                release._publish(self.output, "1.2.3", manifest)
+                cmd = commands.run.call_args.args[0]
+                self.assertEqual(cmd[:4], ["gh", "release", verb, "v1.2.3"])
+                self.assertEqual({Path(p).name for p in cmd if Path(p).is_absolute()},
+                                 {p.name for p in self.output.iterdir()})
+
+    def test_signed_input_and_image_required_to_verify(self):
+        package = self.root / "pad-osk" / osk.BINARY
+        original = package.read_bytes()
+        package.write_bytes(b"broken")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            release.build_release(**self.args)
+        package.write_bytes(original)
+        self.args["installer_img"].write_bytes(b"invalid")
+        with self.assertRaises(ValueError):
+            release.build_release(**self.args)
+
+    def test_failed_audit_blocks_publish(self):
+        with patch.object(prebuilt, "verify_release_dir", side_effect=prebuilt.ComplianceError("拒绝")) as audit, \
+                patch.object(release, "_publish") as publish:
+            with self.assertRaises(prebuilt.ComplianceError):
+                release.build_release(**self.args, publish=True)
+            audit.assert_called_once_with(self.output, audit=True)
+            publish.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

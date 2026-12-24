@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #define PAD_BOOTD_SOCK_PATH "/private/var/run/opd2404-boot.sock"
+#define PAD_OSK_BIN_PATH    "/private/var/ngpu/bin/pad-osk"
 
 static BOOL PadPrefersChinese(void) {
     NSArray<NSString *> *langs = [NSLocale preferredLanguages];
@@ -210,6 +211,14 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
     [self.menu addItem:[NSMenuItem separatorItem]];
 
+    NSMenuItem *toggleOsk = [[NSMenuItem alloc] initWithTitle:PadL(@"显示 / 隐藏屏幕软键盘", @"Show / Hide On-Screen Keyboard")
+                                                       action:@selector(actionToggleOsk:)
+                                                keyEquivalent:@""];
+    toggleOsk.target = self;
+    [self.menu addItem:toggleOsk];
+
+    [self.menu addItem:[NSMenuItem separatorItem]];
+
     NSMenuItem *toAndroid = [[NSMenuItem alloc] initWithTitle:PadL(@"重启至 Android…", @"Restart to Android…")
                                                        action:@selector(actionRestartAndroid:)
                                                 keyEquivalent:@""];
@@ -272,6 +281,23 @@ static NSImage *PadCreateMenuBarIcon(void) {
         fail.messageText = PadL(@"无法切换启动目标", @"Unable to Switch Boot Target");
         fail.informativeText = err ?: PadL(@"请确认后台引导服务正在运行。", @"Verify the boot switch service is active.");
         [fail runModal];
+    }
+}
+
+- (void)actionToggleOsk:(id)sender {
+    (void)sender;
+    if (access(PAD_OSK_BIN_PATH, X_OK) == 0) {
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@PAD_OSK_BIN_PATH];
+        task.arguments = @[@"--toggle"];
+        NSError *err = nil;
+        if ([task launchAndReturnError:&err]) {
+            return;
+        }
+    }
+    NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Accessibility-Settings.extension"];
+    if (url) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
     }
 }
 

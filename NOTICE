@@ -101,6 +101,10 @@ yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, with standalone GPL-2.0-only
   zero-Apple prebuilt archive layout (installer/prebuilt.py), USB framed
   transport protocol (installer/usb_transport.py, installer/tablet_server.py),
   on-tablet wizard JSON-lines architecture (installer/wizard_controller.py),
+  event-driven Accessibility Keyboard LaunchAgent design (userland/osk/),
+  desktop Data volume seeding model (installer/macos_seed.py), reproducible
+  ARM64 installer rootfs package pinning & verification (pins/installer-rootfs.lock.toml,
+  tools/build_installer_rootfs.py, boot/installer/udhcpc.script),
   cross-OS boot-switch architecture (userland/boot-switch/), standalone
   GPL-2.0-only RAM installer init (boot/installer/init, originally derived
   from yzddmr6/onepluspad-2pro-mainline 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf)

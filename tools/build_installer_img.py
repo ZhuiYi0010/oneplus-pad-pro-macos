@@ -17,10 +17,10 @@ SUMS = "PREBUILT-SHA256SUMS"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
     "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "executor", "f2fs_shrink",
-                  "host", "layout", "prebuilt", "state", "tablet_server", "tablet_setup", "usb_transport",
+                  "host", "layout", "macos_seed", "prebuilt", "state", "tablet_server", "tablet_setup", "usb_transport",
                   "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
-                "make_pad_data_linux", "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion"),
+                "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion", "build_pad_osk"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
 PRIVATE_PARTS = {".git", "__pycache__", "evidence", "private", "device.local.json", "device.json", "local.toml"}
@@ -83,19 +83,29 @@ def build_overlay(root=ROOT, *, sums=None, extra_bin=()):
         return path.read_bytes()
 
     init = read("boot/installer/init")
-    if not init.startswith(b"#!/bin/sh\n") or b"\r" in init:
-        raise ValueError("init 必须使用 LF 换行")
+    dhcp = read("boot/installer/udhcpc.script")
+    for script in (init, dhcp):
+        if not script.startswith(b"#!/bin/sh\n") or b"\r" in script:
+            raise ValueError("安装器脚本必须使用 /bin/sh 和 LF 换行")
     board = read("board.toml")
     spec = tomllib.loads(board.decode())["bootimg"]["image"]
     if (spec["header_version"], spec["pagesize"]) != (4, PAGE):
         raise ValueError("板级启动镜像配置不匹配")
     files = {"init": (0o755, init),
+             "etc/udhcpc.script": (0o755, dhcp),
+             "usr/share/udhcpc/default.script": (0o755, dhcp),
              "etc/installer-board": (0o644, b"DISK=/dev/sda\nSESSION_SECONDS=1800\n"),
              "opt/caihong/board.toml": (0o644, board),
              "opt/caihong/VERSION": (0o644, read("VERSION"))}
     for folder, modules in RUNTIME.items():
         for module in modules:
             name = f"{folder}/{module}.py"
+            files["opt/caihong/" + name] = (0o644, read(name))
+    core = root / "sources/UniXNU"
+    profile = core / "profiles/os/macos-27.3-26C5035r/profile.toml"
+    for path in [*sorted((core / "kits/XnuPrelink").glob("*.py")), profile]:
+        if path.is_file():
+            name = path.relative_to(root).as_posix()
             files["opt/caihong/" + name] = (0o644, read(name))
     for spec in extra_bin:
         _add_binary(files, spec)

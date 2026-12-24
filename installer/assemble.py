@@ -17,6 +17,7 @@ import tempfile
 import tomllib
 import uuid
 
+from . import macos_seed
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
                            decode_kernelcache, unwrap_im4p)
 from .layout import BOARD, CFG, SECTOR
@@ -56,6 +57,7 @@ class AssemblyPlan:
     data_device: Path | None
     boot_device: Path | None
     dry_run: bool
+    seed_settings: dict = field(default_factory=dict, repr=False)
 
     @property
     def preserve_previous_efi(self):
@@ -259,9 +261,10 @@ def _apple_files(cache, mode):
 
 def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", serial=None,
                   firmware_dir=None, root_device=None, data_device=None, boot_device=None,
-                  dry_run=False):
+                  dry_run=False, seed_settings=None):
     if mode not in ("install", "upgrade"):
         raise ValueError("仅支持 install 或 upgrade")
+    settings = macos_seed.normalize_settings(seed_settings) if mode == "install" else {}
     if serial is None:
         from scripts.pad_device_identity import resolve_serial
         serial = resolve_serial(autodetect=False)
@@ -306,7 +309,7 @@ def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", se
             raise ValueError(f"组装目标无效或覆盖输入 {target}")
     return AssemblyPlan(release, cache, work, mode, identity, manifest, inputs, steps + FINAL_STEPS,
                         tuple(windows), Path(firmware_dir) if firmware_dir else None,
-                        root, data, boot, dry_run)
+                        root, data, boot, dry_run, settings)
 
 
 def _stage_windows(plan, target, policy_dir):
@@ -362,6 +365,15 @@ def _stage_windows(plan, target, policy_dir):
         os.fsync(out.fileno())
 
 
+def _prelink_file(stage, relative):
+    bundled = ROOT / "sources/UniXNU"
+    for base in (stage / "kernel/prelink", Path(os.environ.get("UNIXNU_ROOT") or bundled), bundled):
+        path = base / relative
+        if path.is_file():
+            return path
+    raise ValueError(f"缺少预链接文件 {relative}")
+
+
 def _prelink(plan, stage):
     cache = plan.inputs["KernelCache"]
     spec = BOARD["kernel"]["prelink"]
@@ -370,8 +382,8 @@ def _prelink(plan, stage):
         cache = decode_kernelcache(cache.read_bytes(), stage / "kernelcache.decompressed", expected_sha256=pin)
     elif file_sha256(cache) != pin:
         raise ValueError("KernelCache 与板级摘要不匹配")
-    core = Path(os.environ.get("UNIXNU_ROOT", ROOT / "sources/UniXNU"))
-    profile = core / "profiles/os" / BOARD["board"]["os_profile"] / "profile.toml"
+    kit = _prelink_file(stage, "kits/XnuPrelink/fileset_segmented.py").parent
+    profile = _prelink_file(stage, Path("profiles/os") / BOARD["board"]["os_profile"] / "profile.toml")
     with profile.open("rb") as stream:
         defaults = tomllib.load(stream)["kernel"]["prelink"]
     natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
@@ -382,7 +394,7 @@ def _prelink(plan, stage):
     script = tree / spec["tool"]
     script.parent.mkdir(parents=True)
     shutil.copyfile(ROOT / spec["tool"], script)
-    shutil.copytree(core / "kits/XnuPrelink", tree / "kits/XnuPrelink")
+    shutil.copytree(kit, tree / "kits/XnuPrelink")
     record = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
     record.parent.mkdir(parents=True)
     shutil.copyfile(stage / "kernel/startup.o.json", record)
@@ -409,10 +421,12 @@ def _compose(plan, stage):
                     raise ValueError(f"插件条目冲突或为链接 {name}")
                 entries[name] = source
     hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
-    from scripts.stage_pad_dualmode import stage_boot_switch_into_addon, stage_companion_into_addon
+    from scripts.stage_pad_dualmode import (stage_boot_switch_into_addon, stage_companion_into_addon,
+                                            stage_osk_into_addon)
     modes = {}
     for package, verify in (("boot-switch", stage_boot_switch_into_addon),
-                            ("pad-companion", stage_companion_into_addon)):
+                            ("pad-companion", stage_companion_into_addon),
+                            ("pad-osk", stage_osk_into_addon)):
         folder = stage / "userland" / package
         if folder.is_dir():
             verified = {}
@@ -481,16 +495,10 @@ def _stamp(plan, stage):
 
 
 def _seed_data(plan, target):
-    # 复用 Linux APFS 模板、权限、扩展属性和链接规则，系统卷只读挂载。
-    from scripts import make_pad_data_linux as seed
-
-    seed.format_image(target, CFG["min_data_gib"] << 30, uuid.uuid4())
-    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
-        with seed.mounted(plan.inputs["OS"], Path(tmp) / "os") as system:
-            with seed.mounted(target, Path(tmp) / "data", writable=True) as data:
-                seed.copy_tree(system / seed.project.TEMPLATE, data)
-                seed.apply_links(data)
-    subprocess.run(["apfsck", target], check=True)
+    # 本地组装使用独占创建的稀疏候选镜像，平板安装直接使用已限定范围的块设备。
+    with target.open("xb") as stream:
+        stream.truncate(CFG["min_data_gib"] << 30)
+    macos_seed.format_and_seed_data(plan.inputs["OS"], target, plan.seed_settings, run_dir=target.parent)
 
 
 def _fat(plan, stage, target):
