@@ -56,21 +56,20 @@ def _iter_fdt_nodes(data: bytes):
     at, end = off_struct, off_struct + size_struct
     names_end = off_strings + size_strings
     stack = []
-    props = {}
+    props_stack = []
     while at + 4 <= end:
         token, = struct.unpack_from(">I", data, at)
         at += 4
         if token == 1:
             stop = data.index(b"\0", at, end)
             stack.append(data[at:stop].decode("utf-8", "replace"))
+            props_stack.append({})
             at = (stop + 4) & ~3
-            props = {}
         elif token == 2:
             if not stack:
                 raise ValueError("FDT 节点层级错误")
-            yield "/".join(stack) or "/", props
+            yield "/".join(stack) or "/", props_stack.pop()
             stack.pop()
-            props = {}
         elif token == 3:
             length, nameoff = struct.unpack_from(">II", data, at)
             at += 8
@@ -78,7 +77,7 @@ def _iter_fdt_nodes(data: bytes):
                 raise ValueError("FDT 属性越界")
             stop = data.index(b"\0", off_strings + nameoff, names_end)
             name = data[off_strings + nameoff:stop].decode("utf-8", "replace")
-            props[name] = data[at:at + length]
+            props_stack[-1][name] = data[at:at + length]
             at = (at + length + 3) & ~3
         elif token == 4:
             continue

@@ -37,6 +37,10 @@ def _make_fdt(nodes: list[tuple[str, dict[str, bytes]]]) -> bytes:
         for key, value in props.items():
             body.extend(struct.pack(">III", 3, len(value), str_off(key)))
             body.extend(_fdt_pad4(value))
+        # 加入子节点以验证父节点属性栈不会被子节点清空
+        body.extend(struct.pack(">I", 1) + _fdt_pad4(b"child@0\0"))
+        body.extend(struct.pack(">III", 3, 2, str_off("reg")) + _fdt_pad4(b"\0\0"))
+        body.extend(struct.pack(">I", 2))
         body.extend(struct.pack(">I", 2))
     body.extend(struct.pack(">I", 2))
     body.extend(struct.pack(">I", 9))
