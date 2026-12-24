@@ -258,7 +258,7 @@ class IpswFetcher:
                        else Path(self.spec).expanduser().open("rb"))
         try:
             self.zip = zipfile.ZipFile(self.stream)
-            if self.zip.getinfo("BuildManifest.plist").file_size > 32 << 20:
+            if self.zip.getinfo("BuildManifest.plist").file_size > 128 << 20:
                 raise ValueError("BuildManifest 过大")
             self.manifest = plistlib.loads(self.zip.read("BuildManifest.plist"))
             self.identity = self._identity()
