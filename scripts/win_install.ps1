@@ -1,0 +1,211 @@
+﻿# SPDX-License-Identifier: BSD-2-Clause-Patent
+<#
+.SYNOPSIS
+一加平板 Pro（OPD2404 / OPD2403）Windows 原生刷机、升级与恢复引导入口。
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet("install", "upgrade", "restore", "status")]
+    [string]$Action = "",
+
+    [switch]$TabletWifi,
+    [string]$Proxy = "",
+    [string]$Serial = "",
+    [string]$Ipsw = "",
+    [string]$InstallerImg = "",
+    [string]$ReleaseBase = "",
+    [string]$Version = "",
+    [string]$CacheDir = "",
+    [ValidateSet("auto", "serial", "adb")]
+    [string]$Transport = "auto",
+    [string]$Port = "",
+    [int]$DataGib = 0,
+    [string]$WifiSsid = "",
+    [string]$WifiPsk = "",
+    [string]$TabletProxy = "",
+    [switch]$DryRun,
+    [switch]$Yes,
+    [switch]$Help
+)
+
+$ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$PadInstall = Join-Path $RepoRoot "scripts\pad_install.py"
+
+function Show-Usage {
+    Write-Host "一加平板 Pro macOS Windows 引导工具"
+    Write-Host ""
+    Write-Host "用法："
+    Write-Host "  .\install-windows.bat [参数]"
+    Write-Host "  pwsh -File scripts\win_install.ps1 -Action install|upgrade|restore|status [参数]"
+    Write-Host ""
+    Write-Host "常用参数："
+    Write-Host "  -Action <操作>       install（首次安装）、upgrade（无损升级）、restore（恢复原厂）、status（状态查询）"
+    Write-Host "  -TabletWifi          由平板内存环境直连 Wi-Fi 拉取并修补，默认由电脑端缓存后通过 USB 推送"
+    Write-Host "  -Proxy <地址>        指定下载代理，例如 http://127.0.0.1:7897（默认自动读取系统代理）"
+    Write-Host "  -Ipsw <路径或地址>   使用本地 macOS 镜像文件或自定义下载地址"
+    Write-Host "  -InstallerImg <路径> 使用本地平板内存安装镜像"
+    Write-Host "  -DataGib <数值>      指定 macOS 数据分区容量（单位 GiB，最小 32）"
+    Write-Host "  -Serial <序列号>     多台设备同时连接时指定目标平板序列号"
+    Write-Host "  -DryRun              仅检查设备并预览执行步骤，不重启也不写入存储"
+    Write-Host "  -Yes                 预览后直接执行，跳过交互确认"
+}
+
+function Find-Python {
+    $candidates = @(
+        @{ Exe = "python"; Prefix = @() },
+        @{ Exe = "py"; Prefix = @("-3") }
+    )
+    foreach ($item in $candidates) {
+        $cmd = Get-Command $item.Exe -ErrorAction SilentlyContinue
+        if (-not $cmd) { continue }
+        try {
+            $verText = & $cmd.Source @($item.Prefix + @("-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")) 2>$null
+            if ($LASTEXITCODE -eq 0 -and $verText) {
+                $parts = $verText.Trim().Split(".")
+                if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11)) {
+                    return @{ Exe = $cmd.Source; Prefix = $item.Prefix; Version = $verText.Trim() }
+                }
+            }
+        } catch {
+            continue
+        }
+    }
+    return $null
+}
+
+function Ensure-PlatformTools {
+    $localDir = Join-Path $RepoRoot ".cache\platform-tools"
+    if (Test-Path -LiteralPath $localDir) {
+        $env:PATH = "$localDir;$env:PATH"
+    }
+    $adb = Get-Command "adb" -ErrorAction SilentlyContinue
+    $fastboot = Get-Command "fastboot" -ErrorAction SilentlyContinue
+    if (-not $adb -or -not $fastboot) {
+        Write-Host "缺少 Android Platform-Tools（adb 或 fastboot）。" -ForegroundColor Red
+        Write-Host "请将其加入系统 PATH，或解压放置到：$localDir"
+        return $false
+    }
+    return $true
+}
+
+function Detect-SystemProxy {
+    if ($Proxy) { return $Proxy }
+    foreach ($name in @("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")) {
+        $val = [Environment]::GetEnvironmentVariable($name)
+        if ($val -and $val.Trim()) { return $val.Trim() }
+    }
+    try {
+        $reg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+        if ($reg -and $reg.ProxyEnable -eq 1 -and $reg.ProxyServer) {
+            $raw = [string]$reg.ProxyServer
+            if ($raw -match "https=([^;]+)") {
+                $raw = $Matches[1]
+            } elseif ($raw -match "http=([^;]+)") {
+                $raw = $Matches[1]
+            } elseif ($raw.Contains(";")) {
+                $raw = $raw.Split(";")[0]
+            }
+            if ($raw -notmatch "^https?://") {
+                $raw = "http://$raw"
+            }
+            return $raw
+        }
+    } catch {
+    }
+    return ""
+}
+
+if ($Help) {
+    Show-Usage
+    exit 0
+}
+
+if (-not (Test-Path -LiteralPath $PadInstall)) {
+    Write-Host "未找到核心引导脚本：$PadInstall" -ForegroundColor Red
+    exit 1
+}
+
+$py = Find-Python
+if (-not $py) {
+    Write-Host "未检测到 Python 3.11 或更高版本，请先安装 Python 并勾选添加到 PATH。" -ForegroundColor Red
+    exit 1
+}
+
+if (-not (Ensure-PlatformTools)) {
+    exit 1
+}
+
+$effectiveProxy = Detect-SystemProxy
+
+if (-not $Action) {
+    Write-Host "一加平板 Pro macOS Windows 引导工具"
+    Write-Host "----------------------------------------"
+    Write-Host "  1. 安装 macOS 双系统"
+    Write-Host "  2. 无损升级 macOS（保留数据与上一版回退槽）"
+    Write-Host "  3. 恢复原厂 Android 分区与引导"
+    Write-Host "  4. 仅检查设备并预览安装计划"
+    Write-Host "  0. 退出"
+    Write-Host ""
+    $choice = Read-Host "请选择操作编号 [1]"
+    if (-not $choice) { $choice = "1" }
+    switch ($choice.Trim()) {
+        "1" { $Action = "install" }
+        "2" { $Action = "upgrade" }
+        "3" { $Action = "restore" }
+        "4" { $Action = "install"; $DryRun = $true }
+        "0" { exit 0 }
+        default {
+            Write-Host "无效选择：$choice" -ForegroundColor Red
+            exit 2
+        }
+    }
+    if ($Action -in @("install", "upgrade") -and -not $TabletWifi) {
+        Write-Host ""
+        Write-Host "下载与修补方式："
+        Write-Host "  1. 电脑端下载缓存并通过 USB 推送至平板组装（默认）"
+        Write-Host "  2. 仅引导内存安装器，由平板端连接 Wi-Fi 独立拉取修补"
+        $modeChoice = Read-Host "请选择方式 [1]"
+        if ($modeChoice.Trim() -eq "2") {
+            $TabletWifi = $true
+        }
+    }
+}
+
+Write-Host ""
+Write-Host "Python 版本：$($py.Version)"
+if ($effectiveProxy) {
+    Write-Host "下载代理：$effectiveProxy"
+} else {
+    Write-Host "下载代理：直连"
+}
+
+if ($Action -eq "status") {
+    $argsList = @($py.Prefix + @($PadInstall, "status"))
+    if ($Serial) { $argsList += @("--serial", $Serial) }
+    & $py.Exe @argsList
+    exit $LASTEXITCODE
+}
+
+$modeName = if ($TabletWifi) { "tablet-wifi" } else { "host-usb" }
+$argsList = @($py.Prefix + @($PadInstall, "bootstrap", "--action", $Action, "--mode", $modeName, "--transport", $Transport))
+
+if ($effectiveProxy) { $argsList += @("--proxy", $effectiveProxy) }
+if ($Serial)         { $argsList += @("--serial", $Serial) }
+if ($Ipsw)           { $argsList += @("--ipsw", $Ipsw) }
+if ($InstallerImg)   { $argsList += @("--installer-img", $InstallerImg) }
+if ($ReleaseBase)    { $argsList += @("--release-base", $ReleaseBase) }
+if ($Version)        { $argsList += @("--version", $Version) }
+if ($CacheDir)       { $argsList += @("--cache-dir", $CacheDir) }
+if ($Port)           { $argsList += @("--port", $Port) }
+if ($DataGib -gt 0)  { $argsList += @("--data-gib", [string]$DataGib) }
+if ($WifiSsid)       { $argsList += @("--wifi-ssid", $WifiSsid) }
+if ($WifiPsk)        { $argsList += @("--wifi-psk", $WifiPsk) }
+if ($TabletProxy)    { $argsList += @("--tablet-proxy", $TabletProxy) }
+if ($DryRun)         { $argsList += "--dry-run" }
+if ($Yes)            { $argsList += "--yes" }
+
+& $py.Exe @argsList
+exit $LASTEXITCODE

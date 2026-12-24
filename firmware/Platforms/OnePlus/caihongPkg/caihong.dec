@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  DEC_SPECIFICATION = 0x00010019
+  PACKAGE_NAME = caihongPkg
+  PACKAGE_GUID = CB1B19F5-915B-4315-A46C-4EA90C85327A
+  PACKAGE_VERSION = 0.3
+
+[Includes]
+  Include
+
+[LibraryClasses]
+  PadBootBridgeLib|Include/Library/PadBootBridgeLib.h

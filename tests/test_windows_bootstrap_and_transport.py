@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""只用本机模拟数据验证 USB 协议、镜像和引导。"""
+
+from contextlib import redirect_stdout
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import MagicMock, Mock, patch
+
+from installer import layout, prebuilt, tablet_server, tablet_setup, usb_transport
+from scripts import pad_install as cli
+from tools import build_installer_img as builder
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class TemporaryCase(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+
+    def image(self, **kwargs):
+        kernel = self.base / "Image"
+        kernel.write_bytes(b"kernel" * 1024)
+        dtb = self.base / "board.dtb"
+        dtb.write_bytes(b"\xd0\x0d\xfe\xed" + bytes(512))
+        path = self.base / "installer.img"
+        builder.build_installer_img(kernel, path, dtb=dtb, **kwargs)
+        return path
+
+
+class ProtocolTests(TemporaryCase):
+    def setUp(self):
+        super().setUp()
+        self.received = self.base / "inbox"
+        self.received.mkdir()
+        request_read, request_write = os.pipe()
+        response_read, response_write = os.pipe()
+        self.errors = []
+
+        def run():
+            try:
+                with os.fdopen(request_read, "rb") as reader, os.fdopen(response_write, "wb") as writer:
+                    tablet_server.serve(reader, writer, root=self.received)
+            except Exception as exc:
+                self.errors.append(exc)
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        self.channel = usb_transport.FramedTransport(os.fdopen(response_read, "rb"),
+                                                     os.fdopen(request_write, "wb"))
+
+    def tearDown(self):
+        self.channel.close()
+        self.thread.join(5)
+        self.assertFalse(self.thread.is_alive())
+        self.assertFalse(self.errors)
+
+    def test_round_trip_and_denied_commands(self):
+        self.assertEqual(self.channel.command("ping"), "pong")
+        self.assertEqual(json.loads(self.channel.command("info"))["soc"], "SM8650")
+        for verb in ("unknown", "shell id", "unlock-disk", "reboot fastboot", "run-apply {}"):
+            with self.assertRaises(RuntimeError):
+                self.channel.command(verb)
+        with self.assertRaises(ValueError):
+            self.channel.command("ping\nI9 reboot")
+        self.assertEqual(self.channel.command("ping"), "pong")
+
+    def test_atomic_upload_digest_failure_and_recovery(self):
+        data = b"\0\nREADY\nEND I1 0\n\xff" * 300
+        source = self.base / "input.bin"
+        source.write_bytes(data)
+        dest = self.received / "test file.bin"
+        self.assertEqual(self.channel.send_file(source, dest.name), hashlib.sha256(data).hexdigest())
+        source.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            self.channel.send_file(source, dest.name, "0" * 64)
+        with self.assertRaises(RuntimeError):
+            self.channel.send_file(source, "../other")
+        self.assertEqual(dest.read_bytes(), data)
+        self.assertEqual(list(self.received.iterdir()), [dest])
+        self.assertEqual(self.channel.command("ping"), "pong")
+
+    def test_window_chunked_and_bounds(self):
+        source = self.base / "root"
+        data = b"x" * (usb_transport.CHUNK + 123)
+        source.write_bytes(data)
+        disk = self.received / "disk"
+        disk.write_bytes(b"left" + bytes(len(data)) + b"right")
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("禁止整文件读取")):
+            self.channel.send_window(source, disk.name, 4)
+        self.assertEqual(disk.read_bytes(), b"left" + data + b"right")
+        for offset in (-1, 10):
+            with self.assertRaises(RuntimeError):
+                self.channel.send_window(source, disk.name, offset)
+        self.assertEqual(self.channel.command("ping"), "pong")
+
+    def test_refuse_wrong_sequence(self):
+        pipe = usb_transport.FramedTransport(io.BytesIO(b"BEGIN I2\nEND I2 0\n"), io.BytesIO())
+        with self.assertRaises(ConnectionError):
+            pipe.command("ping")
+
+
+class ImageTests(TemporaryCase):
+    def test_deterministic_v4_and_private_exclusion(self):
+        tree = self.base / "tree"
+        for path in ("board.toml", "VERSION", "boot/installer/init"):
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, tree / path)
+        for directory, modules in builder.RUNTIME.items():
+            (tree / directory).mkdir()
+            for module in modules:
+                path = f"{directory}/{module}.py"
+                shutil.copyfile(ROOT / path, tree / path)
+        for path in ("device.local.json", "installer/device.local.json", "evidence/log", ".git/config",
+                     "scripts/private.py", "tools/__pycache__/leak.pyc"):
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+            (tree / path).write_bytes(b"PRIVATE_MARKER")
+        image = self.image(root=tree)
+        raw = image.read_bytes()
+        meta = builder.inspect_installer_img(image)
+        self.assertEqual((raw[:8], len(raw) % 4096), (b"ANDROID!", 0))
+        self.assertEqual((meta["header_size"], meta["header_version"]), (1580, 4))
+        self.assertEqual(meta["kernel_size"], 6 * 1024 + 516)
+        self.assertEqual(raw[4096 + 6144:4096 + 6148], b"\xd0\x0d\xfe\xed")
+        self.assertNotIn(b"PRIVATE_MARKER", raw)
+        names = meta["files"]
+        self.assertTrue({"init", "etc/installer-board", "opt/caihong/board.toml",
+                         "opt/caihong/PREBUILT-SHA256SUMS", "opt/caihong/installer/tablet_server.py"} <= set(names))
+        self.assertFalse(any("device.local.json" in p or "evidence/" in p for p in names))
+        self.assertEqual(raw, self.image(root=tree).read_bytes())
+        image.write_bytes(raw[:-1])
+        with self.assertRaises(ValueError):
+            builder.inspect_installer_img(image)
+
+    def test_base_and_gzip_overlay(self):
+        base = self.base / "base.gz"
+        base.write_bytes(gzip.compress(builder._newc({"bin/sh": (0o755, b"shell")})))
+        image = self.image(base_ramdisk=base, gzip_overlay=True)
+        meta = builder.inspect_installer_img(image)
+        self.assertIn("bin/sh", meta["files"])
+        raw = bytearray(image.read_bytes())
+        for offset in (0, 8, 12, 40):
+            broken = raw.copy()
+            struct.pack_into("<I", broken, offset, 0)
+            image.write_bytes(broken)
+            with self.assertRaises(ValueError):
+                builder.inspect_installer_img(image)
+
+    def test_init_lf_and_shell(self):
+        init = ROOT / "boot/installer/init"
+        data = init.read_bytes()
+        self.assertNotIn(b"\r", data)
+        self.assertTrue(data.startswith(b"#!/bin/sh\n# SPDX-License-Identifier: GPL-2.0-only\n"))
+        self.assertLess(data.index(b"blockdev --setro"), data.index(b"tablet_server.py"))
+        shell = shutil.which("sh")
+        if not shell and shutil.which("git"):
+            candidate = Path(shutil.which("git")).parents[1] / "bin/sh.exe"
+            if candidate.is_file():
+                shell = str(candidate)
+        if shell:
+            subprocess.run([shell, "-n"], input=data, check=True)
+
+
+class BootstrapTests(TemporaryCase):
+    def setUp(self):
+        super().setUp()
+        self.serial = "TEST-PAD"
+        self.props = {"ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_a",
+                      "ro.boot.flash.locked": "0"}
+        self.battery = "level: 60\nstatus: 3"
+        self.calls = []
+        self.channel = MagicMock()
+        self.channel.command.side_effect = lambda cmd: {
+            "ping": "pong", "info": json.dumps({"serial": self.serial})}.get(cmd, "{}")
+        self.factory = MagicMock()
+        self.factory.return_value.__enter__.return_value = self.channel
+        self.cache = self.base / "cache"
+
+    def tool(self, argv, **kwargs):
+        self.assertEqual(argv[1:3], ["-s", self.serial])
+        self.calls.append(argv)
+        tail = argv[3:]
+        out = err = ""
+        if tail == ["get-state"]:
+            out = "device"
+        elif tail == ["shell", "getprop"]:
+            out = "\n".join(f"[{k}]: [{v}]" for k, v in self.props.items())
+        elif tail == ["shell", "dumpsys", "battery"]:
+            out = self.battery
+        elif tail[0] == "getvar":
+            err = tail[1] + ": " + {"current-slot": "a", "unlocked": "yes", "product": "OPD2404"}[tail[1]]
+        else:
+            self.assertIn(tail[0], ("reboot", "boot"))
+        return subprocess.CompletedProcess(argv, 0, out, err)
+
+    def args(self, *extra):
+        return cli.parser().parse_args(["bootstrap", "--serial", self.serial, "--cache-dir",
+                                        str(self.cache), "--version", "0.3.0", *extra])
+
+    def execute(self, *extra):
+        self.out = io.StringIO()
+        with redirect_stdout(self.out):
+            return cli.execute_bootstrap(self.args(*extra), adb=self.tool, fastboot=self.tool,
+                                         transport_factory=self.factory, confirm=Mock(side_effect=AssertionError))
+
+    def test_preflight_rejections(self):
+        for prop, value in (("ro.product.model", "other"), ("ro.boot.slot_suffix", "_b"),
+                            ("ro.boot.flash.locked", "1")):
+            with self.subTest(prop=prop), patch.dict(self.props, {prop: value}), self.assertRaises(ValueError):
+                self.execute("--yes")
+        self.battery = "level: 15\nstatus: 3"
+        with self.assertRaisesRegex(ValueError, "电量"):
+            self.execute("--yes")
+        self.assertFalse(self.cache.exists())
+        self.factory.assert_not_called()
+
+    def test_dry_run_no_side_effects(self):
+        with patch.object(cli, "_cache_inputs") as cache:
+            for mode in ("host-usb", "tablet-wifi"):
+                plan = self.execute("--dry-run", "--mode", mode, "--wifi-psk", "secret-value")
+                self.assertIn(plan["steps"][-1], self.out.getvalue())
+                self.assertNotIn("secret-value", self.out.getvalue())
+            cache.assert_not_called()
+        self.assertFalse(self.cache.exists())
+        self.factory.assert_not_called()
+        self.assertTrue(all(cmd[3] in ("get-state", "shell") for cmd in self.calls))
+
+    def release(self, folder, **kwargs):
+        folder.mkdir(parents=True)
+        image = self.image()
+        stage = self.base / "stage"
+        stage.mkdir()
+        (stage / "component").write_bytes(b"payload")
+        return prebuilt.pack_release({k: stage for k in ("boot", "kernel", "userland")}, folder,
+                                     version=kwargs["version"], installer_img=image)
+
+    def test_host_usb(self):
+        root = self.base / "OS.dmg"
+        root.write_bytes(b"raw")
+        with (patch.object(prebuilt, "download_release", side_effect=self.release) as download,
+              patch.object(tablet_setup, "fetch_apple", return_value={"OS.raw.dmg": root}) as apple):
+            self.execute("--yes", "--data-gib", "40", "--proxy", "http://localhost:7897")
+        self.assertEqual(download.call_args.kwargs["proxy"], "http://localhost:7897")
+        self.assertTrue(apple.call_args.kwargs["host"])
+        self.assertEqual(self.calls[-1][3], "boot")
+        commands = [c.args[0].split()[0] for c in self.channel.command.call_args_list]
+        self.assertEqual(commands, ["ping", "info", "unlock-disk", "run-assemble", "run-apply", "lock-disk"])
+        self.assertTrue(self.channel.send_file.called)
+        self.channel.send_window.assert_called_once_with(root, "apple/OS.raw.dmg", 0,
+                                                         hashlib.sha256(b"raw").hexdigest())
+
+    def test_tablet_wifi_handoff(self):
+        with (patch.object(prebuilt, "download_release", side_effect=self.release) as download,
+              patch.object(tablet_setup, "fetch_apple") as apple):
+            self.execute("--yes", "--mode", "tablet-wifi", "--wifi-ssid", "测试网络", "--wifi-psk",
+                         "secret-value", "--tablet-proxy", "http://proxy.lan:7897")
+        self.assertEqual(download.call_args.kwargs["assets"], ["installer.img"])
+        apple.assert_not_called()
+        self.channel.send_file.assert_not_called()
+        cmd, params = self.channel.command.call_args.args[0].split(" ", 1)
+        self.assertEqual(cmd, "wifi-setup")
+        self.assertEqual(json.loads(params)["proxy"], "http://proxy.lan:7897")
+        self.assertNotIn("secret-value", str(self.calls) + self.out.getvalue())
+
+    def test_restore_and_failure_relock(self):
+        image = self.image()
+        with patch.object(prebuilt, "download_release") as download:
+            self.execute("--yes", "--action", "restore", "--installer-img", str(image))
+            download.assert_not_called()
+        self.assertFalse(any("run-assemble" in c.args[0] for c in self.channel.command.call_args_list))
+        self.channel.send_file.side_effect = RuntimeError("中断")
+        with (patch.object(prebuilt, "download_release", side_effect=self.release),
+              patch.object(tablet_setup, "fetch_apple", return_value={}), self.assertRaisesRegex(RuntimeError, "中断")):
+            self.execute("--yes", "--action", "upgrade")
+        self.channel.command.assert_called_with("lock-disk")
+
+    def test_wifi_runner_and_safety(self):
+        runner = Mock()
+        tablet_setup.connect_wifi("网络", "secret-value", runner=runner, directory=self.base)
+        self.assertEqual([call.args[0][0] for call in runner.call_args_list], ["ip", "wpa_supplicant", "udhcpc"])
+        self.assertNotIn("secret-value", str(runner.call_args_list))
+        self.assertEqual(tablet_setup.kernel_option("pad.http_proxy", "pad.http_proxy=http://lan:80 x=1"),
+                         "http://lan:80")
+        sectors = 60_817_408
+        disk = layout.parse_gpt(*layout.build_synthetic_gpt(sectors), sectors)
+        info = dict(model="OPD2403", serial=self.serial, current_slot="a", unlocked=True, ram_gib=12,
+                    total_sectors=disk.total_sectors, battery_percent=60)
+        target = tablet_setup.checked_layout(info, disk, "install", 40)
+        self.assertGreaterEqual(target.partitions[18].size_bytes, 40 << 30)
+        with self.assertRaises(ValueError):
+            tablet_setup.checked_layout(info, target, "install")
+        with self.assertRaises(ValueError):
+            tablet_setup.checked_layout(dict(info, battery_percent=15), disk, "install")
+
+    def test_release_rejection_before_unlock(self):
+        runtime = tablet_setup.TabletRuntime()
+        runtime.action = "install"
+        runtime.params = {"version": "0.3.0"}
+        runtime.release = self.base / "release"
+        runtime.cache = self.base / "apple"
+        self.release(runtime.release, version="0.3.0")
+        (runtime.release / prebuilt.ARCHIVE_NAMES["kernel"]).write_bytes(b"bad")
+        with patch.object(tablet_setup, "_run") as run, self.assertRaisesRegex(ValueError, "SHA-256"):
+            runtime.prepare_storage()
+        run.assert_not_called()
+        self.assertFalse(runtime.writable)
+
+    def test_wifi_coordinator_proxy_and_relock(self):
+        runtime = MagicMock()
+        params = dict(action="install", wifi_ssid="网络", wifi_psk="secret-value", version="0.3.0")
+        with (patch.object(tablet_setup, "kernel_option", return_value="http://lan:7897"),
+              patch.object(tablet_setup, "connect_wifi"),
+              patch.object(prebuilt, "download_release") as download,
+              patch.object(tablet_setup, "fetch_apple") as apple):
+            tablet_setup.setup_wifi(params, runtime=runtime)
+            self.assertEqual(download.call_args.kwargs["proxy"], "http://lan:7897")
+            self.assertEqual(apple.call_args.args[-1], "http://lan:7897")
+            self.assertEqual([c.args[0] for c in runtime.execute.call_args_list],
+                             ["unlock-disk", "run-assemble", "run-apply"])
+            runtime.reset_mock()
+            download.side_effect = OSError("下载中断")
+            with self.assertRaises(OSError):
+                tablet_setup.setup_wifi(params, runtime=runtime)
+            runtime.close.assert_called_once()
+            runtime.execute.assert_called_once_with("unlock-disk", params)
+
+    def test_locked_fastboot_stops_before_boot(self):
+        def locked(argv, **kwargs):
+            result = self.tool(argv, **kwargs)
+            if argv[-1] == "unlocked":
+                result.stderr = "unlocked: no"
+            return result
+
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "解锁"):
+            cli.execute_bootstrap(self.args("--yes", "--action", "restore", "--installer-img", str(self.image())),
+                                  adb=self.tool, fastboot=locked, transport_factory=self.factory)
+        self.assertNotIn("boot", [call[3] for call in self.calls])
+        self.factory.assert_not_called()
+
+    def test_bad_local_sha_stops_before_reboot(self):
+        image = self.image()
+        image.with_name("installer.img.sha256").write_text("0" * 64)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.execute("--yes", "--action", "restore", "--installer-img", str(image))
+        self.assertFalse(any(cmd[3] == "reboot" for cmd in self.calls))
+        self.factory.assert_not_called()
+
+    def test_boot_readback_failure_restores_original_digest(self):
+        stock = self.base / "backup/boot_a.img"
+        boot = self.base / "boot_a.img"
+        stock.parent.mkdir()
+        stock.write_bytes(b"original")
+        boot.write_bytes(b"new-boot")
+        disk = Mock()
+        disk.partition_size.return_value = 8
+        original = hashlib.sha256(b"original").hexdigest()
+        disk.digest.side_effect = ["0" * 64, original]
+        with self.assertRaisesRegex(ValueError, "回读"):
+            tablet_setup._commit_boot(disk, boot, hashlib.sha256(b"new-boot").hexdigest(), stock, original)
+        self.assertEqual([c.args[1] for c in disk.write_partition.call_args_list], [boot, stock])
+        self.assertEqual(disk.digest.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

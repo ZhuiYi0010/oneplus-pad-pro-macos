@@ -1,0 +1,619 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026, UniXNU contributors. All rights reserved.
+"""板级安装和升级计划。镜像逐个写入，升级不打开根分区或数据卷。"""
+
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+import uuid
+
+from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
+                           decode_kernelcache, unwrap_im4p)
+from .layout import BOARD, CFG, SECTOR
+from .prebuilt import extract_archive, verify_release_dir
+from .state import atomic_write, file_sha256, work_lock
+
+MIB = 1 << 20
+TRUST = tuple(BOARD["payload"]["runtime"]["trust_components"])
+BOOT_INPUTS = ("KernelCache", *TRUST)
+COMMON_STEPS = ("extract_vendor_firmware", "prelink_kernel", "compose_addon_and_trustcache",
+                "stamp_adt_and_vroot")
+INSTALL_STEPS = ("stage_root_windows", "seed_data_volume")
+FINAL_STEPS = ("build_boot_fat", "hook_boot_a")
+
+
+@dataclass(frozen=True)
+class RootWindow:
+    name: str
+    source: Path
+    offset: int
+    size: int
+
+
+@dataclass(frozen=True)
+class AssemblyPlan:
+    prebuilt_dir: Path
+    apple_cache_dir: Path
+    work_dir: Path
+    mode: str
+    identity: dict
+    manifest: dict
+    inputs: dict
+    steps: tuple[str, ...]
+    windows: tuple[RootWindow, ...]
+    firmware_dir: Path | None
+    root_device: Path | None
+    data_device: Path | None
+    boot_device: Path | None
+    dry_run: bool
+
+    @property
+    def preserve_previous_efi(self):
+        return self.mode == "upgrade"
+
+
+@dataclass
+class AssemblyResult:
+    plan: AssemblyPlan
+    completed_steps: list[str] = field(default_factory=list)
+    events: list[dict] = field(default_factory=list)
+    outputs: dict = field(default_factory=dict)
+
+
+def derive_device_identity(tablet_serial):
+    if not isinstance(tablet_serial, str) or not tablet_serial.strip():
+        raise ValueError("缺少平板序列号")
+    seed = hashlib.sha256(tablet_serial.strip().encode()).digest()
+
+    def derive(label):
+        return hashlib.sha256(b"caihong/" + label + b"\0" + seed).digest()
+
+    def mac(label):
+        address = bytearray(derive(label)[:6])
+        address[0] = (address[0] & 0xfc) | 2
+        return address.hex(":")
+
+    return dict(wifi_mac=mac(b"wifi"), bt_mac=mac(b"bluetooth"),
+                board_serial="OPD" + derive(b"serial").hex()[:9].upper(),
+                mlb=derive(b"mlb").hex()[:17].upper(),
+                system_uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, "org.unixnu.caihong:" + seed.hex())).upper())
+
+
+def _check_module(data):
+    if len(data) < 24:
+        raise ValueError("信任缓存头截断")
+    version, _, count = struct.unpack_from("<I16sI", data)
+    if version != 2 or len(data) != 24 + count * 24:
+        raise ValueError("信任缓存 v2 长度或版本无效")
+    previous = b""
+    for at in range(24, len(data), 24):
+        key = data[at:at + 20]
+        if not 1 <= data[at + 20] <= 4 or previous >= key:
+            raise ValueError("信任缓存哈希类型或顺序无效")
+        previous = key
+
+
+def merge_compacted_trustcache(base_modules, extra_cdhashes, output_path):
+    modules = []
+    for item in base_modules:
+        raw = Path(item).read_bytes() if isinstance(item, (str, os.PathLike)) else bytes(item)
+        module = unwrap_im4p(raw) if raw.startswith(b"\x30") else raw
+        _check_module(module)
+        modules.append(module)
+    if len(modules) != 3:
+        raise ValueError("需要三个 Apple v2 信任模块")
+    hashes = set()
+    for value in extra_cdhashes:
+        if isinstance(value, str) and re.fullmatch("[0-9a-fA-F]{40}", value):
+            value = bytes.fromhex(value)
+        if not isinstance(value, bytes) or len(value) != 20:
+            raise ValueError("cdhash 必须为 20 字节或 40 位十六进制")
+        hashes.add(value)
+    for module in modules:
+        for at in range(24, len(module), 24):
+            hashes.discard(module[at:at + 20])
+    if not hashes:
+        raise ValueError("缺少独立的工程 cdhash")
+    keys = sorted(hashes)
+    ident = uuid.uuid5(uuid.NAMESPACE_URL, "org.unixnu.owner:" + "".join(h.hex() for h in keys))
+    modules.append(struct.pack("<I16sI", 2, ident.bytes, len(keys))
+                   + b"".join(h + b"\x02\0\0\0" for h in keys))
+    offsets, cursor = [], 20
+    for module in modules:
+        offsets.append(cursor)
+        cursor += len(module)
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        candidate = Path(temp) / "bundle"
+        candidate.write_bytes(struct.pack("<5I", 4, *offsets) + b"".join(modules))
+        data = candidate.read_bytes()
+        count, *starts = struct.unpack_from("<5I", data)
+        if count != 4 or starts != offsets or len(data) != cursor:
+            raise ValueError("信任缓存回读头无效")
+        for i, (start, end) in enumerate(zip(starts, starts[1:] + [cursor])):
+            if start % 4 or data[start:end] != modules[i]:
+                raise ValueError("信任模块回读不一致")
+            _check_module(data[start:end])
+        candidate.replace(dest)
+    return dest
+
+
+def _publish_files(pairs):
+    """候选文件与目标同卷。后续替换失败时按相反顺序恢复旧版。"""
+    undo = []
+    try:
+        for source, dest in pairs:
+            if dest.is_symlink():
+                raise ValueError(f"目标是符号链接 {dest}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            backup = source.parent / (".previous-" + uuid.uuid4().hex)
+            if dest.exists():
+                dest.replace(backup)
+            undo.append((dest, backup))
+            source.replace(dest)
+    except BaseException:
+        for dest, backup in reversed(undo):
+            if dest.is_dir():
+                shutil.rmtree(dest)
+            else:
+                dest.unlink(missing_ok=True)
+            if backup.exists():
+                backup.replace(dest)
+        raise
+
+
+def build_boot_fat_tree(stage_dir, *, kernel_path, adt_path, addon_path, trustcache_path,
+                        vroot_path, unixnu_toml_text, previous_efi_dir=None):
+    stage = Path(stage_dir)
+    efi = stage / "EFI"
+    if efi.is_symlink() or (efi / "PREV").is_symlink():
+        raise ValueError("EFI 路径禁止链接")
+    stage.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stage.parent) as tmp:
+        current = Path(tmp) / "UniXNU"
+        payload = current / "Payloads"
+        payload.mkdir(parents=True)
+        for suffix, source in (("", kernel_path), (".adt", adt_path), (".gpuaddon", addon_path),
+                               (".trustcache", trustcache_path), (".vroot", vroot_path)):
+            shutil.copyfile(source, payload / ("kernel.macho" + suffix))
+        (current / "unixnu.toml").write_text(unixnu_toml_text, encoding="utf-8", newline="\n")
+        pairs = [(current, efi / "UniXNU")]
+        if previous_efi_dir is not None:
+            old = Path(previous_efi_dir)
+            if (old / "EFI").is_dir():
+                old /= "EFI"
+            if old.name.casefold() != "unixnu":
+                old /= "UniXNU"
+            if old.is_symlink() or not old.is_dir():
+                raise ValueError("升级缺少原 EFI/UniXNU")
+            previous = Path(tmp) / "previous"
+
+            def ignore(directory, names):
+                skipped = [name for name in names if name.casefold() == "prev"]
+                for name in set(names) - set(skipped):
+                    if (Path(directory) / name).is_symlink():
+                        raise ValueError("旧 EFI 树包含链接")
+                return skipped
+
+            shutil.copytree(old, previous, ignore=ignore)
+            pairs.insert(0, (previous, efi / "PREV/UniXNU"))
+        _publish_files(pairs)
+    return efi / "UniXNU"
+
+
+def _apple_files(cache, mode):
+    files = {}
+    required = list(BOOT_INPUTS)
+    if mode == "install":
+        required.extend(ROOT_COMPONENTS.values())
+    for receipt in cache.glob("*.json"):
+        try:
+            record = json.loads(receipt.read_bytes())
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        component = record.get("component")
+        component = ROOT_COMPONENTS.get(component, component)
+        if component not in required or record.get("build", BOARD["ipsw"]["build"]) != BOARD["ipsw"]["build"]:
+            continue
+        source = receipt.with_suffix("")
+        if not source.is_file() or source.name.endswith(".aea"):
+            continue
+        if record.get("sha256") != file_sha256(source):
+            raise ValueError(f"Apple 缓存摘要错误 {component}")
+        files[component] = source
+    aliases = {v: k for k, v in ROOT_COMPONENTS.items()}
+    aliases.update({TRUST[1]: "SystemTrustCache", TRUST[2]: "AppTrustCache"})
+    for component in required:
+        if component in files:
+            continue
+        short = aliases.get(component, component)
+        names = [short, component]
+        if component == "KernelCache":
+            names.insert(0, "kernelcache.decompressed")
+        suffixes = ("", ".raw.dmg", ".dmg", ".img", ".raw", ".im4p", ".bin", ".trustcache")
+        for name in names:
+            for suffix in suffixes:
+                path = cache / (name + suffix)
+                if path.is_file() and path.stat().st_size:
+                    files[component] = path
+                    break
+            if component in files:
+                break
+        else:
+            raise ValueError(f"缺少 Apple 输入 {component}")
+    return files
+
+
+def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", serial=None,
+                  firmware_dir=None, root_device=None, data_device=None, boot_device=None,
+                  dry_run=False):
+    if mode not in ("install", "upgrade"):
+        raise ValueError("仅支持 install 或 upgrade")
+    if serial is None:
+        from scripts.pad_device_identity import resolve_serial
+        serial = resolve_serial(autodetect=False)
+    identity = derive_device_identity(serial)
+    release, cache, work = (Path(p).absolute() for p in (prebuilt_dir, apple_cache_dir, work_dir))
+    manifest = verify_release_dir(release)
+    missing = {"boot", "kernel", "userland"} - manifest["archives"].keys()
+    if missing:
+        raise ValueError("缺少预构建包 " + ", ".join(sorted(missing)))
+    inputs = _apple_files(cache, mode)
+    steps = COMMON_STEPS
+    windows = []
+    root = data = None
+    boot = Path(boot_device) if boot_device else work / "boot.fat"
+    protected = {Path(p).resolve() for p in (root_device, data_device) if p is not None}
+    if boot.resolve() in protected or boot.resolve() == (work / "boot_a.img").resolve():
+        raise ValueError("启动卷与其他目标重叠")
+    if mode == "install":
+        root = Path(root_device) if root_device else work / "unixnu-root.img"
+        data = Path(data_device) if data_device else work / "unixnu-data.img"
+        _guard_target(root)
+        if len({p.resolve() for p in (root, data, boot, work / "boot_a.img")}) != 4:
+            raise ValueError("根、数据和启动目标必须分离")
+        cursor = MIB
+        for name, component in ROOT_COMPONENTS.items():
+            source = inputs[component]
+            size = source.stat().st_size
+            if not size or cursor % SECTOR:
+                raise ValueError("根窗口大小或偏移无效")
+            if size > MAX_RAM_STAGING_MIB * MIB:
+                _guard_target(source)
+            windows.append(RootWindow(name, source, cursor, size))
+            cursor += (size + MIB - 1) // MIB * MIB
+        if cursor > CFG["root_gib"] << 30:
+            raise ValueError("根窗口超出板级分区容量")
+        steps += INSTALL_STEPS
+    sources = {path.resolve() for path in inputs.values()}
+    for target in (root, data, boot, work / "boot_a.img"):
+        if target is None:
+            continue
+        if target.resolve() in sources or (target.exists() and not (target.is_file() or target.is_block_device())):
+            raise ValueError(f"组装目标无效或覆盖输入 {target}")
+    return AssemblyPlan(release, cache, work, mode, identity, manifest, inputs, steps + FINAL_STEPS,
+                        tuple(windows), Path(firmware_dir) if firmware_dir else None,
+                        root, data, boot, dry_run)
+
+
+def _stage_windows(plan, target, policy_dir):
+    """按 UniXNU userdata.py 的 SHNGROOT 格式，最后提交带摘要的首扇区。"""
+    _guard_target(target)
+    windows = list(plan.windows)
+    cursor = windows[-1].offset + windows[-1].size
+    cursor = (cursor + MIB - 1) // MIB * MIB
+    for window in plan.windows:
+        path = policy_dir / (window.name + ".vroot")
+        if path.exists():
+            size = path.stat().st_size
+            windows.append(RootWindow(path.name, path, cursor, size))
+            cursor += (size + MIB - 1) // MIB * MIB
+    if len(windows) not in (3, 6) or cursor > CFG["root_gib"] << 30:
+        raise ValueError("根策略对象不完整或超出根分区容量")
+    block = target.is_block_device()
+    with target.open("r+b" if block else "xb") as out:
+        if block:
+            if out.seek(0, os.SEEK_END) < cursor:
+                raise ValueError("根分区容量不足")
+            out.seek(0)
+            out.write(bytes(SECTOR))
+        else:
+            out.truncate(cursor)
+        header = bytearray(SECTOR)
+        struct.pack_into("<8sIIQ", header, 0, b"SHNGROOT", 2 if len(windows) > 3 else 1, len(windows), cursor)
+        for index, window in enumerate(windows):
+            out.seek(window.offset)
+            digest = hashlib.sha256()
+            with window.source.open("rb") as src:
+                remaining = window.size
+                while remaining:
+                    chunk = src.read(min(CHUNK, remaining))
+                    if not chunk:
+                        raise ValueError("根窗口读取不完整")
+                    out.write(chunk)
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if src.read(1):
+                    raise ValueError("根窗口源文件大小变化")
+            if index < 3 and digest.hexdigest() != BOARD["root"][window.name.lower() + "_image_sha256"]:
+                raise ValueError(f"{window.name} 与板级明文 SHA-256 不符")
+            sector, flags = (512, 1) if index < 3 else (SECTOR, 3)
+            struct.pack_into("<32sQQII32s", header, 24 + index * 128, window.name.encode(),
+                             window.offset, window.size, sector, flags, digest.digest())
+        header[-32:] = hashlib.sha256(header[:-32]).digest()
+        out.flush()
+        os.fsync(out.fileno())
+        out.seek(0)
+        out.write(header)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _prelink(plan, stage):
+    cache = plan.inputs["KernelCache"]
+    spec = BOARD["kernel"]["prelink"]
+    pin = spec["kernelcache_sha256"]
+    if cache.name != "kernelcache.decompressed":
+        cache = decode_kernelcache(cache.read_bytes(), stage / "kernelcache.decompressed", expected_sha256=pin)
+    elif file_sha256(cache) != pin:
+        raise ValueError("KernelCache 与板级摘要不匹配")
+    core = Path(os.environ.get("UNIXNU_ROOT", ROOT / "sources/UniXNU"))
+    profile = core / "profiles/os" / BOARD["board"]["os_profile"] / "profile.toml"
+    with profile.open("rb") as stream:
+        defaults = tomllib.load(stream)["kernel"]["prelink"]
+    natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
+    if len(natives) != 1:
+        raise ValueError("内核包需要唯一的 mach.* 原生内核")
+    # 板级脚本以自身位置定位工具与编译记录，隔离复制以免改写源码树。
+    tree = stage / "prelink"
+    script = tree / spec["tool"]
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / spec["tool"], script)
+    shutil.copytree(core / "kits/XnuPrelink", tree / "kits/XnuPrelink")
+    record = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
+    record.parent.mkdir(parents=True)
+    shutil.copyfile(stage / "kernel/startup.o.json", record)
+    cmd = [sys.executable, script, "--kernel", natives[0], "--prelinked", cache,
+           "--slide=0", "--page-size", str(BOARD["arch"]["page_size"]),
+           "--early-security-init", spec["early_security_init"]]
+    for name in defaults["roots"]:
+        cmd.extend(["--root", name])
+    subprocess.run([*cmd, "--output", stage / "kernel.macho"], check=True, cwd=tree)
+    if not (stage / "kernel.macho").is_file():
+        raise ValueError("预链接未产生内核")
+
+
+def _compose(plan, stage):
+    """流式写 NGPUADD2，回填每个文件的压缩长度。"""
+    import zlib
+
+    entries = {}
+    for base in (stage / "userland/addon", stage / "vendor/addon"):
+        for source in base.rglob("*"):
+            if source.is_file():
+                name = source.relative_to(base).as_posix()
+                if name in entries or source.is_symlink():
+                    raise ValueError(f"插件条目冲突或为链接 {name}")
+                entries[name] = source
+    hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
+    switch = stage / "userland/boot-switch"
+    if switch.is_dir():
+        from scripts.stage_pad_dualmode import stage_boot_switch_into_addon
+        verified = {}
+        stage_boot_switch_into_addon(verified, hashes, switch, required=True)
+        for name in verified:
+            entries[name] = switch / name
+    if not entries:
+        raise ValueError("缺少插件目录")
+    with (stage / "addon.bin").open("wb") as out:
+        out.write(bytes(24))
+        for name, source in sorted(entries.items()):
+            raw = name.encode() + b"\0"
+            if len(raw) > 160:
+                raise ValueError(f"插件路径过长 {name}")
+            start = out.tell()
+            out.write(bytes(24) + raw + bytes(-len(raw) % 8))
+            body = out.tell()
+            compressor = zlib.compressobj(9)
+            with source.open("rb") as stream:
+                while chunk := stream.read(1 << 20):
+                    out.write(compressor.compress(chunk))
+            out.write(compressor.flush())
+            length = out.tell() - body
+            out.write(bytes(-length % 8))
+            end = out.tell()
+            out.seek(start)
+            mode = 0o755 if source.stat().st_mode & 0o111 or name == "bin/boot-switch" else 0o644
+            out.write(struct.pack("<IIQQ", len(raw), mode, source.stat().st_size, length))
+            out.seek(end)
+        out.seek(0)
+        out.write(struct.pack("<8sIIQ", b"NGPUADD2", len(entries), 0, end))
+    merge_compacted_trustcache([plan.inputs[k] for k in TRUST], hashes, stage / "trustcache")
+
+
+def _stamp(plan, stage):
+    """按模板的固定宽度槽位写入身份，禁止修改 ADT 结构长度。"""
+    boot = stage / "boot"
+    adt = bytearray((boot / "kernel.macho.adt").read_bytes())
+    slots = json.loads((boot / "identity-offsets.json").read_bytes())
+    for name, value in plan.identity.items():
+        raw = bytes.fromhex(value.replace(":", "")) if name.endswith("_mac") else value.encode()
+        offsets = slots[name]
+        if not offsets:
+            raise ValueError(f"缺少 ADT 身份槽位 {name}")
+        for start in offsets:
+            end = start + len(raw)
+            if start < 0 or end > len(adt) or any(adt[start:end]):
+                raise ValueError(f"ADT 身份槽位无效 {name}")
+            adt[start:end] = raw
+    (stage / "board.adt").write_bytes(adt)
+    policy = plan.apple_cache_dir / "root-policies.bin"
+    if plan.preserve_previous_efi:
+        previous = stage / "previous"
+        previous.mkdir()
+        subprocess.run(["mcopy", "-s", "-i", plan.boot_device, "::/EFI/UniXNU", previous], check=True)
+        # 升级不改根窗口，保留与当前窗口匹配的策略。
+        policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
+    with policy.open("rb") as stream:
+        header = stream.read(32)
+    if header[:8] != b"VROOTB01" or int.from_bytes(header[24:32], "little") != policy.stat().st_size:
+        raise ValueError("根策略头无效")
+    shutil.copyfile(policy, stage / "root.vroot")
+
+
+def _seed_data(plan, target):
+    # 复用 Linux APFS 模板、权限、扩展属性和链接规则，系统卷只读挂载。
+    from scripts import make_pad_data_linux as seed
+
+    seed.format_image(target, CFG["min_data_gib"] << 30, uuid.uuid4())
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        with seed.mounted(plan.inputs["OS"], Path(tmp) / "os") as system:
+            with seed.mounted(target, Path(tmp) / "data", writable=True) as data:
+                seed.copy_tree(system / seed.project.TEMPLATE, data)
+                seed.apply_links(data)
+    subprocess.run(["apfsck", target], check=True)
+
+
+def _fat(plan, stage, target):
+    tree = stage / "tree"
+    boot = stage / "boot"
+    previous = stage / "previous" if plan.preserve_previous_efi else None
+    if (boot / "EFI").is_dir():
+        shutil.copytree(boot / "EFI", tree / "EFI")
+    build_boot_fat_tree(tree, kernel_path=stage / "kernel.macho", adt_path=stage / "board.adt",
+                        addon_path=stage / "addon.bin", trustcache_path=stage / "trustcache",
+                        vroot_path=stage / "root.vroot", previous_efi_dir=previous,
+                        unixnu_toml_text=(boot / "unixnu.toml").read_text(encoding="utf-8"))
+    with target.open("xb") as out:
+        out.truncate(CFG["boot_gib"] << 30)
+    subprocess.run(["mkfs.fat", "-F", "32", "-S", str(SECTOR), "-n", BOARD["payload"]["volume"],
+                    target], check=True)
+    subprocess.run(["mcopy", "-s", "-i", target, tree / "EFI", "::/"], check=True)
+
+
+class _LocalRunner:
+    def __init__(self, plan, stack):
+        if plan.mode == "install" and plan.root_device.is_block_device():
+            for window in plan.windows:
+                if file_sha256(window.source) != BOARD["root"][window.name.lower() + "_image_sha256"]:
+                    raise ValueError(f"{window.name} 与板级摘要不匹配")
+        self.stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=plan.work_dir)))
+        self.stack = stack
+        self.pending = []
+        self.block_outputs = []
+        self.outputs = {}
+        for kind in ("boot", "kernel", "userland"):
+            archive = plan.manifest["archives"][kind]
+            source = plan.prebuilt_dir / archive["filename"]
+            if file_sha256(source) != archive["sha256"]:
+                raise ValueError(f"计划生成后归档发生变化 {kind}")
+            extract_archive(source, self.stage / kind, kind=kind)
+
+    def candidate(self, name, dest):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        self.outputs[name] = dest
+        if dest.is_block_device():
+            if name == "root":
+                return dest
+            _guard_target(self.stage)
+            path = self.stage / (name + ".img")
+            self.block_outputs.append((path, dest))
+            return path
+        temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory(dir=dest.parent)))
+        path = temp / dest.name
+        self.pending.append((path, dest))
+        return path
+
+    def publish(self):
+        # 数据和启动卷先在磁盘构造。检查所有块设备容量后再按顺序提交。
+        for source, dest in self.block_outputs:
+            with dest.open("rb") as out:
+                if out.seek(0, os.SEEK_END) < source.stat().st_size:
+                    raise ValueError(f"目标块设备容量不足 {dest}")
+        for source, dest in self.block_outputs:
+            with source.open("rb") as src, dest.open("r+b") as out:
+                shutil.copyfileobj(src, out, CHUNK)
+                out.flush()
+                os.fsync(out.fileno())
+        _publish_files(self.pending)
+
+    def __call__(self, step, plan):
+        stage = self.stage
+        if step == "extract_vendor_firmware":
+            if not plan.firmware_dir or not plan.firmware_dir.is_dir():
+                raise ValueError("需要本机提取的厂商固件目录")
+            vendor = stage / "vendor"
+            vendor.mkdir()
+            shutil.copyfile(plan.firmware_dir / "boot_a.img", vendor / "boot_a.img")
+            addon = plan.firmware_dir / "addon"
+            if addon.is_dir():
+                shutil.copytree(addon, vendor / "addon", symlinks=True)
+        elif step == "prelink_kernel":
+            _prelink(plan, stage)
+        elif step == "compose_addon_and_trustcache":
+            _compose(plan, stage)
+        elif step == "stamp_adt_and_vroot":
+            _stamp(plan, stage)
+        elif step == "stage_root_windows":
+            _stage_windows(plan, self.candidate("root", plan.root_device), plan.apple_cache_dir)
+        elif step == "seed_data_volume":
+            _seed_data(plan, self.candidate("data", plan.data_device))
+        elif step == "build_boot_fat":
+            _fat(plan, stage, self.candidate("boot", plan.boot_device))
+        elif step == "hook_boot_a":
+            from tools.boot_hook import hook_boot_image
+            image = hook_boot_image(stage0_path=stage / "boot/stage0.bin", uefi_path=stage / "boot/uefi.bin",
+                                    android_path=stage / "vendor/boot_a.img")
+            atomic_write(self.candidate("boot_a", plan.work_dir / "boot_a.img"), image)
+        else:
+            raise ValueError(f"未知组装步骤 {step}")
+
+
+def run_assembly(plan, *, runner=None, progress_cb=None):
+    """默认在本地组装。注入的 runner(step, plan) 接管实际步骤，预览只发事件。"""
+    result = AssemblyResult(plan)
+    expected = COMMON_STEPS + (INSTALL_STEPS if plan.mode == "install" else ()) + FINAL_STEPS
+    if plan.steps != expected or plan.mode not in ("install", "upgrade"):
+        raise ValueError("组装计划步骤与操作模式不符")
+
+    def report(step, status, index):
+        event = dict(step=step, status=status, index=index, total=len(plan.steps), mode=plan.mode)
+        result.events.append(event)
+        if progress_cb:
+            progress_cb(event.copy())
+
+    with ExitStack() as stack:
+        local = None
+        if not plan.dry_run and runner is None:
+            plan.work_dir.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(work_lock(plan.work_dir))
+            local = runner = _LocalRunner(plan, stack)
+        for index, step in enumerate(plan.steps, 1):
+            if plan.dry_run:
+                report(step, "planned", index)
+                continue
+            report(step, "started", index)
+            try:
+                runner(step, plan)
+                if local and index == len(plan.steps):
+                    local.publish()
+                    result.outputs.update(local.outputs)
+            except Exception:
+                report(step, "failed", index)
+                raise
+            result.completed_steps.append(step)
+            report(step, "completed", index)
+    return result

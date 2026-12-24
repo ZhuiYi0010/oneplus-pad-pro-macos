@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""只使用合成的 ZIP64 成员和本地 HTTP 范围服务。"""
+
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler
+import json
+from pathlib import Path
+import plistlib
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import tracemalloc
+import unittest
+from unittest.mock import patch
+import uuid
+import zipfile
+
+from installer import apple_inputs as apple
+from installer import assemble as a
+from installer.prebuilt import pack_release
+from tests.test_prebuilt_compliance import LocalHTTPServer
+
+
+def im4p(payload):
+    fields = b"\x16\x04IM4P\x16\x04test\x16\x00\x04" + bytes([len(payload)]) + payload
+    return b"\x30" + bytes([len(fields)]) + fields
+
+
+def module(i):
+    return struct.pack("<I16sI", 2, bytes([i]) * 16, 1) + bytes([i]) * 20 + b"\x02\0\0\0"
+
+
+def inputs():
+    return {"KernelCache": im4p(b"\xcf\xfa\xed\xfe" + bytes(48)),
+            **{name: im4p(module(i)) for i, name in enumerate(a.TRUST, 1)},
+            **{name: bytes([i]) * (4096 * i) for i, name in enumerate(apple.ROOT_COMPONENTS.values(), 1)}}
+
+
+def make_zip(path):
+    files = inputs()
+    files["OS"] = b"X" * ((9 << 20) + 4096)
+    names = {k: "Firmware/" + k + (".dmg" if k in apple.ROOT_COMPONENTS.values() else ".im4p") for k in files}
+    identity = dict(ApChipID=hex(24656), ApBoardID="0x04",
+                    Info=dict(DeviceClass="k114cap", RestoreBehavior="Erase"),
+                    Manifest={k: dict(Info=dict(Path=v)) for k, v in names.items()})
+    manifest = dict(ProductVersion="27.3", ProductBuildVersion="26C62", SupportedProductTypes=["Mac17,11"],
+                    BuildIdentities=[dict(identity, Info=dict(DeviceClass="k114cap", RestoreBehavior="Update")),
+                                     identity])
+    with patch.object(zipfile, "ZIP64_LIMIT", 1 << 20), zipfile.ZipFile(path, "w", allowZip64=True) as archive:
+        with archive.open("padding", "w", force_zip64=True) as dummy:
+            for _ in range(24):
+                dummy.write(bytes(1 << 20))
+        padding_end = archive.fp.tell()
+        archive.writestr("BuildManifest.plist", plistlib.dumps(manifest))
+        for key, value in files.items():
+            with archive.open(names[key], "w", force_zip64=True) as out:
+                out.write(value)
+    return files, padding_end
+
+
+@contextmanager
+def serve(path, invalid=None):
+    requests = []
+    size = path.stat().st_size
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+
+        def do_GET(self):
+            value = self.headers.get("Range")
+            if not value:
+                self.send_error(400)
+                return
+            start, end = map(int, value.removeprefix("bytes=").split("-"))
+            requests.append((start, end))
+            if len(requests) == 1:
+                self.send_error(503)
+                return
+            self.send_response(200 if invalid == "status" else 206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size + (invalid == 'range')}")
+            if invalid != "length":
+                self.send_header("Content-Length", str(end - start + 1))
+            self.end_headers()
+            if not invalid:
+                with path.open("rb") as stream:
+                    stream.seek(start)
+                    self.wfile.write(stream.read(end - start + 1))
+
+    with LocalHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/mock.ipsw", requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class AppleTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+
+    def test_range_zip64_retry_pins_and_windows(self):
+        path = self.base / "mock.ipsw"
+        files, padding_end = make_zip(path)
+        with serve(path) as (url, requests), apple.IpswFetcher(url, cache_dir=self.base) as fetcher:
+            data = files["KernelCache"]
+            pin = hashlib.sha256(data).hexdigest()
+            cached = fetcher.extract_member("KernelCache", expected_sha256=pin)
+            self.assertEqual(cached.read_bytes(), data)
+            self.assertEqual(requests[0], requests[1])
+            self.assertEqual(len(requests) + 1, fetcher.stats["requests"])
+            self.assertLess(fetcher.stats["bytes_fetched"], path.stat().st_size // 100)
+            self.assertTrue(all(start >= padding_end for start, _ in requests))
+            count = len(requests)
+            fetcher.extract_member("KernelCache", expected_sha256=pin)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                fetcher.extract_member("KernelCache", expected_sha256="0" * 64)
+            self.assertEqual(len(requests), count)
+            cached.write_bytes(bytes(len(data)))
+            self.assertEqual(fetcher.extract_member("KernelCache").read_bytes(), data)
+            target = self.base / "disk"
+            target.write_bytes(b"prefix")
+            digest = hashlib.sha256(files["OS"]).hexdigest()
+            tracemalloc.start()
+            try:
+                fetcher.extract_to_file_or_window("OS", target, offset=6, expected_sha256=digest)
+                self.assertLess(tracemalloc.get_traced_memory()[1], 64 << 20)
+            finally:
+                tracemalloc.stop()
+            with target.open("rb") as stream:
+                self.assertEqual(stream.read(6), b"prefix")
+                self.assertEqual(hashlib.file_digest(stream, "sha256").hexdigest(), digest)
+            self.assertLess(fetcher.stats["bytes_fetched"], len(files["OS"]) + (1 << 16))
+            self.assertTrue(all(start >= padding_end for start, _ in requests))
+        with apple.IpswFetcher(path, cache_dir=self.base) as local:
+            before = apple.file_sha256(target)
+            with self.assertRaises(ValueError):
+                local.extract_to_file_or_window("App", target, expected_sha256="0" * 64)
+            self.assertEqual(before, apple.file_sha256(target))
+            self.assertFalse(list(self.base.glob("*.partial")))
+            raw = apple.decode_kernelcache(data, self.base / "raw")
+            self.assertEqual(raw.read_bytes(), apple.unwrap_im4p(data))
+
+    def test_bad_range_responses(self):
+        path = self.base / "remote"
+        path.write_bytes(bytes(100))
+        for reason in ("status", "range", "length"):
+            with self.subTest(reason=reason), serve(path, reason) as (url, _), apple.RangeFile(url) as stream:
+                with self.assertRaises(ValueError):
+                    stream.read(1)
+
+    def test_aea_subprocess_isolation(self):
+        path = self.base / "input.aea"
+        path.write_bytes(struct.pack("<4sII", b"AEA1", 1, 0))
+        cli = apple.TOOLS / "apple_aea.py"
+        result = subprocess.run([sys.executable, str(cli), "inspect", path], check=True, capture_output=True)
+        self.assertIn(b'"profile": 1', result.stdout)
+        with patch.object(apple.sys, "platform", "win32"), patch.object(apple.subprocess, "run") as run:
+            apple.decrypt_aea_archive(path, self.base / "out", proxy="http://localhost:3128")
+            self.assertEqual(run.call_args.args[0][:2], [sys.executable, str(cli)])
+            self.assertEqual(run.call_args.kwargs["env"]["HTTPS_PROXY"], "http://localhost:3128")
+
+    def test_trustcache_four_modules(self):
+        modules = [module(i) for i in (1, 2, 3)]
+        dest = self.base / "bundle"
+        a.merge_compacted_trustcache([im4p(m) for m in modules], ["ab" * 20, "0a" * 20, "AB" * 20], dest)
+        blob = dest.read_bytes()
+        count, *starts = struct.unpack_from("<5I", blob)
+        self.assertEqual(count, 4)
+        self.assertEqual([blob[i:j] for i, j in zip(starts, starts[1:])], modules)
+        last = blob[starts[-1]:]
+        self.assertEqual(len(last), 72)
+        self.assertEqual(last[24:44], bytes.fromhex("0a" * 20))
+        self.assertEqual(last[48:68], bytes.fromhex("ab" * 20))
+        for invalid in ("1234", "ZZ" * 20, b"bad"):
+            with self.assertRaises(ValueError):
+                a.merge_compacted_trustcache(modules, [invalid], dest)
+        self.assertEqual(dest.read_bytes(), blob)
+
+    def test_identity(self):
+        one = a.derive_device_identity("mock-alpha")
+        self.assertEqual(one, a.derive_device_identity("mock-alpha"))
+        two = a.derive_device_identity("mock-beta")
+        self.assertTrue(all(one[k] != two[k] for k in one))
+        self.assertEqual(len(one["board_serial"]), 12)
+        self.assertEqual(len(one["mlb"]), 17)
+        self.assertEqual(uuid.UUID(one["system_uuid"]).version, 5)
+        self.assertNotEqual(one["wifi_mac"], one["bt_mac"])
+        for key in ("wifi_mac", "bt_mac"):
+            address = bytes.fromhex(one[key].replace(":", ""))
+            self.assertEqual((len(address), address[0] & 3), (6, 2))
+
+    def test_install_upgrade_and_ram_guard(self):
+        stage, cache, work = (self.base / name for name in ("stage", "cache", "work"))
+        stage.mkdir()
+        cache.mkdir()
+        (stage / "test").write_bytes(b"stage")
+        release = self.base / "release"
+        pack_release({k: stage for k in ("boot", "kernel", "userland")}, release)
+        for key, data in inputs().items():
+            (cache / key).write_bytes(data)
+
+        def plan(**options):
+            return a.plan_assembly(release, cache, work, serial="mock-alpha", **options)
+
+        install = plan(dry_run=True)
+        self.assertEqual([w.name for w in install.windows], ["OS", "SystemOS", "App"])
+        self.assertTrue(all(w.offset % 4096 == 0 for w in install.windows))
+        self.assertIn("seed_data_volume", install.steps)
+        events = []
+        a.run_assembly(install, progress_cb=events.append)
+        self.assertEqual(tuple(e["step"] for e in events), install.steps)
+        self.assertFalse(work.exists())
+        for target in ("/tmp/root.img", "/run/root.img"):
+            with self.assertRaisesRegex(ValueError, "内存预算"):
+                plan(root_device=target)
+        with patch.object(a.sys, "platform", "linux"), patch.object(
+                Path, "read_text", return_value=f"1 0 0:1 / {self.base.anchor} rw - tmpfs none rw"):
+            with self.assertRaisesRegex(ValueError, "tmpfs"):
+                a._guard_target(work)
+        pins = {w.name.lower() + "_image_sha256": apple.file_sha256(w.source) for w in install.windows}
+        with patch.dict(a.BOARD["root"], pins):
+            disk = self.base / "root.img"
+            a._stage_windows(install, disk, cache)
+            with disk.open("rb") as src:
+                header = src.read(4096)
+                self.assertEqual(header[:8], b"SHNGROOT")
+                self.assertEqual(header[-32:], hashlib.sha256(header[:-32]).digest())
+                for w in install.windows:
+                    src.seek(w.offset)
+                    self.assertEqual(src.read(w.size), w.source.read_bytes())
+        for key in apple.ROOT_COMPONENTS.values():
+            (cache / key).unlink()
+        with self.assertRaises(ValueError):
+            plan()
+        upgrade = plan(mode="upgrade")
+        self.assertTrue(upgrade.preserve_previous_efi)
+        self.assertNotIn("seed_data_volume", upgrade.steps)
+        self.assertNotIn("stage_root_windows", upgrade.steps)
+        calls = []
+        result = a.run_assembly(upgrade, runner=lambda step, _: calls.append(step))
+        self.assertEqual(tuple(calls), upgrade.steps)
+        self.assertEqual(calls, result.completed_steps)
+
+    def test_efi_previous(self):
+        previous = self.base / "old/EFI/UniXNU"
+        (previous / "PREV").mkdir(parents=True)
+        (previous / "unixnu.toml").write_bytes(b"old")
+        source = self.base / "file"
+        source.write_bytes(b"payload")
+        current = a.build_boot_fat_tree(self.base / "stage", kernel_path=source, adt_path=source,
+                                        addon_path=source, trustcache_path=source, vroot_path=source,
+                                        unixnu_toml_text="new", previous_efi_dir=previous.parent)
+        self.assertEqual(len(list((current / "Payloads").iterdir())), 5)
+        old = current.parent / "PREV/UniXNU"
+        self.assertEqual((old / "unixnu.toml").read_bytes(), b"old")
+        self.assertFalse((old / "PREV").exists())
+        self.assertTrue((previous / "PREV").is_dir())
+
+    def test_publication_rollback(self):
+        dest = self.base / "published"
+        dest.write_bytes(b"old")
+        new = self.base / "candidate"
+        new.write_bytes(b"new")
+        second = self.base / "second"
+        second.write_bytes(b"old2")
+        with self.assertRaises(FileNotFoundError):
+            a._publish_files([(new, dest), (self.base / "missing", second)])
+        self.assertEqual(dest.read_bytes(), b"old")
+        self.assertEqual(second.read_bytes(), b"old2")
+
+    def test_upgrade_local_runner(self):
+        # 用合成数据代替设备输入，只替换依赖 Linux 工具链或真实镜像的边界。
+        dirs = {name: self.base / name for name in ("boot", "kernel", "userland")}
+        for folder in dirs.values():
+            folder.mkdir()
+        boot, userland = dirs["boot"], dirs["userland"]
+        (boot / "kernel.macho.adt").write_bytes(bytes(128))
+        slots = dict(wifi_mac=[0], bt_mac=[6], board_serial=[12], mlb=[24], system_uuid=[48])
+        (boot / "identity-offsets.json").write_text(json.dumps(slots))
+        (boot / "unixnu.toml").write_text('version = "new"')
+        (dirs["kernel"] / "mach.native").write_bytes(b"native")
+        (userland / "addon").mkdir()
+        (userland / "addon/app").write_bytes(b"app")
+        (userland / "cdhashes.json").write_text(json.dumps(["ef" * 20]))
+        release, cache, vendor = [self.base / n for n in ("release", "cache", "vendor")]
+        cache.mkdir()
+        vendor.mkdir()
+        (vendor / "boot_a.img").write_bytes(b"stock")
+        pack_release(dirs, release)
+        for name, data in inputs().items():
+            if name in a.BOOT_INPUTS:
+                (cache / name).write_bytes(data)
+        work = self.base / "work"
+        work.mkdir()
+        (work / "boot.fat").write_bytes(b"old")
+        plan = a.plan_assembly(release, cache, work, mode="upgrade", serial="mock-alpha", firmware_dir=vendor)
+        policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
+
+        def native(command, **kwargs):
+            if command[0] == "mkfs.fat":
+                Path(command[-1]).write_bytes(b"new")
+            elif command[-1] == "::/":
+                efi = Path(command[-2])
+                old = efi / "PREV/UniXNU/Payloads"
+                self.assertEqual((old / "kernel.macho.vroot").read_bytes(), policy)
+                payload = efi / "UniXNU/Payloads"
+                adt = (payload / "kernel.macho.adt").read_bytes()
+                self.assertEqual(adt[12:24].decode(), plan.identity["board_serial"])
+                self.assertEqual((payload / "kernel.macho.gpuaddon").read_bytes()[:8], b"NGPUADD2")
+                self.assertEqual((payload / "kernel.macho.vroot").read_bytes(), policy)
+            else:
+                previous = Path(command[-1]) / "UniXNU/Payloads"
+                previous.mkdir(parents=True)
+                (previous / "kernel.macho.vroot").write_bytes(policy)
+
+        def prelink(_, stage):
+            (stage / "kernel.macho").write_bytes(b"kernel")
+
+        with (patch.object(a, "_prelink", prelink), patch.object(a, "subprocess") as commands,
+              patch.dict(a.CFG, boot_gib=0), patch("tools.boot_hook.hook_boot_image", return_value=b"hook")):
+            commands.run.side_effect = native
+            result = a.run_assembly(plan)
+        self.assertEqual(result.outputs["boot"].read_bytes(), b"new")
+        self.assertEqual(result.outputs["boot_a"].read_bytes(), b"hook")
+        self.assertEqual(set(result.outputs), {"boot", "boot_a"})
+
+
+if __name__ == "__main__":
+    unittest.main()

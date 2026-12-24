@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""USB 安装服务。协议流与子进程日志分开，单会话串行执行事务。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from installer.usb_transport import CHUNK, _write
+
+
+def heartbeat():
+    try:
+        Path("/run/installer-active").write_text(f"{int(time.monotonic())}\n")
+    except OSError:
+        pass
+
+
+@contextmanager
+def _destination(path, offset, size):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if offset is None:
+        if path.exists() and not path.is_file():
+            raise ValueError("整文件接收仅允许普通文件")
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            tmp = Path(out.name)
+            try:
+                yield out
+                out.close()
+                tmp.replace(path)
+            finally:
+                out.close()
+                tmp.unlink(missing_ok=True)
+    else:
+        if offset < 0 or not (path.is_file() or path.is_block_device()):
+            raise ValueError("窗口目标无效")
+        with path.open("r+b") as out:
+            if offset + size > out.seek(0, os.SEEK_END):
+                raise ValueError("窗口超出目标容量")
+            out.seek(offset)
+            yield out
+
+
+def receive(reader, path, size, digest, *, offset=None, ready=None):
+    if size < 0 or not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("文件大小或 SHA-256 格式无效")
+    with _destination(path, offset, size) as out:
+        if ready:
+            ready()
+        hasher = hashlib.sha256()
+        remaining = size
+        failure = None
+        while remaining:
+            chunk = reader.read(min(CHUNK, remaining))
+            if not chunk:
+                raise EOFError("接收文件中断")
+            remaining -= len(chunk)
+            # 写入失败也要读完当前帧，禁止把剩余二进制数据解释为命令。
+            if not failure:
+                try:
+                    if out.write(chunk) != len(chunk):
+                        raise OSError("文件写入不完整")
+                    hasher.update(chunk)
+                except OSError as exc:
+                    failure = exc
+            heartbeat()
+        if failure:
+            raise failure
+        if hasher.hexdigest() != digest:
+            raise ValueError("SHA-256 校验失败")
+        out.flush()
+        os.fsync(out.fileno())
+    return digest
+
+
+def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands=()):
+    """测试可注入独立目录。设备进程只向事务已开放的输入区写入。"""
+    reader = reader if reader is not None else sys.stdin.buffer
+    writer = writer if writer is not None else sys.stdout.buffer
+    sandbox = Path(root).resolve() if root is not None else None
+
+    sending = threading.Lock()
+    receiving = threading.Event()
+
+    def emit(line):
+        with sending:
+            _write(writer, (line + "\n").encode())
+
+    def ready():
+        receiving.set()
+        emit("READY")
+
+    def target(name, offset, size):
+        if runtime is not None:
+            return runtime.upload_path(name, offset, size)
+        if sandbox is None:
+            raise PermissionError("未开放接收目录")
+        path = (sandbox / name).resolve()
+        if not path.is_relative_to(sandbox) or path.is_block_device():
+            raise PermissionError("接收路径越界")
+        return path
+
+    def dispatch(verb, rest):
+        if verb == "ping" and not rest:
+            return "pong"
+        if verb == "info" and not rest:
+            info = runtime.info() if runtime else {"model": "OPD2404", "soc": "SM8650"}
+            return json.dumps(info, separators=(",", ":"))
+        if verb in ("recv-file", "recv-window"):
+            args = shlex.split(rest)
+            if len(args) != (4 if verb == "recv-window" else 3):
+                raise ValueError("接收参数无效")
+            offset = int(args[1]) if verb == "recv-window" else None
+            size = int(args[-2])
+            path = target(args[0], offset, size)
+            return receive(reader, path, size, args[-1], offset=offset, ready=ready)
+        if verb == "accept-push" and runtime:
+            tmp, dest, digest = shlex.split(rest)
+            if not re.fullmatch(r"/run/caihong/push-[0-9a-f]{24}", tmp):
+                raise ValueError("ADB 临时路径无效")
+            source = Path(tmp)
+            try:
+                if source.is_symlink() or not source.is_file():
+                    raise ValueError("ADB 临时文件无效")
+                size = source.stat().st_size
+                with source.open("rb") as stream:
+                    return receive(stream, target(dest, None, size), size, digest)
+            finally:
+                source.unlink(missing_ok=True)
+        if verb == "shell" and rest in allowed_commands:
+            output = subprocess.check_output(shlex.split(rest), timeout=30)
+            return json.dumps(output.decode(errors="replace"))
+        if runtime and verb in ("unlock-disk", "lock-disk", "run-assemble", "run-apply", "wifi-setup"):
+            params = json.loads(rest or "{}")
+            if not isinstance(params, dict):
+                raise ValueError("事务参数应为 JSON 对象")
+            return json.dumps(runtime.execute(verb, params), separators=(",", ":"))
+        raise ValueError("不支持该命令")
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            while raw := reader.readline(65537):
+                if not raw.endswith(b"\n") or len(raw) > 65536:
+                    break
+                match = re.fullmatch(rb"(I[0-9]{1,18}) ([^\r\n]*)\r?\n", raw)
+                if not match:
+                    continue
+                tag = match[1].decode()
+                heartbeat()
+                emit("BEGIN " + tag)
+                rc = 1
+                reboot = None
+                verb = ""
+                try:
+                    verb, _, rest = match[2].decode().partition(" ")
+                    if verb == "reboot" and runtime and rest in ("", "normal", "fastboot"):
+                        runtime.close()
+                        reboot = rest or "normal"
+                    else:
+                        receiving.clear()
+                        job = pool.submit(dispatch, verb, rest)
+                        while not job.done():
+                            try:
+                                job.result(timeout=10)
+                            except TimeoutError:
+                                if not job.done() and not receiving.is_set():
+                                    heartbeat()
+                                    emit("BUSY")
+                        emit(job.result())
+                    rc = 0
+                except EOFError:
+                    emit("数据传输中断")
+                    return
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception as exc:
+                    if runtime and verb in ("recv-window", "recv-file", "accept-push"):
+                        runtime.close()
+                    if isinstance(exc, subprocess.SubprocessError):
+                        emit("平板工具执行失败")
+                    else:
+                        emit("错误 " + " ".join(str(exc).splitlines())[:2048])
+                finally:
+                    heartbeat()
+                    emit(f"END {tag} {rc}")
+                if reboot:
+                    runtime.reboot(reboot)
+                    return
+    finally:
+        if runtime:
+            runtime.close()
+
+
+if __name__ == "__main__":
+    from installer.tablet_setup import TabletRuntime
+
+    # 子进程继承日志描述符，避免 mkfs 等工具把输出混入协议。
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as channel:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        Path("/run/installer-host").touch()
+        serve(writer=channel, runtime=TabletRuntime())

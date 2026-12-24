@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -21,6 +21,9 @@
+ #include "MemoryWindow.h"
+ #include "LoaderInputs.h"
+ #include "PadHandoffWatchdog.h"
++#ifdef PAD_BOOT_BRIDGE
++#include <Library/PadBootBridgeLib.h>
++#endif
+ #if PAD_KEEP_FIRMWARE_DISPLAY && PAD_PROBE_HANDOFF_WATCHDOG == 1
+ #include <Library/ArmSmcLib.h>
+ #endif
+@@ -809,10 +812,19 @@
+ STATIC
+ EFI_STATUS
+ EFIAPI
++#ifdef PAD_BOOT_BRIDGE
++BootSlot (
++  IN UNIXNU_LOADER_PROTOCOL *This,
++  IN CONST UNIXNU_LOADER_BOOT_REQUEST *Request,
++  IN BOOLEAN UsedPrev,
++  OUT BOOLEAN *ReachedHandoff
++  )
++#else
+ Boot (
+   IN UNIXNU_LOADER_PROTOCOL    *This,
+   IN CONST UNIXNU_LOADER_BOOT_REQUEST *Request
+   )
++#endif
+ {
+   EFI_STATUS                      Status;
+   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
+@@ -1203,6 +1215,15 @@
+ #elif PAD_PROBE_UFS_FAT
+   PublishPadHandoff ();
+ #endif
++#ifdef PAD_BOOT_BRIDGE
++  // 分区 I/O 可能改变内存映射。在最后取映射前只计一次，退出重试不重复计数。
++  *ReachedHandoff = TRUE;
++  PadBootBridgeWatchdogKick ();
++  Status = PadBootBridgeRecordDarwinAttempt (UsedPrev);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_WARN, "macos_nvram: %r\n", Status));
++  }
++#endif
+   for (Attempt = 0; Attempt < 3; Attempt++) {
+     MapSize = Capacity;
+     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
+@@ -1261,6 +1282,42 @@
+   return Status;
+ }
+ 
++#ifdef PAD_BOOT_BRIDGE
++STATIC
++EFI_STATUS
++EFIAPI
++Boot (
++  IN UNIXNU_LOADER_PROTOCOL *This,
++  IN CONST UNIXNU_LOADER_BOOT_REQUEST *Request
++  )
++{
++  UNIXNU_LOADER_BOOT_REQUEST Selected;
++  CHAR16 Previous[512];
++  BOOLEAN ReachedHandoff = FALSE;
++  EFI_STATUS Status;
++
++  if (Request == NULL || Request->Volume == NULL || Request->KernelPath == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++  Selected = *Request;
++  PadBootBridgeWatchdogKick ();
++  if (!PadBootBridgeResolveKernelPath (Request->Volume, Request->KernelPath, FALSE,
++                                       Previous, ARRAY_SIZE (Previous))) {
++    Status = BootSlot (This, Request, FALSE, &ReachedHandoff);
++    // 主槽失败时 BootSlot 已释放文件、页和内存映射。仅在进入最终交接前重试一次。
++    if (!EFI_ERROR (Status) || ReachedHandoff ||
++        !PadBootBridgeResolveKernelPath (Request->Volume, Request->KernelPath, TRUE,
++                                         Previous, ARRAY_SIZE (Previous))) {
++      return Status;
++    }
++  }
++  // 所有伴随文件都由同一个 KernelPath 派生，避免跨槽混用。
++  Selected.KernelPath = Previous;
++  PadBootBridgeWatchdogKick ();
++  return BootSlot (This, &Selected, TRUE, &ReachedHandoff);
++}
++#endif
++
+ STATIC UNIXNU_LOADER_PROTOCOL mLoader = { UNIXNU_LOADER_REVISION, Boot };
+ 
+ STATIC
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -20,9 +20,11 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   UniXNUPkg/UniXNUPkg.dec
++  caihongPkg/caihong.dec
+ 
+ [LibraryClasses]
+   ArmSmcLib
++  PadBootBridgeLib
+   BaseLib
+   BaseMemoryLib
+   DebugLib

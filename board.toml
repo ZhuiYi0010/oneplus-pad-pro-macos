@@ -68,7 +68,7 @@ dsc = "Platforms/OnePlus/caihongPkg/caihong.dsc"
 fd = "Build/caihongPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 preflight = ["scripts/prepare_pad_firmware.py"]
 submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Mu_Basecore"]
-packages = ["{uefi}", "{uefi}/Platforms/OnePlus", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Mu_Basecore", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{tree}/package", "{uefi}/BoardDarwinBoot", "{edk2}"]
+packages = ["{uefi}", "{uefi}/Platforms/OnePlus", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Mu_Basecore", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{uefi}/BoardDarwinBoot", "{tree}/package", "{edk2}"]
 
 [firmware.defines]
 DEVICE_MODEL = "0"

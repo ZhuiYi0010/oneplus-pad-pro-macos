@@ -7,7 +7,7 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.2.0-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![version](https://img.shields.io/badge/version-0.3.0-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
@@ -38,8 +38,8 @@
 | ✅ | 处理器与内存 | 八核全开，支持 4 域 CPU / L3 / DDR 动态调频；16 GB 机型可用物理内存约 14.33 GiB |
 | ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
 | ✅ | Apple 账户与服务 | 可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music；不支持依赖 Apple 安全芯片的高级数据保护 |
-| 🟡 | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，已提供 `Stage 0` 音量下直通 Android、`macos_nvram` 双槽启动守卫及 `boot-switch` 跨系统切换；平板端图形启动菜单待完善 |
-| 🟡 | 装机、升级与恢复 | 已提供预览优先的主机端统一工具（`scripts/pad_install.py`），支持 256 GB / 512 GB 动态分区、原厂防回滚预检、保留数据升级与一键恢复原厂 Android；平板端离线触控安装器暂未提供 |
+| 🟡 | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，已提供 `Stage 0` 音量下直通 Android、UEFI 中英双语启动菜单与 `EFI/PREV/` 双槽自动回退守卫，以及 macOS / Android 跨系统切换工具（待完整固件真机联调） |
+| 🟡 | 装机、升级与恢复 | 已提供 Windows 原生一键引导脚本（免 Linux 主机，支持主机代理缓存 USB 推送与平板 Wi-Fi 独立拉取双模式）、零 Apple 合规预编译分发校验、HTTP Range 按需拉取组装、256 GB / 512 GB 动态分区与原厂防回滚预检（发布资产尚需配合编译产物上传） |
 | ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新、全盘加密与 Rosetta x86 转译 |
 
 ### 显示与输入
@@ -93,7 +93,7 @@
 
 ## 构建与部署
 
-> **当前状态说明**：当前版本未提供预编译的平板端一键安装包，需通过 Linux 主机交叉编译、提取本机固件并通过 USB 引导部署。
+> **当前状态说明**：仓库已提供 Windows 免 Linux 一键引导脚本、平板内存安装器构建工具、零 Apple 合规预编译包校验/拉取与按需拉取苹果官方镜像在本机自动修补组装的完整链路。预编译 Release 资产发布前，仍需先在 Linux 环境编译一次基础固件与内核产出或提供本地镜像路径。
 
 完整安装、降级准备、多系统切换与调试说明请分别查阅：
 
@@ -103,22 +103,31 @@
 - **无线调试与远程切换**：[docs/wireless-debugging.md](docs/wireless-debugging.md)
 - **内屏显示与图形栈记录**：[docs/caihong-dpu.md](docs/caihong-dpu.md)
 
-统一主机端检查、基线预检、安装、升级与恢复命令概览（所有写入操作默认只读预览，确认无误后再加 `--execute`）：
+Windows 一键引导与主机端常用命令概览（所有写入操作均默认只读预览，确认无误后再执行）：
+
+```powershell
+# 方式一（Windows 免 Linux 推荐）：双击或命令行启动引导工具，自动读取系统代理
+.\install-windows.bat
+
+# 或命令行指定操作与代理（默认电脑端缓存后经 USB 推送到平板内存环境组装）
+pwsh -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897 -DryRun
+
+# 仅引导平板内存安装器，由平板连 Wi-Fi 独立拉取并修补
+pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -TabletProxy http://<局域网代理IP>:7897
+```
 
 ```sh
-# 1. 连机只读体检（核对型号、内存、存储、A/B 槽位、解锁状态与分区布局）
+# 跨平台统一命令行：连机只读体检与原厂防回滚（ARB）预检
 python3 scripts/pad_install.py inspect
-
-# 2. 原厂固件基线与防回滚（ARB）安全预检（可选，换包或降级前推荐）
 python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 
-# 3. 保存本机配置与设备树（供本地交叉编译构建使用）
-python3 scripts/detect_pad_device.py --save
+# 预编译包合规审计、打包与校验（严禁包含任何 Apple 文件或私有设备数据）
+python3 scripts/pad_prebuilt.py verify <release-dir>
 
-# 4. 预览并执行双系统装机、无损升级或一键恢复原厂 Android（详见 docs/INSTALL.md）
-python3 scripts/pad_install.py install --work out/install --erase-userdata --root-image <root> --data-image <data> --esp-image <boot.fat> --stage0 <stage0.bin> --uefi <uefi.img>
-python3 scripts/pad_install.py update --work out/install --esp-image <new-boot.fat>
-python3 scripts/pad_install.py restore-android --work out/restore --backup out/install/backup --erase-userdata
+# 跨平台一键引导、无损升级与一键恢复原厂 Android（详见 docs/INSTALL.md）
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
+python3 scripts/pad_install.py bootstrap --action upgrade --mode host-usb
+python3 scripts/pad_install.py bootstrap --action restore
 ```
 
 ## 工作原理

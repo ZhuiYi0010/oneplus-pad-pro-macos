@@ -30,8 +30,8 @@ class CommonPlatform ():
     Scopes = ('caihong', 'gcc_aarch64_linux', 'edk2-build')
     WorkspaceRoot = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     PackagesPath = (
+        "BoardDarwinBoot",
         "UniXNU/package",
-        "UniXNU/drivers/DarwinBoot",
         "Platforms/OnePlus",
         "Common/Mu",
         "Common/Mu_OEM_Sample",

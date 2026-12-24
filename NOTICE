@@ -32,6 +32,11 @@ Source only; build outputs must not be distributed
     package/PadIrisHfi.c
     package/PadIrisHfi.h
 
+  The following standalone GPL-2.0-only tools and init scripts are executed as
+  separate processes and are never imported into BSD-2-Clause-Patent modules:
+    boot/installer/init
+    tools/apple_aea.py
+
   The following files carry MIT SPDX headers:
     package/PadA750CacheRanges.inc
     package/PadA750Segments.inc
@@ -60,8 +65,9 @@ breezeczz/UniXNU-caihong (BSD-2-Clause-Patent, with per-file SPDX tags)
 UniXNU/UniXNU (BSD-2-Clause-Patent)
   https://github.com/UniXNU/UniXNU
   Shared build system, macOS 27 OS profile, ArmDTPlatform, ArmCpu,
-  DarwinBoot, XnuPrelink, AppleKeyStoreState, SoftwareAES, VerifiedRoot and
-  reusable ARM64/UEFI support components.
+  DarwinBoot, XnuPrelink, AppleKeyStoreState, SoftwareAES, VerifiedRoot,
+  HTTP Range IPSW fetching model (installer/apple_inputs.py) and reusable
+  ARM64/UEFI support components.
 
 UniXNU/NativeMetal & UniXNU/Adreno740 (BSD-2-Clause-Patent / MIT)
   https://github.com/UniXNU/NativeMetal
@@ -84,16 +90,23 @@ Apple Open Source XNU (APSL-2.0)
   Upstream XNU kernel source (xnu-12377.121.6), fetched externally at build
   time and patched by patches/xnu/.
 
-yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
+yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, with standalone GPL-2.0-only tools)
   https://github.com/yzddmr6/onepluspad-2pro-macos
   Commit f28ed30f854dd3304d0c65c71bffe3bf76ce8f70:
   Adapted Stage 0 pre-OS boot selector (boot/stage0/), dual-slot CRC-32 boot
-  guard (boot/guard/boot_guard.h, installer/boot_guard.py), Android v4 boot_a
-  AVB hooking/unhooking design (tools/boot_hook.py), cross-OS boot-switch
-  architecture (userland/boot-switch/), and repository documentation/security
-  standards. Also carries upstream attribution to Project-SunUEFI
-  (e195e1c7f11a2beb89648abf5c74b72d9071a66d) and lenzhang/UniXNU-xiaomipad8pro
-  (626df2c13c9c7af5fab29d2bdb9c8386e18b1e47) in boot/stage0/.
+  guard (boot/guard/boot_guard.h, installer/boot_guard.py), UEFI boot handoff
+  and picker layout policies (boot/handoff_policy.h, boot/picker_ui.h),
+  Android v4 boot_a AVB hooking/unhooking design (tools/boot_hook.py),
+  zero-Apple prebuilt archive layout (installer/prebuilt.py), USB framed
+  transport protocol (installer/usb_transport.py, installer/tablet_server.py),
+  cross-OS boot-switch architecture (userland/boot-switch/), standalone
+  GPL-2.0-only RAM installer init (boot/installer/init, originally derived
+  from yzddmr6/onepluspad-2pro-mainline 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf)
+  and standalone GPL-2.0-only AEA1 decryption CLI (tools/apple_aea.py), plus
+  repository documentation/security standards. Also carries upstream
+  attribution to Project-SunUEFI (e195e1c7f11a2beb89648abf5c74b72d9071a66d)
+  and lenzhang/UniXNU-xiaomipad8pro (626df2c13c9c7af5fab29d2bdb9c8386e18b1e47)
+  in boot/stage0/.
 
 limingerf/UniXNU-tb710fu (BSD-2-Clause-Patent)
   https://github.com/limingerf/UniXNU-tb710fu

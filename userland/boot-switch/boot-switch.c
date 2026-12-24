@@ -12,7 +12,14 @@
 #include "../../boot/stage0/handoff.h"
 #include "../../boot/guard/boot_guard.h"
 
-static const char *const targets[] = {"none", "android", "macos", NULL, "menu", "fastboot"};
+static const char *const targets[] = {
+    [STAGE0_ID_NONE] = "none",
+    [STAGE0_ID_ANDROID] = "android",
+    [STAGE0_ID_MACOS] = "macos",
+    [STAGE0_ID_LINUX] = NULL,
+    [STAGE0_ID_MENU] = "menu",
+    [STAGE0_ID_FASTBOOT] = "fastboot",
+};
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -157,7 +164,7 @@ static int guard(int clear)
 
 static int status(void)
 {
-    if (next_target(0)) return -1;
+    if (next_target(STAGE0_ID_NONE)) return -1;
     return guard(0);
 }
 #else
@@ -178,7 +185,7 @@ int main(int argc, char **argv)
     } else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--no-reboot"))) &&
                !strcmp(argv[1], "next")) {
         unsigned id;
-        for (id = 1; id <= STAGE0_ID_FASTBOOT; ++id)
+        for (id = STAGE0_ID_ANDROID; id <= STAGE0_ID_FASTBOOT; ++id)
             if (targets[id] && !strcmp(targets[id], argv[2])) break;
         if (id > STAGE0_ID_FASTBOOT) goto usage;
         rc = next_target(id);

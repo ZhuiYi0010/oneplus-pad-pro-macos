@@ -1,0 +1,511 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""可复现的板级预构建包、发布清单与本地合规检查。"""
+
+from collections.abc import Mapping
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import urllib.parse
+import urllib.request
+
+from .state import atomic_write, file_sha256
+
+MANIFEST_FORMAT = 1
+MANIFEST_NAME = "prebuilt-manifest.json"
+SUMS_NAME = "PREBUILT-SHA256SUMS"
+INSTALLER_NAME = "installer.img"
+DEFAULT_RELEASE_BASE = "https://github.com/xin1104/oneplus-pad-pro-macos/releases/download"
+ARCHIVE_NAMES = {
+    "boot": "caihong-prebuilt-boot.tar.zst",
+    "kernel": "caihong-prebuilt-kernel.tar.zst",
+    "userland": "caihong-prebuilt-userland.tar.zst",
+    "host_tools": "caihong-prebuilt-host-tools.tar.zst",
+}
+
+FORBIDDEN_SUBSTRINGS = (
+    "kernelcollection", "boot.fat", "boot.img", "unixnu-root", "unixnu-data",
+    "esp.fat", "apple.trustcache", "graphics.trustcache", "macosx", "iphoneos",
+    "kernel_debug_kit", "command_line_tools", "cltools", "libclang_rt.cc_kext",
+    "corefp", "fairplay", "device.json", "device.local.json", "local.toml",
+    "evidence/", "amss.bin", "regdb.bin", "board-2.bin", "wcn7850/", "adreno750/",
+    "novatek/", "identity.bin",
+)
+FORBIDDEN_SUFFIXES = (".dmg", ".ipsw", ".xip", ".pkg", ".aea", ".fcs.pem", ".mbn", ".mdt")
+FORBIDDEN_KERNEL_MARKERS = (
+    b"libclang_rt.cc_kext", b"LLVM_PROFILE_FILE", b"___llvm_profile_register_function",
+    b"lprofGetHostName", b"com.apple.kec.corecrypto",
+)
+
+
+class ComplianceError(ValueError):
+    """发布材料包含受限输入或不安全路径。"""
+
+
+def audit_member_name(rel_posix_path):
+    name = str(rel_posix_path)
+    path = PurePosixPath(name)
+    if (not path.parts or path.is_absolute() or PureWindowsPath(name).drive
+            or path.as_posix() != name or re.search(r'[\\:\x00-\x1f<>|"?*]', name)
+            or any(p.endswith((" ", ".")) or re.fullmatch(
+                r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", p) for p in path.parts)):
+        raise ComplianceError(f"不安全的成员名 {name!r}")
+    lower = name.casefold()
+    if (any(s in lower + "/" for s in FORBIDDEN_SUBSTRINGS)
+            or any(p.endswith(FORBIDDEN_SUFFIXES) for p in lower.split("/"))):
+        raise ComplianceError(f"禁止发布 {name}")
+
+
+def _scan(stream, name, kind):
+    if kind != "kernel" and not any(s in name.casefold() for s in ("mach.", "kernel")):
+        return
+    tail = b""
+    overlap = max(map(len, FORBIDDEN_KERNEL_MARKERS)) - 1
+    while block := stream.read(1 << 20):
+        data = tail + block
+        for marker in FORBIDDEN_KERNEL_MARKERS:
+            if marker in data:
+                raise ComplianceError(f"{name} 含受限内核标记 {marker.decode()}")
+        tail = data[-overlap:]
+
+
+def _link(name, target):
+    # 归档内的链接只允许指向同目录或子目录，禁止跨平台路径别名。
+    audit_member_name(target)
+    audit_member_name((PurePosixPath(name).parent / target).as_posix())
+
+
+def _tree(directory):
+    root = Path(directory)
+    if root.is_symlink() or not root.is_dir():
+        raise ComplianceError(f"暂存目录无效 {root}")
+    for folder, dirs, files in os.walk(root, onerror=_raise_walk_error):
+        for entry in dirs + files:
+            path = Path(folder) / entry
+            if getattr(path, "is_junction", lambda: False)():
+                raise ComplianceError(f"禁止目录联接 {path}")
+            yield path.relative_to(root).as_posix(), path
+
+
+def _raise_walk_error(error):
+    raise error
+
+
+def _check_items(items, kind):
+    if isinstance(items, (str, os.PathLike)):
+        items = _tree(items)
+    elif isinstance(items, Mapping):
+        items = items.items()
+    rows = []
+    for item in items:
+        if isinstance(item, (str, os.PathLike)):
+            name, source = Path(item).name, item
+        else:
+            name, source = item
+        if isinstance(name, Path) and isinstance(source, str):
+            source, name = name, source
+        name, path = str(name), Path(source)
+        audit_member_name(name)
+        mode = path.lstat().st_mode
+        info = tarfile.TarInfo(name)
+        if stat.S_ISLNK(mode):
+            info.type, info.mode = tarfile.SYMTYPE, 0o777
+            info.linkname = path.readlink().as_posix()
+            _link(name, info.linkname)
+        elif stat.S_ISDIR(mode):
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+        elif stat.S_ISREG(mode):
+            info.mode = 0o755 if mode & 0o111 else 0o644
+            info.size = path.stat().st_size
+            with path.open("rb") as stream:
+                _scan(stream, name, kind)
+        else:
+            raise ComplianceError(f"禁止特殊文件 {name}")
+        rows.append((info, path))
+    _check_layout([info for info, _ in rows])
+    return sorted(rows, key=lambda row: row[0].name)
+
+
+def _check_layout(members):
+    paths = {}
+    for info in members:
+        audit_member_name(info.name)
+        key = info.name.casefold()
+        if key in paths:
+            raise ComplianceError(f"重复成员 {info.name}")
+        paths[key] = info
+        if info.issym():
+            _link(info.name, info.linkname)
+        elif info.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            raise ComplianceError(f"禁止特殊成员 {info.name}")
+        if info.size < 0 or (not info.isfile() and info.size) or info.sparse is not None:
+            raise ComplianceError(f"非法成员大小或稀疏文件 {info.name}")
+    for key in paths:
+        for parent in PurePosixPath(key).parents:
+            ancestor = paths.get(str(parent))
+            if ancestor and not ancestor.isdir():
+                raise ComplianceError(f"禁止通过非目录成员写入 {key}")
+
+
+def audit_prebuilt_tree(directory, *, kind=None):
+    _check_items(directory, kind)
+
+
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_ZSTD_MAX_RAW_BLOCK = 128 * 1024
+
+
+def _zstd_raw_encode(raw, output):
+    """RFC 8878 Raw_Block 帧兜底，供缺少 zstd/3.14 的最小环境生成标准 .zst。"""
+    output.write(_ZSTD_MAGIC)
+    output.write(b"\x00\x40")  # FHD=0 (流式无校验), Window_Descriptor=0x40 (256 KiB >= 128 KiB 最大块)
+    chunk = raw.read(_ZSTD_MAX_RAW_BLOCK)
+    if not chunk:
+        output.write((1).to_bytes(3, "little"))
+        return
+    while True:
+        nxt = raw.read(_ZSTD_MAX_RAW_BLOCK)
+        last = 1 if not nxt else 0
+        header = last | (0 << 1) | (len(chunk) << 3)
+        output.write(header.to_bytes(3, "little"))
+        output.write(chunk)
+        if last:
+            break
+        chunk = nxt
+
+
+def _zstd_raw_decode(raw, output):
+    """解压 RFC 8878 Raw/RLE 块；遇到压缩块时明确提示安装 zstd 工具或 Python 3.14。"""
+    magic = raw.read(4)
+    if magic != _ZSTD_MAGIC:
+        raise ValueError("不是有效的 Zstandard 归档")
+    fhd_raw = raw.read(1)
+    if len(fhd_raw) != 1:
+        raise ValueError("Zstandard 帧头不完整")
+    fhd = fhd_raw[0]
+    single_segment = bool(fhd & 0x20)
+    checksum_flag = bool(fhd & 0x04)
+    dict_id_flag = fhd & 0x03
+    fcs_flag = (fhd >> 6) & 0x03
+    if not single_segment:
+        if len(raw.read(1)) != 1:
+            raise ValueError("Zstandard 窗口描述符不完整")
+    dict_bytes = (0, 1, 2, 4)[dict_id_flag]
+    if dict_bytes and len(raw.read(dict_bytes)) != dict_bytes:
+        raise ValueError("Zstandard 字典标识不完整")
+    fcs_bytes = (1 if single_segment else 0, 2, 4, 8)[fcs_flag]
+    if fcs_bytes and len(raw.read(fcs_bytes)) != fcs_bytes:
+        raise ValueError("Zstandard 帧长度字段不完整")
+    while True:
+        bh_raw = raw.read(3)
+        if len(bh_raw) != 3:
+            raise ValueError("Zstandard 块头不完整")
+        bh = int.from_bytes(bh_raw, "little")
+        last = bh & 1
+        btype = (bh >> 1) & 3
+        bsize = bh >> 3
+        if btype == 0:
+            data = raw.read(bsize)
+            if len(data) != bsize:
+                raise ValueError("Zstandard 原始块截断")
+            output.write(data)
+        elif btype == 1:
+            byte = raw.read(1)
+            if len(byte) != 1:
+                raise ValueError("Zstandard RLE 块截断")
+            output.write(byte * bsize)
+        elif btype == 2:
+            raise RuntimeError("请安装 zstd 命令、Python 3.14 compression.zstd 或 pip install zstandard 以解压压缩态归档")
+        else:
+            raise ValueError("Zstandard 保留块类型无效")
+        if last:
+            break
+    if checksum_flag and len(raw.read(4)) != 4:
+        raise ValueError("Zstandard 尾部校验和不完整")
+
+
+def _zstd(source, dest, *, decode=False):
+    cli = shutil.which("zstd")
+    if cli:
+        flags = ["-d"] if decode else ["-9", "-T1"]
+        with dest.open("wb") as output:
+            subprocess.run([cli, "-q", "-c", *flags, "--", str(source)], stdout=output, check=True)
+        return
+    try:
+        from compression import zstd
+        reader = lambda stream: zstd.open(stream, "rb")
+        writer = lambda stream: zstd.open(stream, "wb", level=9)
+    except ImportError:
+        try:
+            import zstandard
+        except ImportError:
+            with source.open("rb") as raw, dest.open("wb") as output:
+                if decode:
+                    _zstd_raw_decode(raw, output)
+                else:
+                    _zstd_raw_encode(raw, output)
+            return
+        reader = zstandard.ZstdDecompressor().stream_reader
+        writer = zstandard.ZstdCompressor(level=9).stream_writer
+    with source.open("rb") as raw, dest.open("wb") as output:
+        if decode:
+            with reader(raw) as stream:
+                shutil.copyfileobj(stream, output, 1 << 20)
+        else:
+            with writer(output) as stream:
+                shutil.copyfileobj(raw, stream, 1 << 20)
+
+
+def pack_archive(items, dest_zst, *, kind=None):
+    """输入可为暂存目录、{归档路径: 源路径} 或相应的二元组序列。"""
+    rows = _check_items(items, kind)
+    dest = Path(dest_zst)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        raw, packed = Path(temp) / "raw.tar", Path(temp) / "packed.zst"
+        with tarfile.open(raw, "w", format=tarfile.PAX_FORMAT) as archive:
+            for info, path in rows:
+                if info.isfile():
+                    with path.open("rb") as source:
+                        archive.addfile(info, source)
+                else:
+                    archive.addfile(info)
+        _zstd(raw, packed)
+        digest = file_sha256(packed)
+        packed.replace(dest)
+    return digest
+
+
+@contextmanager
+def _audited(archive_path, kind):
+    if kind is None and Path(archive_path).name == ARCHIVE_NAMES["kernel"]:
+        kind = "kernel"
+    with tempfile.TemporaryDirectory() as temp:
+        raw = Path(temp) / "raw.tar"
+        _zstd(Path(archive_path), raw, decode=True)
+        with tarfile.open(raw, "r:") as archive:
+            members = archive.getmembers()
+            _check_layout(members)
+            for info in members:
+                if info.isfile():
+                    with archive.extractfile(info) as stream:
+                        _scan(stream, info.name, kind)
+            yield archive, members
+
+
+def audit_prebuilt_archive(archive_path, *, kind=None):
+    with _audited(archive_path, kind):
+        pass
+
+
+def extract_archive(archive_path, dest_root, *, kind=None):
+    root = Path(dest_root)
+    with _audited(archive_path, kind) as (archive, members):
+        root.mkdir(parents=True, exist_ok=True)
+        if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+            raise ComplianceError("目标根目录禁止链接")
+        for info in members:
+            path = root
+            for part in PurePosixPath(info.name).parts:
+                path /= part
+                if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                    raise ComplianceError(f"目标路径已有链接 {path}")
+            if info.issym() and not (path.parent / info.linkname).resolve().is_relative_to(root.resolve()):
+                raise ComplianceError(f"链接越界 {info.name}")
+        for info in members:
+            path = root / info.name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if info.isdir():
+                path.mkdir(exist_ok=True)
+            elif info.issym():
+                path.symlink_to(info.linkname)
+            else:
+                with path.open("xb") as out, archive.extractfile(info) as src:
+                    shutil.copyfileobj(src, out, 1 << 20)
+                path.chmod(0o755 if info.mode & 0o111 else 0o644)
+
+
+def _version(version):
+    value = version or (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+    value = value.removeprefix("v")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value):
+        raise ValueError("发布版本无效")
+    return value
+
+
+def pack_release(stage_dirs, output_dir, *, version=None, components=None, installer_img=None):
+    if not stage_dirs or set(stage_dirs) - ARCHIVE_NAMES.keys():
+        raise ValueError("缺少暂存目录或包类型未知")
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = dict(format=MANIFEST_FORMAT, version=_version(version), components=components or {}, archives={})
+    sums = {}
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        folder = Path(tmp)
+        for kind, stage in sorted(stage_dirs.items()):
+            name = ARCHIVE_NAMES[kind]
+            if folder.resolve().is_relative_to(Path(stage).resolve()):
+                raise ValueError("发布目录不能位于暂存树内")
+            sums[name] = pack_archive(stage, folder / name, kind=kind)
+            manifest["archives"][kind] = dict(filename=name, size=(folder / name).stat().st_size,
+                                              sha256=sums[name])
+        if installer_img is not None:
+            path = folder / INSTALLER_NAME
+            shutil.copyfile(installer_img, path)
+            sums[path.name] = file_sha256(path)
+            manifest["installer"] = dict(filename=path.name, size=path.stat().st_size, sha256=sums[path.name])
+        (folder / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                                            encoding="utf-8", newline="\n")
+        sums[MANIFEST_NAME] = file_sha256(folder / MANIFEST_NAME)
+        if any(path.name not in sums for path in output.glob("*.tar.zst")) or (
+                installer_img is None and (output / INSTALLER_NAME).exists()):
+            raise ValueError("发布目录包含其他版本的多余产物")
+        for name in sums:
+            (folder / name).replace(output / name)
+        atomic_write(output / SUMS_NAME, "".join(f"{sums[n]}  {n}\n" for n in sorted(sums)).encode())
+    return manifest
+
+
+def _parse_sums(data):
+    sums = {}
+    allowed = {MANIFEST_NAME, INSTALLER_NAME, *ARCHIVE_NAMES.values()}
+    for line in data.decode("ascii").splitlines():
+        digest, _, name = line.partition("  ")
+        if name not in allowed or name in sums or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("SHA-256 清单格式错误或文件重复")
+        sums[name] = digest
+    if MANIFEST_NAME not in sums:
+        raise ValueError("缺少发布清单摘要")
+    return sums
+
+
+def _checked_manifest(path, sums):
+    if path.is_symlink() or file_sha256(path) != sums[MANIFEST_NAME]:
+        raise ValueError("发布清单 SHA-256 不匹配")
+    manifest = json.loads(path.read_bytes())
+    if (manifest.get("format") != MANIFEST_FORMAT or not manifest.get("archives")
+            or not isinstance(manifest["archives"], dict)):
+        raise ValueError("发布清单格式无效")
+    assets = {}
+    for kind, entry in manifest["archives"].items():
+        if kind not in ARCHIVE_NAMES:
+            raise ValueError(f"未知包类型 {kind}")
+        assets[ARCHIVE_NAMES[kind]] = entry
+    if "installer" in manifest:
+        assets[INSTALLER_NAME] = manifest["installer"]
+    if set(sums) != {*assets, MANIFEST_NAME}:
+        raise ValueError("两份发布清单的文件列表不一致")
+    for name, entry in assets.items():
+        if (entry.get("filename") != name or entry.get("sha256") != sums[name]
+                or type(entry.get("size")) is not int or entry["size"] < 0):
+            raise ValueError(f"发布清单记录不一致 {name}")
+    return manifest, assets
+
+
+def verify_release_dir(release_dir, *, audit=True):
+    root = Path(release_dir)
+    sums = _parse_sums((root / SUMS_NAME).read_bytes())
+    manifest, assets = _checked_manifest(root / MANIFEST_NAME, sums)
+    files = {p.name for p in root.iterdir() if p.name.lower().endswith(".tar.zst") or p.name == INSTALLER_NAME}
+    if files != set(assets):
+        raise ValueError("发布目录与清单不符")
+    for name, entry in assets.items():
+        path = root / name
+        if (path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]
+                or file_sha256(path) != sums[name]):
+            raise ValueError(f"{name} SHA-256 校验失败")
+    if audit:
+        for kind, entry in manifest["archives"].items():
+            audit_prebuilt_archive(root / entry["filename"], kind=kind)
+    return manifest
+
+
+def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BASE,
+                     assets=None, proxy=None, timeout=60, progress_cb=None):
+    from .apple_inputs import build_url_opener
+
+    root = Path(cache_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    version = _version(version)
+    base = f"{release_base.rstrip('/')}/v{version}/"
+    if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
+        raise ValueError("发布地址必须使用 HTTP(S)")
+    opener = build_url_opener(proxy)
+
+    def fetch(name, digest, size=None):
+        dest = root / name
+        partial = root / (name + ".partial")
+        if dest.is_symlink() or partial.is_symlink() or (partial.exists() and partial.stat().st_nlink > 1):
+            raise ValueError("下载目标禁止链接")
+        if dest.is_file() and file_sha256(dest) == digest and (size is None or dest.stat().st_size == size):
+            return dest
+        offset = partial.stat().st_size if partial.is_file() else 0
+        if offset and size is None and file_sha256(partial) == digest:
+            partial.replace(dest)
+            return dest
+        if size is not None and offset >= size:
+            if offset == size and file_sha256(partial) == digest:
+                partial.replace(dest)
+                return dest
+            offset = 0
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        with opener.open(urllib.request.Request(base + name, headers=headers), timeout=timeout) as reply:
+            if reply.status == 200:
+                offset = 0
+            elif reply.status == 206 and offset:
+                header = reply.headers.get("Content-Range", "")
+                if size is None:
+                    total = header.rpartition("/")[2]
+                    if not total.isdecimal() or int(total) > 4 << 20:
+                        raise ValueError("清单续传大小无效")
+                    size = int(total)
+                if (offset >= size or header != f"bytes {offset}-{size - 1}/{size}"
+                        or reply.headers.get("Content-Length") != str(size - offset)):
+                    raise ValueError("续传响应范围无效")
+            else:
+                raise ValueError("下载响应无效")
+            done = offset
+            with partial.open("ab" if offset else "wb") as stream:
+                while block := reply.read(1 << 20):
+                    done += len(block)
+                    if done > (size if size is not None else 4 << 20):
+                        raise ValueError(f"{name} 超过清单大小")
+                    stream.write(block)
+                    if progress_cb:
+                        progress_cb(name, done, size)
+        if size is not None and done != size:
+            raise ValueError(f"{name} 下载不完整")
+        if file_sha256(partial) != digest:
+            partial.unlink()
+            raise ValueError(f"{name} SHA-256 校验失败")
+        partial.replace(dest)
+        return dest
+
+    # SHA256SUMS 是发布入口，必须由可信发布源提供。
+    with opener.open(base + SUMS_NAME, timeout=timeout) as response:
+        if response.status != 200:
+            raise ValueError("摘要下载失败")
+        raw = response.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("摘要文件过大")
+    sums = _parse_sums(raw)
+    manifest, entries = _checked_manifest(fetch(MANIFEST_NAME, sums[MANIFEST_NAME]), sums)
+    if manifest["version"] != version:
+        raise ValueError("请求版本与发布清单不一致")
+    if isinstance(assets, str):
+        assets = [assets]
+    requested = entries if assets is None else [ARCHIVE_NAMES.get(a, a) for a in assets]
+    for name in requested:
+        if name not in entries:
+            raise ValueError(f"发布中没有 {name}")
+        fetch(name, sums[name], entries[name]["size"])
+    atomic_write(root / SUMS_NAME, raw)
+    return manifest

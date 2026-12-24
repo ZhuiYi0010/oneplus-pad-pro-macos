@@ -7,6 +7,8 @@
     <string>org.opd2404.boot-healthy</string>
     <key>RunAtLoad</key>
     <true/>
+    <key>StandardErrorPath</key>
+    <string>/private/var/log/opd2404-boot-healthy.log</string>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/sh</string>
@@ -15,7 +17,12 @@
 while [ "$i" -lt 60 ]; do
     if /usr/bin/pgrep -x WindowServer &gt;/dev/null; then
         /bin/sleep 5
-        /usr/bin/pgrep -x WindowServer &gt;/dev/null &amp;&amp; exec /usr/local/bin/boot-switch clear-attempts
+        if /usr/bin/pgrep -x WindowServer &gt;/dev/null; then
+            if [ -x /private/var/ngpu/bin/boot-switch ]; then
+                exec /private/var/ngpu/bin/boot-switch clear-attempts
+            fi
+            exec /usr/local/bin/boot-switch clear-attempts
+        fi
     fi
     /bin/sleep 1
     i=$((i+1))

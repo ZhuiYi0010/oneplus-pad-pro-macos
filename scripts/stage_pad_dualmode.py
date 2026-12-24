@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import secrets
 import shutil
 import struct
@@ -14,15 +15,34 @@ import uuid
 import zlib
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stage_pad_scoped_gpu import (
-    ADDON, CORE_SCRIPTS, PAYLOAD, ROOT,
-    entries, inventory, read, sha, trust_modules, write_json, write_ufs_fat,
-)
-from pad_adt_identity import add_board_serial_number, add_board_soc_name, add_board_syscfg_v2
-from pad_adt_identity import _walk_adt
-from build_pad_bluetooth import add_bluetooth_properties
-from prepare_pad_touch_inputs import probe_firmware
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+
+def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
+    """校验整个构建结果后再一起写入，避免失败时留下部分文件或信任项。"""
+    directory = Path(boot_switch_dir)
+    manifest = directory / "report.json"
+    if not required and not manifest.exists():
+        return None
+    report = json.loads(manifest.read_bytes())
+    if not isinstance(report, dict) or report.get("built") is not True or not isinstance(report.get("files"), dict):
+        raise ValueError("boot-switch 构建报告无效")
+    cdhash = report.get("cdhash")
+    if not isinstance(cdhash, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", cdhash):
+        raise ValueError("boot-switch CDHash 无效")
+    staged = {}
+    for name, mode in (("bin/boot-switch", 0o755),
+                       ("Library/LaunchDaemons/org.opd2404.boot-healthy.plist", 0o644)):
+        data = (directory / name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if report["files"].get(name) != digest or (name == "bin/boot-switch" and report.get("sha256") != digest):
+            raise ValueError(f"{name} SHA-256 不匹配")
+        staged[name] = (mode, data)
+    files.update(staged)
+    if not any(h.lower() == cdhash.lower() for h in extra_cdhashes):
+        extra_cdhashes.append(cdhash)
+    return report
 
 
 def upgrade_nvram_proxy(data):
@@ -32,6 +52,8 @@ def upgrade_nvram_proxy(data):
     the default 8 KiB bank only has a 2 KiB common partition and no system partition,
     causing powerd to fail writes with kIOReturnNoSpace -> 0xe00002ca every 10 seconds.
     """
+    from pad_adt_identity import _walk_adt
+
     nodes = {}
     if _walk_adt(data, 0, (), nodes)[0] != len(data):
         raise ValueError("Unexpected ADT length before NVRAM upgrade")
@@ -76,6 +98,8 @@ def upgrade_nvram_proxy(data):
 
 
 def add_touch_probe_firmware(data):
+    from pad_adt_identity import _walk_adt
+    from prepare_pad_touch_inputs import probe_firmware
     nodes = {}
     if _walk_adt(data, 0, (), nodes)[0] != len(data):
         raise ValueError("Unexpected ADT length")
@@ -95,6 +119,7 @@ def add_touch_probe_firmware(data):
 
 def remove_owner_module(path, cdhash):
     """Remove the single-entry module owned by the archived executable."""
+    from stage_pad_scoped_gpu import trust_modules
     digest = bytes.fromhex(cdhash)
     if len(digest) != 20:
         raise ValueError("Invalid archived executable CDHash")
@@ -122,6 +147,8 @@ def main() -> None:
                     default=ROOT / "evidence/direct-ufs-edge-kernel-build.json")
     ap.add_argument("--coverd", type=Path,
                     default=ROOT / "out/power-caihong/coverd")
+    ap.add_argument("--boot-switch", type=Path, default=ROOT / "out/power-caihong/boot-switch")
+    ap.add_argument("--require-boot-switch", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
@@ -144,6 +171,14 @@ def main() -> None:
     ap.add_argument("--output", type=Path,
                     default=ROOT / "out/power-caihong/hid-standard-dualmode")
     args = ap.parse_args()
+
+    # 只有完整打包才需要上游工具和设备输入。
+    from stage_pad_scoped_gpu import (
+        ADDON, PAYLOAD, entries, inventory, read, sha,
+        trust_modules, write_json, write_ufs_fat,
+    )
+    from pad_adt_identity import _walk_adt, add_board_serial_number, add_board_soc_name, add_board_syscfg_v2
+    from build_pad_bluetooth import add_bluetooth_properties
 
     build = read(args.kernel_build)
     kernel = ROOT / build["kernel"]
@@ -272,6 +307,9 @@ def main() -> None:
             if gpu_meta.get("turnip"):
                 extra_cdhashes.append(gpu_meta["turnip"]["cdhash"])
             runtime["plugin_metadata"] = str((args.gpu_bundle / "plugin-build.json").resolve().relative_to(ROOT))
+        boot_switch = stage_boot_switch_into_addon(files, extra_cdhashes, args.boot_switch, args.require_boot_switch)
+        if boot_switch:
+            payload.update(boot_switch_sha256=boot_switch["sha256"], boot_switch_cdhash=boot_switch["cdhash"])
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")
@@ -335,8 +373,8 @@ def main() -> None:
                 h + eng_entries[h] for h in sorted_hashes
             )
             final_modules.append(eng_mod)
-        if not (1 <= len(final_modules) <= 128):
-            raise ValueError(f"Trustcache module count out of DarwinBoot limit [1..128]: {len(final_modules)}")
+        if len(base_modules) != 3 or len(final_modules) != 4:
+            raise ValueError("信任缓存必须包含三个 Apple 模块和一个工程模块")
         cursor = 4 + 4 * len(final_modules)
         offsets = []
         for m in final_modules:

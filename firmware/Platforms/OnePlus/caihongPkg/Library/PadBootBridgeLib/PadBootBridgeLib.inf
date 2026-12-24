@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010019
+  BASE_NAME = PadBootBridgeLib
+  FILE_GUID = 9C73A267-FBCB-4BA6-AF91-8D231477C758
+  MODULE_TYPE = BASE
+  VERSION_STRING = 0.3
+  LIBRARY_CLASS = PadBootBridgeLib|DXE_DRIVER UEFI_DRIVER UEFI_APPLICATION
+
+[Sources]
+  PadBootBridge.c
+  PadBootBridgeLib.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  caihongPkg/caihong.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  ArmSmcLib
+
+[Protocols]
+  gEfiPartitionInfoProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid

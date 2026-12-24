@@ -2,14 +2,271 @@
 """平板安装、检查与恢复。"""
 
 import argparse
+import getpass
+import json
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
+from urllib.parse import urlsplit
+import zipfile
 import zlib
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from installer import executor
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from installer import executor, layout, prebuilt, tablet_setup, usb_transport
+from installer.state import file_sha256
+from scripts import pad_device_identity
+from tools.build_installer_img import inspect_installer_img
+
+
+def _bootstrap_options(sub):
+    sub.add_argument("--action", choices=tablet_setup.ACTIONS, default="install")
+    sub.add_argument("--mode", choices=("host-usb", "tablet-wifi"), default="host-usb")
+    sub.add_argument("--proxy", help="电脑下载代理")
+    sub.add_argument("--release-base", default=prebuilt.DEFAULT_RELEASE_BASE)
+    sub.add_argument("--version", default=(ROOT / "VERSION").read_text().strip())
+    sub.add_argument("--cache-dir", type=Path, default=Path(".cache/pad-installer"))
+    sub.add_argument("--ipsw", default=layout.BOARD["ipsw"]["url"])
+    sub.add_argument("--installer-img", type=Path, help="本地安装镜像")
+    sub.add_argument("--transport", choices=("auto", "serial", "adb"), default="auto")
+    sub.add_argument("--port", help="安装器串口")
+    sub.add_argument("--wifi-ssid")
+    sub.add_argument("--wifi-psk")
+    sub.add_argument("--tablet-proxy", help="平板可访问的下载代理")
+    sub.add_argument("--data-gib", type=int, help="macOS 数据分区容量")
+    sub.add_argument("--dry-run", action="store_true", help="只读预览")
+    sub.add_argument("--yes", action="store_true", help="预览后直接执行")
+
+
+def _tool(name, runner, serial, *args, timeout=15):
+    result = runner([name, "-s", serial, *map(str, args)], capture_output=True,
+                    text=True, timeout=timeout, check=True, errors="replace")
+    if name == "adb":
+        return result.stdout.strip()
+    return "\n".join(s for s in (result.stdout, result.stderr) if s).strip()
+
+
+def _fastboot_info(serial, runner, model=None):
+    def variable(name):
+        text = _tool("fastboot", runner, serial, "getvar", name)
+        value = re.search(rf"(?m)\b{re.escape(name)}:\s*(\S+)", text)
+        return value[1] if value else ""
+
+    return dict(serial=serial, mode="fastboot", model=model or variable("product"),
+                current_slot=variable("current-slot").lstrip("_"),
+                unlocked=variable("unlocked").lower() in ("yes", "true", "1"),
+                battery_percent=None, charging=False)
+
+
+def _check_device(info):
+    if info["model"] not in ("OPD2404", "OPD2403"):
+        raise ValueError("仅支持 OPD2404 和 OPD2403")
+    if info["current_slot"] != "a":
+        raise ValueError("请先在原厂系统切换到 A 槽")
+    if not info["unlocked"]:
+        raise ValueError("请先解锁引导加载程序")
+    level = info.get("battery_percent")
+    minimum = 15 if info.get("charging") else 30
+    if level is not None and not minimum <= level <= 100:
+        raise ValueError(f"电量过低，请充电至 {minimum}% 以上")
+    return info
+
+
+def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
+    serial = pad_device_identity.resolve_serial(explicit=args.serial, autodetect=False)
+    if not serial:
+        found = set()
+        for tool, runner in (("adb", adb), ("fastboot", fastboot)):
+            try:
+                result = runner([tool, "devices"], capture_output=True, text=True, check=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            for line in result.stdout.splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and fields[1] in ("device", "recovery", "fastboot") and ":" not in fields[0]:
+                    found.add(fields[0])
+        if len(found) != 1:
+            raise ValueError("请连接一台平板或用 --serial 指定设备")
+        serial = pad_device_identity.resolve_serial(explicit=found.pop(), autodetect=False)
+
+    def query(*command):
+        return _tool("adb", adb, serial, *command)
+
+    try:
+        mode = query("get-state")
+    except (OSError, subprocess.SubprocessError):
+        return _check_device(_fastboot_info(serial, fastboot))
+    if mode not in ("device", "recovery"):
+        raise ValueError("请允许 USB 调试或进入引导加载程序")
+    props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", query("shell", "getprop")))
+    locked = props.get("ro.boot.flash.locked")
+    unlocked = locked == "0" if locked else props.get("ro.boot.vbmeta.device_state") == "unlocked"
+    try:
+        battery = query("shell", "dumpsys", "battery")
+    except subprocess.SubprocessError:
+        battery = ""
+    level = re.search(r"\blevel:\s*(\d+)", battery)
+    charging = bool(re.search(r"\bstatus:\s*(?:2|5)\b", battery))
+    percent = int(level[1]) if level else None
+    if percent is None:
+        try:
+            raw = query("shell", "cat", "/sys/class/power_supply/battery/capacity")
+            percent = int(raw) if raw.isdecimal() else None
+            charging = query("shell", "cat", "/sys/class/power_supply/battery/status") in ("Charging", "Full")
+        except subprocess.SubprocessError:
+            pass
+    return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
+                              model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
+                              current_slot=props.get("ro.boot.slot_suffix", "").lstrip("_"),
+                              battery_percent=percent, charging=charging))
+
+
+def plan_bootstrap(args, info):
+    _check_device(info)
+    if args.data_gib is not None and (args.action != "install" or args.data_gib < layout.CFG["min_data_gib"]):
+        raise ValueError("首次安装的 Data 分区至少需要 32 GiB")
+    wifi = args.mode == "tablet-wifi" and args.action != "restore"
+    for url in (args.proxy, args.tablet_proxy, args.release_base):
+        if url and (urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname):
+            raise ValueError("请使用 HTTP 或 HTTPS 地址")
+    if args.action != "restore" and not args.ipsw.startswith(("https://", "http://")):
+        if wifi:
+            raise ValueError("平板下载需要可访问的 IPSW 网址")
+        if not Path(args.ipsw).expanduser().is_file():
+            raise ValueError("找不到本地 IPSW 文件")
+    version = prebuilt._version(args.version)
+    cache = args.cache_dir / ("v" + version)
+    release = cache / "release"
+    image = args.installer_img or release / prebuilt.INSTALLER_NAME
+    if args.installer_img:
+        inspect_installer_img(image)
+    steps = ["校验本地安装镜像" if args.installer_img else "下载或校验缓存中的安装镜像"]
+    if not wifi and args.action != "restore":
+        steps.append("在电脑缓存并校验发布包和所需的 IPSW 组件")
+    if info["mode"] != "fastboot":
+        steps.append("重启到引导加载程序，复查解锁状态和 A 槽")
+    steps.extend(["通过 fastboot 临时启动安装镜像", "连接平板安装器并核对序列号"])
+    if wifi:
+        steps.append("交接 Wi-Fi 配置，平板独立执行后续步骤")
+    steps.append("检查电量、磁盘和分区表，核对原厂备份")
+    if args.action == "restore":
+        steps.append("恢复原厂引导和分区表，清空 Android 与 macOS 数据")
+    else:
+        steps.append("平板下载并校验发布包" if wifi else "通过 USB 传输并校验发布包")
+        if args.action == "install":
+            steps.append("清空 Android 数据，准备磁盘暂存区")
+            steps.append("平板下载并校验根镜像" if wifi else "通过 USB 分块写入并校验根镜像")
+            steps.append("组装根镜像和 Data 卷，提交分区表及双系统引导")
+        else:
+            steps.append("保留上一版 EFI，更新引导并保留数据卷")
+    steps.append("校验写入结果并锁定磁盘")
+    return dict(info=info, cache=cache, release=release, image=image, version=version, wifi=wifi, steps=steps)
+
+
+def _cache_inputs(args, plan):
+    release = plan["release"]
+    host = not plan["wifi"] and args.action != "restore"
+    uploads = []
+    if host or not args.installer_img:
+        manifest = prebuilt.download_release(
+            release, version=plan["version"], release_base=args.release_base,
+            assets=None if host else [prebuilt.INSTALLER_NAME], proxy=args.proxy)
+        if host:
+            prebuilt.verify_release_dir(release, audit=False)
+            if not {"boot", "kernel", "userland"} <= manifest["archives"].keys():
+                raise ValueError("发布包缺少启动、内核或用户组件")
+            names = [prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME]
+            names += [item["filename"] for item in manifest["archives"].values()]
+            if "installer" in manifest:
+                names.append(prebuilt.INSTALLER_NAME)
+            uploads.extend((release / name, "release/" + name) for name in names)
+    image = plan["image"]
+    inspect_installer_img(image)
+    digest = file_sha256(image)
+    if args.installer_img:
+        sidecar = image.with_name(image.name + ".sha256")
+        sums = image.parent / prebuilt.SUMS_NAME
+        if sidecar.is_file():
+            if not sidecar.read_text().lower().startswith(digest):
+                raise ValueError("本地安装镜像 SHA-256 不符")
+        elif sums.is_file() and image.name == prebuilt.INSTALLER_NAME:
+            if prebuilt._parse_sums(sums.read_bytes()).get(image.name) != digest:
+                raise ValueError("本地安装镜像 SHA-256 不符")
+    if host:
+        apple = tablet_setup.fetch_apple(args.ipsw, plan["cache"] / "apple", args.action, args.proxy, host=True)
+        uploads.extend((path, "apple/" + name) for name, path in apple.items())
+    return digest, [(path, target, file_sha256(path)) for path, target in uploads]
+
+
+def _boot(args, plan, digest, adb, fastboot):
+    info = plan["info"]
+    serial = info["serial"]
+    if file_sha256(plan["image"]) != digest:
+        raise ValueError("安装镜像已改变")
+    if info["mode"] != "fastboot":
+        _tool("adb", adb, serial, "reboot", "bootloader")
+    _check_device(_fastboot_info(serial, fastboot, info["model"]))
+    _tool("fastboot", fastboot, serial, "boot", plan["image"], timeout=180)
+
+
+def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subprocess.run,
+                      transport_factory=usb_transport.open_tablet_transport, confirm=input):
+    if plan is None:
+        plan = plan_bootstrap(args, preflight_bootstrap(args, adb=adb, fastboot=fastboot))
+    info = plan["info"]
+    serial = info["serial"]
+    print(f"{info['model']}  {serial}  A 槽  v{plan['version']}")
+    print(f"缓存目录  {plan['cache']}")
+    state = "已存在" if plan["image"].is_file() else "待下载"
+    print(f"安装镜像  {plan['image']}（{state}）")
+    if args.action == "install":
+        print(f"Data 容量  至少 {args.data_gib} GiB" if args.data_gib else "Data 容量  按磁盘大小分配")
+    for index, step in enumerate(plan["steps"], 1):
+        print(f"{index}. {step}")
+    if args.dry_run:
+        print("只读预览完成")
+        return plan
+    if not args.yes and confirm("确认继续？[y/N] ").strip().lower() not in ("y", "yes"):
+        print("已取消")
+        return plan
+    params = dict(action=args.action, version=plan["version"], serial=serial, confirmed=True,
+                  erase_userdata=args.action in ("install", "restore"), data_gib=args.data_gib)
+    if plan["wifi"]:
+        ssid = args.wifi_ssid or (None if args.yes else input("Wi-Fi 名称  ").strip())
+        if not ssid:
+            raise ValueError("请通过 --wifi-ssid 指定网络")
+        psk = args.wifi_psk
+        if psk is None and not args.yes:
+            psk = getpass.getpass("Wi-Fi 密码（开放网络留空）  ")
+        tablet_setup.wifi_config(ssid, psk)
+        params.update(wifi_ssid=ssid, wifi_psk=psk, proxy=args.tablet_proxy,
+                      ipsw=args.ipsw, release_base=args.release_base)
+    digest, uploads = _cache_inputs(args, plan)
+    _boot(args, plan, digest, adb, fastboot)
+    request = json.dumps(params, separators=(",", ":"))
+    with transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120) as channel:
+        if channel.command("ping") != "pong" or json.loads(channel.command("info")).get("serial") != serial:
+            raise ValueError("连接的平板与预检设备不一致")
+        if plan["wifi"]:
+            channel.command("wifi-setup " + request)
+            print("平板已接手下载与安装")
+            return plan
+        try:
+            channel.command("unlock-disk " + request)
+            for path, target, sha in uploads:
+                if target.endswith((".aea", ".raw.dmg")):
+                    channel.send_window(path, target, 0, sha)
+                else:
+                    channel.send_file(path, target, sha)
+            if args.action != "restore":
+                channel.command("run-assemble " + request)
+            channel.command("run-apply " + request)
+        finally:
+            channel.command("lock-disk")
+    print("操作完成")
+    return plan
 
 
 def parser():
@@ -17,12 +274,14 @@ def parser():
     root.add_argument("--serial", help="USB 序列号")
     commands = root.add_subparsers(dest="command", required=True)
 
-    def command(name, help_text):
-        sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
+    def command(name, help_text, aliases=()):
+        sub = commands.add_parser(name, aliases=aliases, help=help_text, allow_abbrev=False)
+        sub.set_defaults(command=name)
         sub.add_argument("--serial", default=argparse.SUPPRESS, help="USB 序列号")
         return sub
 
-    command("inspect", "只读检查设备")
+    _bootstrap_options(command("bootstrap", "临时启动平板安装器"))
+    command("inspect", "只读检查设备", ["status"])
     baseline = command("baseline-check", "检查原厂系统基线与降级风险")
     baseline.add_argument("package_path", nargs="?", type=Path, help="官方全量包 payload.bin 或解包镜像目录")
     baseline.add_argument("--package", "--ota", dest="package", type=Path, help="官方全量包 payload.bin 或解包镜像目录")
@@ -30,11 +289,17 @@ def parser():
     switch.add_argument("target", choices=["android", "macos", "menu", "fastboot"])
     switch.add_argument("--no-reboot", action="store_true", help="仅设置目标")
     install = command("install", "安装 macOS")
-    update = command("update", "更新启动文件")
-    restore = command("restore-android", "恢复 Android")
-    for sub in (install, update, restore):
+    preview = command("plan", "只读预览安装布局")
+    update = command("update", "更新启动文件", ["upgrade"])
+    restore = command("restore-android", "恢复 Android", ["restore"])
+    for sub in (install, update, restore, preview):
         sub.add_argument("--work", type=Path, default=Path("out/install"), help="事务目录")
-        sub.add_argument("--execute", action="store_true", help="执行操作，默认只读预览")
+        if sub is not preview:
+            sub.add_argument("--execute", action="store_true", help="执行操作，默认只读预览")
+    preview.set_defaults(command="install", execute=False)
+    capacity = preview.add_mutually_exclusive_group()
+    capacity.add_argument("--macos-gib", type=int)
+    capacity.add_argument("--android-gib", type=int)
     for sub in (install, update):
         sub.add_argument("--esp-image", type=Path, help="1 GiB FAT32 启动镜像")
         sub.add_argument("--stage0", type=Path)
@@ -60,6 +325,9 @@ def parser():
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "bootstrap":
+            execute_bootstrap(args)
+            return 0
         t = executor.HostTransport(args.serial, getattr(args, "f2fs_shrink", None))
         if args.command == "inspect":
             executor.cmd_inspect(t)
@@ -75,7 +343,8 @@ def main(argv=None):
     except subprocess.SubprocessError as exc:
         print("外部命令执行失败", exc.cmd[0], file=sys.stderr)
         return 1
-    except (OSError, ValueError, RuntimeError, TypeError, KeyError, struct.error, zlib.error) as exc:
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, struct.error, zlib.error,
+            EOFError, zipfile.BadZipFile) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0

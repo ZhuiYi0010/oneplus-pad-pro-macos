@@ -1,0 +1,184 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+--- a/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -6,6 +6,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include <Library/PadBootBridgeLib.h>
+ 
+ #include <Protocol/SerialIo.h>
+ 
+@@ -44,6 +45,54 @@
+     Size = AsciiStrLen (Line);
+     mSerial->Write (mSerial, &Size, Line);
+   }
++}
++
++STATIC VOID EFIAPI
++PadMenuTick (EFI_EVENT Event, VOID *Context)
++{
++  (VOID)Event;
++  (VOID)Context;
++  PadBootBridgeWatchdogKick ();
++}
++
++STATIC EFI_STATUS
++PadConfigureMenu (UNIXNU_CONFIG *Config, UNIXNU_UI *Ui, CONST struct stage0_record *Handoff)
++{
++  CONST CHAR8 **Ids;
++  EFI_HANDLE MacVolume = NULL;
++  struct pad_menu_decision Decision;
++  CONST CHAR8 *Notice;
++  UINTN Index;
++
++  if (Config->EntryCount == 0 || Config->EntryCount > MAX_UINT32) {
++    return EFI_NOT_FOUND;
++  }
++  Ids = AllocatePool (Config->EntryCount * sizeof (*Ids));
++  if (Ids == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++  for (Index = 0; Index < Config->EntryCount; ++Index) {
++    UNIXNU_ENTRY *Entry = &Config->Entries[Index];
++    Ids[Index] = Entry->Id;
++    if (Entry->Type == UniXNUEntryXnu) {
++      Ids[Index] = "macos";
++      MacVolume = Entry->Volume;
++    }
++  }
++  Decision = PadBootBridgeEvaluateMenu (Ids, Config->EntryCount, Config->DefaultIndex,
++                                        Config->Timeout, Handoff, MacVolume);
++  FreePool (Ids);
++  Config->DefaultIndex = Decision.default_index;
++  Config->Timeout = Decision.menu_countdown_sec;
++  if (Config->Timeout < 0) {
++    // Menu.c 在没有输入设备时改用 (INTN)FallbackTimeout，同样保持暂停。
++    Config->FallbackTimeout = MAX_UINTN;
++  }
++  Notice = picker_notice_text (PICKER_LANG_EN, Decision.notice_id);
++  if (Notice != NULL) {
++    UnicodeSPrint (Ui->Notice, sizeof (Ui->Notice), L"%a", Notice);
++  }
++  return EFI_SUCCESS;
+ }
+ 
+ EFI_STATUS
+@@ -61,12 +110,21 @@
+   BOOLEAN          Countdown;
+   UNIXNU_ENTRY         *Entry;
+   UNIXNU_ENTRY         BootCopy;
++  struct stage0_record Record;
++  CONST struct stage0_record *Handoff;
++  EFI_EVENT        PadTimer;
+ 
+   //
+   // A boot manager waits for people; the 5 minute BDS watchdog does not.
+   //
+   gBS->SetWatchdogTimer (0, 0, 0, NULL);
+   UniXNULogInit ();
++  PadBootBridgeWatchdogKick ();
++  Handoff = PadBootBridgeConsumeHandoff (&Record) ? &Record : NULL;
++  if (pad_handoff_wants_fastboot (Handoff)) {
++    Status = PadBootBridgeRequestFastbootAndReset ();
++    UniXNULog ("Fastboot: %r", Status);
++  }
+   UniXNULog (
+     "UniXNU %a starting as %a, firmware %s rev 0x%x",
+     UNIXNU_VERSION_STRING,
+@@ -106,7 +164,14 @@
+   UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
+   UniXNUInjectAcpi (&Config, &Stats);
+ 
++  PadBootBridgeWatchdogKick ();
++  PadBootBridgeInit ();
++  PadBootBridgeClearLauncher ();
+   UniXNUUiInit (&Config, &Ui);
++  Status = PadConfigureMenu (&Config, &Ui, Handoff);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+ 
+   UnicodeSPrint (
+     Ui.Info,
+@@ -118,8 +183,18 @@
+     (UINT32)Stats.AcpiInstalled
+     );
+ 
++  // 菜单及确认对话框可无限等待。启动系统前停止定时器。
++  Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, PadMenuTick, NULL, &PadTimer);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+   Countdown = TRUE;
+   for ( ; ;) {
++    Status = gBS->SetTimer (PadTimer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (500));
++    if (EFI_ERROR (Status)) {
++      gBS->CloseEvent (PadTimer);
++      return Status;
++    }
+     Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
+     Entry  = &Config.Entries[Index];
+     BootCopy = *Entry;
+@@ -154,10 +229,14 @@
+       continue;
+     }
+ 
++    gBS->SetTimer (PadTimer, TimerCancel, 0);
++    PadBootBridgeWatchdogKick ();
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
++      gBS->CloseEvent (PadTimer);
+       return EFI_SUCCESS;
+     }
++    Config.FallbackTimeout = MAX_UINTN;
+ 
+     //
+     // The payload returned or failed: back to the menu, without the
+--- a/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -6,6 +6,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include <Library/PadBootBridgeLib.h>
+ 
+ #include <Guid/Fdt.h>
+ #include <Protocol/UniXNULoader.h>
+@@ -117,6 +118,12 @@
+ 
+   UniXNULog ("boot: entry '%a' (%s)", (Entry->Id != NULL) ? Entry->Id : "?", Entry->Title);
+ 
++  if (pad_id_equal (Entry->Id, "android")) {
++    return PadBootBridgeRequestAndroidAndReset ();
++  }
++  if (pad_id_equal (Entry->Id, "fastboot")) {
++    return PadBootBridgeRequestFastbootAndReset ();
++  }
+   if (Entry->KextConfigError) {
+     UniXNULog ("kext: invalid entry configuration; boot refused");
+     return EFI_INVALID_PARAMETER;
+@@ -199,6 +206,10 @@
+   UniXNULog ("boot: starting %s", Entry->Path);
+   ExitData     = NULL;
+   ExitDataSize = 0;
++  if (Entry->Type == UniXNUEntryLinux && pad_id_equal (Entry->Id, "linux")) {
++    PadBootBridgeRecordLinuxAttempt ();
++  }
++  PadBootBridgeWatchdogKick ();
+   Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
+   UniXNULog ("boot: %s returned %r", Entry->Path, Status);
+   if (ExitData != NULL) {
+--- a/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -33,8 +33,10 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   UniXNUPkg/UniXNUPkg.dec
++  caihongPkg/caihong.dec
+ 
+ [LibraryClasses]
++  PadBootBridgeLib
+   BaseLib
+   BaseMemoryLib
+   DebugLib

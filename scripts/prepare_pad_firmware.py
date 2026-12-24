@@ -1,18 +1,94 @@
 #!/usr/bin/env python3
 """Install the board-owned platform and original inputs in its isolated UEFI tree."""
 
+import argparse
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(os.environ.get("UNIXNU_DEVICE", Path(__file__).resolve().parents[1])).resolve()
 REVISION = "fb4efb37b4ac289ce83ad94c7acb73defb87955c"
+PATCHES = ROOT / "firmware/patches"
+DARWIN_PATCHES = (
+    "darwinboot-dxe-console.patch", "darwinboot-opd2404-window.patch",
+    "darwinboot-opd2404-log.patch", "darwinboot-opd2404-handoff.patch",
+    "darwinboot-opd2404-watchdog.patch", "darwinboot-opd2404-ram-aperture.patch",
+    "darwinboot-opd2404-display-watchdog.patch", "darwinboot-opd2404-prev-slot.patch",
+)
+UNIXNU_PATCH = "unixnu-opd2404-boot-guard.patch"
+MU_PATCH = "mu-entry-fdt.patch"
+SHIM_PATCH = "bootshim-image-size.patch"
+
+
+def list_firmware_patches():
+    return [PATCHES / name for name in (*DARWIN_PATCHES, UNIXNU_PATCH, MU_PATCH, SHIM_PATCH)]
+
+
+def apply_package(source, dest, patches):
+    """在独立副本上严格匹配全部上下文，成功后才覆盖暂存目录。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        package = work / source.name
+        shutil.copytree(source, package)
+        # 只在副本中统一源码换行，保留上游工作树及二进制资源。
+        for target in package.rglob("*"):
+            if target.suffix in (".c", ".h", ".inf") and target.is_file():
+                data = target.read_bytes()
+                if b"\r\n" in data:
+                    target.write_bytes(data.replace(b"\r\n", b"\n"))
+        for name in patches:
+            patch = PATCHES / name
+            subprocess.run(["git", "-c", "core.autocrlf=false", "apply", str(patch)],
+                           cwd=work, check=True, env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(work.parent)))
+        if dest is not None:
+            shutil.copytree(package, dest / source.name, dirs_exist_ok=True)
+
+
+def verify_patches():
+    patches = list_firmware_patches()
+    for patch in patches:
+        data = patch.read_bytes()
+        if b"\r" in data or not data.endswith(b"\n"):
+            raise ValueError(f"{patch.name} 必须使用 LF 换行")
+        # 让 git 解析各文件及区块长度，包括没有源码时的离线检查。
+        stats = subprocess.check_output(["git", "apply", "--numstat", str(patch)], cwd=ROOT)
+        if not stats.strip() or b"--- a/" not in data or b"+++ b/" not in data:
+            raise ValueError(f"{patch.name} 缺少统一差异头")
+    print(f"已校验 {len(patches)} 个补丁的格式和 LF 换行")
+    for source, series in package_series():
+        if source.is_dir():
+            apply_package(source, None, series)
+            print(f"{source.name} 已完整应用 {len(series)} 个补丁")
+        else:
+            print(f"{source.name} 未检出，仅检查补丁格式")
+
+
+def package_series():
+    tree = ROOT / "sources/UniXNU"
+    return ((tree / "drivers/DarwinBoot/DarwinBootPkg", DARWIN_PATCHES),
+            (tree / "package/UniXNUPkg", (UNIXNU_PATCH,)))
+
+
+def stage_bridge_headers(pkg):
+    include = pkg / "Include"
+    for name in ("stage0/handoff.h", "guard/boot_guard.h", "picker_ui.h", "handoff_policy.h"):
+        target = include / "PadBoot" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "boot" / name, target)
+    (include / "Library").mkdir(exist_ok=True)
+    shutil.copy2(pkg / "Library/PadBootBridgeLib/PadBootBridgeLib.h", include / "Library")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-patches", action="store_true", help="仅在临时目录中验证固件补丁")
+    if parser.parse_args().verify_patches:
+        verify_patches()
+        return
     path = os.environ.get("UNIXNU_UEFI")
     if not path:
         raise SystemExit("Pass the isolated caihong firmware checkout through UNIXNU_UEFI")
@@ -26,13 +102,9 @@ def main():
     for directory in ("Platforms", "Resources"):
         shutil.copytree(owned / directory, uefi / directory, dirs_exist_ok=True)
     loader = uefi / "BoardDarwinBoot"
-    shutil.copytree(ROOT / "sources/UniXNU/drivers/DarwinBoot/DarwinBootPkg",
-                    loader / "DarwinBootPkg", dirs_exist_ok=True)
-    for patch in ("darwinboot-dxe-console.patch", "darwinboot-opd2404-window.patch", "darwinboot-opd2404-log.patch",
-                  "darwinboot-opd2404-handoff.patch", "darwinboot-opd2404-watchdog.patch",
-                  "darwinboot-opd2404-ram-aperture.patch", "darwinboot-opd2404-display-watchdog.patch"):
-        subprocess.run(["patch", "--batch", "--forward", "-p1", "-i", str(owned / "patches" / patch)],
-                       cwd=loader, check=True)
+    stage_bridge_headers(uefi / "Platforms/OnePlus/caihongPkg")
+    for source, series in package_series():
+        apply_package(source, loader, series)
     shutil.copy2(owned / "Platforms/OnePlus/caihongPkg/Include/PadHandoffWatchdog.h",
                  loader / "DarwinBootPkg/Driver/PadHandoffWatchdog.h")
     sec = uefi / "Silicon/Silicium/SiliciumPkg/Sec/Sec.c"
@@ -44,10 +116,10 @@ def main():
             data = target.read_bytes()
             if b"\r\n" in data:
                 target.write_bytes(data.replace(b"\r\n", b"\n"))
-        subprocess.run(["git", "apply", str(owned / "patches/mu-entry-fdt.patch")], cwd=uefi, check=True)
+        subprocess.run(["git", "apply", str(PATCHES / MU_PATCH)], cwd=uefi, check=True)
     shim = uefi / "BootShim/BootShim.S"
     if "FD_SIZE + (_Payload - _Head)" not in shim.read_text():
-        subprocess.run(["git", "apply", str(owned / "patches/bootshim-image-size.patch")], cwd=uefi, check=True)
+        subprocess.run(["git", "apply", str(PATCHES / SHIM_PATCH)], cwd=uefi, check=True)
     subprocess.run([sys.executable, ROOT / "scripts/import_pad_firmware.py", "--uefi", uefi], check=True)
     subprocess.run([sys.executable, ROOT / "scripts/compose_pad_dtb.py"], check=True)
     print("caihong platform, stock firmware and shared initrd/FDT integration prepared.")

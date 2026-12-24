@@ -1,0 +1,362 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""内存安装器的有序请求流。串口始终按原始字节收发。"""
+
+import ctypes
+import io
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+from .state import file_sha256
+
+CHUNK = 4 << 20
+SERVER = "/opt/caihong/installer/tablet_server.py"
+
+
+def _write(stream, data):
+    pending = memoryview(data)
+    while pending:
+        n = stream.write(pending)
+        if not n:
+            raise ConnectionError("USB 写入中断")
+        pending = pending[n:]
+    stream.flush()
+
+
+class FramedTransport:
+    def __init__(self, reader, writer=None):
+        if writer is None and hasattr(reader, "makefile"):
+            reader = reader.makefile("rwb")
+        self.reader = reader
+        self.writer = reader if writer is None else writer
+        self.seq = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        try:
+            self.writer.close()
+        finally:
+            if self.reader is not self.writer:
+                self.reader.close()
+
+    def _line(self):
+        raw = self.reader.readline(65537)
+        if not raw.endswith(b"\n") or len(raw) > 65536:
+            raise ConnectionError("安装器响应中断或过长")
+        return raw.rstrip(b"\r\n").decode("utf-8")
+
+    def command(self, cmd, payload=None, *, size=None):
+        if not cmd or any(c in cmd for c in "\r\n\0") or len(cmd.encode()) > 64000:
+            raise ValueError("命令格式无效")
+        if isinstance(payload, (bytes, bytearray)):
+            size = len(payload)
+            payload = io.BytesIO(payload)
+        if payload is not None and (size is None or size < 0):
+            raise ValueError("缺少有效的上传长度")
+        self.seq += 1
+        tag = f"I{self.seq}"
+        _write(self.writer, f"{tag} {cmd}\n".encode())
+        if self._line() != "BEGIN " + tag:
+            raise ConnectionError("安装器响应序号错误")
+        lines = []
+        while True:
+            line = self._line()
+            if line.startswith("END "):
+                if not re.fullmatch(fr"END {tag} [0-9]+", line):
+                    raise ConnectionError("安装器结束标记错误")
+                if int(line.split()[-1]):
+                    raise RuntimeError("\n".join(lines) or "平板执行失败")
+                if payload is not None:
+                    raise ConnectionError("安装器未接收数据")
+                return "\n".join(lines)
+            if line == "READY":
+                if payload is None:
+                    raise ConnectionError("意外的上传请求")
+                while size:
+                    block = payload.read(min(CHUNK, size))
+                    if not block:
+                        self.close()
+                        raise EOFError("上传文件提前结束")
+                    _write(self.writer, block)
+                    size -= len(block)
+                payload = None
+            elif line != "BUSY":
+                lines.append(line)
+
+    def _upload(self, source, target, offset, sha256):
+        source = Path(source)
+        digest = sha256 or file_sha256(source)
+        size = source.stat().st_size
+        cmd = ("recv-file " + shlex.quote(str(target)) if offset is None else
+               f"recv-window {shlex.quote(str(target))} {offset}")
+        with source.open("rb") as stream:
+            result = self.command(f"{cmd} {size} {digest}", stream, size=size)
+        if result != digest:
+            raise RuntimeError("平板返回的 SHA-256 不一致")
+        return result
+
+    def send_file(self, source, target, sha256=None):
+        return self._upload(source, target, None, sha256)
+
+    def send_window(self, source, target, offset, sha256=None):
+        return self._upload(source, target, offset, sha256)
+
+
+def discover_posix_ports(serial=None):
+    if sys.platform == "darwin":
+        tree = plistlib.loads(subprocess.check_output(["ioreg", "-a", "-p", "IOService"]))
+        def walk(node, identity=None):
+            identity = node.get("USB Serial Number", identity)
+            name = node.get("IOCalloutDevice", "")
+            if name.startswith("/dev/cu.usbmodem") and (not serial or identity == serial):
+                yield name
+            for child in node.get("IORegistryEntryChildren", []):
+                yield from walk(child, identity)
+        return sorted(port for root in tree for port in walk(root))
+    result = []
+    for port in Path("/dev").glob("ttyACM*"):
+        device = (Path("/sys/class/tty") / port.name / "device").resolve()
+        if not serial or any((p / "serial").is_file() and (p / "serial").read_text().strip() == serial
+                             for p in (device, *device.parents)):
+            result.append(str(port))
+    return sorted(result)
+
+
+class _PosixPort(io.RawIOBase):
+    def __init__(self, port, timeout):
+        import termios
+        import tty
+        self.timeout = timeout
+        self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            tty.setraw(self.fd, termios.TCSANOW)
+            settings = termios.tcgetattr(self.fd)
+            settings[4:6] = [termios.B115200] * 2
+            settings[2] |= termios.CLOCAL | termios.CREAD
+            settings[2] &= ~getattr(termios, "CRTSCTS", 0)
+            termios.tcsetattr(self.fd, termios.TCSANOW, settings)
+        except BaseException:
+            self.close()
+            raise
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        import select
+        if not select.select([self.fd], [], [], self.timeout)[0]:
+            raise TimeoutError("等待串口响应超时")
+        data = os.read(self.fd, len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
+
+    def write(self, data):
+        import select
+        if not select.select([], [self.fd], [], self.timeout)[1]:
+            raise TimeoutError("串口写入超时")
+        return os.write(self.fd, data)
+
+    def close(self):
+        if not self.closed and hasattr(self, "fd"):
+            os.close(self.fd)
+        super().close()
+
+
+class PosixSerialTransport(FramedTransport):
+    def __init__(self, port, timeout=120):
+        raw = _PosixPort(port, timeout)
+        super().__init__(io.BufferedReader(raw), raw)
+
+
+def discover_windows_com_ports(serial=None):
+    """同时匹配单接口实例和复合设备的子接口，排除注册表中已断开的端口。"""
+    import winreg as reg
+
+    def children(key):
+        for index in range(reg.QueryInfoKey(key)[0]):
+            yield reg.EnumKey(key, index)
+
+    def value(key, name):
+        try:
+            return reg.QueryValueEx(key, name)[0]
+        except OSError:
+            return ""
+
+    ports = set()
+    try:
+        with reg.OpenKey(reg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
+            live = {reg.EnumValue(key, i)[1].upper() for i in range(reg.QueryInfoKey(key)[1])}
+    except FileNotFoundError:
+        return []
+    with reg.OpenKey(reg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\USB") as usb:
+        devices = [name for name in children(usb)
+                   if re.fullmatch(r"VID_18D1&PID_D001(?:&MI_\w+)?", name, re.I)]
+        containers = set()
+        if serial:
+            for device in devices:
+                if "&MI_" not in device.upper():
+                    try:
+                        with reg.OpenKey(usb, device + "\\" + serial) as parent:
+                            containers.add(value(parent, "ContainerID"))
+                    except FileNotFoundError:
+                        pass
+            containers.discard("")
+        for device in devices:
+            with reg.OpenKey(usb, device) as key:
+                for name in children(key):
+                    try:
+                        with reg.OpenKey(key, name) as item:
+                            if value(item, "Service").lower() != "usbser":
+                                continue
+                            if (serial and name.casefold() != serial.casefold()
+                                    and value(item, "ContainerID") not in containers):
+                                continue
+                            with reg.OpenKey(item, "Device Parameters") as params:
+                                port = value(params, "PortName").upper()
+                                if port in live and re.fullmatch(r"COM[1-9]\d*", port):
+                                    ports.add(port)
+                    except FileNotFoundError:
+                        continue
+    return sorted(ports)
+
+
+class _WindowsPort(io.RawIOBase):
+    def __init__(self, port, timeout):
+        from ctypes import wintypes as w
+        if not re.fullmatch(r"COM[1-9]\d*", port, re.I):
+            raise ValueError("串口名称无效")
+        api = self.api = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        ptr = ctypes.c_void_p
+        api.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ptr, w.DWORD, w.DWORD, w.HANDLE]
+        api.CreateFileW.restype = w.HANDLE
+        for fn in (api.GetCommState, api.SetCommState, api.SetCommTimeouts):
+            fn.argtypes = [w.HANDLE, ptr]
+        for fn in (api.ReadFile, api.WriteFile):
+            fn.argtypes = [w.HANDLE, ptr, w.DWORD, ctypes.POINTER(w.DWORD), ptr]
+        api.CloseHandle.argtypes = [w.HANDLE]
+        handle = api.CreateFileW("\\\\.\\" + port.upper(), 0xC0000000, 0, None, 3, 0, None)
+        if handle == w.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        self.handle = handle
+        try:
+            # DCB 前三项为长度、速率、控制位；后面依次为保留位和流控阈值。
+            dcb = (ctypes.c_ubyte * 28)()
+            fields = (w.DWORD * 3).from_buffer(dcb)
+            fields[0] = ctypes.sizeof(dcb)
+            self._check(api.GetCommState(handle, dcb))
+            fields[1:] = (115200, 1 | 0x10 | 0x1000)  # 二进制、DTR、RTS
+            dcb[18:21] = (8, 0, 0)
+            self._check(api.SetCommState(handle, dcb))
+            ms = max(1, int(timeout * 1000))
+            times = (w.DWORD * 5)(0xffffffff, 0xffffffff, ms, 0, ms)
+            self._check(api.SetCommTimeouts(handle, times))
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _check(ok):
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        count = ctypes.c_ulong()
+        buf = (ctypes.c_char * len(buffer)).from_buffer(buffer)
+        self._check(self.api.ReadFile(self.handle, buf, len(buf), ctypes.byref(count), None))
+        if not count.value:
+            raise TimeoutError("等待串口响应超时")
+        return count.value
+
+    def write(self, data):
+        count = ctypes.c_ulong()
+        self._check(self.api.WriteFile(self.handle, bytes(data), len(data), ctypes.byref(count), None))
+        return count.value
+
+    def close(self):
+        if not self.closed and hasattr(self, "handle"):
+            self.api.CloseHandle(self.handle)
+        super().close()
+
+
+class WindowsSerialTransport(FramedTransport):
+    def __init__(self, port, timeout=120):
+        raw = _WindowsPort(port, timeout)
+        super().__init__(io.BufferedReader(raw), raw)
+
+
+class AdbTransport(FramedTransport):
+    """保持单个无终端的 shell 会话，使事务状态和串口路径一致。"""
+    def __init__(self, serial, timeout=120):
+        if not serial:
+            raise ValueError("ADB 需要设备序列号")
+        self.adb = ["adb", "-s", serial]
+        self.timeout = timeout
+        subprocess.run([*self.adb, "shell", "test", "-f", SERVER], check=True,
+                       timeout=min(5, timeout), capture_output=True)
+        self.process = subprocess.Popen([*self.adb, "shell", "-T", "python3", SERVER],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        super().__init__(self.process.stdout, self.process.stdin)
+
+    def send_file(self, source, target, sha256=None):
+        # push 只写入安装器的临时文件，最终路径和摘要仍由服务端检查。
+        digest = sha256 or file_sha256(source)
+        tmp = "/run/caihong/push-" + os.urandom(12).hex()
+        subprocess.run([*self.adb, "push", str(source), tmp], timeout=self.timeout,
+                       check=True, stdout=subprocess.DEVNULL)
+        result = self.command(f"accept-push {tmp} {shlex.quote(str(target))} {digest}")
+        if result != digest:
+            raise RuntimeError("ADB 传输校验失败")
+        return result
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
+def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120):
+    if transport not in ("auto", "serial", "adb"):
+        raise ValueError("未知 USB 传输方式")
+    if transport == "adb" and not serial:
+        raise ValueError("ADB 需要设备序列号")
+    windows = os.name == "nt"
+    discover = discover_windows_com_ports if windows else discover_posix_ports
+    adapter = WindowsSerialTransport if windows else PosixSerialTransport
+    deadline = time.monotonic() + timeout
+    last = None
+    while True:
+        try:
+            if transport != "adb":
+                ports = [port] if port and not serial else discover(serial)
+                if port:
+                    ports = [p for p in ports if p.upper() == port.upper()] if windows else [
+                        p for p in ports if os.path.realpath(p) == os.path.realpath(port)]
+                if len(ports) > 1:
+                    raise RuntimeError("发现多个安装器，请指定串口")
+                if ports:
+                    return adapter(ports[0], timeout)
+            if transport == "adb" or (transport == "auto" and serial and not port):
+                return AdbTransport(serial, timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last = exc
+        if time.monotonic() >= deadline:
+            raise TimeoutError("等待平板安装器超时") from last
+        time.sleep(0.5)

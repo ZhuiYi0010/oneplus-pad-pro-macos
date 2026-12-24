@@ -23,7 +23,8 @@
 
 ### 主机条件
 
-- 已安装 Google Platform-Tools（`adb`、`fastboot`）和 Python 3.11+（构建内核、系统镜像及修改 FAT32 启动分区需 Linux 或 WSL2 环境并安装 `mtools`）。
+- **Windows 免 Linux 装机（推荐）**：Windows 10 / 11 + Python 3.11+ + Google Platform-Tools（`adb.exe`、`fastboot.exe`，可加入系统 `PATH` 或直接解压到仓库 `.cache\platform-tools\`）。无需安装 Linux、WSL2 或第三方串口驱动（Windows 10 / 11 内置 `usbser.sys` 原生识别平板内存安装器 USB 串口）。
+- **macOS / Linux 主机**：Python 3.11+ 与 `adb` / `fastboot`（仅从源码自行交叉编译内核或本地修改 FAT32 镜像时需要 Linux 与 `mtools`）。
 - 一根稳定的 USB-C 数据线，直接连接主机原生 USB 口，避免经由不稳定扩展坞刷写。
 
 ---
@@ -74,9 +75,47 @@ python3 scripts/pad_install.py inspect
 
 ---
 
-## 三、全新安装（默认只读预览）
+## 三、Windows 免 Linux 一键引导（平板内存自动修补）
 
-统一安装入口为 [scripts/pad_install.py](../scripts/pad_install.py)。所有写入命令默认仅执行**只读预览**，不会向平板写入任何字节；确认分区表与计划无误后，再附加 `--execute` 执行。
+Windows 电脑无需安装 Linux 或配置 APFS 驱动，即可通过 [install-windows.bat](../install-windows.bat) 与 [scripts/win_install.ps1](../scripts/win_install.ps1) 完成首次安装、无损升级或恢复原厂 Android。
+
+### 1. 工作原理与合规说明
+
+1. **零 Apple 文件分发**：仓库与预编译发布包只包含开源的板级引导、未预链接原生 16 KiB 内核与开源驱动组件，通过 [scripts/pad_prebuilt.py](../scripts/pad_prebuilt.py) 强制拦截任何 Apple 文件、已链接内核集合或单机私有配置。
+2. **按需拉取苹果官方原版系统**：安装器通过 HTTP Range 仅从苹果官方 CDN 拉取 `UniversalMac_27.3_26C62_Restore.ipsw` 中实际需要的成员并校验 `SHA-256`，无需手动下载完整 16 GB 压缩包（也支持通过 `-Ipsw` 指定本地已有 `.ipsw` 文件）。
+3. **平板内存环境本机组装**：电脑经 `fastboot boot installer.img` 将精简 ARM64 Linux 内存安装器纯内存启动到平板（未确认写入前磁盘始终处于只读锁定状态），所有内核预链接、单机序列号/MAC 生成、原厂私有固件只读提取与 APFS 数据卷初始化均在平板端自动完成；大型系统镜像直接流式写入目标分区窗口，避免占用平板内存，兼顾全系内存容量。
+
+### 2. 两种联网拉取模式
+
+- **电脑端代理缓存 + USB 推送（默认，推荐国内网络环境）**：
+  Windows 脚本自动继承系统代理或 `-Proxy` 参数，在电脑端完成 GitHub 预编译包与苹果官方镜像成员的断点续传缓存和哈希校验，再通过 USB 串口流式推送至平板内存安装器执行组装与写入。
+  ```powershell
+  # 双击运行交互菜单，或命令行先只读预览再执行
+  .\install-windows.bat
+  pwsh -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897 -DryRun
+  pwsh -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897
+  ```
+- **平板端 Wi-Fi 独立拉取与修补（`-TabletWifi`）**：
+  电脑仅将内存安装器引导到平板并交接 Wi-Fi（及可选的局域网代理地址），后续下载预编译包、按需拉取苹果镜像与本机修补刷写全部由平板独立完成。
+  ```powershell
+  pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -WifiSsid "你的WiFi" -TabletProxy http://<电脑局域网IP>:7897
+  ```
+
+### 3. Windows 端无损升级与一键恢复
+
+```powershell
+# 保留 macOS 与 Android 个人数据无损升级（自动将旧版启动槽备份至 EFI/PREV/）
+pwsh -File scripts\win_install.ps1 -Action upgrade -Proxy http://127.0.0.1:7897
+
+# 一键恢复原厂 Android 分区表与引导
+pwsh -File scripts\win_install.ps1 -Action restore
+```
+
+---
+
+## 四、高级手动安装（本地镜像 / Recovery 事务模式）
+
+统一安装入口为 [scripts/pad_install.py](../scripts/pad_install.py)。若你已在 Linux 主机本地交叉编译出完整镜像，可继续使用预览优先的手动事务命令。所有写入命令默认仅执行**只读预览**，不会向平板写入任何字节；确认分区表与计划无误后，再附加 `--execute` 执行。
 
 ### 1. 两种分区方案与容量分配
 
@@ -135,9 +174,9 @@ python3 scripts/pad_install.py install \
 
 ---
 
-## 四、多系统切换
+## 五、多系统切换与 UEFI 双语启动菜单
 
-在 `Stage 0` 双系统模式下，日常切换系统完全通过 PMK8550 PMIC SDAM2 跨复位标志位传递一次性请求，**不擦写 `boot_a` 或 `recovery_a`**，零闪存损耗。
+在 `Stage 0` 双系统模式下，日常切换系统完全通过 PMK8550 PMIC SDAM2 跨复位标志位传递一次性请求，**不擦写 `boot_a` 或 `recovery_a`**，零闪存损耗。UEFI 启动菜单支持中英双语界面、音量键/电源键选择与触控点击操作，可直接选择 `macOS`、`Android`、`进入 Fastboot` 或 `关机`。
 
 ### 1. 开机物理按键直选
 
@@ -171,7 +210,7 @@ python3 scripts/pad_install.py switch macos
 
 ---
 
-## 五、保留数据无损升级
+## 六、保留数据无损升级
 
 升级新版本内核、驱动或 `NativeMetal` 图形栈时，完全不触碰 `userdata`、`unixnu-root` 与 `unixnu-data` 中的个人文件：
 
@@ -192,7 +231,14 @@ python3 scripts/pad_install.py update \
 
 ---
 
-## 六、三层防变砖机制与一键恢复原厂 Android
+## 七、三层防变砖机制与一键恢复原厂 Android
+
+### 双槽自动回退策略
+
+每次从 UEFI 移交启动 macOS 时，固件会在 `macos_nvram` 双副本守卫分区递增尝试计数；macOS 成功启动至桌面后，后台健康检查服务会自动将计数清零：
+
+- 连续 **2 次** 未能正常抵达桌面时，UEFI 自动将加载路径切换至 `EFI/PREV/` 中的上一正常版本，并在菜单提示已启用回退槽；
+- 若回退槽也连续 **2 次** 失败（累计 4 次，或无回退槽时累计 2 次），UEFI 自动暂停倒计时并停留在双语启动菜单，避免无限重启耗尽电量，可直接切换回 Android 或进入 Fastboot。
 
 ### 异常自救速查
 
