@@ -14,6 +14,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import threading
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -30,6 +32,8 @@ from .state import file_sha256, save_json
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 CHUNK = 8 << 20
+PREFETCH_BUDGET = 32 << 20
+PREFETCH_BLOCK_LARGE = 2 << 20
 MAX_RAM_STAGING_MIB = 512
 ROOT_COMPONENTS = {"OS": "OS", "SystemOS": "Cryptex1,SystemOS", "App": "Cryptex1,AppOS"}
 
@@ -60,13 +64,14 @@ def build_url_opener(proxy=None):
 
 
 class RangeFile(io.RawIOBase):
-    """只预取当前成员的压缩数据，目录和局部头精确按需读取。"""
+    """只预取当前成员的压缩数据，目录和局部头精确按需读取；直连场景复用 HTTP/1.1 Keep-Alive。"""
 
     def __init__(self, url, block=256 << 10, retries=4, *, proxy=None, stats=None, timeout=60):
         super().__init__()
         if not 0 < block <= CHUNK or retries < 1:
             raise ValueError("范围块大小或重试次数无效")
         self.url, self.block, self.retries = url, block, retries
+        self.proxy = proxy
         self.position = 0
         self.progress = None
         self.opener = build_url_opener(proxy)
@@ -76,35 +81,150 @@ class RangeFile(io.RawIOBase):
         self._lock = threading.Lock()
         self.timeout = timeout
         self._window = None
+        parsed = urllib.parse.urlsplit(url)
+        self._use_keepalive = not proxy and parsed.scheme in ("http", "https") and bool(parsed.hostname)
+        self._ssl_ctx = ssl.create_default_context()
+        self._local = threading.local()
+        self._conns = []
         self.size = self._request()
+
+    def _drop_conn(self):
+        conn = getattr(self._local, "conn", None)
+        self._local.conn = None
+        self._local.conn_key = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _get_conn(self, scheme, host, port):
+        key = (scheme, host, port)
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and getattr(self._local, "conn_key", None) == key:
+            return conn, True
+        self._drop_conn()
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+        self._local.conn = conn
+        self._local.conn_key = key
+        with self._lock:
+            self._conns.append(conn)
+        return conn, False
+
+    def _request_keepalive(self, method, headers, start=None, end=None, expected=None):
+        current_url = self.url
+        for _ in range(6):
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme
+            host = parsed.hostname
+            port = parsed.port or (443 if scheme == "https" else 80)
+            target = parsed.path or "/"
+            if parsed.query:
+                target += "?" + parsed.query
+            req_headers = {"Host": parsed.netloc, "Connection": "keep-alive", **headers}
+            for _reconnect in range(2):
+                conn, reused = self._get_conn(scheme, host, port)
+                try:
+                    conn.request(method, target, headers=req_headers)
+                    response = conn.getresponse()
+                    status = response.status
+                    resp_headers = response.headers
+                    if status in (301, 302, 303, 307, 308):
+                        response.read()
+                        if response.version < 11 or resp_headers.get("Connection", "").lower() == "close":
+                            self._drop_conn()
+                        break
+                    if status >= 400:
+                        response.read()
+                        if response.version < 11 or resp_headers.get("Connection", "").lower() == "close":
+                            self._drop_conn()
+                        raise urllib.error.HTTPError(current_url, status, "", resp_headers, None)
+                    # 先校验响应头再读取响应体，避免异常响应体阻塞或误抛 IncompleteRead。
+                    length = resp_headers.get("Content-Length", "")
+                    if not length.isdecimal() or resp_headers.get("Content-Encoding", "identity") != "identity":
+                        self._drop_conn()
+                        raise ValueError("IPSW 长度或编码无效")
+                    if start is None:
+                        if status != 200 or int(length) <= 0:
+                            self._drop_conn()
+                            raise ValueError("无效的 IPSW HEAD 响应")
+                        body = b""
+                    else:
+                        if (status != 206 or resp_headers.get("Content-Range")
+                                != f"bytes {start}-{end}/{self.size}" or int(length) != expected):
+                            self._drop_conn()
+                            raise ValueError("IPSW 必须返回精确的 HTTP 206、Content-Range 和 Content-Length")
+                        body = response.read(expected)
+                    if response.version < 11 or resp_headers.get("Connection", "").lower() == "close":
+                        self._drop_conn()
+                    return status, resp_headers, body
+                except (http.client.RemoteDisconnected, http.client.CannotSendRequest,
+                        http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+                    self._drop_conn()
+                    if reused and _reconnect == 0:
+                        continue
+                    raise
+                except urllib.error.HTTPError:
+                    raise
+                except BaseException:
+                    self._drop_conn()
+                    raise
+            location = resp_headers.get("Location")
+            if not location:
+                raise urllib.error.HTTPError(current_url, status, "Redirect without Location", resp_headers, None)
+            current_url = urllib.parse.urljoin(current_url, location)
+        raise OSError("IPSW 重定向次数过多")
+
+    def close(self):
+        with self._lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        super().close()
 
     def _request(self, start=None, end=None):
         headers = {"Accept-Encoding": "identity"}
         if start is not None:
             headers["Range"] = f"bytes={start}-{end}"
+        method = "HEAD" if start is None else "GET"
+        expected = None if start is None else end - start + 1
         for attempt in range(self.retries):
             with self._lock:
                 self.stats["requests"] += 1
             try:
-                req = urllib.request.Request(self.url, headers=headers, method="HEAD" if start is None else "GET")
-                with self.opener.open(req, timeout=self.timeout) as response:
-                    length = response.headers.get("Content-Length", "")
-                    if not length.isdecimal() or response.headers.get("Content-Encoding", "identity") != "identity":
-                        raise ValueError("IPSW 长度或编码无效")
-                    if start is None:
-                        if response.status != 200 or int(length) <= 0:
-                            raise ValueError("无效的 IPSW HEAD 响应")
-                        return int(length)
-                    expected = end - start + 1
-                    if (response.status != 206 or response.headers.get("Content-Range")
-                            != f"bytes {start}-{end}/{self.size}" or int(length) != expected):
-                        raise ValueError("IPSW 必须返回精确的 HTTP 206、Content-Range 和 Content-Length")
-                    data = response.read(expected)
-                    with self._lock:
-                        self.stats["bytes_fetched"] += len(data)
-                    if len(data) != expected:
-                        raise OSError("IPSW 范围响应截断")
-                    return data
+                if self._use_keepalive:
+                    status, resp_headers, data = self._request_keepalive(method, headers, start, end, expected)
+                else:
+                    req = urllib.request.Request(self.url, headers=headers, method=method)
+                    with self.opener.open(req, timeout=self.timeout) as response:
+                        status = response.status
+                        resp_headers = response.headers
+                        length = resp_headers.get("Content-Length", "")
+                        if not length.isdecimal() or resp_headers.get("Content-Encoding", "identity") != "identity":
+                            raise ValueError("IPSW 长度或编码无效")
+                        if start is None:
+                            if status != 200 or int(length) <= 0:
+                                raise ValueError("无效的 IPSW HEAD 响应")
+                            data = b""
+                        else:
+                            if (status != 206 or resp_headers.get("Content-Range")
+                                    != f"bytes {start}-{end}/{self.size}" or int(length) != expected):
+                                raise ValueError("IPSW 必须返回精确的 HTTP 206、Content-Range 和 Content-Length")
+                            data = response.read(expected)
+                if start is None:
+                    return int(resp_headers.get("Content-Length", "0"))
+                with self._lock:
+                    self.stats["bytes_fetched"] += len(data)
+                if len(data) != expected:
+                    raise OSError("IPSW 范围响应截断")
+                return data
             except (OSError, http.client.HTTPException) as exc:
                 if isinstance(exc, urllib.error.HTTPError):
                     exc.close()
@@ -137,17 +257,19 @@ class RangeFile(io.RawIOBase):
         if (not 1 <= workers <= 64 or start < 0 or length < 0 or start + length > self.size
                 or self._window is not None):
             raise ValueError("IPSW 预取范围无效")
-        workers = min(workers, CHUNK // self.block)
+        pblock = (min(PREFETCH_BLOCK_LARGE, max(self.block, PREFETCH_BUDGET // max(1, workers)))
+                  if length >= (4 << 20) else self.block)
+        workers = min(workers, max(1, PREFETCH_BUDGET // pblock))
         stop = start + length
         pending = {}
         with ThreadPoolExecutor(workers) as pool:
             def schedule(at):
                 if at < stop:
-                    pending[at] = pool.submit(self._request, at, min(at + self.block, stop) - 1)
+                    pending[at] = pool.submit(self._request, at, min(at + pblock, stop) - 1)
 
             for i in range(workers):
-                schedule(start + i * self.block)
-            self._window = (start, stop, workers, pending, schedule)
+                schedule(start + i * pblock)
+            self._window = (start, stop, workers, pblock, pending, schedule)
             try:
                 yield workers
             finally:
@@ -165,16 +287,16 @@ class RangeFile(io.RawIOBase):
             pos = self.position
             count = min(self.block, want - done)
             if self._window and self._window[0] <= pos < self._window[1]:
-                start, stop, workers, pending, schedule = self._window
-                inside = (pos - start) % self.block
+                start, stop, workers, pblock, pending, schedule = self._window
+                inside = (pos - start) % pblock
                 at = pos - inside
-                count = min(count, self.block - inside, stop - pos)
+                count = min(pblock - inside, want - done, stop - pos)
                 if at in pending:
                     data = pending[at].result()
                     view[done:done + count] = memoryview(data)[inside:inside + count]
                     if inside + count == len(data):
                         del pending[at]
-                        schedule(at + workers * self.block)
+                        schedule(at + workers * pblock)
                 else:
                     view[done:done + count] = self._request(pos, pos + count - 1)
             else:
