@@ -127,13 +127,12 @@ class BaselineTest(unittest.TestCase):
         for overrides, status in ((dict(ram_gib=8), "BLOCKED_UNSUPPORTED_HW"),
                                   (dict(storage_gib=199), "BLOCKED_UNSUPPORTED_HW"),
                                   (dict(model="other"), "BLOCKED_UNSUPPORTED_HW"),
-                                  (dict(current_slot="b"), "BLOCKED_SLOT_B"),
+                                  (dict(current_slot="b"), "READY"),
+                                  (dict(current_slot="unknown"), "BLOCKED_SLOT"),
                                   (dict(unlocked=False), "BLOCKED_LOCKED"),
                                   (dict(android_api=34), "BLOCKED_BASELINE")):
             result = b.evaluate_baseline_and_downgrade(dict(DEVICE, **overrides))
             self.assertEqual(result.status, status)
-            if status == "BLOCKED_SLOT_B":
-                self.assertIn("请勿运行 fastboot --set-active=a", result.message)
         for info in (dict(rollback_index=42), dict(security_patch="2026-03-05"),
                      dict(os_version="15", rollback_index=44), dict(os_version="15")):
             result = b.evaluate_baseline_and_downgrade(DEVICE, info)

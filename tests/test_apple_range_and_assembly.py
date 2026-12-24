@@ -107,7 +107,7 @@ def serve(path, invalid=None):
 
 class AppleTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        temp = tempfile.TemporaryDirectory(dir=None if sys.platform == "win32" else Path.cwd())
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
 
@@ -335,7 +335,8 @@ class AppleTests(unittest.TestCase):
             result = a.run_assembly(plan)
         self.assertEqual(result.outputs["boot"].read_bytes(), b"new")
         self.assertEqual(result.outputs["boot_a"].read_bytes(), b"hook")
-        self.assertEqual(set(result.outputs), {"boot", "boot_a"})
+        self.assertEqual(result.outputs["boot_image"], result.outputs["boot_a"])
+        self.assertEqual(set(result.outputs), {"boot", "boot_a", "boot_image"})
 
 
 if __name__ == "__main__":

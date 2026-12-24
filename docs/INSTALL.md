@@ -17,7 +17,7 @@
 | 内存 | **12 GB 或 16 GB**（8 GB 内存机型在原生 16 KiB 页与桌面图形常驻下余量不足，安装器会拒绝写入） |
 | 存储 | **256 GB 或 512 GB** UFS 4.0（要求总可用空间不低于 200 GiB） |
 | Bootloader | 已解锁（`fastboot getvar unlocked` 显示 `yes`） |
-| 活动槽位 | 必须位于 **A 槽**（`fastboot getvar current-slot` 显示 `a`） |
+| 活动槽位 | 自动识别并跟随当前活动槽位（**A 槽或 B 槽均可**，且要求无未合并完成的系统 OTA 动态快照） |
 | 原厂系统基线 | 推荐使用 **ColorOS 16（Android 16，GKI v4 引导镜像）**，兼容 ColorOS 15（Android 15） |
 | 电量 | 未接充电器时电量不低于 **30%**；连接充电器时不低于 **15%** |
 
@@ -42,13 +42,13 @@ python3 scripts/pad_install.py inspect
 - **ColorOS 14.1 / 15 早期未受限版本**：在“设置 → 关于本机 → 版本信息”连续点击版本号开启开发者选项，打开“OEM 解锁”与“USB 调试”，连接电脑执行 `adb reboot bootloader`，进入 Fastboot 后运行 `fastboot flashing unlock`，在平板屏幕上用音量键选定解锁并按电源键确认。
 - **ColorOS 16 及后续受限版本**：若直接 `fastboot flashing unlock` 被拒绝，需先通过一加官方“深度测试”应用提交解锁申请；审核通过后，在应用内点击进入 Fastboot，再执行 `fastboot flashing unlock`。
 
-### 2. 活动槽位处于 B 槽时的正确切换方法
+### 2. A/B 活动槽自动跟随与 OTA 快照安全检查
 
-接收过 OTA 更新的平板常见处于 **B 槽**（`current-slot: b`）。
+安装器已支持**自动识别并跟随平板当前的活动槽位（A 槽或 B 槽均可）**：
 
-> **严禁执行 `fastboot --set-active=a` 强行切槽**：该命令不会同步切换动态分区与 `vbmeta` 校验，A 槽中残留的仍是旧版系统，会导致 Android 无法正常启动，安装器也会直接拦截。
-
-正确做法：在当前 B 槽的 ColorOS 系统中，打开“设置 → 系统与更新 → 软件更新 → 右上角本地安装”，导入一份与当前系统同版本的官方完整全量包并完成安装；重启后系统会自动写入并落入完整对齐的 **A 槽**。
+- 处于 **A 槽** 时，自动备份原厂 `init_boot_a`、`vendor_boot_a`、`boot_a` 并挂接 `boot_a`；处于 **B 槽** 时，自动备份 `init_boot_b`、`vendor_boot_b`、`boot_b` 并挂接 `boot_b`，并在备份清单中绑定原安装槽位。后续无损升级与一键恢复原厂 Android 均会核对并严格作用于原绑定槽位，防止跨槽混写；
+- **严禁在装机前后执行 `fastboot --set-active=a/b` 强行切槽**：该命令不会同步切换动态分区与校验分区；
+- **未合并 OTA 快照安全拦截**：如果平板刚完成一次 Android OTA 更新切到新槽位、后台动态分区快照尚未合并完成，安装器会直接只读拦截并提示先正常开机进入 Android 桌面等待合并完成再操作。
 
 ### 3. 高版本受限系统的三级安全降级路线（防 ARB 熔断）
 
@@ -62,7 +62,7 @@ python3 scripts/pad_install.py inspect
      python3 scripts/pad_install.py baseline-check --ota /path/to/coloros-package-or-payload.bin
      ```
    - 预检会解析包内引导头、安全补丁日期与 AVB 回滚索引，并与连机平板实时比对：
-     - 返回 `READY` 时才允许继续按标准 `bootloader fastboot` 与 `fastbootd` 顺序刷入 A 槽；
+     - 返回 `READY` 时才允许继续按标准 `bootloader fastboot` 与 `fastbootd` 顺序刷入当前活动槽；
      - 返回 `BLOCKED_ARB_RISK` 时存在跨回滚索引降级风险，**必须停止线刷**，改回第 1 条官方降级包方案。
    - **单机校准分区保护红线**：任何手动或脚本线刷都**严禁擦写** `persist`、`modemst1`、`modemst2`、`fsg`、`fsc`、`oplusstanvbk`、`oplusreserve*`、`cdt`、`ddr`、`secdata`、`frp`、`devinfo` 等单机射频与传感器校准分区。
 3. **底层引导保护铁律**
@@ -152,8 +152,8 @@ pwsh -File scripts\win_install.ps1 -Action restore
 
 ### 2. 两种引导模式
 
-- **`--boot-mode stage0`（默认，常驻双系统引导）**：在不破坏原厂 Android 内核的前提下，用 [tools/boot_hook.py](../tools/boot_hook.py) 将 `Stage 0` 预引导程序与板级 UEFI 挂接到 `boot_a`（完整继承原厂 `os_version` 与 `security_patch` AVB 尾部）。安装器会先通过 `fastboot boot` 临时试启动并确认 macOS 正常到达桌面后，最后一步才将挂接后的镜像写入 `boot_a` 并整分区校验 `SHA-256`。
-- **`--boot-mode tethered`（零改写 `boot_a` 托管模式）**：完全不改动原厂 `boot_a`；平板日常重启默认直接进入原厂 Android，需要进入 macOS 时通过电脑 USB 临时引导或单次恢复通道启动。
+- **`--boot-mode stage0`（默认，常驻双系统引导）**：在不破坏原厂 Android 内核的前提下，用 [tools/boot_hook.py](../tools/boot_hook.py) 将 `Stage 0` 预引导程序与板级 UEFI 挂接到当前活动槽的引导分区（`boot_a` 或 `boot_b`，完整继承原厂 `os_version` 与 `security_patch` AVB 尾部）。安装器会先通过 `fastboot boot` 临时试启动并确认 macOS 正常到达桌面后，最后一步才将挂接后的镜像写入活动槽引导分区并整分区校验 `SHA-256`。
+- **`--boot-mode tethered`（零改写引导分区托管模式）**：完全不改动原厂 `boot_a` / `boot_b`；平板日常重启默认直接进入原厂 Android，需要进入 macOS 时通过电脑 USB 临时引导或单次恢复通道启动。
 
 ### 3. 执行安装命令
 
@@ -247,7 +247,7 @@ python3 scripts/pad_install.py update \
   --work out/install-my-pad \
   --esp-image <new-boot.fat>
 
-# 2. 确认无误后执行（如需同步升级 boot_a 引导，追加 --update-boot-a --stage0 <stage0.bin> --uefi <Mu-caihong.img>）
+# 2. 确认无误后执行（如需同步升级当前活动槽引导，追加 --update-boot --stage0 <stage0.bin> --uefi <Mu-caihong.img>）
 python3 scripts/pad_install.py update \
   --work out/install-my-pad \
   --esp-image <new-boot.fat> \
@@ -294,7 +294,7 @@ python3 scripts/pad_install.py restore-android \
   --execute
 ```
 
-恢复过程按防断电顺序执行：先刷回并校验原厂 `init_boot_a`、`vendor_boot_a`、`boot_a`，再还原安装前主备 GPT，最后擦除 `userdata` 与 `metadata`。完成后重启即可回到原厂 Android 开机向导（Bootloader 保持解锁状态）。
+恢复过程按防断电顺序执行：先按备份清单记录的原安装槽位刷回并校验对应的原厂 `init_boot`、`vendor_boot` 与 `boot` 分区，再还原安装前主备 GPT，最后擦除 `userdata` 与 `metadata`。完成后重启即可回到原厂 Android 开机向导（Bootloader 保持解锁状态）。
 
 ---
 

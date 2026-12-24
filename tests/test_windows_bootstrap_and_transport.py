@@ -198,6 +198,8 @@ class BootstrapTests(TemporaryCase):
             out = "device"
         elif tail == ["shell", "getprop"]:
             out = "\n".join(f"[{k}]: [{v}]" for k, v in self.props.items())
+        elif tail == ["shell", "ls -1 /dev/block/mapper 2>/dev/null || true"]:
+            out = "system_a"
         elif tail == ["shell", "dumpsys", "battery"]:
             out = self.battery
         elif tail[0] == "getvar":
@@ -217,7 +219,7 @@ class BootstrapTests(TemporaryCase):
                                          transport_factory=self.factory, confirm=Mock(side_effect=AssertionError))
 
     def test_preflight_rejections(self):
-        for prop, value in (("ro.product.model", "other"), ("ro.boot.slot_suffix", "_b"),
+        for prop, value in (("ro.product.model", "other"), ("ro.boot.slot_suffix", "_c"),
                             ("ro.boot.flash.locked", "1")):
             with self.subTest(prop=prop), patch.dict(self.props, {prop: value}), self.assertRaises(ValueError):
                 self.execute("--yes")

@@ -208,7 +208,7 @@ class TouchWizardTests(unittest.TestCase):
     def test_restore_byte_progress(self):
         disk = tablet_setup.LocalDisk()
         disk.node = lambda name: self.folder / (name + ".img")
-        runtime = Mock(disk=disk, backup=self.folder)
+        runtime = Mock(disk=disk, backup=self.folder, slot="a")
         report = Mock()
         for size, name in enumerate(tablet_setup.executor.TRIPLET, 1):
             disk.node(name).write_bytes(bytes(size))

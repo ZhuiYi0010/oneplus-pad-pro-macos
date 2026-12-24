@@ -15,8 +15,42 @@ PROTECTED_CALIBRATION_PARTITIONS = frozenset({
 })
 BASELINE_MIN_ANDROID_API = 35
 RECOMMENDED_ANDROID_MAJOR = 16
+VALID_SLOTS = ("a", "b")
+OTA_SNAPSHOT_MESSAGE = "检测到未合并完成的系统 OTA 动态分区快照，请先正常开机进入 Android 桌面等待后台合并完成后再执行安装。"
 _MAX_MANIFEST = 64 << 20
 _NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+
+
+def normalize_slot(value):
+    if isinstance(value, str):
+        slot = value.strip().lower().removeprefix("_")
+        if slot in VALID_SLOTS:
+            return slot
+    raise ValueError("无效的活动槽位")
+
+
+def detect_ota_snapshot_state(*, mapper_entries=(), dm_statuses=(), ota_state_text="",
+                              snapshot_files=(), merge_state_prop="") -> bool:
+    for entry in mapper_entries:
+        name = str(entry).strip().lower()
+        if name == "cow" or name.endswith("-cow") or "-cow-" in name:
+            return True
+    if any(re.search(r"\b(?:snapshot(?:-merge)?|snapuserd)\b", line, re.I) for line in dm_statuses):
+        return True
+    if merge_state_prop.strip().lower() not in ("", "none", "merged", "cancelled", "0", "false"):
+        return True
+    if any(Path(name).name and not Path(name).name.startswith(".") for name in snapshot_files):
+        return True
+    return bool(re.search(r"(?<![a-z])(?:merging|unverified|initiated|snapshotted|cow|pending|"
+                          r"merge[-_ ](?:needs[-_ ]reboot|failed|in[-_ ]progress))(?![a-z])",
+                          ota_state_text, re.I))
+
+
+def android_ota_snapshot_pending(props, mapper_listing):
+    # 两个属性可能同时存在，其中一个为 none 不能掩盖另一个的合并状态。
+    return detect_ota_snapshot_state(mapper_entries=mapper_listing.splitlines()) or any(
+        detect_ota_snapshot_state(merge_state_prop=props.get(key, ""))
+        for key in ("ro.virtual_ab.merge_state", "sys.snapshot.merge_state"))
 
 
 @dataclass(frozen=True)
@@ -247,11 +281,12 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
     if (get("model") not in CFG["supported_models"] or (ram or 0) < CFG["min_ram_gib"]
             or (storage or 0) < 200):
         return BaselineResult("BLOCKED_UNSUPPORTED_HW", "需要 OPD2404/OPD2403、12 GiB 内存和 200 GiB 存储")
-    if get("current_slot") == "b":
-        return BaselineResult("BLOCKED_SLOT_B", "请勿运行 fastboot --set-active=a。"
-                              "请在 ColorOS 本地安装同版本完整 OTA，切换到 A 槽后重新检查。")
-    if get("current_slot") != "a":
-        return BaselineResult("BLOCKED_SLOT", "未确认 A 槽")
+    try:
+        normalize_slot(get("current_slot"))
+    except ValueError:
+        return BaselineResult("BLOCKED_SLOT", "未识别到有效的活动槽位（需要 A 槽或 B 槽）")
+    if get("ota_snapshot_pending"):
+        return BaselineResult("BLOCKED_OTA_SNAPSHOT", OTA_SNAPSHOT_MESSAGE)
     if get("unlocked") is not True:
         return BaselineResult("BLOCKED_LOCKED", "请确认引导加载程序已解锁")
     api = get("android_api") or get("api_level")
@@ -274,7 +309,8 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
 
 
 def generate_safe_fastboot_plan(package_info, slot="a"):
-    if slot != "a" or _get(package_info, "warnings") or _get(package_info, "status", "READY") != "READY":
+    slot = normalize_slot(slot)
+    if _get(package_info, "warnings") or _get(package_info, "status", "READY") != "READY":
         raise ValueError("固件或槽位未通过检查")
     names = set(_get(package_info, "partitions", ()))
     for name in names:
@@ -289,10 +325,11 @@ def generate_safe_fastboot_plan(package_info, slot="a"):
         ("bootloader", ("dtbo", "vendor_boot", "init_boot", "boot", "vbmeta_system", "vbmeta_vendor", "vbmeta")),
         ("fastboot", ("system", "system_ext", "vendor", "vendor_dlkm", "system_dlkm", "odm", "odm_dlkm", "product")),
     ):
-        selected = [p for p in group if p in names or p + "_a" in names]
+        selected = [p for p in group if p in names or f"{p}_{slot}" in names]
         if selected and mode == "fastboot":
             commands.append(["fastboot", "reboot", "fastboot"])
         for p in selected:
-            source = p if p in names else p + "_a"
-            commands.append(["fastboot", "flash", p + "_a", str(base / (source + ".img"))])
+            target = f"{p}_{slot}"
+            source = p if p in names else target
+            commands.append(["fastboot", "flash", target, str(base / (source + ".img"))])
     return commands

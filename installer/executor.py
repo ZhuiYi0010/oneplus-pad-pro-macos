@@ -8,14 +8,47 @@ from typing import Protocol
 
 from tools import boot_hook
 from . import boot_guard
-from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package
+from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot
 from .host import HostTransport, prepare_esp
 from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_layout
 from .state import InstallState, atomic_write, file_sha256, save_json, sha256, work_lock
 
-TRIPLET = ("init_boot_a", "vendor_boot_a", "boot_a")
+TRIPLET_A = ("init_boot_a", "vendor_boot_a", "boot_a")
+TRIPLET_B = ("init_boot_b", "vendor_boot_b", "boot_b")
+ALL_BOOT_PARTITIONS = (*TRIPLET_A, *TRIPLET_B)
+TRIPLET = TRIPLET_A
 GPT_FILES = ("gpt-primary.bin", "gpt-backup.bin")
 BOOT_FILES = tuple(name + ".img" for name in TRIPLET)
+
+
+def slot_triplet(slot):
+    return TRIPLET_A if normalize_slot(slot) == "a" else TRIPLET_B
+
+
+def slot_boot_partition(slot):
+    return slot_triplet(slot)[-1]
+
+
+def slot_boot_files(slot):
+    return tuple(name + ".img" for name in slot_triplet(slot))
+
+
+def manifest_slot(manifest):
+    if "slot" in manifest:
+        return normalize_slot(manifest["slot"])
+    for slot in ("a", "b"):
+        if f"boot_{slot}.img" in manifest.get("sha256", {}):
+            return slot
+    raise ValueError("备份清单缺少槽位信息")
+
+
+def _check_manifest_slot(manifest, info):
+    recorded = manifest_slot(manifest)
+    live = normalize_slot(info.get("current_slot"))
+    if live != recorded:
+        raise ValueError(f"当前活动槽位 {live.upper()} 与备份记录的 {recorded.upper()} 槽不一致，"
+                         f"请在原备份的 {recorded.upper()} 槽启动后重试")
+    return recorded
 
 
 class DeviceTransport(Protocol):
@@ -108,9 +141,11 @@ def cmd_switch(transport: DeviceTransport, target, no_reboot=False):
     transport.switch(target, no_reboot)
 
 
-def _preflight(info):
+def _preflight(info, *, expected_slot=None):
     result = evaluate_baseline_and_downgrade(info)
     _need(result.ready, f"{result.status} {result.message}")
+    if expected_slot is not None:
+        _need(normalize_slot(info.get("current_slot")) == expected_slot, "事务期间活动槽位已改变")
     _need(info.get("serial") and info.get("sector_size", SECTOR) == SECTOR, "设备标识或扇区大小无效")
     threshold = 15 if info.get("charging") is True else 30
     _need(threshold <= (info.get("battery_percent") or 0) <= 100, f"电量至少需要 {threshold}%")
@@ -137,35 +172,44 @@ def _full_read(t, name):
     return data
 
 
-def _verify_backup(t, folder, info, current):
+def _verify_backup_with_slot(t, folder, info, current):
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    slot = _check_manifest_slot(manifest, info)
     _need(manifest["serial"] == info["serial"] and manifest["disk_guid"] == current.disk_guid,
           "备份序列号或磁盘 GUID 不匹配")
-    for name in GPT_FILES + BOOT_FILES:
+    for name in GPT_FILES + slot_boot_files(slot):
         path = folder / name
-        _need(path.is_file() and file_sha256(path) == manifest["sha256"][name], f"{name} 备份摘要不符")
+        _need(path.is_file() and file_sha256(path) == manifest["sha256"].get(name), f"{name} 备份摘要不符")
     table = _parse(info, tuple((folder / name).read_bytes() for name in GPT_FILES))
     _need(table.disk_guid == current.disk_guid and detect_layout(table) == "stock"
           and all(table.partitions[i].raw == current.partitions[i].raw for i in range(1, 14)),
           "原厂 GPT 不匹配")
-    for name in TRIPLET:
+    for name in slot_triplet(slot):
         path = folder / (name + ".img")
         _need(0 < path.stat().st_size == t.partition_size(name), f"{name} 容量不符")
-    for name, magic in (("init_boot_a.img", b"ANDROID!"), ("vendor_boot_a.img", b"VNDRBOOT")):
+    init, vendor, boot = slot_boot_files(slot)
+    for name, magic in ((init, b"ANDROID!"), (vendor, b"VNDRBOOT")):
         with (folder / name).open("rb") as stream:
             _need(stream.read(8) == magic, f"{name} 启动头无效")
-    original = boot_hook.read_regular(folder / "boot_a.img", boot_hook.MAX_BYTES)
-    _need(_stock(original) == original, "boot_a 备份含有 Stage 0")
-    return table, manifest["sha256"]
+    original = boot_hook.read_regular(folder / boot, boot_hook.MAX_BYTES)
+    _need(_stock(original) == original, f"{boot} 备份含有 Stage 0")
+    return table, manifest["sha256"], slot
+
+
+def _verify_backup(t, folder, info, current):
+    table, hashes, _ = _verify_backup_with_slot(t, folder, info, current)
+    return table, hashes
 
 
 def _backup(t, folder, info, gpt, supplied):
+    slot = normalize_slot(info.get("current_slot"))
+    boot_part = slot_boot_partition(slot)
     manifest = folder / "manifest.json"
     if manifest.exists():
         _, hashes = _verify_backup(t, folder, info, gpt)
-        for name in TRIPLET:
+        for name in slot_triplet(slot):
             live = _full_read(t, name)
-            if name == "boot_a":
+            if name == boot_part:
                 live = _stock(live, supplied)
             _need(sha256(live) == hashes[name + ".img"], "原备份与当前固件不同，请更换工作目录")
         return
@@ -174,14 +218,14 @@ def _backup(t, folder, info, gpt, supplied):
     for name, data in zip(GPT_FILES, (gpt.primary, gpt.backup)):
         atomic_write(folder / name, data)
         hashes[name] = sha256(data)
-    for name in TRIPLET:
+    for name in slot_triplet(slot):
         data = _full_read(t, name)
-        if name == "boot_a":
+        if name == boot_part:
             data = _stock(data, supplied)
-            _need(len(data) == t.partition_size(name), "原厂 boot_a 大小不匹配")
+            _need(len(data) == t.partition_size(name), f"原厂 {name} 大小不匹配")
         atomic_write(folder / (name + ".img"), data)
         hashes[name + ".img"] = sha256(data)
-    save_json(manifest, dict(serial=info["serial"], disk_guid=gpt.disk_guid, sha256=hashes),
+    save_json(manifest, dict(serial=info["serial"], disk_guid=gpt.disk_guid, slot=slot, sha256=hashes),
               exclusive=True)
 
 
@@ -192,6 +236,16 @@ def _write(t, name, path, expected, *, full=True):
     _need(file_sha256(path) == expected, f"{name} 镜像已更改")
     t.write_partition(name, path)
     _need(t.digest(name, size) == expected, f"{name} 回读摘要不符")
+
+
+def _commit_boot(disk, boot, digest, stock, stock_digest, *, slot="a"):
+    part = slot_boot_partition(slot)
+    _need(file_sha256(stock) == stock_digest, "原厂启动备份已改变")
+    try:
+        _write(disk, part, boot, digest)
+    except Exception:
+        _write(disk, part, stock, stock_digest)
+        raise
 
 
 def _raw(table):
@@ -233,6 +287,7 @@ class _Transaction:
         self.operation = operation
         self.info = t.query()
         _preflight(self.info)
+        self.slot = normalize_slot(self.info["current_slot"])
         if self.execute:
             t.require_recovery()
         self.state = InstallState.load(work)
@@ -243,6 +298,7 @@ class _Transaction:
         if self.state:
             s = self.state
             _need(s.operation == operation and s.serial == self.info["serial"], "工作目录属于其他事务")
+            _need(s.details.get("slot", "a") == self.slot, "当前活动槽位与原事务不一致")
             # 只允许原表、目标表或已写完备份表而主表仍完整的中间状态。
             self.before = _parse(self.info, tuple(bytes.fromhex(x) for x in s.details["original_gpt"]))
             _need(s.disk_guid == self.before.disk_guid, "日志磁盘 GUID 不匹配")
@@ -263,6 +319,7 @@ class _Transaction:
                   (proposed.planned_gpt_sha256, manifest, inputs), "续跑参数或镜像摘要变化")
         else:
             self.state = proposed
+            self.state.details["slot"] = self.slot
             self.state.details["original_gpt"] = [x.hex() for x in _raw(self.before)]
         allowed = [_raw(self.before)]
         if "partition" in self.state.completed_steps:
@@ -299,6 +356,8 @@ class _Transaction:
 
 def _install(tx):
     t, opts, work = tx.t, tx.opts, tx.work
+    slot = normalize_slot(tx.info.get("current_slot"))
+    boot_part = slot_boot_partition(slot)
     erase = bool(_opt(opts, "erase_userdata"))
     keep = bool(_opt(opts, "keep_android_data"))
     mode = _opt(opts, "boot_mode", "stage0")
@@ -311,7 +370,8 @@ def _install(tx):
     data_action = ("保留 Android 数据（F2FS 缩容）" if keep
                    else "清空 Android 数据（擦除 userdata 与 metadata）" if erase
                    else "待指定（执行时需选择 --keep-android-data 或 --erase-userdata）")
-    boot_label = "Stage 0 双系统常驻引导" if mode == "stage0" else "原厂 boot_a 托管引导（不改写 boot_a）"
+    boot_label = (f"Stage 0 双系统常驻引导（跟随 {slot.upper()} 槽 {boot_part}）" if mode == "stage0"
+                  else f"原厂 {boot_part} 托管引导（不改写 {boot_part}）")
     print(f"Android 数据处理: {data_action}")
     print(f"引导方式: {boot_label}")
     if not tx.execute:
@@ -333,19 +393,20 @@ def _install(tx):
     if "complete" in tx.state.completed_steps:
         return tx.finish()
     tx.step("backup", lambda: _backup(t, folder, tx.info, tx.before, paths.get("stock_boot_backup")))
-    table, _ = _verify_backup(t, folder, tx.info, tx.before)
+    table, original = _verify_backup(t, folder, tx.info, tx.before)
     digest = file_sha256(folder / "manifest.json")
     _need(tx.state.details.setdefault("manifest_sha256", digest) == digest, "备份清单已更改")
     tx.state.save(work)
     _need(table == tx.before, "原 GPT 与备份不符")
     hooked = work / "hooked.img"
     if mode == "stage0":
-        boot_hash = tx.stage("prepare_boot", hooked, lambda: _hook(opts, folder / "boot_a.img", hooked))
+        stock = folder / f"{boot_part}.img"
+        boot_hash = tx.stage("prepare_boot", hooked, lambda: _hook(opts, stock, hooked))
     esp = work / "prepared-esp.img"
     esp_hash = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, backup=folder))
 
     _need(t.read_gpt() == tx.live, "准备期间 GPT 已变化")
-    _preflight(t.query())
+    _preflight(t.query(), expected_slot=slot)
     if keep:
         tx.step("shrink", lambda: t.shrink(tx.before.partitions[14].size_bytes,
                                            plan.gpt.partitions[14].size_bytes))
@@ -367,20 +428,28 @@ def _install(tx):
     tx.step("init_nvram", init_guard)
     if mode == "stage0":
         def trial():
-            _need(t.trial_boot(hooked) is True, "试启动未确认，保留原 boot_a")
+            _need(t.trial_boot(hooked) is True, f"试启动未确认，保留原 {boot_part}")
             _need(t.read_gpt() == _raw(plan.gpt), "试启动后 GPT 不匹配")
         tx.step("trial_boot", trial)
-        _preflight(t.query())
+        _preflight(t.query(), expected_slot=slot)
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
-        tx.step("commit_boot_a", lambda: _write(t, "boot_a", hooked, boot_hash))
+        tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
+                                                           original[stock.name], slot=slot))
     return tx.finish()
 
 
 def _update(tx):
     t, opts, work = tx.t, tx.opts, tx.work
+    slot = normalize_slot(tx.info.get("current_slot"))
+    boot_part = slot_boot_partition(slot)
     _need(tx.layout == "installed_v2", "更新需要带 macos_nvram 的安装布局")
-    update_boot = bool(_opt(opts, "update_boot_a") or _opt(opts, "boot_image"))
-    print("保存 EFI/PREV/，更新 ESP 和启动计数" + ("，更新 boot_a" if update_boot else ""))
+    backup = _opt(opts, "backup")
+    folder = Path(backup) if backup else work / "backup"
+    manifest = folder if folder.is_file() else folder / "manifest.json"
+    if backup or manifest.exists():
+        _check_manifest_slot(json.loads(manifest.read_bytes()), tx.info)
+    update_boot = bool(_opt(opts, "update_boot") or _opt(opts, "update_boot_a") or _opt(opts, "boot_image"))
+    print("保存 EFI/PREV/，更新 ESP 和启动计数" + (f"，更新 {boot_part}" if update_boot else ""))
     if not tx.execute:
         print("只读预览")
         return tx.before
@@ -401,7 +470,7 @@ def _update(tx):
     digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
     if update_boot:
         old = work / "previous-boot.img"
-        original = tx.stage("backup_boot", old, lambda: atomic_write(old, _full_read(t, "boot_a")))
+        original = tx.stage("backup_boot", old, lambda: atomic_write(old, _full_read(t, boot_part)))
         new = work / "new-boot.img"
 
         def build():
@@ -417,8 +486,9 @@ def _update(tx):
                 _hook(opts, base, new)
 
         updated = tx.stage("prepare_boot", new, build)
-        _need(new.stat().st_size == old.stat().st_size, "boot_a 容量不匹配")
+        _need(new.stat().st_size == old.stat().st_size, f"{boot_part} 容量不匹配")
 
+    _preflight(t.query(), expected_slot=slot)
     tx.step("write_boot_esp", lambda: _write(t, "unixnu-boot", esp, digest))
 
     def reset_guard():
@@ -435,13 +505,7 @@ def _update(tx):
 
     tx.step("reset_guard", reset_guard)
     if update_boot:
-        def commit():
-            try:
-                _write(t, "boot_a", new, updated)
-            except Exception:
-                _write(t, "boot_a", old, original)
-                raise
-        tx.step("commit_boot_a", commit)
+        tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, new, updated, old, original, slot=slot))
     return tx.finish()
 
 
@@ -449,8 +513,9 @@ def _restore(tx):
     t, opts = tx.t, tx.opts
     _need(_opt(opts, "backup"), "请指定 --backup")
     folder = Path(_opt(opts, "backup"))
-    table, hashes = _verify_backup(t, folder, tx.info, tx.before)
-    print("恢复 init_boot_a、vendor_boot_a、boot_a，恢复 GPT，清除 userdata 和 metadata")
+    table, hashes, target_slot = _verify_backup_with_slot(t, folder, tx.info, tx.before)
+    triplet = slot_triplet(target_slot)
+    print(f"恢复 {'、'.join(triplet)}，恢复 GPT，清除 userdata 和 metadata")
     if not tx.execute:
         print("只读预览")
         return table
@@ -458,7 +523,8 @@ def _restore(tx):
     tx.start(table, folder, dict(manifest=file_sha256(folder / "manifest.json")))
     if "complete" in tx.state.completed_steps:
         return tx.finish()
-    for name in TRIPLET:
+    _preflight(t.query(), expected_slot=target_slot)
+    for name in triplet:
         filename = name + ".img"
         if "restore_" + name in tx.state.completed_steps:
             _need(t.digest(name, t.partition_size(name)) == hashes[filename], f"{name} 恢复后发生变化")

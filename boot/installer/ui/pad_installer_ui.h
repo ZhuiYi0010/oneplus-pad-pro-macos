@@ -70,6 +70,8 @@ struct pad_ui_state {
     int  battery;
     int  charging;
     int  unlocked;
+    char slot[8];
+    int  ota_snapshot;
     char layout[32];
     int  can_upgrade;
     int  can_restore;

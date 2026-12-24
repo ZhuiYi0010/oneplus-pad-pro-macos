@@ -20,6 +20,7 @@ import uuid
 from . import macos_seed
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
                            decode_kernelcache, unwrap_im4p)
+from .baseline import normalize_slot
 from .layout import BOARD, CFG, SECTOR
 from .prebuilt import extract_archive, verify_release_dir
 from .state import atomic_write, file_sha256, work_lock
@@ -58,6 +59,7 @@ class AssemblyPlan:
     boot_device: Path | None
     dry_run: bool
     seed_settings: dict = field(default_factory=dict, repr=False)
+    slot: str = "a"
 
     @property
     def preserve_previous_efi(self):
@@ -261,7 +263,8 @@ def _apple_files(cache, mode):
 
 def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", serial=None,
                   firmware_dir=None, root_device=None, data_device=None, boot_device=None,
-                  dry_run=False, seed_settings=None):
+                  dry_run=False, seed_settings=None, slot="a"):
+    slot = normalize_slot(slot)
     if mode not in ("install", "upgrade"):
         raise ValueError("仅支持 install 或 upgrade")
     settings = macos_seed.normalize_settings(seed_settings) if mode == "install" else {}
@@ -279,14 +282,15 @@ def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", se
     windows = []
     root = data = None
     boot = Path(boot_device) if boot_device else work / "boot.fat"
+    boot_image = work / f"boot_{slot}.img"
     protected = {Path(p).resolve() for p in (root_device, data_device) if p is not None}
-    if boot.resolve() in protected or boot.resolve() == (work / "boot_a.img").resolve():
+    if boot.resolve() in protected or boot.resolve() == boot_image.resolve():
         raise ValueError("启动卷与其他目标重叠")
     if mode == "install":
         root = Path(root_device) if root_device else work / "unixnu-root.img"
         data = Path(data_device) if data_device else work / "unixnu-data.img"
         _guard_target(root)
-        if len({p.resolve() for p in (root, data, boot, work / "boot_a.img")}) != 4:
+        if len({p.resolve() for p in (root, data, boot, boot_image)}) != 4:
             raise ValueError("根、数据和启动目标必须分离")
         cursor = MIB
         for name, component in ROOT_COMPONENTS.items():
@@ -302,14 +306,14 @@ def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", se
             raise ValueError("根窗口超出板级分区容量")
         steps += INSTALL_STEPS
     sources = {path.resolve() for path in inputs.values()}
-    for target in (root, data, boot, work / "boot_a.img"):
+    for target in (root, data, boot, boot_image):
         if target is None:
             continue
         if target.resolve() in sources or (target.exists() and not (target.is_file() or target.is_block_device())):
             raise ValueError(f"组装目标无效或覆盖输入 {target}")
     return AssemblyPlan(release, cache, work, mode, identity, manifest, inputs, steps + FINAL_STEPS,
                         tuple(windows), Path(firmware_dir) if firmware_dir else None,
-                        root, data, boot, dry_run, settings)
+                        root, data, boot, dry_run, settings, slot)
 
 
 def _stage_windows(plan, target, policy_dir):
@@ -566,12 +570,17 @@ class _LocalRunner:
 
     def __call__(self, step, plan):
         stage = self.stage
+        boot_part = f"boot_{plan.slot}"
+        filename = boot_part + ".img"
         if step == "extract_vendor_firmware":
             if not plan.firmware_dir or not plan.firmware_dir.is_dir():
                 raise ValueError("需要本机提取的厂商固件目录")
             vendor = stage / "vendor"
             vendor.mkdir()
-            shutil.copyfile(plan.firmware_dir / "boot_a.img", vendor / "boot_a.img")
+            source = plan.firmware_dir / filename
+            if plan.slot == "b" and not source.exists() and (plan.firmware_dir / "boot_a.img").is_file():
+                source = plan.firmware_dir / "boot_a.img"
+            shutil.copyfile(source, vendor / filename)
             addon = plan.firmware_dir / "addon"
             if addon.is_dir():
                 shutil.copytree(addon, vendor / "addon", symlinks=True)
@@ -590,8 +599,9 @@ class _LocalRunner:
         elif step == "hook_boot_a":
             from tools.boot_hook import hook_boot_image
             image = hook_boot_image(stage0_path=stage / "boot/stage0.bin", uefi_path=stage / "boot/uefi.bin",
-                                    android_path=stage / "vendor/boot_a.img")
-            atomic_write(self.candidate("boot_a", plan.work_dir / "boot_a.img"), image)
+                                    android_path=stage / "vendor" / filename)
+            atomic_write(self.candidate(boot_part, plan.work_dir / filename), image)
+            self.outputs["boot_image"] = self.outputs[boot_part]
         else:
             raise ValueError(f"未知组装步骤 {step}")
 

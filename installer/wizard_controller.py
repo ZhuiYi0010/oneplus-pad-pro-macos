@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import f2fs_shrink, layout, macos_seed, tablet_setup
+from installer import baseline, f2fs_shrink, layout, macos_seed, tablet_setup
 from installer.tablet_server import heartbeat
 
 GIB = layout.GIB
@@ -122,9 +122,18 @@ class WizardController:
                   disk_gb=round(info["total_sectors"] * layout.SECTOR / 10**9),
                   battery=info.get("battery_percent") or 0, charging=int(info["charging"]),
                   unlocked=int(info["unlocked"]), layout=self.kind,
+                  slot=info.get("current_slot") or "", ota_snapshot=int(bool(info.get("ota_snapshot_pending"))),
                   can_upgrade=int(installed), can_restore=int(installed))
 
+    def _ota_blocked(self):
+        if not self.info.get("ota_snapshot_pending"):
+            return False
+        self.show("error", code="ota_snapshot", detail=baseline.OTA_SNAPSHOT_MESSAGE)
+        return True
+
     def storage(self):
+        if self._ota_blocked():
+            return
         sectors = self.info["total_sectors"]
         end = self.info.get("last_usable_lba", sectors - 6) + 1
         start = layout.START + (-layout.START % layout.ALIGN)
@@ -248,6 +257,8 @@ class WizardController:
                   rate_mbps=round(rate / 10**6))
 
     def apply(self):
+        if self._ota_blocked():
+            return
         params = dict(action=self.action, confirmed=True, serial=self.info["serial"],
                       version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
                       keep_android_data=self.keep, erase_userdata=not self.keep, proxy=self.proxy)
@@ -290,6 +301,8 @@ class WizardController:
                 if self.action == "install" and self.kind == "stock":
                     self.storage()
                 elif self.kind == "installed_v2" and self.action in ("upgrade", "restore"):
+                    if self._ota_blocked():
+                        return
                     self.android, self.macos = self.info["android_gib"], self.info["macos_gib"]
                     self.keep = self.action == "upgrade"
                     if self.keep:
@@ -323,7 +336,8 @@ class WizardController:
         except f2fs_shrink.F2fsMetadataLockedError as exc:
             self.show("error", code="f2fs_locked", detail=str(exc)[:240])
         except Exception as exc:
-            self.show("error", code="runtime_error", detail=str(exc)[:240])
+            code = "ota_snapshot" if "BLOCKED_OTA_SNAPSHOT" in str(exc) else "runtime_error"
+            self.show("error", code=code, detail=str(exc)[:240])
         self.check_host()
 
     def run(self, stream):

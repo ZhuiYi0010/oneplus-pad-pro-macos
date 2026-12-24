@@ -246,10 +246,14 @@ static void draw_header(const char *subtitle)
 
 static void render_welcome(void)
 {
-    char sub[128];
-    snprintf(sub, sizeof(sub), "%s · %s",
+    char sub[256];
+    const char *slot_str = (g_st.slot[0] == 'b' || g_st.slot[0] == 'B')
+        ? L("B 槽", "Slot B")
+        : ((g_st.slot[0] == 'a' || g_st.slot[0] == 'A') ? L("A 槽", "Slot A") : L("未知槽位", "Unknown Slot"));
+    snprintf(sub, sizeof(sub), "%s · %s · %s",
              g_st.unlocked ? L("Bootloader 已解锁", "Bootloader Unlocked")
                            : L("Bootloader 未解锁", "Bootloader Locked"),
+             slot_str,
              strcmp(g_st.layout, "installed_v2") == 0 ? L("双系统布局", "Dual-Boot Layout")
                                                       : L("原厂布局", "Stock Layout"));
     draw_header(sub);
@@ -540,8 +544,11 @@ static void render_error(void)
                  strcmp(g_st.error_code, "f2fs_locked") == 0
                      ? L("Android 元数据加密已锁定，已中止写入以保护原有数据",
                          "Android metadata encryption is locked; write aborted to protect data")
-                     : L("执行过程中发生错误，内置闪存已恢复只读保护",
-                         "An error occurred; storage has been re-locked read-only"),
+                     : (strcmp(g_st.error_code, "ota_snapshot") == 0
+                            ? L("检测到未合并完成的系统 OTA 动态快照，请先开机进入原厂桌面等待合并完成",
+                                "Pending Android OTA snapshot merge detected; boot Android desktop to finish merging")
+                            : L("执行过程中发生错误，内置闪存已恢复只读保护",
+                                "An error occurred; storage has been re-locked read-only")),
                  1, COL_AMBER, COL_SURFACE);
     if (g_st.error_detail[0]) {
         draw_text_px(sx(320), sy(660), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
@@ -902,6 +909,7 @@ static int apply_stdin_line(const char *line)
         else if (strcmp(tmp, "host_usb") == 0) g_st.screen = SCREEN_HOST_USB;
     }
     json_get_str(line, "model", g_st.model, sizeof(g_st.model));
+    json_get_str(line, "slot", g_st.slot, sizeof(g_st.slot));
     json_get_str(line, "layout", g_st.layout, sizeof(g_st.layout));
     json_get_str(line, "action", g_st.action, sizeof(g_st.action));
     json_get_str(line, "wifi_status", g_st.wifi_status, sizeof(g_st.wifi_status));
@@ -924,6 +932,7 @@ static int apply_stdin_line(const char *line)
     if (json_get_int(line, "battery", &v)) g_st.battery = v;
     if (json_get_int(line, "charging", &v)) g_st.charging = v;
     if (json_get_int(line, "unlocked", &v)) g_st.unlocked = v;
+    if (json_get_int(line, "ota_snapshot", &v)) g_st.ota_snapshot = v;
     if (json_get_int(line, "can_upgrade", &v)) g_st.can_upgrade = v;
     if (json_get_int(line, "can_restore", &v)) g_st.can_restore = v;
     if (json_get_int(line, "keep_android", &v)) g_st.keep_android = v;
@@ -1003,6 +1012,7 @@ int main(int argc, char **argv)
     g_st.lang = UI_LANG_ZH;
     g_st.keep_android = 1;
     g_st.auto_login = 1;
+    snprintf(g_st.slot, sizeof(g_st.slot), "a");
     snprintf(g_st.model, sizeof(g_st.model), "OPD2404");
     snprintf(g_st.account_user, sizeof(g_st.account_user), "pad");
     snprintf(g_st.account_pass, sizeof(g_st.account_pass), "oneplus");

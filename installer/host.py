@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from scripts import pad_device_identity
 from . import boot_guard
+from .baseline import android_ota_snapshot_pending
 from .layout import GIB, SECTOR, START, region_sizes
 from .state import file_sha256
 
@@ -37,6 +38,8 @@ def _fat32(path):
 
 def prepare_esp(source, output, *, previous=None, backup=None):
     """仅修改主机副本，mtools 失败时不发布镜像。"""
+    from .executor import GPT_FILES, manifest_slot, slot_boot_files
+
     _fat32(source)
     with tempfile.TemporaryDirectory(dir=output.parent) as folder:
         tmp = Path(folder)
@@ -62,14 +65,16 @@ def prepare_esp(source, output, *, previous=None, backup=None):
                 if item.name.upper() == "CAIHONG":
                     for entry in item.iterdir():
                         if entry.name.lower() == "backup":
-                            backup = entry
+                            # 原厂镜像只保存一份，避免把整套备份再复制进 EFI/PREV。
+                            backup = entry.rename(tmp / "backup")
             if not tool("mdir", "::/EFI/PREV", check=False):
                 tool("mdeltree", "::/EFI/PREV")
             tool("mcopy", "-s", efi, "::/EFI/PREV")
         if backup:
             mkdir("::/EFI/CAIHONG")
             mkdir("::/EFI/CAIHONG/backup")
-            for name in ("manifest.json", "gpt-primary.bin", "gpt-backup.bin"):
+            manifest = json.loads((backup / "manifest.json").read_bytes())
+            for name in ("manifest.json", *GPT_FILES, *slot_boot_files(manifest_slot(manifest))):
                 if (backup / name).is_file():
                     tool("mcopy", "-o", backup / name, "::/EFI/CAIHONG/backup/")
         image.replace(output)
@@ -86,6 +91,7 @@ class HostTransport:
             self.serial = resolve("fastboot", explicit=serial)
         self.helper = f2fs_shrink
         self.mode = None
+        self.active_slot = None
         self.root = False
         self.total = 0
 
@@ -118,10 +124,11 @@ class HostTransport:
         elif sizes.get("userdata") and not any(k.startswith("unixnu-") for k in sizes):
             layout = "stock"
         self.mode = "fastboot"
+        self.active_slot = fields.get("current-slot")
         return dict(serial=self.serial, mode=self.mode, model=fields.get("model") or fields.get("product"),
                     ram_bytes=_integer(fields.get("ram-size", "")), layout=layout,
                     storage_bytes=_integer(fields.get("storage-size", "")),
-                    current_slot=fields.get("current-slot"), unlocked=fields.get("unlocked") == "yes",
+                    current_slot=self.active_slot, unlocked=fields.get("unlocked") == "yes",
                     rollback_index=_integer(fields.get("rollback-index", "")),
                     security_patch=fields.get("security-patch"), os_version=fields.get("os-version"))
 
@@ -151,6 +158,7 @@ class HostTransport:
         self.root = self._text("id -u", root=False) == "0"
         model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
         slot = props.get("ro.boot.slot_suffix", "").lstrip("_")
+        mapper = self._text("ls -1 /dev/block/mapper 2>/dev/null || true", root=False)
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
         # MemTotal 已扣除保留内存，优先读取标称值。
         nominal = _integer(props.get("ro.boot.ram_size", ""))
@@ -164,8 +172,10 @@ class HostTransport:
             sector = int(self._text(f"blockdev --getss {DISK}"))
             blocks = int(self._text(f"blockdev --getsz {DISK}"))
         self.total = blocks * 512 // sector
+        self.active_slot = slot
         return dict(mode=self.mode, serial=self.serial, model=model, ram_gib=gib, ram_bytes=ram,
                     storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
+                    ota_snapshot_pending=android_ota_snapshot_pending(props, mapper),
                     current_slot=slot, unlocked=props.get("ro.boot.flash.locked") == "0"
                     or (not props.get("ro.boot.flash.locked") and props.get("ro.boot.vbmeta.device_state") == "unlocked"),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
@@ -176,9 +186,12 @@ class HostTransport:
 
     def require_recovery(self):
         if (self.mode != "recovery" or not self.root or self._text("getprop ro.bootmode") != "recovery"
-                or self._text("getprop ro.boot.slot_suffix") != "_a"
                 or self._text("getprop sys.boot_completed") == "1"):
-            raise RuntimeError("请进入已解锁的 A 槽 root Recovery")
+            raise RuntimeError("请进入已解锁的 A 槽或 B 槽 root Recovery")
+        suffix = self._text("getprop ro.boot.slot_suffix")
+        if suffix not in ("_a", "_b") or (self.active_slot is not None and suffix[1:] != self.active_slot):
+            raise RuntimeError("Recovery 活动槽位无效或已改变")
+        self.active_slot = suffix[1:]
         if (int(self._text(f"blockdev --getss {DISK}")) != SECTOR
                 or int(self._text(f"blockdev --getsize64 {DISK}")) != self.total * SECTOR):
             raise RuntimeError("UFS 容量或扇区大小变化")
@@ -228,7 +241,9 @@ class HostTransport:
             raise RuntimeError("原 ESP 读取校验失败")
 
     def _check_target(self, name):
-        if name not in {"userdata", "metadata", "init_boot_a", "vendor_boot_a", "boot_a",
+        from .executor import ALL_BOOT_PARTITIONS
+
+        if name not in {"userdata", "metadata", *ALL_BOOT_PARTITIONS,
                         "unixnu-root", "unixnu-data", "unixnu-boot", "macos_nvram"}:
             raise ValueError("写入目标不在许可范围")
         path = self._text("readlink -f " + BY_NAME + name)
@@ -290,8 +305,10 @@ class HostTransport:
     def _wait_recovery(self):
         time.sleep(3)
         self._adb("wait-for-recovery", timeout=600)
-        old_total = self.total
+        old_total, old_slot = self.total, self.active_slot
         device = self.query()
+        if old_slot != device["current_slot"]:
+            raise RuntimeError("重新连接后的活动槽位已改变")
         if not device["unlocked"] or self.total != old_total:
             raise RuntimeError("重新连接后的设备状态变化")
         self.require_recovery()
@@ -300,7 +317,7 @@ class HostTransport:
         before = boot_guard.load(self.read_partition("macos_nvram"))
         self._adb("reboot", "bootloader")
         self._run("fastboot", "boot", str(image), timeout=150)
-        print("试启动后请等待桌面加载，再返回 A 槽 Recovery 读取启动计数。", flush=True)
+        print(f"试启动后请等待桌面加载，再返回 {self.active_slot.upper()} 槽 Recovery 读取启动计数。", flush=True)
         self._wait_recovery()
         return boot_guard.confirmed_trial(self.read_partition("macos_nvram"), before)
 

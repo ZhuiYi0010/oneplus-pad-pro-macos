@@ -15,7 +15,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer import executor, layout, macos_seed, prebuilt, tablet_setup, usb_transport
+from installer import baseline, executor, layout, macos_seed, prebuilt, tablet_setup, usb_transport
 from installer.state import file_sha256
 from scripts import pad_device_identity
 from tools.build_installer_img import inspect_installer_img
@@ -71,8 +71,10 @@ def _fastboot_info(serial, runner, model=None):
 def _check_device(info):
     if info["model"] not in ("OPD2404", "OPD2403"):
         raise ValueError("仅支持 OPD2404 和 OPD2403")
-    if info["current_slot"] != "a":
-        raise ValueError("请先在原厂系统切换到 A 槽")
+    if info.get("current_slot") not in baseline.VALID_SLOTS:
+        raise ValueError("未识别到有效的活动槽位（需要 A 槽或 B 槽）")
+    if info.get("ota_snapshot_pending"):
+        raise ValueError("检测到未合并完成的系统 OTA 动态分区快照，请先正常开机进入 Android 桌面等待合并完成")
     if not info["unlocked"]:
         raise ValueError("请先解锁引导加载程序")
     level = info.get("battery_percent")
@@ -125,7 +127,9 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
             charging = query("shell", "cat", "/sys/class/power_supply/battery/status") in ("Charging", "Full")
         except subprocess.SubprocessError:
             pass
+    mapper = query("shell", "ls -1 /dev/block/mapper 2>/dev/null || true")
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
+                              ota_snapshot_pending=baseline.android_ota_snapshot_pending(props, mapper),
                               model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
                               current_slot=props.get("ro.boot.slot_suffix", "").lstrip("_"),
                               battery_percent=percent, charging=charging))
@@ -165,7 +169,7 @@ def plan_bootstrap(args, info):
     if not wifi and args.action != "restore":
         steps.append("在电脑缓存并校验发布包和所需的 IPSW 组件")
     if info["mode"] != "fastboot":
-        steps.append("重启到引导加载程序，复查解锁状态和 A 槽")
+        steps.append("重启到引导加载程序，复查解锁状态和活动槽位")
     steps.extend(["通过 fastboot 临时启动安装镜像", "连接平板安装器并核对序列号"])
     if wifi:
         steps.append("交接 Wi-Fi 配置，平板独立执行后续步骤")
@@ -233,7 +237,9 @@ def _boot(args, plan, digest, adb, fastboot):
         raise ValueError("安装镜像已改变")
     if info["mode"] != "fastboot":
         _tool("adb", adb, serial, "reboot", "bootloader")
-    _check_device(_fastboot_info(serial, fastboot, info["model"]))
+    live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
+    if live["current_slot"] != info["current_slot"]:
+        raise ValueError("引导加载程序活动槽位与预检不一致")
     _tool("fastboot", fastboot, serial, "boot", plan["image"], timeout=180)
 
 
@@ -243,7 +249,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         plan = plan_bootstrap(args, preflight_bootstrap(args, adb=adb, fastboot=fastboot))
     info = plan["info"]
     serial = info["serial"]
-    print(f"{info['model']}  {serial}  A 槽  v{plan['version']}")
+    slot = info["current_slot"]
+    print(f"{info['model']}  {serial}  {slot.upper()} 槽  v{plan['version']}")
     print(f"缓存目录  {plan['cache']}")
     state = "已存在" if plan["image"].is_file() else "待下载"
     print(f"安装镜像  {plan['image']}（{state}）")
@@ -282,8 +289,15 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     _boot(args, plan, digest, adb, fastboot)
     request = json.dumps(params, separators=(",", ":"))
     with transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120) as channel:
-        if channel.command("ping") != "pong" or json.loads(channel.command("info")).get("serial") != serial:
+        if channel.command("ping") != "pong":
+            raise ValueError("无法连接平板安装器")
+        live = json.loads(channel.command("info"))
+        if live.get("serial") != serial:
             raise ValueError("连接的平板与预检设备不一致")
+        if "current_slot" in live and baseline.normalize_slot(live["current_slot"]) != slot:
+            raise ValueError("平板活动槽位与预检不一致")
+        if live.get("ota_snapshot_pending"):
+            raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
         if plan["wifi"]:
             channel.command("wifi-setup " + request)
             print("平板已接手下载与安装")
@@ -350,7 +364,8 @@ def parser():
     install.add_argument("--boot-mode", choices=["stage0", "tethered"], default="stage0")
     install.add_argument("--root-image", type=Path)
     install.add_argument("--data-image", type=Path)
-    update.add_argument("--update-boot-a", action="store_true", help="重新生成并更新 boot_a")
+    update.add_argument("--update-boot", "--update-boot-a", action="store_true", help="重新生成并更新活动槽位的 boot")
+    update.add_argument("--backup", type=Path, help="含 manifest.json 的原厂备份目录")
     update.add_argument("--boot-image", type=Path, help="更新为指定的挂接镜像")
     restore.add_argument("--backup", required=True, type=Path, help="含 manifest.json 的原厂备份目录")
     restore.add_argument("--erase-userdata", action="store_true", help="清除 Android 数据")

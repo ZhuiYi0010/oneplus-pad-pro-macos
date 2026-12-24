@@ -7,7 +7,7 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.5.0-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![version](https://img.shields.io/badge/version-0.6.0-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
@@ -39,7 +39,7 @@
 | ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
 | ✅ | Apple 账户与服务 | 可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music；不支持依赖 Apple 安全芯片的高级数据保护 |
 | 🟡 | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，已提供 `Stage 0` 音量下直通 Android、UEFI 3K 双语大卡片启动菜单（音量键/电源键/键盘选卡）、`EFI/PREV/` 双槽自动回退守卫及 macOS 顶部状态栏一键切换应用（`PadCompanion`） |
-| 🟡 | 装机、升级与恢复 | 已提供平板端屏幕触控安装向导（含虚拟软键盘、容量调节与初始账户配置）、首次装机默认保留原厂 Android 数据的 F2FS 自动无损缩容、裸机免键盘自动初始化与简体中文拼音预置、Windows 原生免 Linux 一键引导（主机代理缓存 USB 推送与平板 Wi-Fi 独立拉取双模式）、ARM64 安装器根文件系统与发布打包脚本及原厂防回滚预检（预编译发布资产待配合实机联调上传） |
+| 🟡 | 装机、升级与恢复 | 已提供平板端屏幕触控安装向导（含虚拟软键盘、容量调节、活动槽位识别与初始账户配置）、A/B 活动槽自动识别跟随与未合并 OTA 快照安全拦截、首次装机默认保留原厂 Android 数据的 F2FS 自动无损缩容、裸机免键盘自动初始化与简体中文拼音预置、Windows 原生免 Linux 一键引导（主机代理缓存 USB 推送与平板 Wi-Fi 独立拉取双模式）、ARM64 安装器根文件系统与发布打包脚本及原厂防回滚预检（预编译发布资产待配合实机联调上传） |
 | ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新、全盘加密与 Rosetta x86 转译 |
 
 ### 显示与输入
