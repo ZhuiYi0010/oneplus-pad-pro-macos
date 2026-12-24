@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import struct
 import subprocess
@@ -17,6 +18,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from installer import assemble, f2fs_shrink as fs, layout, tablet_setup as tablet
+from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
 from tools import build_installer_img as builder
 if __package__:
@@ -62,6 +64,74 @@ class F2fsTests(TemporaryCase):
 
     def shrink(self, runner, size=96 * GIB):
         return fs.shrink_f2fs_volume(self.node, size, runner=runner, mountinfo_path=self.mountinfo)
+
+    def test_online_section_rounding_and_minimum(self):
+        target = 64 * GIB
+        for old in (120017167, 120017167 // 512 * 512 + 15, 120000000):
+            for segments in (1, 4):
+                sb = dict(block_count=old, log_blocks_per_seg=9, segs_per_sec=segments)
+                section = 512 * segments
+                blocks = fs.compute_online_resize_blocks(sb, target)
+                self.assertEqual(blocks % section, 0)
+                expected = blocks + old % section
+                self.assertLessEqual(expected, target // BLOCK)
+                self.assertGreater(expected + section, target // BLOCK)
+                self.assertIsNone(fs.compute_online_resize_blocks(sb, old * BLOCK))
+        for bad in (23 * GIB, target + 1):
+            with self.assertRaises(fs.F2fsShrinkError):
+                fs.compute_online_resize_blocks(sb, bad)
+        with self.assertRaises(fs.F2fsShrinkError):
+            fs.compute_online_resize_blocks(dict(sb, segs_per_sec=0), target)
+        minimum = fs.compute_online_min_android_bytes(
+            sb, 48 * GIB, user_block_count=old - 2 * GIB // BLOCK, reserved_blocks=32769)
+        self.assertEqual(minimum, 54 * GIB + 17 * fs.ALIGN_8M)
+        with self.assertRaises(fs.F2fsShrinkError):
+            fs.compute_online_min_android_bytes(sb, 40 * GIB, user_block_count=1)
+
+    def test_encrypted_cmdline_wizard_and_tamper(self):
+        self.node.write_bytes(b"x" * 8192 + b"tail")
+        digest = hashlib.sha256(b"x" * 8192).hexdigest()
+        token = fs.format_pre_shrunk_token(56 * GIB, 48 * GIB, digest.upper())
+        cmdline = self.base / "cmdline"
+        cmdline.write_text(f"quiet pad.f2fs_shrunk={token} debug")
+        self.assertEqual(fs.parse_pre_shrunk_cmdline(cmdline.read_text()), (56 * GIB, 48 * GIB, digest))
+        volume = self.probe(cmdline_path=cmdline, partition_bytes=200 * GIB)
+        self.assertEqual(volume, self.probe(pre_shrunk_token=token, partition_bytes=200 * GIB))
+        self.assertTrue(volume.pre_shrunk_encrypted)
+        self.assertEqual(volume.valid_block_count, VALID)
+        self.assertEqual(volume.raw_head_sha256, digest)
+        sectors = 60_817_408
+        bounds = fs.compute_safe_android_bounds(sectors, volume)
+        self.assertEqual(bounds.min_android_bytes, 56 * GIB)
+        ui = WizardController(io.StringIO(), probe=lambda _: volume, beat=Mock())
+        ui.info = dict(total_sectors=sectors)
+        ui.storage()
+        self.assertTrue(ui.keep)
+        self.assertFalse(ui.locked)
+        self.assertEqual(ui.keep_limits, (56, min(ui.erase_limits[1], bounds.max_android_bytes // GIB)))
+        for size in (56, 80, ui.keep_limits[1]):
+            ui.update_storage(dict(keep_android=1, android_gib=size))
+            self.assertEqual(ui.android, size)
+        self.node.write_bytes(b"x" * 8191 + b"y")
+        with self.assertRaisesRegex(fs.F2fsShrinkError, "指纹不匹配"):
+            self.probe(cmdline_path=cmdline, partition_bytes=200 * GIB)
+
+    def test_bad_tokens_fail_closed(self):
+        self.node.write_bytes(bytes(8192))
+        digest = fs.read_raw_super_head_sha256(self.node)
+        arg = f"pad.f2fs_shrunk={32 * GIB}:0:{digest}"
+        self.assertIsNone(fs.parse_pre_shrunk_cmdline("quiet"))
+        for bad in ("pad.f2fs_shrunk", arg[:-1], arg + " " + arg, arg.replace(digest, digest.upper())):
+            with self.assertRaises(fs.F2fsShrinkError):
+                fs.parse_pre_shrunk_cmdline(bad)
+        for size, used in ((23 * GIB, 0), (32 * GIB + BLOCK, 1), (90 * GIB, 0), (32 * GIB, 33 * GIB)):
+            with self.assertRaises(fs.F2fsShrinkError):
+                self.probe(pre_shrunk_token=(size, used, digest), partition_bytes=80 * GIB)
+        with self.assertRaises(fs.F2fsShrinkError):
+            self.probe(pre_shrunk_token=arg)
+        self.node.write_bytes(bytes(8191))
+        with self.assertRaises(fs.F2fsShrinkError):
+            self.probe(pre_shrunk_token=arg, partition_bytes=80 * GIB)
 
     def test_superblocks_and_newer_checkpoint(self):
         raw = image()
@@ -276,6 +346,202 @@ class BootstrapTests(TemporaryCase):
                 builder.build_overlay(extra_bin=[spec])
 
 
+class OnlineBootstrapTests(TemporaryCase):
+    def setUp(self):
+        super().setUp()
+        self.info = dict(serial="mock-pad", mode="device", model="OPD2404", unlocked=True,
+                         current_slot="b", battery_percent=88)
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.kernel = self.base / "kernel"
+        self.kernel.write_bytes(b"kernel")
+        self.tool = self.base / "pad-f2fs-online-shrink"
+        self.tool.write_bytes(b"synthetic-helper")
+        self.img = self.base / "installer.img"
+        builder.build_installer_img(self.kernel, self.img, extra_bin=[self.tool], cmdline="quiet")
+        self.total = 123_786_240
+        self.primary, self.backup = layout.build_synthetic_gpt(self.total)
+        self.table = layout.parse_gpt(self.primary, self.backup, self.total)
+        self.size = self.table.partitions[14].size_bytes
+        self.dm = image(blocks=120017167)
+        self.raw = b"x" * 8192
+        self.events = []
+        self.fail = False
+        self.su = "/debug_ramdisk/su"
+        self.ota = "state:"
+        self.args = cli.parser().parse_args(["bootstrap", "--serial", "mock-pad", "--mode", "tablet-wizard",
+                                             "--yes", "--ipsw", "not-local.ipsw", "--installer-img", str(self.img)])
+        self.plan = cli.plan_bootstrap(self.args, self.info)
+
+    def adb(self, argv, **kwargs):
+        self.assertEqual(argv[:3], ["adb", "-s", "mock-pad"])
+        tail = argv[3:]
+        if tail[0] == "push":
+            self.assertEqual(Path(tail[1]).read_bytes(), self.tool.read_bytes())
+            self.remote = tail[2]
+            self.assertRegex(self.remote, r"^/data/local/tmp/pad-f2fs-online-shrink-[a-f0-9]{32}$")
+            cmd, out = "push", ""
+        elif tail == ["reboot", "bootloader"]:
+            cmd, out = "reboot", ""
+        else:
+            self.assertEqual(tail[0], "shell")
+            cmd = tail[-1]
+            if cmd == "id -u":
+                out = "2000"
+            elif cmd == "getprop":
+                out = "[ro.virtual_ab.merge_state]: [none]"
+            else:
+                su, flag, cmd = shlex.split(cmd)
+                if su != self.su:
+                    self.assertEqual(cmd, "id -u")
+                    raise subprocess.CalledProcessError(1, argv)
+                self.assertEqual(flag, "-c")
+                out = self.root(cmd)
+        self.events.append(cmd)
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    def root(self, cmd):
+        if cmd.startswith("dd "):
+            fields = dict(v.split("=", 1) for v in cmd.split()[1:5])
+            start = int(fields["skip"]) * BLOCK
+            size = int(fields["count"]) * BLOCK
+            if fields["if"] == "/dev/block/sda":
+                if start + size == self.total * BLOCK:
+                    return self.backup
+                return self.primary[start:start + size]
+            data = {"/dev/block/dm-8": self.dm, "/dev/block/sda14": self.raw}[fields["if"]]
+            return bytes(data[start:start + size])
+        if "/proc/mounts" in cmd:
+            return "/dev/block/dm-8"
+        if "/metadata/ota/state" in cmd:
+            return self.ota
+        if cmd.startswith("sha256sum "):
+            return hashlib.sha256(self.tool.read_bytes()).hexdigest() + "  " + self.remote
+        if cmd.startswith("/data/local/tmp/"):
+            program, anchor, count = cmd.split()
+            self.assertEqual((program, anchor), (self.remote, "/data"))
+            if self.fail:
+                raise subprocess.CalledProcessError(1, cmd)
+            blocks = int(count)
+            self.dm = image(blocks=blocks + 120017167 % 512)
+            self.raw = b"y" * 8192
+            return json.dumps(dict(ok=True, requested_blocks=blocks))
+        if cmd.startswith(("chmod ", "rm ")):
+            self.assertEqual(cmd.split()[-1], self.remote)
+            return ""
+        return {"id -u": "0", "readlink -f /dev/block/by-name/userdata": "/dev/block/sda14",
+                "ls -1 /sys/class/block/sda14/holders": "dm-8", "ls -1 /sys/class/block/dm-8/slaves": "sda14",
+                "blockdev --getsize64 /dev/block/sda": str(self.total * BLOCK),
+                "blockdev --getss /dev/block/sda": "4096", "blockdev --getsize64 /dev/block/sda14": str(self.size),
+                "blockdev --getsize64 /dev/block/dm-8": str(self.size),
+                "cat /sys/fs/f2fs/dm-8/current_reserved_blocks 2>/dev/null || true": "2048",
+                "sync": "", "blockdev --flushbufs /dev/block/sda14": ""}[cmd]
+
+    def prepare(self):
+        return cli.prepare_encrypted_userdata_online(self.info, self.args, self.plan, adb=self.adb)
+
+    def test_wizard_boot_and_cleanup(self):
+        original = self.img.read_bytes()
+        sb = fs.parse_f2fs_superblock(self.dm)
+        minimum = fs.compute_online_min_android_bytes(sb, 48 * GIB, user_block_count=sb["segment_count_main"] * 500,
+                                                      reserved_blocks=32768 + 2048)
+
+        def fastboot(argv, **kwargs):
+            self.assertEqual(argv[:3], ["fastboot", "-s", "mock-pad"])
+            if argv[3] == "boot":
+                self.boot = Path(argv[4])
+                self.assertNotEqual(self.boot, self.img)
+                text = self.boot.read_bytes()[44:1580].split(b"\0", 1)[0].decode()
+                self.assertTrue(text.startswith("quiet pad.f2fs_shrunk="))
+                self.assertEqual(fs.parse_pre_shrunk_cmdline(text),
+                                 (minimum, 48 * GIB, hashlib.sha256(b"y" * 8192).hexdigest()))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            reply = {"current-slot": "b", "unlocked": "yes"}[argv[-1]]
+            return subprocess.CompletedProcess(argv, 0, "", f"{argv[-1]}: {reply}")
+
+        factory = Mock(side_effect=AssertionError)
+        with patch.object(cli.prebuilt, "download_release") as download, patch.object(tablet, "fetch_apple") as apple:
+            self.assertIs(cli.execute_bootstrap(self.args, self.plan, adb=self.adb, fastboot=fastboot,
+                                                transport_factory=factory), self.plan)
+            download.assert_not_called()
+            apple.assert_not_called()
+        factory.assert_not_called()
+        self.assertIn("平板触控安装向导已启动", self.output.getvalue())
+        self.assertFalse(self.boot.exists())
+        self.assertEqual(self.img.read_bytes(), original)
+        self.assertIn("rm -f " + self.remote, self.events)
+        self.assertLess(self.events.index("sync"), self.events.index("blockdev --flushbufs /dev/block/sda14"))
+        self.assertEqual(self.events[-1], "reboot")
+
+    def test_fallback_explicit_size_and_no_resize(self):
+        self.su = "su"
+        self.args.android_gib = 80
+        self.assertEqual(fs.parse_pre_shrunk_cmdline(self.prepare())[0], 80 * GIB)
+        self.events.clear()
+        self.args.android_gib = 96
+        self.assertEqual(fs.parse_pre_shrunk_cmdline(self.prepare())[0], 80 * GIB)
+        self.assertNotIn("push", self.events)
+        self.args.android_gib, self.args.data_gib = None, 64
+        target = cli._online_target_bytes(self.table, self.args, 56 * GIB)
+        limit = tablet.plan_install_layout(self.table, data_gib=64).partitions[14].size_bytes
+        self.assertLessEqual(target, limit)
+        self.assertLess(limit - target, fs.ALIGN_8M)
+
+    def test_ota_and_resize_failure(self):
+        self.ota = "file:vendor_b\nstate:"
+        with self.assertRaisesRegex(ValueError, "OTA"):
+            self.prepare()
+        self.assertNotIn("push", self.events)
+        self.ota = "state:"
+        self.fail = True
+        with self.assertRaisesRegex(ValueError, "内核在线缩容失败"):
+            self.prepare()
+        self.assertEqual(self.events[-1], "rm -f " + self.remote)
+        self.assertNotIn("reboot", self.events)
+
+    def test_corrupt_backup_and_insufficient_space(self):
+        self.args.android_gib = 32
+        with self.assertRaisesRegex(ValueError, "目标分区不足"):
+            self.prepare()
+        self.dm[5120 + 36] ^= 1
+        with self.assertRaisesRegex(ValueError, "主备超级块"):
+            self.prepare()
+        self.assertNotIn("push", self.events)
+
+    def test_unchanged_online_superblocks_refuse_boot(self):
+        with patch.object(cli, "_run_online_resize"), self.assertRaisesRegex(ValueError, "容量与目标不符"):
+            self.prepare()
+        self.assertNotIn("reboot", self.events)
+
+    def test_no_root_and_skip_modes(self):
+        self.su = None
+        self.assertIsNone(self.prepare())
+        self.assertIn("清空模式", self.output.getvalue())
+        self.args.mode = "host-usb"
+        with self.assertRaisesRegex(ValueError, "--erase-userdata"):
+            self.prepare()
+        self.events.clear()
+        self.plan["keep_android_data"] = False
+        self.assertIsNone(self.prepare())
+        self.plan["keep_android_data"] = True
+        for action in ("upgrade", "restore"):
+            self.args.action = action
+            self.assertIsNone(self.prepare())
+        self.assertFalse(self.events)
+
+    def test_download_image_only(self):
+        self.args.installer_img = None
+        self.args.cache_dir = self.base / "cache"
+        for action in tablet.ACTIONS:
+            self.args.action = action
+            plan = cli.plan_bootstrap(self.args, self.info)
+            plan["image"].parent.mkdir(parents=True, exist_ok=True)
+            plan["image"].write_bytes(self.img.read_bytes())
+            with patch.object(cli.prebuilt, "download_release") as download, patch.object(tablet, "fetch_apple") as apple:
+                self.assertEqual(cli._cache_inputs(self.args, plan)[1], [])
+                self.assertEqual(download.call_args.kwargs["assets"], ["installer.img"])
+                apple.assert_not_called()
+
+
 class RuntimeTests(TemporaryCase):
     def setUp(self):
         super().setUp()
@@ -356,11 +622,17 @@ class RuntimeTests(TemporaryCase):
                 with self.assertRaisesRegex(RuntimeError, "单一加密映射"):
                     disk.require_recovery(mapped_dm=str(dm))
 
-    def prepare(self, erase=False, fail=False):
+    def prepare(self, erase=False, fail=False, encrypted=False, tamper=False):
         if erase:
             self.params["erase_userdata"] = True
-        self.node.write_bytes(image(blocks=200 * GIB // BLOCK))
-        info = fs.probe_f2fs_volume(self.node, mountinfo_path=self.mountinfo)
+        if encrypted:
+            self.node.write_bytes(b"e" * 8192)
+            token = (56 * GIB, 48 * GIB, fs.read_raw_super_head_sha256(self.node))
+            info = fs.probe_f2fs_volume(self.node, mountinfo_path=self.mountinfo,
+                                        pre_shrunk_token=token, partition_bytes=200 * GIB)
+        else:
+            self.node.write_bytes(image(blocks=200 * GIB // BLOCK))
+            info = fs.probe_f2fs_volume(self.node, mountinfo_path=self.mountinfo)
 
         def shrink(device, target):
             self.assertEqual(device, self.node)
@@ -383,15 +655,43 @@ class RuntimeTests(TemporaryCase):
         self.enterContext(patch.object(assemble, "verify_release_dir", return_value=manifest))
         self.enterContext(patch.object(tablet.prebuilt, "extract_archive", extract))
         self.enterContext(patch.object(tablet, "_policies"))
-        self.enterContext(patch.object(tablet.shutil, "which", side_effect=lambda tool: tool))
+        def which(tool):
+            if encrypted:
+                self.assertNotIn(tool, ("fsck.f2fs", "resize.f2fs", "blkdiscard"))
+            return tool
+
+        self.enterContext(patch.object(tablet.shutil, "which", side_effect=which))
         self.enterContext(patch.object(tablet.apple_inputs, "_guard_target"))
         self.enterContext(patch.object(assemble, "_guard_target"))
         self.enterContext(patch.object(fs, "shrink_f2fs_volume", shrink))
         probe = self.enterContext(patch.object(fs, "probe_f2fs_volume", return_value=info))
         self.runtime.execute("unlock-disk", self.params)
         self.assertEqual(probe.call_count, int(not erase))
+        if tamper:
+            self.node.write_bytes(b"e" * 8191 + b"!")
         self.runtime.prepare_storage()
         self.runtime.prepare_storage()
+
+    def test_preshrunk_larger_target_skips_offline_resize(self):
+        self.prepare(encrypted=True)
+        self.assertEqual(self.runtime.pre_shrunk_volume.total_bytes, 56 * GIB)
+        self.assemble_and_apply()
+        self.check_storage()
+        self.assertNotIn("shrink", self.events)
+        self.assertFalse(any(str(event).startswith("erase ") for event in self.events))
+
+    def test_preshrunk_rechecked_before_write(self):
+        with self.assertRaisesRegex(fs.F2fsShrinkError, "指纹不匹配"):
+            self.prepare(encrypted=True, tamper=True)
+        self.assertFalse(self.runtime.writable)
+        self.assertFalse(self.sizes)
+        self.assertNotIn("GPT", self.events)
+
+    def test_preshrunk_refuses_smaller_partition(self):
+        self.params["android_gib"] = 55
+        with self.assertRaisesRegex(fs.F2fsShrinkError, "安全分配范围"):
+            self.prepare(encrypted=True)
+        self.assertFalse(self.runtime.writable)
 
     def assemble_and_apply(self, corrupt=False):
         runtime = self.runtime

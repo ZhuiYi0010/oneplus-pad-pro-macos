@@ -54,6 +54,19 @@ class SlotPolicy(unittest.TestCase):
                                     mapper_entries=["control", "system_b", "cowboy"], dm_statuses=["0 128 linear"]))
         self.assertTrue(detect(merge_state_prop=" Unknown "))
 
+    def test_android_verified_cow_and_services(self):
+        pending = baseline.android_ota_snapshot_pending
+        self.assertTrue(pending({}, "system_b-cow"))
+        self.assertFalse(pending({}, "system_b-cow", root_verified=True, active_cow_entries=[]))
+        for key in ("init.svc.snapuserd", "init.svc.snapuserd_proxy"):
+            self.assertTrue(pending({key: "running"}, root_verified=True))
+            self.assertFalse(pending({key: "stopped"}))
+        for key in ("ro.virtual_ab.merge_state", "sys.snapshot.merge_state"):
+            self.assertTrue(pending({key: "merging"}, root_verified=True))
+        for kwargs in (dict(active_cow_entries=["system_b-cow"]), dict(snapshot_files=["system_b"]),
+                       dict(ota_state_text="merge_pending")):
+            self.assertTrue(pending({}, root_verified=True, **kwargs))
+
     def test_baseline_and_flash_plan(self):
         info = MemoryDevice().query()
         for slot in ("a", "_A", "b", "_b"):
@@ -382,6 +395,17 @@ class EntryPoints(unittest.TestCase):
         mapper.mkdir()
         (mapper / "vendor_b-cow").touch()
         self.assertTrue(tablet.detect_tablet_ota_snapshot(mapper_dir=mapper))
+        holders = self.base / "sys/dm-42/holders"
+        holders.mkdir(parents=True)
+        with (patch.object(Path, "is_symlink", return_value=True),
+              patch.object(Path, "resolve", return_value=self.base / "dm-42")):
+            opts = dict(mapper_dir=mapper, sys_block=self.base / "sys")
+            self.assertFalse(tablet.detect_tablet_ota_snapshot(**opts))
+            (holders / "dm-43").touch()
+            self.assertTrue(tablet.detect_tablet_ota_snapshot(**opts))
+            (holders / "dm-43").unlink()
+            holders.rmdir()
+            self.assertTrue(tablet.detect_tablet_ota_snapshot(**opts))
         (mapper / "vendor_b-cow").unlink()
         node = self.base / "metadata"
         node.touch()
@@ -461,6 +485,34 @@ class EntryPoints(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "槽位"):
                 transport.require_recovery()
 
+    def test_host_prefers_magisk_and_reuses_selected_su(self):
+        transport = host.HostTransport("mock-pad")
+        calls = []
+
+        def adb(*args, **kwargs):
+            cmd = args[-1]
+            calls.append(cmd)
+            if cmd == "get-state":
+                return b"device"
+            if cmd == "id -u":
+                return b"2000"
+            if cmd == "/debug_ramdisk/su -c 'id -u'":
+                return b"0"
+            if "/metadata/ota/state" in cmd:
+                self.assertTrue(cmd.startswith("/debug_ramdisk/su -c "))
+                self.assertIn("$dm/holders", cmd)
+                return b"file:product_b\nstate:"
+            if cmd == "getprop":
+                return b"[ro.boot.slot_suffix]: [_a]"
+            return b"4096"
+
+        with patch.object(transport, "_adb", side_effect=adb):
+            self.assertTrue(transport.query()["ota_snapshot_pending"])
+            transport._shell("cat /proc/mounts")
+        self.assertEqual(calls[-1], "/debug_ramdisk/su -c 'cat /proc/mounts'")
+        self.assertNotIn("su -c 'id -u'", calls)
+        self.assertEqual(calls.count("/debug_ramdisk/su -c 'id -u'"), 1)
+
     def test_bootstrap_b_and_ota_refusal(self):
         args = cli.parser().parse_args(["bootstrap", "--serial", "mock-pad", "--action", "restore", "--yes"])
         props = {"ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_b", "ro.boot.flash.locked": "0"}
@@ -493,6 +545,12 @@ class EntryPoints(unittest.TestCase):
             with patch.dict(props, {key: "merging"}), self.assertRaisesRegex(ValueError, "OTA"):
                 cli.preflight_bootstrap(args, adb=tool)
         replies["ls -1 /dev/block/mapper 2>/dev/null || true"] = "system_b-cow"
+        self.assertFalse(cli.preflight_bootstrap(args, adb=tool)["ota_snapshot_pending"])
+        replies["/debug_ramdisk/su -c 'id -u'"] = "0"
+        probe = host.root_command("/debug_ramdisk/su", host._OTA_PROBE)
+        replies[probe] = "state:"
+        self.assertFalse(cli.preflight_bootstrap(args, adb=tool)["ota_snapshot_pending"])
+        replies[probe] = "cow:system_b-cow\nstate:"
         with self.assertRaisesRegex(ValueError, "OTA"):
             cli.preflight_bootstrap(args, adb=tool)
         for flag in ("--update-boot", "--update-boot-a"):

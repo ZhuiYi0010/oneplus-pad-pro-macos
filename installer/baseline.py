@@ -46,11 +46,18 @@ def detect_ota_snapshot_state(*, mapper_entries=(), dm_statuses=(), ota_state_te
                           ota_state_text, re.I))
 
 
-def android_ota_snapshot_pending(props, mapper_listing):
+def android_ota_snapshot_pending(props, mapper_listing="", *, active_cow_entries=None,
+                                 ota_state_text="", snapshot_files=(), root_verified=False):
     # 两个属性可能同时存在，其中一个为 none 不能掩盖另一个的合并状态。
-    return detect_ota_snapshot_state(mapper_entries=mapper_listing.splitlines()) or any(
-        detect_ota_snapshot_state(merge_state_prop=props.get(key, ""))
-        for key in ("ro.virtual_ab.merge_state", "sys.snapshot.merge_state"))
+    if any(detect_ota_snapshot_state(merge_state_prop=props.get(key, ""))
+           for key in ("ro.virtual_ab.merge_state", "sys.snapshot.merge_state")):
+        return True
+    if any(props.get(key) == "running" for key in ("init.svc.snapuserd", "init.svc.snapuserd_proxy")):
+        return True
+    if root_verified:
+        return detect_ota_snapshot_state(mapper_entries=active_cow_entries or (),
+                                         ota_state_text=ota_state_text, snapshot_files=snapshot_files)
+    return detect_ota_snapshot_state(mapper_entries=mapper_listing.splitlines())
 
 
 @dataclass(frozen=True)

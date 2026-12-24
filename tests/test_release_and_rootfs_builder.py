@@ -6,8 +6,10 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import struct
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -91,6 +93,26 @@ class TempCase(unittest.TestCase):
 
 
 class RootfsTests(TempCase):
+    def test_static_online_helper_arm64(self):
+        gcc = shutil.which("aarch64-linux-gnu-gcc")
+        ndk = os.environ.get("ANDROID_NDK_HOME")
+        if gcc:
+            compiler = [gcc]
+        elif ndk:
+            tools = Path(ndk) / "toolchains/llvm/prebuilt"
+            clang = next(tools.glob("*/bin/clang.exe" if os.name == "nt" else "*/bin/clang"), None)
+            if not clang:
+                self.skipTest("未找到 NDK 编译器")
+            compiler = [clang, "--target=aarch64-linux-android30"]
+        else:
+            self.skipTest("需要 ARM64 Linux 交叉编译器或 Android NDK")
+        output = self.root / "pad-f2fs-online-shrink"
+        subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-static",
+                        fs.ROOT / "boot/installer/f2fs_online_shrink.c", "-o", output], check=True)
+        elf = output.read_bytes()
+        self.assertEqual(struct.unpack_from("<H", elf, 18)[0], 183)
+        self.assertEqual(fs.inspect_elf64_deps(elf), fs.ElfDeps(None, ()))
+
     def test_lock(self):
         packages = fs.load_lockfile()
         self.assertEqual(len(packages), 61)
@@ -157,7 +179,11 @@ class RootfsTests(TempCase):
                 self.assertEqual(cmd[:7], ["mock-gcc", "-std=c11", "-O2", "-Wall", "-Wextra",
                                            "-Werror", "-static"])
                 compiled[cmd[-1].name] = call.kwargs["input"]
-        self.assertEqual(stripped, {"pad-installer-ui", "boot-switch", "reboot-bootloader"})
+                if cmd[-1].name == "pad-f2fs-online-shrink":
+                    self.assertEqual(cmd[7], fs.ROOT / "boot/installer/f2fs_online_shrink.c")
+                    self.assertTrue(cmd[7].is_file())
+        self.assertEqual(stripped, {"pad-installer-ui", "boot-switch", "reboot-bootloader",
+                                    "pad-f2fs-online-shrink"})
         self.assertEqual(compiled.keys(), stripped)
         self.assertIn(b"LINUX_REBOOT_CMD_RESTART2", compiled["reboot-bootloader"])
 
@@ -231,7 +257,8 @@ class RootfsTests(TempCase):
         entries = dict(image._members(gzip.decompress(first)))
         for name in ("bin/sh", "bin/mkfs.ext4", "etc/resolv.conf", "lib/ld-linux-aarch64.so.1"):
             self.assertTrue(stat.S_ISLNK(entries[name][0]))
-        for name in ("bin/mkapfs", "bin/apfsck", "bin/boot-switch", "bin/busybox", "bin/iw"):
+        for name in ("bin/mkapfs", "bin/apfsck", "bin/boot-switch", "bin/busybox", "bin/iw",
+                     "bin/pad-f2fs-online-shrink"):
             self.assertEqual(entries[name][0], stat.S_IFREG | 0o755)
         self.assertIn("lib/modules/tablet.ko", entries)
         self.assertNotIn("usr/lib/python3.12/test/unused.py", entries)

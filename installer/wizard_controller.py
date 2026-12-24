@@ -145,10 +145,11 @@ class WizardController:
             volume = self.probe(tablet_setup.LABELS / "userdata")
             safe = self.bounds(sectors, volume)
             self.used = math.ceil(safe.used_bytes / GIB)
-            padding = (start - layout.START) * layout.SECTOR
-            self.keep_limits = (max(self.erase_limits[0], math.ceil(safe.min_android_bytes / GIB)),
-                                min(self.erase_limits[1], safe.max_android_bytes // GIB,
-                                    (volume.total_bytes - padding) // GIB))
+            maximum = min(self.erase_limits[1], safe.max_android_bytes // GIB)
+            if not getattr(volume, "pre_shrunk_encrypted", False):
+                padding = (start - layout.START) * layout.SECTOR
+                maximum = min(maximum, (volume.total_bytes - padding) // GIB)
+            self.keep_limits = (max(self.erase_limits[0], math.ceil(safe.min_android_bytes / GIB)), maximum)
             self.android = math.ceil(safe.default_android_bytes / GIB)
         except f2fs_shrink.F2fsMetadataLockedError:
             self.locked = True

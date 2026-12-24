@@ -121,7 +121,7 @@ def build_overlay(root=ROOT, *, sums=None, extra_bin=()):
     return _newc(files)
 
 
-def _members(data):
+def _members(data, *, extract=None):
     """依次读取 Linux initramfs 中串接的原始或 gzip 压缩归档。"""
     pos = 0
     while pos < len(data):
@@ -133,7 +133,7 @@ def _members(data):
             raw = decoder.decompress(data[pos:])
             if not decoder.eof or not raw:
                 raise ValueError("压缩根文件系统不完整")
-            yield from _members(raw)
+            yield from _members(raw, extract=extract)
             pos = len(data) - len(decoder.unused_data)
             continue
         start = pos
@@ -153,10 +153,11 @@ def _members(data):
                 raise ValueError("newc 文件截断")
             if name.is_absolute() or ".." in name.parts or _private(name):
                 raise ValueError(f"根文件系统含私有路径 {name}")
+            payload = data[pos:pos + size] if str(name) == extract else size
             pos = start + _align(pos + size - start, 4)
             if str(name) == "TRAILER!!!":
                 break
-            yield str(name), (mode, size)
+            yield str(name), (mode, payload)
 
 
 def inspect_installer_img(path):
@@ -181,6 +182,41 @@ def inspect_installer_img(path):
             raise ValueError(f"缺少有效的 /{name}")
     return dict(header_version=version, header_size=length, page_size=PAGE, kernel_size=kernel,
                 ramdisk_size=ramdisk, files=sorted(files))
+
+
+def extract_ramdisk_file(image_path: Path, target_name: str) -> bytes:
+    info = inspect_installer_img(image_path)
+    target_name = target_name.lstrip("/")
+    with Path(image_path).open("rb") as stream:
+        stream.seek(PAGE + _align(info["kernel_size"]))
+        data = stream.read(info["ramdisk_size"])
+    result = None
+    for name, (mode, payload) in _members(data, extract=target_name):
+        if name == target_name:
+            result = payload if stat.S_ISREG(mode) else None
+    if result is None:
+        raise ValueError(f"镜像缺少文件 /{target_name}")
+    return result
+
+
+def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline: str) -> Path:
+    inspect_installer_img(image_path)
+    if (not isinstance(extra_cmdline, str) or not extra_cmdline.strip()
+            or any(c in extra_cmdline for c in "\0\r\n")):
+        raise ValueError("附加启动参数无效")
+    source, output = Path(image_path), Path(output_path)
+    if output.exists() and output.samefile(source):
+        raise ValueError("临时镜像不得覆盖原镜像")
+    image = bytearray(source.read_bytes())
+    existing = image[44:44 + 1536].split(b"\0", 1)[0].decode()
+    cmdline = (existing + " " + extra_cmdline.strip()).strip().encode()
+    if len(cmdline) >= 1536:
+        raise ValueError("启动参数过长")
+    image[44:44 + 1536] = cmdline.ljust(1536, b"\0")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(image)
+    inspect_installer_img(output)
+    return output
 
 
 def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROOT,

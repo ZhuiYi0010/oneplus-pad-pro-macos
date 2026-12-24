@@ -9,6 +9,7 @@ param(
     [string]$Action = "",
 
     [switch]$TabletWifi,
+    [switch]$LaunchWizard,
     [switch]$EraseAndroidData,
     [string]$Proxy = "",
     [string]$Serial = "",
@@ -52,6 +53,7 @@ function Show-Usage {
     Write-Host "  -AndroidGib <数值>   指定保留给 Android 的容量（单位 GiB，最小 24，与 -DataGib 互斥）"
     Write-Host "  -DataGib <数值>      指定 macOS 数据分区容量（单位 GiB，最小 32，与 -AndroidGib 互斥）"
     Write-Host "  -TabletWifi          引导平板触控安装向导并由平板直连 Wi-Fi 拉取修补，默认由电脑缓存后经 USB 推送"
+    Write-Host "  -LaunchWizard        在 Android 下完成加密数据分区在线预整理后，直接启动平板 3K 触控安装界面（由你在屏幕上自选容量、连网并确认安装）"
     Write-Host "  -Proxy <地址>        指定下载代理，例如 http://127.0.0.1:7897（默认自动读取系统代理）"
     Write-Host "  -Ipsw <路径或地址>   使用本地 macOS 镜像文件或自定义下载地址"
     Write-Host "  -InstallerImg <路径> 使用本地平板内存安装镜像"
@@ -155,22 +157,33 @@ if (-not (Ensure-PlatformTools)) {
 
 $effectiveProxy = Detect-SystemProxy
 
+if ($TabletWifi -and $LaunchWizard) {
+    Write-Host "-TabletWifi 与 -LaunchWizard 只能指定其中一项。" -ForegroundColor Red
+    exit 2
+}
+
+if ($LaunchWizard -and -not $Action) {
+    $Action = "install"
+}
+
 if (-not $Action) {
     Write-Host "一加平板 Pro macOS Windows 引导工具"
     Write-Host "----------------------------------------"
-    Write-Host "  1. 安装 macOS 双系统"
-    Write-Host "  2. 无损升级 macOS（保留数据与上一版回退槽）"
-    Write-Host "  3. 恢复原厂 Android 分区与引导"
-    Write-Host "  4. 仅检查设备并预览安装计划"
+    Write-Host "  1. 安装 macOS 双系统（电脑代理缓存 + USB 一键安装）"
+    Write-Host "  2. 启动平板屏幕触控安装向导（在平板屏幕上自选容量分配并联网安装）"
+    Write-Host "  3. 无损升级 macOS（保留数据与上一版回退槽）"
+    Write-Host "  4. 恢复原厂 Android 分区与引导"
+    Write-Host "  5. 仅检查设备并预览安装计划"
     Write-Host "  0. 退出"
     Write-Host ""
     $choice = Read-Host "请选择操作编号 [1]"
     if (-not $choice) { $choice = "1" }
     switch ($choice.Trim()) {
         "1" { $Action = "install" }
-        "2" { $Action = "upgrade" }
-        "3" { $Action = "restore" }
-        "4" { $Action = "install"; $DryRun = $true }
+        "2" { $Action = "install"; $LaunchWizard = $true }
+        "3" { $Action = "upgrade" }
+        "4" { $Action = "restore" }
+        "5" { $Action = "install"; $DryRun = $true }
         "0" { exit 0 }
         default {
             Write-Host "无效选择：$choice" -ForegroundColor Red
@@ -187,7 +200,7 @@ if (-not $Action) {
             $EraseAndroidData = $true
         }
     }
-    if ($Action -in @("install", "upgrade") -and -not $TabletWifi) {
+    if ($Action -in @("install", "upgrade") -and -not $TabletWifi -and -not $LaunchWizard) {
         Write-Host ""
         Write-Host "下载与修补方式："
         Write-Host "  1. 电脑端下载缓存并通过 USB 推送至平板组装（默认）"
@@ -214,7 +227,7 @@ if ($Action -eq "status") {
     exit $LASTEXITCODE
 }
 
-$modeName = if ($TabletWifi) { "tablet-wifi" } else { "host-usb" }
+$modeName = if ($LaunchWizard) { "tablet-wizard" } elseif ($TabletWifi) { "tablet-wifi" } else { "host-usb" }
 $argsList = @($py.Prefix + @($PadInstall, "bootstrap", "--action", $Action, "--mode", $modeName, "--transport", $Transport))
 
 if ($Action -eq "install") {

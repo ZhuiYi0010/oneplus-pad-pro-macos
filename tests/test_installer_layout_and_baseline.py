@@ -19,6 +19,49 @@ else:
 
 
 class LayoutTest(unittest.TestCase):
+    def test_protective_mbr(self):
+        total = 60_817_408
+        primary, backup = l.build_synthetic_gpt(total)
+        raw = bytearray(primary)
+        for count in (total - 1, 0xffffffff):
+            struct.pack_into("<II", raw, 454, 1, count)
+            self.assertEqual(l.detect_layout(l.parse_gpt(raw, backup, total)), "stock")
+        for start, count in ((0, total - 1), (2, 0xffffffff), (1, 0), (1, total)):
+            struct.pack_into("<II", raw, 454, start, count)
+            with self.assertRaisesRegex(ValueError, "MBR"):
+                l.parse_gpt(raw, backup, total)
+        for index in (446, 450, 462, 509, 510, 511):
+            raw = bytearray(primary)
+            raw[index] ^= 1
+            with self.assertRaisesRegex(ValueError, "MBR"):
+                l.parse_gpt(raw, backup, total)
+
+    def test_qualcomm_32_entry_gpt_with_reserved_backup_tail(self):
+        # 复现高通出厂 512 GB UFS 真实布局：32 个分区表项（1 扇区）+ 尾部预留 4 扇区，备分区数组位于 last_usable_lba + 1。
+        total = 123_786_240
+        disk = UUID("d59cd6ee-c6d1-91f0-aabb-ccddeeff0011")
+        primary, backup = bytearray(3 * l.SECTOR), bytearray(5 * l.SECTOR)
+        struct.pack_into("<B3sB3sII", primary, 446, 0, b"\0\1\0", 0xee, b"\xff" * 3, 1, 0xffffffff)
+        primary[510:512] = b"\x55\xaa"
+        end = total - 6
+        l._HEADER.pack_into(primary, l.SECTOR, b"EFI PART", 0x10000, l._HEADER.size, 0, 0,
+                            1, total - 1, 6, end, disk.bytes_le, 2, 32, 128, 0)
+        l._HEADER.pack_into(backup, 4 * l.SECTOR, b"EFI PART", 0x10000, l._HEADER.size, 0, 0,
+                            total - 1, 1, 6, end, disk.bytes_le, end + 1, 32, 128, 0)
+        entries = bytearray(32 * 128)
+        for i in range(1, l.USER):
+            entries[(i - 1) * 128:i * 128] = l._entry(l.ANDROID, UUID(int=i), i * 128, i * 128 + 127, f"part{i}", 128)
+        entries[(l.USER - 1) * 128:l.USER * 128] = l._entry(l.ANDROID, UUID(int=99), l.START, end, "userdata", 128)
+        raw_p, raw_b = l._rebuild(primary, backup, entries)
+        self.assertEqual(l.region_sizes(raw_p[l.SECTOR:2 * l.SECTOR]), (3, 5))
+        gpt = l.parse_gpt(raw_p, raw_b, total)
+        self.assertEqual(l.detect_layout(gpt), "stock")
+        plan = l.plan_layout(gpt, android_gib=220)
+        after = l.parse_gpt(plan.new_primary, plan.new_backup, total)
+        self.assertEqual(l.detect_layout(after), "installed_v2")
+        self.assertEqual(after.entry_count, 32)
+        self.assertEqual(struct.unpack_from("<Q", plan.new_backup, 4 * l.SECTOR + 72)[0], end + 1)
+
     def test_dynamic_sizes(self):
         for total, gib in ((60_817_408, 64), (123_786_240, 128), (l.MIN_SECTORS, 64),
                            (400*l.GIB//4096, 128)):

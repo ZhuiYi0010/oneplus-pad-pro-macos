@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""只读探测 Android 数据卷，在离线状态下校验并缩小 F2FS。"""
+"""探测 Android 数据卷，计算在线缩容边界并校验离线安装条件。"""
 
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,9 @@ F2FS_MAGIC = 0xF2F52010
 F2FS_SUPER_OFFSET = 1024
 F2FS_SUPER_BACKUP_OFFSET = 4096 + 1024
 F2FS_BLOCK_SIZE = 4096
+RAW_SUPER_HEAD_BYTES = 8192
+PRE_SHRUNK_CMDLINE_KEY = "pad.f2fs_shrunk"
+CMDLINE_PATH = Path("/proc/cmdline")
 ALIGN_8M = 8 << 20
 MIN_ANDROID_BYTES = 24 << 30
 MIN_HEADROOM_BYTES = 4 << 30
@@ -42,6 +46,8 @@ class F2fsVolumeInfo:
     valid_block_count: int
     segment_count_main: int
     mapped_dm: str | None = None
+    pre_shrunk_encrypted: bool = False
+    raw_head_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +124,7 @@ def _require_unmounted(devices, mountinfo_path):
             raise F2fsShrinkError("Android 数据卷或其映射已挂载，请先卸载")
 
 
-def _checkpoint(stream, sb):
+def checkpoint_counts(sb, read_block):
     first = sb["cp_blkaddr"]
     shift = sb["log_blocks_per_seg"]
     if first < 2 or not 0 < shift < 32:
@@ -128,8 +134,7 @@ def _checkpoint(stream, sb):
         if block >= sb["block_count"]:
             continue
         try:
-            stream.seek(block * F2FS_BLOCK_SIZE)
-            raw = stream.read(F2FS_BLOCK_SIZE)
+            raw = read_block(block)
         except OSError:
             continue
         if len(raw) < 24:
@@ -141,6 +146,14 @@ def _checkpoint(stream, sb):
         if latest is None or 0 < (version - latest[0]) % (1 << 64) < (1 << 63):
             latest = version, user, valid
     return latest[1:] if latest else None
+
+
+def _checkpoint(stream, sb):
+    def read_block(block):
+        stream.seek(block * F2FS_BLOCK_SIZE)
+        return stream.read(F2FS_BLOCK_SIZE)
+
+    return checkpoint_counts(sb, read_block)
 
 
 def _dump_counts(device, blocks, runner):
@@ -165,13 +178,76 @@ def _dump_counts(device, blocks, runner):
         return user, valid
 
 
+def format_pre_shrunk_token(shrunk_bytes: int, used_bytes: int, raw_head_sha256: str) -> str:
+    if (type(shrunk_bytes) is not int or type(used_bytes) is not int or not 0 <= used_bytes <= shrunk_bytes
+            or not isinstance(raw_head_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", raw_head_sha256)):
+        raise F2fsShrinkError("预缩容凭证格式无效")
+    return f"{shrunk_bytes}:{used_bytes}:{raw_head_sha256.lower()}"
+
+
+def parse_pre_shrunk_cmdline(text: str) -> tuple[int, int, str] | None:
+    values = [arg for arg in text.split() if arg.partition("=")[0] == PRE_SHRUNK_CMDLINE_KEY]
+    if not values:
+        return None
+    match = re.fullmatch(r"([0-9]{1,20}):([0-9]{1,20}):([0-9a-f]{64})", values[0].partition("=")[2])
+    if len(values) != 1 or not match:
+        raise F2fsShrinkError("预缩容凭证格式无效或重复")
+    return int(match[1]), int(match[2]), match[3]
+
+
+def read_raw_super_head_sha256(device_path) -> str:
+    try:
+        with Path(device_path).open("rb") as stream:
+            raw = stream.read(RAW_SUPER_HEAD_BYTES)
+    except OSError as exc:
+        raise F2fsShrinkError("无法读取加密数据分区的超级块") from exc
+    if len(raw) != RAW_SUPER_HEAD_BYTES:
+        raise F2fsShrinkError("加密数据分区的超级块读取不完整")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_pre_shrunk_volume(device_path, token, *, partition_bytes: int | None = None) -> F2fsVolumeInfo:
+    if isinstance(token, str):
+        value = token.removeprefix(PRE_SHRUNK_CMDLINE_KEY + "=")
+        if not value or len(value.split()) != 1 or value.strip() != value:
+            raise F2fsShrinkError("预缩容凭证格式无效")
+        token = parse_pre_shrunk_cmdline(f"{PRE_SHRUNK_CMDLINE_KEY}={value}")
+    if not isinstance(token, tuple) or len(token) != 3:
+        raise F2fsShrinkError("预缩容凭证格式无效")
+    size, used, expected = token
+    if read_raw_super_head_sha256(device_path) != expected:
+        raise F2fsShrinkError("加密数据分区的预缩容校验指纹不匹配或已失效，请重新运行预缩容引导")
+    actual_size = partition_bytes
+    if actual_size is None:
+        device = Path(device_path)
+        try:
+            if device.is_block_device():
+                with device.open("rb") as stream:
+                    actual_size = stream.seek(0, os.SEEK_END)
+            else:
+                actual_size = device.stat().st_size
+        except OSError as exc:
+            raise F2fsShrinkError("无法核实加密数据分区容量") from exc
+    if (type(size) is not int or type(used) is not int or type(actual_size) is not int
+            or not MIN_ANDROID_BYTES <= size <= actual_size or size % ALIGN_8M or not 0 <= used <= size):
+        raise F2fsShrinkError("预缩容凭证容量与数据分区不符")
+    blocks = size // F2FS_BLOCK_SIZE
+    return F2fsVolumeInfo(device=str(device_path), block_size=F2FS_BLOCK_SIZE, block_count=blocks,
+                          total_bytes=size, used_bytes=used, user_block_count=blocks,
+                          valid_block_count=(used + F2FS_BLOCK_SIZE - 1) // F2FS_BLOCK_SIZE,
+                          segment_count_main=0, pre_shrunk_encrypted=True, raw_head_sha256=expected)
+
+
 def probe_f2fs_volume(device_path, *, runner=subprocess.run, dm_candidates=None,
-                      mountinfo_path=_MOUNTINFO) -> F2fsVolumeInfo:
-    info, _ = _probe(device_path, runner, dm_candidates, mountinfo_path)
+                      mountinfo_path=_MOUNTINFO, cmdline_path=CMDLINE_PATH,
+                      pre_shrunk_token=None, partition_bytes=None) -> F2fsVolumeInfo:
+    info, _ = _probe(device_path, runner, dm_candidates, mountinfo_path, cmdline_path=cmdline_path,
+                     pre_shrunk_token=pre_shrunk_token, partition_bytes=partition_bytes)
     return info
 
 
-def _probe(device_path, runner, dm_candidates, mountinfo_path):
+def _probe(device_path, runner, dm_candidates, mountinfo_path, *, cmdline_path=CMDLINE_PATH,
+           pre_shrunk_token=None, partition_bytes=None):
     device = Path(device_path)
     candidates = list(_dm_devices(device)) if dm_candidates is None else list(map(Path, dm_candidates))
     _require_unmounted([device, *candidates], mountinfo_path)
@@ -195,6 +271,10 @@ def _probe(device_path, runner, dm_candidates, mountinfo_path):
                               valid * F2FS_BLOCK_SIZE, user, valid, sb["segment_count_main"],
                               str(path) if path != device else None)
         return info, sb
+    if pre_shrunk_token is None and cmdline_path is not None and Path(cmdline_path).exists():
+        pre_shrunk_token = parse_pre_shrunk_cmdline(Path(cmdline_path).read_text())
+    if pre_shrunk_token is not None:
+        return verify_pre_shrunk_volume(device, pre_shrunk_token, partition_bytes=partition_bytes), None
     raise F2fsMetadataLockedError(_LOCKED)
 
 
@@ -202,7 +282,40 @@ def _minimum(used):
     return max(MIN_ANDROID_BYTES, used + max(MIN_HEADROOM_BYTES, used // 10))
 
 
+def compute_online_resize_blocks(sb: dict, target_bytes: int) -> int | None:
+    if type(target_bytes) is not int or target_bytes < MIN_ANDROID_BYTES or target_bytes % F2FS_BLOCK_SIZE:
+        raise F2fsShrinkError("Android 目标容量必须按 4096 字节对齐且至少为 24 GiB")
+    limit_blocks = target_bytes // F2FS_BLOCK_SIZE
+    old_blocks = int(sb["block_count"])
+    if old_blocks <= limit_blocks:
+        return None
+    shift, segments = int(sb["log_blocks_per_seg"]), int(sb["segs_per_sec"])
+    if not 0 <= shift < 32 or segments <= 0:
+        raise F2fsShrinkError("F2FS 区段大小无效")
+    blks_per_sec = (1 << shift) * segments
+    # 内核按整区段回收空间，旧卷不足一个区段的尾数会保留。
+    rem = old_blocks % blks_per_sec
+    ioctl_blocks = ((limit_blocks - rem) // blks_per_sec) * blks_per_sec
+    if not 0 < ioctl_blocks < old_blocks or ioctl_blocks + rem > limit_blocks:
+        raise F2fsShrinkError("无法按 F2FS 区段对齐目标容量")
+    return ioctl_blocks
+
+
+def compute_online_min_android_bytes(sb: dict, used_bytes: int, *, user_block_count: int,
+                                     reserved_blocks: int = 0) -> int:
+    old_blocks = int(sb["block_count"])
+    valid_blocks = (used_bytes + F2FS_BLOCK_SIZE - 1) // F2FS_BLOCK_SIZE
+    if (used_bytes < 0 or reserved_blocks < 0 or not 0 < user_block_count <= old_blocks
+            or valid_blocks > user_block_count):
+        raise F2fsShrinkError("F2FS 检查点容量无效")
+    required = old_blocks - user_block_count + valid_blocks + reserved_blocks
+    minimum = max(_minimum(used_bytes), required * F2FS_BLOCK_SIZE + MIN_HEADROOM_BYTES)
+    return (minimum + ALIGN_8M - 1) // ALIGN_8M * ALIGN_8M
+
+
 def _target_sectors(info, sb, target_bytes):
+    if info.pre_shrunk_encrypted:
+        raise F2fsShrinkError("禁止对已预缩容的加密数据分区执行离线缩容")
     if not _minimum(info.used_bytes) <= target_bytes <= info.total_bytes:
         raise F2fsShrinkError("目标容量超过当前卷容量或未保留足够的 Android 可用空间")
     shift = sb["log_sectorsize"]
@@ -235,6 +348,8 @@ def compute_safe_android_bounds(total_disk_sectors: int, f2fs_info: F2fsVolumeIn
     usable = (last_usable_lba - layout.START + 1) * sector_size
     fixed = sum(item[2] for item in layout.TAIL[:-1])
     minimum = (_minimum(f2fs_info.used_bytes) + ALIGN_8M - 1) // ALIGN_8M * ALIGN_8M
+    if f2fs_info.pre_shrunk_encrypted:
+        minimum = max(minimum, (f2fs_info.total_bytes + ALIGN_8M - 1) // ALIGN_8M * ALIGN_8M)
     maximum = (usable - fixed - layout.TAIL[-1][2]) // ALIGN_8M * ALIGN_8M
     if minimum > maximum:
         raise F2fsShrinkError("保留 Android 数据和安全余量后，剩余空间不足以安装 macOS")

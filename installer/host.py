@@ -23,6 +23,55 @@ BY_NAME = "/dev/block/by-name/"
 SWITCH = Path(__file__).resolve().parents[1] / "userland/boot-switch/android/pad-boot-switch.sh"
 
 
+def root_command(su, command):
+    if su is None:
+        raise ValueError("需要 Android Shell Root 权限")
+    return f"{su} -c {shlex.quote(command)}" if su else command
+
+
+def detect_android_su(shell):
+    # 空字符串表示当前 ADB 已是根用户。只用只读命令探测，避免重试有副作用的操作。
+    for su in ("", "/debug_ramdisk/su", "su"):
+        try:
+            if shell(root_command(su, "id -u")) == "0":
+                return su
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+_OTA_PROBE = r"""set -e
+for dm in /sys/block/dm-*; do
+    [ -d "$dm" ] || continue
+    name=$(cat "$dm/dm/name")
+    case "$name" in
+        *cow*) holders=$(ls -1 "$dm/holders")
+               if [ -n "$holders" ]; then printf 'cow:%s\n' "$name"; fi ;;
+    esac
+done
+for file in /metadata/ota/snapshots/*; do
+    [ -f "$file" ] || continue
+    printf 'file:%s\n' "$(basename "$file")"
+done
+printf 'state:'
+if [ -f /metadata/ota/state ]; then cat /metadata/ota/state; fi"""
+
+
+def query_android_ota(props, shell, su):
+    pending = android_ota_snapshot_pending(props, "")
+    if su is None or pending:
+        return pending
+    report = shell(root_command(su, _OTA_PROBE))
+    entries, marker, state = report.partition("state:")
+    if not marker:
+        raise ValueError("无法核实 Android OTA 快照状态")
+    lines = entries.splitlines()
+    return android_ota_snapshot_pending(
+        props, "", root_verified=True, ota_state_text=state,
+        active_cow_entries=[s[4:] for s in lines if s.startswith("cow:")],
+        snapshot_files=[s[5:] for s in lines if s.startswith("file:")])
+
+
 def _integer(text):
     return int(text, 16 if text.startswith("0x") else 10) if re.fullmatch(r"(0x[0-9a-fA-F]+|[0-9]+)", text) else None
 
@@ -93,6 +142,7 @@ class HostTransport:
         self.mode = None
         self.active_slot = None
         self.root = False
+        self.su = None
         self.total = 0
 
     def _run(self, tool, *args, **kwargs):
@@ -106,7 +156,9 @@ class HostTransport:
 
     def _shell(self, command, *, root=True, **kwargs):
         if root and not self.root:
-            command = "su -c " + shlex.quote(command)
+            if self.su is None:
+                self.su = detect_android_su(lambda cmd: self._text(cmd, root=False))
+            command = root_command(self.su, command)
         return self._adb("shell", "-T", command, **kwargs)
 
     def _text(self, command, **kwargs):
@@ -155,10 +207,15 @@ class HostTransport:
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", self._text("getprop", root=False)))
         if props.get("ro.bootmode") == "recovery":
             self.mode = "recovery"
-        self.root = self._text("id -u", root=False) == "0"
+
+        def shell(command):
+            return self._text(command, root=False)
+
+        self.su = detect_android_su(shell)
+        self.root = self.su == ""
         model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
         slot = props.get("ro.boot.slot_suffix", "").lstrip("_")
-        mapper = self._text("ls -1 /dev/block/mapper 2>/dev/null || true", root=False)
+        pending = query_android_ota(props, shell, self.su)
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
         # MemTotal 已扣除保留内存，优先读取标称值。
         nominal = _integer(props.get("ro.boot.ram_size", ""))
@@ -175,7 +232,7 @@ class HostTransport:
         self.active_slot = slot
         return dict(mode=self.mode, serial=self.serial, model=model, ram_gib=gib, ram_bytes=ram,
                     storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
-                    ota_snapshot_pending=android_ota_snapshot_pending(props, mapper),
+                    ota_snapshot_pending=pending,
                     current_slot=slot, unlocked=props.get("ro.boot.flash.locked") == "0"
                     or (not props.get("ro.boot.flash.locked") and props.get("ro.boot.vbmeta.device_state") == "unlocked"),
                     battery_percent=battery, charging=status in ("Charging", "Full"),

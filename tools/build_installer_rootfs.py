@@ -40,7 +40,7 @@ PROGRAMS = ("fsck.f2fs resize.f2fs dmsetup mkfs.fat fsck.fat mcopy mmd mdir mke2
 BIN_DIRS = ("bin", "sbin", "usr/bin", "usr/sbin")
 MULTIARCH = "aarch64-linux-gnu"
 LIB_DIRS = ("lib/" + MULTIARCH, "usr/lib/" + MULTIARCH, "lib")
-STATIC = ("pad-installer-ui", "boot-switch", "reboot-bootloader")
+STATIC = ("pad-installer-ui", "boot-switch", "reboot-bootloader", "pad-f2fs-online-shrink")
 
 
 def load_lockfile(path=ROOT / "pins/installer-rootfs.lock.toml"):
@@ -317,7 +317,8 @@ def build_static_arm64_binaries(output_dir, *, cross_prefix="aarch64-linux-gnu-"
     compiler = shutil.which(cross_prefix + "gcc") or cross_prefix + "gcc"
     strip = shutil.which(cross_prefix + "strip")
     sources = (ROOT / "boot/installer/ui/pad_installer_ui.c",
-               ROOT / "userland/boot-switch/boot-switch.c", None)
+               ROOT / "userland/boot-switch/boot-switch.c", None,
+               ROOT / "boot/installer/f2fs_online_shrink.c")
 
     def compile_one(name, source):
         dest = output / name
@@ -327,7 +328,7 @@ def build_static_arm64_binaries(output_dir, *, cross_prefix="aarch64-linux-gnu-"
         if strip:
             subprocess.run([strip, "--strip-debug", dest], check=True)
 
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(len(STATIC)) as pool:
         list(pool.map(compile_one, STATIC, sources))
 
 

@@ -99,9 +99,28 @@ def _metadata_ota_pending(root):
     return False
 
 
-def detect_tablet_ota_snapshot(*, metadata_node=None, mapper_dir=Path("/dev/mapper"), runner=_run) -> bool:
+def _active_cow(entry, sys_block):
+    if "-cow" not in entry.name.lower() and entry.name.lower() != "cow":
+        return False
+    # 只有能确认映射没有使用者时才忽略遗留节点。
+    try:
+        name = entry.resolve().name
+        if not entry.is_symlink() and not entry.is_block_device():
+            return True
+        if not re.fullmatch(r"dm-\d+", name) and entry.is_block_device() and hasattr(os, "major"):
+            dev = entry.stat().st_rdev
+            name = (Path("/sys/dev/block") / f"{os.major(dev)}:{os.minor(dev)}").resolve().name
+        if re.fullmatch(r"dm-\d+", name):
+            return any((sys_block / name / "holders").iterdir())
+    except OSError:
+        pass
+    return True
+
+
+def detect_tablet_ota_snapshot(*, metadata_node=None, mapper_dir=Path("/dev/mapper"), runner=_run,
+                               sys_block=Path("/sys/class/block")) -> bool:
     with suppress(OSError):
-        if baseline.detect_ota_snapshot_state(mapper_entries=(p.name for p in mapper_dir.iterdir())):
+        if any(_active_cow(entry, sys_block) for entry in mapper_dir.iterdir()):
             return True
     if metadata_node is None:
         return False
@@ -149,7 +168,7 @@ def device_info():
     locked = args.get("androidboot.flash.locked")
     metadata = LABELS / "metadata"
     return dict(serial=serial, model=model, current_slot=slot, soc="SM8650",
-                ota_snapshot_pending=metadata.exists() and detect_tablet_ota_snapshot(metadata_node=metadata),
+                ota_snapshot_pending=detect_tablet_ota_snapshot(metadata_node=metadata),
                 unlocked=(locked == "0" if locked is not None else
                           args.get("androidboot.vbmeta.device_state") == "unlocked"),
                 battery_percent=int(capacity) if capacity.isdecimal() else None,
@@ -158,6 +177,15 @@ def device_info():
                 total_sectors=int(_read(disk / "size") or 0) * 512 // layout.SECTOR,
                 ram_gib=next((n for n in (8, 12, 16, 24)
                               if ram and n - 2 < int(ram[1]) / MIB <= n), 0))
+
+
+def plan_install_layout(table, data_gib=None, android_gib=None):
+    if layout.detect_layout(table) != "stock":
+        raise ValueError("首次安装需要原厂布局")
+    # 分区规划器接受整 GiB 总预算，预留启动、计数和根分区。
+    extra = sum(item[2] for item in layout.TAIL[:-1])
+    total = data_gib + (extra + layout.GIB - 1) // layout.GIB if data_gib else None
+    return layout.plan_layout(table, macos_gib=total, android_gib=android_gib).gpt
 
 
 def checked_layout(info, table, action, data_gib=None, android_gib=None):
@@ -170,15 +198,9 @@ def checked_layout(info, table, action, data_gib=None, android_gib=None):
     if android_gib is not None and (action != "install" or type(android_gib) is not int
                                     or android_gib < layout.CFG["min_android_gib"]):
         raise ValueError("首次安装的 Android 数据分区至少需要 24 GiB")
-    kind = layout.detect_layout(table)
     if action == "install":
-        if kind != "stock":
-            raise ValueError("首次安装需要原厂布局")
-        # 分区规划器接受整 GiB 总预算，预留启动、计数和根分区。
-        extra = sum(item[2] for item in layout.TAIL[:-1])
-        total = data_gib + (extra + layout.GIB - 1) // layout.GIB if data_gib else None
-        return layout.plan_layout(table, macos_gib=total, android_gib=android_gib).gpt
-    if kind != "installed_v2":
+        return plan_install_layout(table, data_gib, android_gib)
+    if layout.detect_layout(table) != "installed_v2":
         raise ValueError("需要已安装的双系统布局")
     return table
 
@@ -442,6 +464,7 @@ class TabletRuntime:
         self.assembled = False
         self.keep_android_data = True
         self.mapped_dm = None
+        self.pre_shrunk_volume = None
 
     def info(self):
         info = self.disk.query()
@@ -495,6 +518,7 @@ class TabletRuntime:
             raise ValueError("升级不允许清空 Android 数据")
         self.keep_android_data = keep
         self.mapped_dm = None
+        self.pre_shrunk_volume = None
         self.session = ExitStack()
         self.windows = ExitStack()
         self.session.enter_context(work_lock(RUN))
@@ -514,13 +538,17 @@ class TabletRuntime:
         if action == "install" and keep:
             self.userdata_node = self.disk.node("userdata")
             volume = f2fs_shrink.probe_f2fs_volume(self.userdata_node)
+            self.pre_shrunk_volume = volume if volume.pre_shrunk_encrypted else None
             self.mapped_dm = volume.mapped_dm
             bounds = f2fs_shrink.compute_safe_android_bounds(self.before.total_sectors, volume)
             if android_gib is None and data_gib is None:
                 default = (bounds.default_android_bytes + layout.GIB - 1) // layout.GIB
                 self.after = checked_layout(self.device, self.before, action, android_gib=default)
             target = self.after.partitions[layout.USER].size_bytes
-            if not bounds.min_android_bytes <= target <= volume.total_bytes:
+            if volume.pre_shrunk_encrypted:
+                if not max(bounds.min_android_bytes, volume.total_bytes) <= target <= bounds.max_android_bytes:
+                    raise f2fs_shrink.F2fsShrinkError("目标容量超出预缩容后的安全分配范围")
+            elif not bounds.min_android_bytes <= target <= volume.total_bytes:
                 raise f2fs_shrink.F2fsShrinkError("目标容量超出 Android 数据卷的安全缩容范围")
         self._require_recovery()
         if action == "install":
@@ -571,7 +599,10 @@ class TabletRuntime:
             raise ValueError("发布包不完整或版本不符")
         tools = ["mkfs.ext4", "losetup", "mount", "umount", "mkapfs", "apfsck", "mkfs.fat",
                  "mcopy", "mmd", "mdir"]
-        tools.extend(["fsck.f2fs", "resize.f2fs"] if self.keep_android_data else ["blkdiscard"])
+        if not self.keep_android_data:
+            tools.append("blkdiscard")
+        elif self.pre_shrunk_volume is None:
+            tools.extend(["fsck.f2fs", "resize.f2fs"])
         if self.mapped_dm:
             tools.append("dmsetup")
         for tool in tools:
@@ -592,8 +623,17 @@ class TabletRuntime:
                     raise ValueError(f"启动包缺少 {name}")
             _policies(stage, self.cache)
         self._require_recovery()
+        if self.keep_android_data and self.pre_shrunk_volume is not None:
+            volume = self.pre_shrunk_volume
+            original = self.before.partitions[layout.USER].size_bytes
+            target = self.after.partitions[layout.USER].size_bytes
+            f2fs_shrink.verify_pre_shrunk_volume(
+                self.userdata_node, (volume.total_bytes, volume.used_bytes, volume.raw_head_sha256),
+                partition_bytes=original)
+            if not volume.total_bytes <= target <= original:
+                raise f2fs_shrink.F2fsShrinkError("预缩容容量与目标分区不符")
         self._unlock()
-        if self.keep_android_data:
+        if self.keep_android_data and self.pre_shrunk_volume is None:
             target = self.after.partitions[layout.USER].size_bytes
             volume = f2fs_shrink.shrink_f2fs_volume(self.userdata_node, target)
             if volume.mapped_dm != self.mapped_dm or volume.total_bytes > target:

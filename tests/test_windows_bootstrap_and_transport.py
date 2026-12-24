@@ -112,6 +112,29 @@ class ProtocolTests(TemporaryCase):
 
 
 class ImageTests(TemporaryCase):
+    def test_extract_and_clone_overlay(self):
+        base = self.base / "base.gz"
+        base.write_bytes(gzip.compress(builder._newc({"bin/sh": (0o755, b"\x00shell\xff"),
+                                                     "init": (0o755, b"old")})))
+        image = self.image(base_ramdisk=base, cmdline="quiet")
+        original = image.read_bytes()
+        self.assertEqual(builder.extract_ramdisk_file(image, "/bin/sh"), b"\x00shell\xff")
+        self.assertEqual(builder.extract_ramdisk_file(image, "init"), (ROOT / "boot/installer/init").read_bytes())
+        for name in ("bin", "missing"):
+            with self.assertRaisesRegex(ValueError, "镜像缺少文件 /" + name):
+                builder.extract_ramdisk_file(image, name)
+        output = self.base / "boot.img"
+        self.assertEqual(builder.clone_with_extra_cmdline(image, output, "  key=1 "), output)
+        clone = output.read_bytes()
+        self.assertEqual(clone[44:1580], b"quiet key=1".ljust(1536, b"\0"))
+        self.assertEqual(clone[:44] + clone[1580:], original[:44] + original[1580:])
+        for value in ("", "  ", "a\0b", "\ra", "a\n", "甲" * 510, None):
+            with self.assertRaises(ValueError):
+                builder.clone_with_extra_cmdline(image, output, value)
+        with self.assertRaises(ValueError):
+            builder.clone_with_extra_cmdline(image, image, "key=1")
+        self.assertEqual(image.read_bytes(), original)
+
     def test_deterministic_v4_and_private_exclusion(self):
         tree = self.base / "tree"
         for path in ("board.toml", "VERSION", "boot/installer/init", "boot/installer/udhcpc.script"):
@@ -198,8 +221,14 @@ class BootstrapTests(TemporaryCase):
             out = "device"
         elif tail == ["shell", "getprop"]:
             out = "\n".join(f"[{k}]: [{v}]" for k, v in self.props.items())
-        elif tail == ["shell", "ls -1 /dev/block/mapper 2>/dev/null || true"]:
-            out = "system_a"
+        elif tail == ["shell", "id -u"]:
+            out = "0"
+        elif tail[0] == "shell" and "/metadata/ota/state" in tail[-1]:
+            out = "state:"
+        elif tail == ["shell", "readlink -f /dev/block/by-name/userdata"]:
+            out = "/dev/block/sda14"
+        elif tail[:2] == ["shell", "-T"] and "dd if=/dev/block/sda14" in tail[-1]:
+            out = bytes(1024) + struct.pack("<I", 0xF2F52010) + bytes(8192 - 1028)
         elif tail == ["shell", "dumpsys", "battery"]:
             out = self.battery
         elif tail[0] == "getvar":

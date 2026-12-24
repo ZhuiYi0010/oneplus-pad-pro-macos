@@ -112,42 +112,60 @@ class LayoutPlan:
 def region_sizes(header):
     """先限制数组大小，再根据主表头读取两端扇区。"""
     _require(len(header) == SECTOR and header[:8] == b"EFI PART", "GPT 头无效")
+    here, other, _first, last = struct.unpack_from("<4Q", header, 24)
     count, size = struct.unpack_from("<II", header, 80)
     _require(count >= 18 and size >= 128 and size & (size - 1) == 0
              and count * size <= 16 << 20, "GPT 分区数组大小无效")
     blocks = (count * size + SECTOR - 1) // SECTOR
-    return blocks + 2, blocks + 1
+    # 高通出厂 32 项 GPT 在尾部仍预留 4 个 4 KiB 扇区，备分区数组常位于 last_usable_lba + 1。
+    backup_sectors = blocks + 1
+    if here == 1 and other > last:
+        tail_span = other - last
+        _require(blocks + 1 <= tail_span <= (16 << 20) // SECTOR + 1, "GPT 备份区域大小无效")
+        backup_sectors = tail_span
+    return blocks + 2, backup_sectors
 
 
 def _check_header(header, total, primary):
-    blocks = region_sizes(header)[1] - 1
     (_, rev, length, checksum, reserved, here, other, first, last,
      guid, array_lba, count, size, array_crc) = _HEADER.unpack_from(header)
+    _require(count >= 18 and size >= 128 and size & (size - 1) == 0
+             and count * size <= 16 << 20, "GPT 分区数组大小无效")
+    blocks = (count * size + SECTOR - 1) // SECTOR
     _require(rev == 0x10000 and _HEADER.size <= length <= SECTOR and not reserved,
              "GPT 头格式无效")
     _require(crc32(header[:16] + bytes(4) + header[20:length]) == checksum, "GPT 头 CRC 错误")
+    array_ok = (array_lba == 2) if primary else (last < array_lba <= total - 1 - blocks)
     _require((here, other) == ((1, total - 1) if primary else (total - 1, 1))
-             and array_lba == (2 if primary else total - 1 - blocks)
+             and array_ok
              and blocks + 2 <= first <= last < total - 1 - blocks and any(guid),
              "GPT LBA 或磁盘 GUID 无效")
-    return first, last, guid, count, size, array_crc
+    return (first, last, guid, count, size, array_crc), array_lba
 
 
 def parse_gpt(primary_bytes, backup_bytes, total_sectors, sector_size=4096):
     _require(sector_size == SECTOR and total_sectors >= MIN_SECTORS, "需要 4 KiB 扇区和至少 200 GiB")
     primary, backup = bytes(primary_bytes), bytes(backup_bytes)
     mbr = primary[:SECTOR]
+    _require(len(mbr) >= 512, "保护 MBR 无效")
+    start_lba, mbr_sectors = struct.unpack_from("<II", mbr, 454)
     _require(mbr[510:512] == b"\x55\xaa" and mbr[446] == 0 and mbr[450] == 0xee
-             and struct.unpack_from("<II", mbr, 454) == (1, min(total_sectors - 1, 0xffffffff))
+             and start_lba == 1 and mbr_sectors in (min(total_sectors - 1, 0xffffffff), 0xffffffff)
              and not any(mbr[462:510]), "保护 MBR 无效")
     header = primary[SECTOR:2 * SECTOR]
     a, b = region_sizes(header)
     _require((len(primary), len(backup)) == (a * SECTOR, b * SECTOR), "GPT 区域长度错误")
-    values = _check_header(header, total_sectors, True)
-    _require(values == _check_header(backup[-SECTOR:], total_sectors, False), "主备 GPT 头不一致")
+    values, _ = _check_header(header, total_sectors, True)
+    backup_values, backup_array_lba = _check_header(backup[-SECTOR:], total_sectors, False)
+    _require(values == backup_values, "主备 GPT 头不一致")
     first, last, guid, count, size, checksum = values
     entries = primary[2 * SECTOR:2 * SECTOR + count * size]
-    _require(entries == backup[:count * size] and crc32(entries) == checksum, "主备 GPT 数组或 CRC 错误")
+    backup_base_lba = total_sectors - b
+    backup_offset = (backup_array_lba - backup_base_lba) * SECTOR
+    _require(0 <= backup_offset and backup_offset + count * size <= len(backup) - SECTOR,
+             "备 GPT 分区数组偏移越界")
+    backup_entries = backup[backup_offset:backup_offset + count * size]
+    _require(entries == backup_entries and crc32(entries) == checksum, "主备 GPT 数组或 CRC 错误")
     parts = {}
     seen = set()
     for i in range(count):
@@ -191,7 +209,14 @@ def detect_layout(gpt):
 
 
 def _rebuild(primary, backup, entries):
-    for region, offset, start in ((primary, SECTOR, 2 * SECTOR), (backup, len(backup)-SECTOR, 0)):
+    backup_hdr_offset = len(backup) - SECTOR
+    backup_here = struct.unpack_from("<Q", backup, backup_hdr_offset + 24)[0]
+    backup_array_lba = struct.unpack_from("<Q", backup, backup_hdr_offset + 72)[0]
+    backup_base_lba = backup_here + 1 - len(backup) // SECTOR
+    backup_start = (backup_array_lba - backup_base_lba) * SECTOR
+    _require(0 <= backup_start and backup_start + len(entries) <= backup_hdr_offset,
+             "备 GPT 分区数组偏移越界")
+    for region, offset, start in ((primary, SECTOR, 2 * SECTOR), (backup, backup_hdr_offset, backup_start)):
         region[start:start+len(entries)] = entries
         length = struct.unpack_from("<I", region, offset + 12)[0]
         struct.pack_into("<I", region, offset + 88, crc32(entries))

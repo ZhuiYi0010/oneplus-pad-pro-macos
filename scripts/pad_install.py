@@ -2,28 +2,32 @@
 """平板安装、检查与恢复。"""
 
 import argparse
+from contextlib import ExitStack
 import getpass
+import hashlib
 import json
 from pathlib import Path
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlsplit
+from uuid import uuid4
 import zipfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer import baseline, executor, layout, macos_seed, prebuilt, tablet_setup, usb_transport
+from installer import baseline, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
 from installer.state import file_sha256
 from scripts import pad_device_identity
-from tools.build_installer_img import inspect_installer_img
+from tools.build_installer_img import clone_with_extra_cmdline, extract_ramdisk_file, inspect_installer_img
 
 
 def _bootstrap_options(sub):
     sub.add_argument("--action", choices=tablet_setup.ACTIONS, default="install")
-    sub.add_argument("--mode", choices=("host-usb", "tablet-wifi"), default="host-usb")
+    sub.add_argument("--mode", choices=("host-usb", "tablet-wifi", "tablet-wizard"), default="host-usb")
     sub.add_argument("--proxy", help="电脑下载代理")
     sub.add_argument("--release-base", default=prebuilt.DEFAULT_RELEASE_BASE)
     sub.add_argument("--version", default=(ROOT / "VERSION").read_text().strip())
@@ -127,9 +131,13 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
             charging = query("shell", "cat", "/sys/class/power_supply/battery/status") in ("Charging", "Full")
         except subprocess.SubprocessError:
             pass
-    mapper = query("shell", "ls -1 /dev/block/mapper 2>/dev/null || true")
+
+    def shell(command):
+        return query("shell", command)
+
+    pending = host.query_android_ota(props, shell, host.detect_android_su(shell))
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
-                              ota_snapshot_pending=baseline.android_ota_snapshot_pending(props, mapper),
+                              ota_snapshot_pending=pending,
                               model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
                               current_slot=props.get("ro.boot.slot_suffix", "").lstrip("_"),
                               battery_percent=percent, charging=charging))
@@ -137,7 +145,10 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
 
 def plan_bootstrap(args, info):
     _check_device(info)
-    if args.action == "install":
+    wizard = args.mode == "tablet-wizard"
+    if args.action not in tablet_setup.ACTIONS:
+        raise ValueError("未知操作")
+    if args.action == "install" and not wizard:
         macos_seed.normalize_settings(dict(user=args.account_user, password=args.account_password,
                                            auto_login=not args.no_auto_login))
     if args.action == "restore" and args.keep_android_data:
@@ -154,7 +165,7 @@ def plan_bootstrap(args, info):
     for url in (args.proxy, args.tablet_proxy, args.release_base):
         if url and (urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname):
             raise ValueError("请使用 HTTP 或 HTTPS 地址")
-    if args.action != "restore" and not args.ipsw.startswith(("https://", "http://")):
+    if not wizard and args.action != "restore" and not args.ipsw.startswith(("https://", "http://")):
         if wifi:
             raise ValueError("平板下载需要可访问的 IPSW 网址")
         if not Path(args.ipsw).expanduser().is_file():
@@ -166,16 +177,24 @@ def plan_bootstrap(args, info):
     if args.installer_img:
         inspect_installer_img(image)
     steps = ["校验本地安装镜像" if args.installer_img else "下载或校验缓存中的安装镜像"]
-    if not wifi and args.action != "restore":
+    plan = dict(info=info, cache=cache, release=release, image=image, version=version, wifi=wifi,
+                steps=steps, keep_android_data=not erase, erase_userdata=erase,
+                android_gib=args.android_gib, data_gib=args.data_gib)
+    if not wizard and not wifi and args.action != "restore":
         steps.append("在电脑缓存并校验发布包和所需的 IPSW 组件")
+    if info["mode"] == "device" and args.action == "install" and not erase:
+        steps.append("检测 Android 硬件元数据加密，按需在当前系统执行内核在线无损预缩容")
     if info["mode"] != "fastboot":
         steps.append("重启到引导加载程序，复查解锁状态和活动槽位")
+    if wizard:
+        steps.append("通过 fastboot 临时启动平板触控安装向导，在平板屏幕上完成容量分配、网络配置与确认")
+        return plan
     steps.extend(["通过 fastboot 临时启动安装镜像", "连接平板安装器并核对序列号"])
     if wifi:
         steps.append("交接 Wi-Fi 配置，平板独立执行后续步骤")
     steps.append("检查电量、磁盘和分区表，核对原厂备份")
     if args.action == "install" and not erase:
-        steps.append("只读检查 Android 数据卷和剩余空间，元数据未解锁时停止")
+        steps.append("核实 Android 数据卷、剩余空间和加密卷预缩容凭证")
     if args.action == "restore":
         steps.append("恢复原厂引导和分区表，清空 Android 与 macOS 数据")
     else:
@@ -184,26 +203,24 @@ def plan_bootstrap(args, info):
             if erase:
                 steps.append("清空 Android 数据，使用 unixnu-data 暂存安装文件")
             else:
-                steps.append("保留 Android 数据，离线缩小 F2FS 后使用 unixnu-data 暂存安装文件")
+                steps.append("保留 Android 数据，复核预缩容结果或离线缩小 F2FS 后使用 unixnu-data 暂存安装文件")
             steps.append("平板下载并校验根镜像" if wifi else "通过 USB 分块写入并校验根镜像")
             steps.append("组装根镜像和 Data 卷，提交分区表及双系统引导")
         else:
             steps.append("保留上一版 EFI，更新引导并保留数据卷")
     steps.append("校验写入结果并锁定磁盘")
-    return dict(info=info, cache=cache, release=release, image=image, version=version, wifi=wifi,
-                steps=steps, keep_android_data=not erase, erase_userdata=erase,
-                android_gib=args.android_gib, data_gib=args.data_gib)
+    return plan
 
 
 def _cache_inputs(args, plan):
     release = plan["release"]
-    host = not plan["wifi"] and args.action != "restore"
+    cache_release = args.mode == "host-usb" and args.action != "restore"
     uploads = []
-    if host or not args.installer_img:
+    if cache_release or not args.installer_img:
         manifest = prebuilt.download_release(
             release, version=plan["version"], release_base=args.release_base,
-            assets=None if host else [prebuilt.INSTALLER_NAME], proxy=args.proxy)
-        if host:
+            assets=None if cache_release else [prebuilt.INSTALLER_NAME], proxy=args.proxy)
+        if cache_release:
             prebuilt.verify_release_dir(release, audit=False)
             if not {"boot", "kernel", "userland"} <= manifest["archives"].keys():
                 raise ValueError("发布包缺少启动、内核或用户组件")
@@ -224,23 +241,174 @@ def _cache_inputs(args, plan):
         elif sums.is_file() and image.name == prebuilt.INSTALLER_NAME:
             if prebuilt._parse_sums(sums.read_bytes()).get(image.name) != digest:
                 raise ValueError("本地安装镜像 SHA-256 不符")
-    if host:
+    if cache_release:
         apple = tablet_setup.fetch_apple(args.ipsw, plan["cache"] / "apple", args.action, args.proxy, host=True)
         uploads.extend((path, "apple/" + name) for name, path in apple.items())
     return digest, [(path, target, file_sha256(path)) for path, target in uploads]
 
 
-def _boot(args, plan, digest, adb, fastboot):
+def _online_target_bytes(table, args, minimum):
+    gib, align = layout.GIB, f2fs_shrink.ALIGN_8M
+    android = args.android_gib
+    automatic = android is None and args.data_gib is None
+    if automatic:
+        android = (minimum + gib - 1) // gib
+        if args.mode != "tablet-wizard":
+            android = max(android, 128 if table.total_sectors * layout.SECTOR >= 400 * gib else 64)
+    planned = tablet_setup.plan_install_layout(table, args.data_gib, android)
+    # 原厂分区起点未按 8 MiB 对齐，凭证向上对齐后仍须完全落在目标分区内。
+    limit = planned.partitions[layout.USER].size_bytes // align * align
+    if limit < minimum:
+        raise ValueError("目标分区不足以保留 Android 数据、预留块和安全余量")
+    return minimum if automatic and args.mode == "tablet-wizard" else limit
+
+
+def _online_superblocks(raw):
+    block = f2fs_shrink.F2FS_BLOCK_SIZE
+    primary = f2fs_shrink.parse_f2fs_superblock(raw[:block])
+    backup = f2fs_shrink.parse_f2fs_superblock(raw[block:2 * block])
+    if not primary["block_count"] or primary != backup:
+        raise ValueError("F2FS 主备超级块无效或不一致")
+    return primary
+
+
+def _run_online_resize(image, blocks, root, push):
+    binary = extract_ramdisk_file(image, "bin/pad-f2fs-online-shrink")
+    remote = "/data/local/tmp/pad-f2fs-online-shrink-" + uuid4().hex
+    with tempfile.TemporaryDirectory() as folder:
+        local = Path(folder) / "pad-f2fs-online-shrink"
+        local.write_bytes(binary)
+        try:
+            push(local, remote)
+            if root(f"sha256sum {remote}").split()[:1] != [hashlib.sha256(binary).hexdigest()]:
+                raise ValueError("在线缩容工具传输摘要不符")
+            root(f"chmod 700 {remote}")
+            try:
+                result = json.loads(root(f"{remote} /data {blocks}", timeout=7200))
+            except subprocess.CalledProcessError as exc:
+                raise ValueError(f"内核在线缩容失败，{exc.stderr or exc.returncode}") from exc
+            if not isinstance(result, dict) or result.get("ok") is not True or result.get("requested_blocks") != blocks:
+                raise ValueError("内核在线缩容结果无效")
+        finally:
+            root(f"rm -f {remote}")
+
+
+def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -> str | None:
+    if info["mode"] != "device" or args.action != "install" or not plan["keep_android_data"]:
+        return None
+    serial = info["serial"]
+
+    def shell(command, **kwargs):
+        return _tool("adb", adb, serial, "shell", command, **kwargs)
+
+    su = host.detect_android_su(shell)
+    if su is None:
+        if args.mode == "tablet-wizard":
+            print("未获得 Android Shell Root 权限，无法在线预缩容加密卷。可在平板上选择清空模式并分配容量。")
+            return None
+        raise ValueError("保留原厂数据需要 Android Shell Root 权限，或使用 --erase-userdata 清空数据")
+
+    def root(command, **kwargs):
+        return shell(host.root_command(su, command), **kwargs)
+
+    def push(local, remote):
+        _tool("adb", adb, serial, "push", local, remote, timeout=60)
+
+    block = f2fs_shrink.F2FS_BLOCK_SIZE
+    head_blocks = f2fs_shrink.RAW_SUPER_HEAD_BYTES // block
+
+    def read(node, count, skip=0):
+        command = f"dd if={node} bs={block} skip={skip} count={count} 2>/dev/null"
+        result = adb(["adb", "-s", serial, "shell", "-T", host.root_command(su, command)],
+                     capture_output=True, check=True, timeout=30)
+        if len(result.stdout) != count * block:
+            raise ValueError(f"读取 {node} 的数据不完整")
+        return result.stdout
+
+    raw = root("readlink -f /dev/block/by-name/userdata")
+    if raw != f"{host.DISK}{layout.USER}":
+        raise ValueError("userdata 分区映射不符")
+    head = read(raw, head_blocks)
+    if any(struct.unpack_from("<I", head, pos)[0] == f2fs_shrink.F2FS_MAGIC
+           for pos in (f2fs_shrink.F2FS_SUPER_OFFSET, f2fs_shrink.F2FS_SUPER_BACKUP_OFFSET)):
+        return None
+
+    holders = root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split()
+    if len(holders) != 1 or not re.fullmatch(r"dm-[0-9]+", holders[0]):
+        raise ValueError("加密 userdata 缺少唯一的明文映射")
+    dm = holders[0]
+    node = "/dev/block/" + dm
+    mounted = root('readlink -f "$(awk \'$2=="/data" && $3=="f2fs" {print $1}\' /proc/mounts)"')
+    if mounted != node or root(f"ls -1 /sys/class/block/{dm}/slaves") != Path(raw).name:
+        raise ValueError("挂载的 /data 与 userdata 明文映射不符")
+
+    total_bytes = int(root(f"blockdev --getsize64 {host.DISK}"))
+    if total_bytes % block or int(root(f"blockdev --getss {host.DISK}")) != block:
+        raise ValueError("UFS 容量或扇区大小无效")
+    total = total_bytes // block
+    first, last = layout.region_sizes(read(host.DISK, 1, 1))
+    table = layout.parse_gpt(read(host.DISK, first), read(host.DISK, last, total - last), total)
+    original = table.partitions[layout.USER].size_bytes
+    if int(root(f"blockdev --getsize64 {raw}")) != original or int(root(f"blockdev --getsize64 {node}")) != original:
+        raise ValueError("加密映射或 userdata 容量与 GPT 不符")
+
+    prefix = read(node, (64 << 10) // block)
+    sb = _online_superblocks(prefix)
+    if sb["block_count"] * block > original:
+        raise ValueError("F2FS 超出原始分区范围")
+
+    def checkpoint(index):
+        offset = index * block
+        if offset + block <= len(prefix):
+            return prefix[offset:offset + block]
+        return read(node, 1, index)
+
+    counts = f2fs_shrink.checkpoint_counts(sb, checkpoint)
+    if counts is None:
+        raise ValueError("无法读取 F2FS 检查点计数")
+    user, valid = counts
+    used = valid * block
+    reserved = root(f"cat /sys/fs/f2fs/{dm}/current_reserved_blocks 2>/dev/null || true")
+    minimum = f2fs_shrink.compute_online_min_android_bytes(
+        sb, used, user_block_count=user, reserved_blocks=int(reserved or "0") + 32768)
+    target = _online_target_bytes(table, args, minimum)
+    blocks = f2fs_shrink.compute_online_resize_blocks(sb, target)
+    if blocks is not None:
+        # 下载期间可能出现新的快照，执行缩容前重新核实。
+        props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
+        if host.query_android_ota(props, shell, su):
+            raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
+        _run_online_resize(plan["image"], blocks, root, push)
+    root("sync", timeout=120)
+    root(f"blockdev --flushbufs {raw}", timeout=120)
+    new_sb = _online_superblocks(read(node, head_blocks))
+    size = new_sb["block_count"] * block
+    align = f2fs_shrink.ALIGN_8M
+    shrunk = (size + align - 1) // align * align
+    lower = blocks if blocks is not None else sb["block_count"]
+    if not used <= size <= target or shrunk > target or not lower <= new_sb["block_count"] <= sb["block_count"]:
+        raise ValueError("在线缩容后的 F2FS 容量与目标不符")
+    digest = hashlib.sha256(read(raw, head_blocks)).hexdigest()
+    token = f2fs_shrink.format_pre_shrunk_token(shrunk, used, digest)
+    return f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token}"
+
+
+def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None):
     info = plan["info"]
     serial = info["serial"]
     if file_sha256(plan["image"]) != digest:
         raise ValueError("安装镜像已改变")
-    if info["mode"] != "fastboot":
-        _tool("adb", adb, serial, "reboot", "bootloader")
-    live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
-    if live["current_slot"] != info["current_slot"]:
-        raise ValueError("引导加载程序活动槽位与预检不一致")
-    _tool("fastboot", fastboot, serial, "boot", plan["image"], timeout=180)
+    with ExitStack() as stack:
+        image = plan["image"]
+        if extra_cmdline is not None:
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            image = clone_with_extra_cmdline(image, Path(folder) / "installer-boot.img", extra_cmdline)
+        if info["mode"] != "fastboot":
+            _tool("adb", adb, serial, "reboot", "bootloader")
+        live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
+        if live["current_slot"] != info["current_slot"]:
+            raise ValueError("引导加载程序活动槽位与预检不一致")
+        _tool("fastboot", fastboot, serial, "boot", image, timeout=180)
 
 
 def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subprocess.run,
@@ -259,6 +427,9 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             print(f"Android 容量  至少 {plan['android_gib']} GiB")
         elif plan["data_gib"] is not None:
             print(f"Data 容量  至少 {plan['data_gib']} GiB")
+        elif args.mode == "tablet-wizard":
+            print("保留加密数据时将在线缩至安全下界，最终分区容量在平板上选择" if plan["keep_android_data"]
+                  else "分区容量在平板上选择")
         else:
             print("Data 容量  按磁盘大小分配")
     for index, step in enumerate(plan["steps"], 1):
@@ -286,7 +457,11 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         params.update(wifi_ssid=ssid, wifi_psk=psk, proxy=args.tablet_proxy,
                       ipsw=args.ipsw, release_base=args.release_base)
     digest, uploads = _cache_inputs(args, plan)
-    _boot(args, plan, digest, adb, fastboot)
+    extra = prepare_encrypted_userdata_online(info, args, plan, adb=adb)
+    _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra)
+    if args.mode == "tablet-wizard":
+        print("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")
+        return plan
     request = json.dumps(params, separators=(",", ":"))
     with transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120) as channel:
         if channel.command("ping") != "pong":

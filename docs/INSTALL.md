@@ -90,7 +90,8 @@ Windows 电脑无需安装 Linux 或配置 APFS 驱动，即可通过 [install-w
 首次安装双系统时，Windows 引导脚本与平板触控安装向导均**默认选择保留原有 Android 数据**，不会擦除原有的 Android 应用、照片与登录状态：
 
 - 安装器会先读取 `userdata` 的 F2FS 超级块与已用空间，预留安全余量后在原地无损缩容，并仅将未分配的新建 `unixnu-data` 尾部空间用作下载与组装暂存区，全程绝不改写或覆盖原厂 `userdata` 内容；
-- **元数据加密安全保护**：若当前原厂系统对 `userdata` 启用了硬件元数据加密且在内存安装环境中处于未解锁状态，安装器会**直接中止写入并保持磁盘只读**，绝不会静默清空数据。此时可先在已解锁的 A 槽 Recovery 中完成解密缩容，或由用户手动改选“清空 Android 数据重新分盘”模式（命令行传入 `-EraseAndroidData` / `--erase-userdata`）。
+- **原厂硬件元数据加密的在线无损预缩容**：一加平板 Pro 原厂固件默认启用高通硬件包裹密钥元数据加密，纯主线 Linux 内存环境无法直接解密改写密文分区。当平板已开启 Android Root 权限（如 Magisk / KernelSU）并通过电脑端引导脚本（如 `.\install-windows.bat`、`scripts\win_install.ps1 -LaunchWizard` 或 `pad_install.py bootstrap`）启动安装时，脚本会在重启进 Fastboot 前调用原厂 Android 内核自带的在线 F2FS 缩容接口，将数据分区无损收缩至安全下界并生成基于加密超级块头部的跨重启校验指纹；随后进入平板 3K 触控安装界面，向导核验指纹无误后即可**直接启用“保留原有 Android 数据”并支持在平板屏幕上自由调节 Android 与 macOS 容量分配**。即使在屏幕上中途取消安装并重启回 Android，原厂系统启动时也会自动将文件边界无损扩回原容量；
+- **无 Root 加密设备的安全保护**：若原厂加密平板未授予 Android Root 权限、且直接手动通过 `fastboot boot installer.img` 启动内存安装环境，安装器会自动识别到加密分区尚未预整理，安全禁用保留缩容并保持磁盘只读，绝不静默截断数据；此时可直接在平板触控屏幕上切换为“清空 Android 数据重新分盘”模式并照样自由调节双系统容量比例（命令行传入 `-EraseAndroidData` / `--erase-userdata`）。
 
 ### 3. 平板端屏幕触控安装向导与两种联网拉取模式
 
@@ -113,6 +114,11 @@ Windows 电脑无需安装 Linux 或配置 APFS 驱动，即可通过 [install-w
 
   # 如需显式清空 Android 数据并指定分配给 Android 的容量（单位 GiB）
   pwsh -File scripts\win_install.ps1 -Action install -EraseAndroidData -AndroidGib 128 -Proxy http://127.0.0.1:7897
+  ```
+- **平板端触控向导独立操作（`-LaunchWizard`）**：
+  电脑仅在重启前按需完成原厂加密数据分区的在线无损预整理，并将 `installer.img` 引导至平板 3K 触控界面后立即退出，容量分配、Wi-Fi 连接、初始账户设置与最终确认全部在平板屏幕上自行完成。
+  ```powershell
+  pwsh -File scripts\win_install.ps1 -LaunchWizard -Proxy http://127.0.0.1:7897
   ```
 - **平板端 Wi-Fi 独立拉取与修补（`-TabletWifi`）**：
   电脑仅将内存安装器引导到平板并交接 Wi-Fi（或直接在平板触控屏幕上输入 Wi-Fi 与局域网代理），后续下载预编译包、按需拉取苹果镜像与本机修补刷写全部由平板独立完成。
