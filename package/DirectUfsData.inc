@@ -1313,12 +1313,38 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
   return true;
 }
 
+static bool padResolveDataMedia (IOService *media, dev_t *device, char *path, size_t size, uint64_t *bytes)
+{
+  OSString *name = OSDynamicCast (OSString, media->getProperty (kIOBSDNameKey));
+  OSNumber *majorNumber = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMajorKey));
+  OSNumber *minorNumber = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMinorKey));
+  if (!name || !name->getLength () || name->getLength () >= size - 5 || !majorNumber || !minorNumber ||
+      majorNumber->unsigned64BitValue () > 255 || minorNumber->unsigned64BitValue () > 0xffffff) {
+    return false;
+  }
+  unsigned depth = 0;
+  for (IOService *node = media; node && depth++ < 64; node = node->getProvider ()) {
+    NativeUfsBlock *disk = OSDynamicCast (NativeUfsBlock, node);
+    if (!disk) continue;
+    if (disk->isDataPartition ()) {
+      *device = static_cast<dev_t> (makedev (majorNumber->unsigned32BitValue (), minorNumber->unsigned32BitValue ()));
+      snprintf (path, size, "/dev/%s", name->getCStringNoCopy ());
+      *bytes = gStoreRegionBlocks * 4096;
+      return true;
+    }
+    break;
+  }
+  return false;
+}
+
 extern "C" int native_ufs_pad_volume (const char *uuid, dev_t *device, char *path, size_t size, uint64_t *bytes)
 {
   if (!uuid || strlen (uuid) != 36 || !device || !path || size <= 6 || !bytes || !gStoreRegionBlocks) return 0;
   *device = NODEV;
   path[0] = 0;
   *bytes = 0;
+
+  // 第一优先级：按编译期指定的 Data 卷 UUID 精确匹配。
   OSDictionary *matching = IOService::serviceMatching ("IOMedia");
   OSDictionary *properties = OSDictionary::withCapacity (1);
   OSString *wanted = OSString::withCString (uuid);
@@ -1328,30 +1354,44 @@ extern "C" int native_ufs_pad_volume (const char *uuid, dev_t *device, char *pat
   OSSafeReleaseNULL (wanted);
   OSSafeReleaseNULL (properties);
   OSSafeReleaseNULL (matching);
-  if (!iterator) return 0;
-
-  IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
-  if (!media || iterator->getNextObject ()) {
-    iterator->release ();
-    return 0;
-  }
-  OSString *name = OSDynamicCast (OSString, media->getProperty (kIOBSDNameKey));
-  OSNumber *majorNumber = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMajorKey));
-  OSNumber *minorNumber = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMinorKey));
-  if (name && name->getLength () && name->getLength () < size - 5 && majorNumber && minorNumber &&
-      majorNumber->unsigned64BitValue () <= 255 && minorNumber->unsigned64BitValue () <= 0xffffff) {
-    unsigned depth = 0;
-    for (IOService *node = media; node && depth++ < 64; node = node->getProvider ()) {
-      NativeUfsBlock *disk = OSDynamicCast (NativeUfsBlock, node);
-      if (!disk) continue;
-      if (disk->isDataPartition ()) {
-        *device = static_cast<dev_t> (makedev (majorNumber->unsigned32BitValue (), minorNumber->unsigned32BitValue ()));
-        snprintf (path, size, "/dev/%s", name->getCStringNoCopy ());
-        *bytes = gStoreRegionBlocks * 4096;
-      }
-      break;
+  if (iterator) {
+    IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
+    const bool unique = media && !iterator->getNextObject ();
+    if (unique && padResolveDataMedia (media, device, path, size, bytes)) {
+      iterator->release ();
+      return 1;
     }
+    iterator->release ();
   }
-  iterator->release ();
-  return *bytes != 0;
+
+  // 第二优先级：兼容每台平板首次安装时随机生成的独立 APFS Data 卷 UUID，
+  // 在专属 macOS Data UFS 分区下唯一识别名为 "Data"（或唯一叶节点）的 APFS 卷。
+  OSDictionary *allMedia = IOService::serviceMatching ("IOMedia");
+  OSIterator *allIter = allMedia ? IOService::getMatchingServices (allMedia) : nullptr;
+  OSSafeReleaseNULL (allMedia);
+  if (!allIter) return 0;
+
+  IOService *namedMatch = nullptr, *leafMatch = nullptr;
+  unsigned namedCount = 0, leafCount = 0;
+  while (IOService *cand = OSDynamicCast (IOService, allIter->getNextObject ())) {
+    OSBoolean *leaf = OSDynamicCast (OSBoolean, cand->getProperty ("Leaf"));
+    OSBoolean *whole = OSDynamicCast (OSBoolean, cand->getProperty ("Whole"));
+    if (leaf != kOSBooleanTrue || whole == kOSBooleanTrue) continue;
+    dev_t tmpDev = NODEV;
+    char tmpPath[64] = {};
+    uint64_t tmpBytes = 0;
+    if (!padResolveDataMedia (cand, &tmpDev, tmpPath, sizeof (tmpPath), &tmpBytes)) continue;
+    const char *nm = cand->getName ();
+    if (nm && !strcmp (nm, "Data")) {
+      namedMatch = cand;
+      ++namedCount;
+    }
+    leafMatch = cand;
+    ++leafCount;
+  }
+
+  IOService *selected = (namedCount == 1) ? namedMatch : ((namedCount == 0 && leafCount == 1) ? leafMatch : nullptr);
+  const int found = (selected && padResolveDataMedia (selected, device, path, size, bytes)) ? 1 : 0;
+  allIter->release ();
+  return found;
 }
