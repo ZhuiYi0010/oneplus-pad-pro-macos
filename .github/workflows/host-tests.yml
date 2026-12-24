@@ -25,7 +25,7 @@ jobs:
       - name: Install ARM64 cross-compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Check POSIX shell script syntax
         run: sh -n boot/installer/init boot/installer/udhcpc.script scripts/pad_remote_boot.sh userland/boot-switch/android/pad-boot-switch.sh
       - name: Check freestanding C/C++ headers
