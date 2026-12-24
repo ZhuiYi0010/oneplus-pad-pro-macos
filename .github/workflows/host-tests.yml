@@ -23,8 +23,21 @@ jobs:
         with:
           python-version: "3.12"
       - name: Check POSIX shell script syntax
-        run: sh -n scripts/pad_remote_boot.sh
+        run: sh -n scripts/pad_remote_boot.sh userland/boot-switch/android/pad-boot-switch.sh
+      - name: Check freestanding C/C++ boot headers
+        run: |
+          gcc -std=c11 -Wall -Wextra -fsyntax-only -x c - <<'EOF'
+          #include "boot/stage0/handoff.h"
+          #include "boot/stage0/stage0_fdt.h"
+          #include "boot/guard/boot_guard.h"
+          int main(void) { return 0; }
+          EOF
+          g++ -std=c++17 -Wall -Wextra -fsyntax-only -x c++ - <<'EOF'
+          #include "boot/stage0/handoff.h"
+          #include "boot/guard/boot_guard.h"
+          int main() { return 0; }
+          EOF
       - name: Check Python script syntax
-        run: python3 -m py_compile scripts/*.py toolchain/*.py tests/*.py
+        run: python3 -m py_compile scripts/*.py toolchain/*.py tools/*.py installer/*.py tests/*.py
       - name: Run host unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

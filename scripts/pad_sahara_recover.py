@@ -11,6 +11,8 @@ import struct
 import usb.core
 import usb.util
 
+from pad_device_identity import load_identity, resolve_serial
+
 
 def read(path, name):
     return (path / name).read_text().strip()
@@ -78,8 +80,9 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9]+-[0-9]+(?:\.[0-9]+)*', args.port):
         parser.error('Invalid USB route')
-    config = Path(__file__).resolve().parents[1] / 'device.json'
-    serial = json.loads(config.read_text())['adb_serial']
+    serial = resolve_serial('adb', autodetect=False, identity=load_identity())
+    if not serial:
+        parser.error('缺少崩溃转储设备绑定')
     marker = re.compile(r'(?:^|_)SN:' + re.escape(serial) + r'(?:$|_)', re.IGNORECASE)
     node = Path('/sys/bus/usb/devices') / args.port
     try:

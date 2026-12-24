@@ -7,7 +7,7 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.1.2-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![version](https://img.shields.io/badge/version-0.2.0-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
@@ -38,8 +38,8 @@
 | ✅ | 处理器与内存 | 八核全开，支持 4 域 CPU / L3 / DDR 动态调频；16 GB 机型可用物理内存约 14.33 GiB |
 | ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
 | ✅ | Apple 账户与服务 | 可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music；不支持依赖 Apple 安全芯片的高级数据保护 |
-| 🟡 | 多系统切换 | 支持与原厂 Android 共存；当前通过主机临时引导切入 macOS，重启自动回到原厂 Android，暂不支持开机启动菜单与 Ubuntu 共存 |
-| ❌ | 一键触控安装与在线更新 | 暂不支持；当前需通过 Linux 主机构建部署 |
+| 🟡 | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，已提供 `Stage 0` 音量下直通 Android、`macos_nvram` 双槽启动守卫及 `boot-switch` 跨系统切换；平板端图形启动菜单待完善 |
+| 🟡 | 装机、升级与恢复 | 已提供预览优先的主机端统一工具（`scripts/pad_install.py`），支持 256 GB / 512 GB 动态分区、原厂防回滚预检、保留数据升级与一键恢复原厂 Android；平板端离线触控安装器暂未提供 |
 | ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新、全盘加密与 Rosetta x86 转译 |
 
 ### 显示与输入
@@ -95,30 +95,30 @@
 
 > **当前状态说明**：当前版本未提供预编译的平板端一键安装包，需通过 Linux 主机交叉编译、提取本机固件并通过 USB 引导部署。
 
-完整构建准备与调试说明请分别查阅：
+完整安装、降级准备、多系统切换与调试说明请分别查阅：
 
+- **安装、降级准备、多系统切换与恢复指南**：[docs/INSTALL.md](docs/INSTALL.md)
 - **交叉编译工具链与签名工具**：[toolchain/README.md](toolchain/README.md)
 - **USB 有线部署、日志采集与恢复**：[docs/usb-and-device-debugging.md](docs/usb-and-device-debugging.md)
 - **无线调试与远程切换**：[docs/wireless-debugging.md](docs/wireless-debugging.md)
 - **内屏显示与图形栈记录**：[docs/caihong-dpu.md](docs/caihong-dpu.md)
 
-当前主机端核心构建与临时引导流程概览（首次连接平板先运行探测脚本生成本地配置 `device.local.json`）：
+统一主机端检查、基线预检、安装、升级与恢复命令概览（所有写入操作默认只读预览，确认无误后再加 `--execute`）：
 
 ```sh
-# 1. 自动探测已连接的一加平板 Pro（核对型号、内存、分区边界并保存本地配置）
+# 1. 连机只读体检（核对型号、内存、存储、A/B 槽位、解锁状态与分区布局）
+python3 scripts/pad_install.py inspect
+
+# 2. 原厂固件基线与防回滚（ARB）安全预检（可选，换包或降级前推荐）
+python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
+
+# 3. 保存本机配置与设备树（供本地交叉编译构建使用）
 python3 scripts/detect_pad_device.py --save
 
-# 2. 构建隔离版 Linux arm64e 交叉编译器与签名工具
-python3 toolchain/build.py --jobs 16
-python3 toolchain/prepare_macos_boot_tools.py
-
-# 3. 编译原生 16 KiB 页内核与零 Vulkan Adreno 750 Metal 驱动包
-UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py
-python3 scripts/build_pad_native_metal_r3.py
-
-# 4. 打包双系统启动载荷并通过临时 Fastboot 引导进入 macOS（不覆盖原厂 boot 分区）
-python3 scripts/stage_pad_dualmode.py --kernel-build <kernel-json> --gpu-bundle <gpu-dir> --output <out-dir>
-python3 scripts/pad_remote_boot.py --boot-build <out-dir> --uefi <uefi-carrier-img>
+# 4. 预览并执行双系统装机、无损升级或一键恢复原厂 Android（详见 docs/INSTALL.md）
+python3 scripts/pad_install.py install --work out/install --erase-userdata --root-image <root> --data-image <data> --esp-image <boot.fat> --stage0 <stage0.bin> --uefi <uefi.img>
+python3 scripts/pad_install.py update --work out/install --esp-image <new-boot.fat>
+python3 scripts/pad_install.py restore-android --work out/restore --backup out/install/backup --erase-userdata
 ```
 
 ## 工作原理

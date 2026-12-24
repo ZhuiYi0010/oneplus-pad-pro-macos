@@ -1,0 +1,327 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""内存传输模拟整套安装、更新、恢复和断电续跑。"""
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from installer import boot_guard, executor as e, host, layout
+from installer.state import InstallState, sha256
+if __package__:
+    from .test_boot_hook_and_guard import stage_files, stock_boot
+else:
+    from test_boot_hook_and_guard import stage_files, stock_boot
+from tools import boot_hook
+
+
+class MemoryDevice:
+    def __init__(self):
+        self.info = dict(serial="synthetic-usb", model="OPD2404", current_slot="a",
+                         ram_gib=12, total_sectors=60_817_408, sector_size=4096,
+                         unlocked=True, battery_percent=30, charging=False, mode="recovery")
+        self.raw = layout.build_synthetic_gpt()
+        self.parts = dict(boot_a=stock_boot(), init_boot_a=b"ANDROID!", vendor_boot_a=b"VNDRBOOT")
+        self.events = []
+        self.trial = True
+        self.interrupt = None
+        self.mismatch = False
+
+    def query(self):
+        return self.info.copy()
+
+    def require_recovery(self):
+        if self.info["mode"] != "recovery":
+            raise ValueError("需要 Recovery")
+
+    def read_gpt(self):
+        return self.raw
+
+    def write_gpt(self, primary, backup):
+        self.events.append("GPT")
+        self.raw = self.raw[0], backup
+        if self.interrupt == "GPT":
+            raise InterruptedError()
+        self.raw = primary, backup
+
+    def refresh(self, gpt):
+        if layout.detect_layout(gpt) == "installed_v2" and "unixnu-boot" not in self.parts:
+            self.parts.update({"unixnu-root": b"0000", "unixnu-data": b"0000",
+                               "unixnu-boot": b"0000", "macos_nvram": bytes(8 << 20)})
+
+    def partition_size(self, name):
+        return len(self.parts[name])
+
+    def read_partition(self, name):
+        return self.parts[name]
+
+    def write_partition(self, name, path):
+        self.events.append(name)
+        if name == self.interrupt:
+            raise InterruptedError()
+        self.parts[name] = path.read_bytes()
+
+    def digest(self, name, size):
+        if name == "boot_a" and self.mismatch:
+            self.mismatch = False
+            return "corrupt"
+        return sha256(self.parts[name][:size])
+
+    def dump_esp(self, path):
+        self.events.append("backup_esp")
+        path.write_bytes(self.parts["unixnu-boot"])
+
+    def erase(self, name):
+        self.events.append("erase " + name)
+
+    def shrink(self, old_size, new_size):
+        if old_size <= new_size:
+            raise ValueError("缩容大小无效")
+        self.events.append("shrink")
+
+    def trial_boot(self, image):
+        self.events.append("trial")
+        return self.trial and boot_hook.inspect_boot(image.read_bytes())["hooked"]
+
+    def switch(self, target, no_reboot):
+        self.events.append((target, no_reboot))
+
+
+class Transactions(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.t = MemoryDevice()
+        self.original = self.t.parts["boot_a"]
+        self.raw = self.t.raw
+        self.work = self.base / "work"
+        self.backup = self.work / "backup"
+        stage, uefi = stage_files(self.base)
+        self.opts = dict(work=self.work, execute=True, erase_userdata=True,
+                         stage0=stage, uefi=uefi, boot_mode="stage0")
+        for key in ("root_image", "data_image", "esp_image"):
+            path = self.base / key
+            path.write_bytes(key[:4].encode())
+            self.opts[key] = path
+        self.enterContext(patch.object(e, "prepare_esp", self.prepare))
+
+    def prepare(self, source, output, *, previous=None, backup=None):
+        if previous:
+            self.assertEqual(previous.read_bytes(), self.t.parts["unixnu-boot"])
+            self.t.events.append("EFI/PREV/")
+        else:
+            self.assertTrue((backup / "manifest.json").is_file())
+        output.write_bytes(source.read_bytes())
+
+    def install(self, **kwargs):
+        return e.cmd_install(self.t, {**self.opts, **kwargs})
+
+    def restore(self, **kwargs):
+        return e.cmd_restore_android(self.t, dict(self.opts, backup=self.backup) | kwargs)
+
+    def test_preview_and_gates(self):
+        self.install(execute=False, erase_userdata=False)
+        self.assertFalse(self.work.exists())
+        with self.assertRaises(ValueError):
+            self.install(erase_userdata=False)
+        for percent, charging in ((29, False), (14, True)):
+            self.t.info.update(battery_percent=percent, charging=charging)
+            with self.assertRaises(ValueError):
+                self.install()
+        self.assertEqual(self.t.events, [])
+
+    def test_install_automatic_unhook_and_restore(self):
+        source = self.base / "stock.img"
+        source.write_bytes(self.original)
+        self.t.parts["boot_a"] = boot_hook.hook_boot_image(
+            stage0_path=self.opts["stage0"], uefi_path=self.opts["uefi"], android_path=source,
+            boot_bytes=len(self.original))
+        self.install()
+        self.assertEqual(self.t.events, ["erase userdata", "erase metadata", "GPT", "unixnu-root",
+                                         "unixnu-data", "unixnu-boot", "macos_nvram", "trial", "boot_a"])
+        self.assertEqual((self.backup / "boot_a.img").read_bytes(), self.original)
+        self.assertFalse(any(self.t.parts["macos_nvram"][:8192]))
+        self.t.events.clear()
+        self.restore(execute=False)
+        with self.assertRaises(ValueError):
+            self.restore(erase_userdata=False)
+        self.assertFalse(self.t.events)
+        self.restore()
+        self.assertEqual(self.t.events, ["init_boot_a", "vendor_boot_a", "boot_a", "GPT",
+                                         "erase userdata", "erase metadata"])
+        self.assertEqual(self.t.raw, self.raw)
+        self.t.events.clear()
+        self.restore()
+        self.assertFalse(self.t.events)
+        self.assertEqual(self.t.parts["boot_a"], self.original)
+
+    def test_standalone_requires_stock(self):
+        self.t.parts["boot_a"] = boot_hook.hook_boot_image(
+            stage0_path=self.opts["stage0"], uefi_path=self.opts["uefi"], boot_bytes=len(self.original))
+        with self.assertRaisesRegex(ValueError, "stock-boot-backup"):
+            self.install()
+        self.assertFalse((self.backup / "manifest.json").exists())
+        self.assertFalse(self.t.events)
+        stock = self.base / "saved.img"
+        stock.write_bytes(self.original)
+        self.install(stock_boot_backup=stock)
+        self.assertEqual((self.backup / "boot_a.img").read_bytes(), self.original)
+
+    def test_trial_failure_and_resume(self):
+        self.t.trial = False
+        with self.assertRaisesRegex(ValueError, "试启动"):
+            self.install()
+        self.assertNotIn("boot_a", self.t.events)
+        self.assertEqual(self.t.parts["boot_a"], self.original)
+        self.assertNotIn("trial_boot", InstallState.load(self.work).completed_steps)
+        self.t.trial = True
+        self.install()
+        self.assertEqual(self.t.events[-3:], ["trial", "trial", "boot_a"])
+        self.assertEqual(self.t.events.count("GPT"), 1)
+
+    def test_resume_shrink_and_tethered(self):
+        self.t.info.update(charging=True, battery_percent=15)
+        opts = dict(erase_userdata=False, keep_android_data=True, boot_mode="tethered")
+        self.t.interrupt = "unixnu-data"
+        with self.assertRaises(InterruptedError):
+            self.install(**opts)
+        manifest = self.backup / "manifest.json"
+        before = manifest.stat().st_mtime_ns
+        self.t.interrupt = None
+        with self.assertRaises(ValueError):
+            self.install(android_gib=70, **opts)
+        self.install(**opts)
+        self.assertEqual(manifest.stat().st_mtime_ns, before)
+        self.assertEqual(self.t.events, ["shrink", "GPT", "unixnu-root", "unixnu-data",
+                                         "unixnu-data", "unixnu-boot", "macos_nvram"])
+
+    def test_power_loss_between_gpt_copies(self):
+        self.t.interrupt = "GPT"
+        with self.assertRaises(InterruptedError):
+            self.install()
+        self.t.interrupt = None
+        self.install()
+        self.assertEqual(self.t.events.count("erase userdata"), 1)
+        self.assertEqual(self.t.events.count("GPT"), 2)
+        self.assertEqual(self.t.events[-1], "boot_a")
+
+    def test_manifest_never_replaced(self):
+        self.backup.mkdir(parents=True)
+        path = self.backup / "manifest.json"
+        path.write_bytes(b'{"serial":"different"}')
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertEqual(path.read_bytes(), b'{"serial":"different"}')
+        self.assertEqual(self.t.events, [])
+
+    def test_update_rollback(self):
+        self.install()
+        self.t.events.clear()
+        self.t.parts["macos_nvram"] = boot_guard.encode(boot_guard.BootGuard(macos=2)).ljust(8 << 20, b"\0")
+        before = self.t.parts.copy()
+        self.opts["stage0"].write_bytes(b"ABCD" + self.opts["stage0"].read_bytes()[4:])
+        self.opts["esp_image"].write_bytes(b"new!")
+        opts = dict(self.opts, update_boot_a=True)
+        e.cmd_update(self.t, dict(opts, execute=False))
+        self.assertFalse(self.t.events)
+        self.t.mismatch = True
+        with self.assertRaisesRegex(ValueError, "回读"):
+            e.cmd_update(self.t, opts)
+        self.assertEqual(self.t.events, ["backup_esp", "EFI/PREV/", "unixnu-boot", "macos_nvram",
+                                         "boot_a", "boot_a"])
+        self.assertEqual(boot_guard.load(self.t.parts["macos_nvram"]).macos, 0)
+        self.assertEqual(self.t.parts["boot_a"], before["boot_a"])
+        e.cmd_update(self.t, opts)
+        self.assertNotEqual(self.t.parts["boot_a"], before["boot_a"])
+        self.assertEqual(self.t.events.count("backup_esp"), 1)
+        for name in ("unixnu-root", "unixnu-data", "userdata"):
+            self.assertNotIn(name, self.t.events)
+
+    def test_restore_mismatch_and_damaged_backup(self):
+        self.install()
+        self.t.events.clear()
+        path = self.backup / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        for field in ("serial", "disk_guid"):
+            path.write_bytes(json.dumps(manifest | {field: "different"}).encode())
+            with self.assertRaisesRegex(ValueError, "GUID"):
+                self.restore()
+        path.write_bytes(json.dumps(manifest).encode())
+        (self.backup / "init_boot_a.img").write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            self.restore()
+        self.assertFalse(self.t.events)
+
+    def test_inspect_and_switch(self):
+        self.assertEqual(e.cmd_inspect(self.t)["layout"], "stock")
+        self.assertTrue(e.cmd_baseline_check(self.t).ready)
+        e.cmd_switch(self.t, "menu", True)
+        self.assertEqual(self.t.events, [("menu", True)])
+
+
+class HostAdapterTest(unittest.TestCase):
+    def test_serial_and_fastboot_inspection(self):
+        response = b"""(bootloader) product: OPD2404
+(bootloader) current-slot: a
+(bootloader) unlocked: yes
+(bootloader) partition-size:unixnu-boot: 0x40000000
+(bootloader) partition-size:unixnu-root: 0x440000000
+(bootloader) partition-size:unixnu-data: 0x800000000
+(bootloader) partition-size:macos_nvram: 0x800000
+"""
+        with patch.object(host.pad_device_identity, "resolve_serial", return_value="synthetic-usb"), \
+                patch.object(host.subprocess, "run") as run, redirect_stdout(io.StringIO()):
+            run.side_effect = [subprocess.CalledProcessError(1, ["adb"]),
+                               subprocess.CompletedProcess([], 0, b"", response),
+                               subprocess.CompletedProcess([], 1, b"", b"")]
+            state = e.cmd_inspect(e.HostTransport())
+            self.assertEqual(state["layout"], "installed_v2")
+            self.assertEqual(state["current_slot"], "a")
+            self.assertIsNone(state["guard"])
+            for call in run.call_args_list:
+                self.assertEqual(call.args[0][1:3], ["-s", "synthetic-usb"])
+                self.assertNotIn("flash", call.args[0])
+
+    def test_backup_region_verified_before_primary(self):
+        t = e.HostTransport("synthetic-usb")
+        t.total = 60_817_408
+        with patch.object(t, "require_recovery"), patch.object(t, "_text", return_value=""), \
+                patch.object(t, "_shell") as shell, patch.object(t, "_region", return_value=b"bad"):
+            primary, backup = layout.build_synthetic_gpt()
+            with self.assertRaisesRegex(RuntimeError, "回读"):
+                t.write_gpt(primary, backup)
+            shell.assert_called_once()
+            self.assertEqual(shell.call_args.kwargs["input"], backup)
+
+    def test_esp_previous_directory_is_staged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            old, new, staged = (folder / n for n in ("old.img", "new.img", "out.img"))
+            old.write_bytes(b"old")
+            new.write_bytes(b"new")
+            copies = []
+
+            def run(argv, **kwargs):
+                if argv[0] == "mcopy" and argv[2] == str(old):
+                    efi = Path(argv[-1]) / "EFI"
+                    (efi / "PREV").mkdir(parents=True)
+                    (efi / "BOOT.BIN").write_bytes(b"old")
+                elif argv[0] == "mcopy":
+                    self.assertFalse((Path(argv[-2]) / "PREV").exists())
+                    copies.append((argv[-1], (Path(argv[-2]) / "BOOT.BIN").read_bytes()))
+                return subprocess.CompletedProcess(argv, int(argv[-1] == "::/EFI/PREV" and argv[0] == "mdir"))
+
+            with patch.object(host, "_fat32"), patch.object(host.subprocess, "run", side_effect=run):
+                host.prepare_esp(new, staged, previous=old)
+            self.assertEqual(copies, [("::/EFI/PREV", b"old")])
+            self.assertEqual(staged.read_bytes(), b"new")
+
+
+if __name__ == "__main__":
+    unittest.main()

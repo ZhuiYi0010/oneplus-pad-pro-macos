@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included by this board's build of ShengUfs, after the unchanged transport.
+#include <sys/errno.h>
 static constexpr uint64_t kPadBootBlocks = 262144;
 static constexpr uint64_t kPadRootBlocks = 4456448;
-static constexpr uint64_t kPadMinDataBlocks = 21495808;
-static constexpr uint64_t kPadDataLast = 123785983;
+static constexpr uint64_t kPadMinDataBlocks = 8388608;
+static constexpr uint64_t kPadNvramBlocks = 2048;
 
 // Zero-copy pipelined PRD DMA path directly from IOMemoryDescriptor physical segments.
 // Returns blocks completed (> 0) on success, 0 if the buffer cannot use zero-copy
@@ -1222,13 +1223,52 @@ IOReturn NativeUfsBlock::dataIo (IOMemoryDescriptor *buffer, UInt64 block, UInt6
   return kIOReturnSuccess;
 }
 
+static bool padNvramLayoutValid ()
+{
+  return gPadNvramFirst && gPadNvramFirst == gPadBootLast + 1 &&
+         gPadNvramLast >= gPadNvramFirst && gPadNvramLast <= 0xffffffffULL &&
+         (gPadNvramLast - gPadNvramFirst + 1) == kPadNvramBlocks &&
+         gStoreGeometry.valid && gStoreGeometry.first == gPadNvramLast + 1;
+}
+
+extern "C" int opd2404_nvram_guard_io (int write, unsigned slot, uint8_t record64[64])
+{
+  if (!record64 || slot >= 2 || (write != 0 && write != 1)) return EINVAL;
+  if (!gHost.ready || gHost.poisoned || gHostPanic) return EIO;
+  if (!gPadNvramFirst && !gPadNvramLast) return ENOTSUP;
+  if (!padNvramLayoutValid ()) return EINVAL;
+  if (!write) {
+    auto *page = static_cast<uint8_t *> (IOMalloc (4096));
+    if (!page) return EIO;
+    const IOReturn status = hostRead4k (0, gPadNvramFirst + slot, 1, page);
+    if (status == kIOReturnSuccess) memcpy (record64, page, 64);
+    IOFree (page, 4096);
+    return status == kIOReturnSuccess ? 0 : EIO;
+  }
+  bool pooled = false;
+  const UfsSlot command = hostSlotTake (&pooled);
+  gPadSlotCrypto[command.index].enabled = false;
+  memset (command.data, 0, 4096);
+  memcpy (command.data, record64, 64);
+  uint8_t cdb[10] = { 0x2a, 0x08, 0, 0, 0, 0, 0, 0, 1, 0 };
+  putBe32 (cdb + 2, static_cast<uint32_t> (gPadNvramFirst + slot));
+  uint32_t scsi = 0;
+  __atomic_store_n (&gPadUfsLastIoTick, mach_absolute_time (), __ATOMIC_RELAXED);
+  const IOReturn status = hostScsiDir (command, 0, cdb, 10, 1U, 4096U, kPadWriteTimeoutUs, &scsi);
+  hostSlotGive (command, pooled);
+  return status == kIOReturnSuccess && !scsi ? 0 : EIO;
+}
+
 extern "C" bool native_ufs_pad_start_data (IOService *provider)
 {
+  const bool legacy = !gPadNvramFirst && !gPadNvramLast && gStoreGeometry.first == gPadBootLast + 1;
   if (!gStoreGeometry.valid || !gPadBootFirst || gPadBootLast < gPadBootFirst ||
       (gPadBootLast - gPadBootFirst + 1) != kPadBootBlocks ||
-      gStoreGeometry.first != gPadBootLast + 1 ||
+      gPadBootLast > 0xffffffffULL || (!legacy && !padNvramLayoutValid ()) ||
+      gStoreGeometry.last < gStoreGeometry.first ||
       (gStoreGeometry.last - gStoreGeometry.first + 1) != kPadRootBlocks ||
-      gPadDataFirst != gStoreGeometry.last + 1 || gPadDataLast != kPadDataLast ||
+      gPadDataFirst != gStoreGeometry.last + 1 || gPadDataLast > 0xffffffffULL ||
+      (gPadGptLastUsable && gPadDataLast > gPadGptLastUsable) ||
       gPadDataLast < gPadDataFirst || storeMode () != 2 || gStoreRegionBlocks) return false;
   const uint64_t blocks = gPadDataLast - gPadDataFirst + 1;
   if (blocks < kPadMinDataBlocks) return false;

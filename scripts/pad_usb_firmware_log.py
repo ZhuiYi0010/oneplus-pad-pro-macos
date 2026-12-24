@@ -12,6 +12,8 @@ import time
 import usb.core
 import usb.util
 
+from pad_device_identity import load_identity
+
 
 CHUNK = 4096
 HEADER = struct.Struct('<8sI')
@@ -75,7 +77,7 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r'[0-9]+-[0-9]+(?:\.[0-9]+)*', args.port):
         parser.error('Invalid USB route')
-    config = json.loads((Path(__file__).resolve().parents[1] / 'device.json').read_text())
+    config = load_identity()
     try:
         data = collect(args.port, config['reserved_cdc_serial'])
         with args.output.open('xb') as output:

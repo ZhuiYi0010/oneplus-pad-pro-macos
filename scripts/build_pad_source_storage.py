@@ -2,6 +2,7 @@
 """Build the board's source-storage composition through the existing recipe."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,10 +23,14 @@ if direct_ufs:
     shutil.copytree(tree / "drivers/ShengUfs", ufs_source, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
     root_layout = ufs_source / "RootLayout.h"
     layout_source = root_layout.read_text()
+    # 只引用现有条目边界检查中已使用的 GPT 上限。
+    entry_checks = layout_source.partition("    if (match) {\n      if (found) {")[0]
+    usable = "lastUsable" if re.search(r"\bentryLast\s*>\s*lastUsable\b", entry_checks) else "0"
     layout_changes = {
         "  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0":
             "  uint64_t userdataFirst, userdataLast;   // 4096-byte LBAs on LUN 0\n"
-            "  uint64_t dataFirst, dataLast, bootFirst, bootLast;",
+            "  uint64_t dataFirst, dataLast, bootFirst, bootLast;\n"
+            "  uint64_t nvramFirst, nvramLast, gptLastUsable;",
         '  static const char wanted[] = "userdata";':
             '  static const char wanted[] = "unixnu-root";',
         "    if (match) {\n      if (found) {":
@@ -46,6 +51,12 @@ if direct_ufs:
             "      layout->bootFirst = entryFirst;\n"
             "      layout->bootLast = entryLast;\n"
             "    }\n"
+            '    if (nameMatch ("macos_nvram")) {\n'
+            '      if (layout->nvramFirst) { *why = "duplicate macos_nvram partition"; return false; }\n'
+            "      layout->nvramFirst = entryFirst;\n"
+            "      layout->nvramLast = entryLast;\n"
+            "    }\n"
+            f"    layout->gptLastUsable = {usable};\n"
             "    if (match) {\n      if (found) {",
     }
     for old, new in layout_changes.items():
@@ -411,10 +422,14 @@ if direct_ufs:
             "                                           IOStorageAttributes *attributes, IOStorageCompletion *completion)",
         "  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||":
             "  if (dataPartition) return dataIo (buffer, block, count, attributes, completion);\n  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||",
-        "StoreGeometry gStoreGeometry;": "StoreGeometry gStoreGeometry;\nuint64_t gPadDataFirst, gPadDataLast, gPadBootFirst, gPadBootLast;",
+        "StoreGeometry gStoreGeometry;":
+            "StoreGeometry gStoreGeometry;\nuint64_t gPadDataFirst, gPadDataLast, gPadBootFirst, gPadBootLast;\n"
+            "uint64_t gPadNvramFirst, gPadNvramLast, gPadGptLastUsable;",
         "  gRootObjects = layout->objects;":
             "  gPadDataFirst = layout->dataFirst;\n  gPadDataLast = layout->dataLast;\n"
             "  gPadBootFirst = layout->bootFirst;\n  gPadBootLast = layout->bootLast;\n"
+            "  gPadNvramFirst = layout->nvramFirst;\n  gPadNvramLast = layout->nvramLast;\n"
+            "  gPadGptLastUsable = layout->gptLastUsable;\n"
             "  native_ufs_pad_start_boot_trace();\n"
             "  gRootObjects = layout->objects;",
     }

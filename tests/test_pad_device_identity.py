@@ -1,6 +1,5 @@
 """Verify tablet selection and descriptor isolation without touching devices."""
 
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pad_device_identity as identity
+if sys.platform == "win32":
+    import pad_windows_lock as fcntl
+else:
+    import fcntl
 import pad_device_lease as lease
 import pad_device_runner as runner
 import pad_lease_battery as battery

@@ -1,7 +1,6 @@
 """Host battery policy for the shared unixnuPad device lock."""
 
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,6 +8,11 @@ import re
 import subprocess
 import time
 from uuid import uuid4
+
+if os.name == "nt":
+    import pad_windows_lock as fcntl
+else:
+    import fcntl
 
 from pad_device_identity import bound_serial, load_identity
 

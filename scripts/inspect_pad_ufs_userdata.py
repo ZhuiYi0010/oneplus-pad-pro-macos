@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Read the bound OPD2404 mapper and verify its planned F2FS target size."""
 
+import argparse
 import json
 from pathlib import Path
 import re
 import shlex
 import struct
 import subprocess
+
+from pad_device_identity import load_identity, resolve_serial, supported_models
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,16 +39,19 @@ def superblock_geometry(data, start):
 
 
 def main():
-    binding = json.loads((ROOT / 'device.json').read_text())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--serial')
+    args = parser.parse_args()
+    binding = load_identity()
     plan = json.loads((ROOT / 'evidence/ufs-100g-plan.json').read_text())
     userdata = plan['android_userdata']
-    serial = binding['adb_serial']
-    if plan['serial'] != serial or plan['device'] != binding['label'] or serial in binding['excluded_serials']:
+    serial = resolve_serial('adb', explicit=args.serial, identity=binding)
+    if plan['serial'] != serial or plan['device'] not in supported_models(binding):
         raise SystemExit('The partition plan does not belong to the bound tablet')
     adb = ['adb', '-s', serial]
     identity = subprocess.check_output(adb + ['shell', '-T', 'getprop ro.product.model; getprop ro.boot.serialno'],
                                        timeout=8, text=True).splitlines()
-    if identity != [binding['label'], serial]:
+    if identity != [plan['device'], serial]:
         raise SystemExit('Android did not report the expected tablet identity')
 
     def root_read(command):
@@ -104,7 +110,7 @@ def main():
                                                for option in options.split(',')),
         running_kernel_symbols=shrink_symbols,
     )
-    result = dict(device=binding['label'], serial=serial, mapper=mapper, mapper_bytes=size,
+    result = dict(device=plan['device'], serial=serial, mapper=mapper, mapper_bytes=size,
                   mapper_sector_bytes=logical, data_mount_visible=bool(mount), f2fs=geometry,
                   resize_f2fs_target_sectors=new_bytes // logical, target_bytes=new_bytes,
                   existing_filesystem_fits_target=geometry['filesystem_bytes'] <= new_bytes,

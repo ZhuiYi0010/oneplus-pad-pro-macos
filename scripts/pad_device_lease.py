@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,6 +12,11 @@ import subprocess
 import sys
 import time
 from uuid import UUID, uuid4
+
+if sys.platform == "win32":
+    import pad_windows_lock as fcntl
+else:
+    import fcntl
 
 from pad_device_identity import LOCK
 from pad_lease_battery import (
@@ -36,12 +40,18 @@ SCRIPTS = Path(__file__).resolve().parent
 
 def inherited_lease(path):
     """Take ownership of the descriptor passed by the waiting service."""
-    lock = os.fdopen(int(os.environ.pop(LOCK_FD_ENV)), "a+")
+    value = os.environ.pop(LOCK_FD_ENV)
+    native = sys.platform == "win32" and value.startswith("handle:")
+    fd = fcntl.inherited_fd(value) if native else int(value)
+    lock = os.fdopen(fd, "a+")
     try:
         os.set_inheritable(lock.fileno(), False)
         if not os.path.samestat(os.fstat(lock.fileno()), path.stat()):
             raise RuntimeError("inherited descriptor does not identify the shared device lock")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if native:
+            fcntl.claim(lock)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BaseException:
         lock.close()
         raise
@@ -139,8 +149,12 @@ def wait_for_device(directory, request, lock_path=LOCK):
 
         env = dict(os.environ, **{LOCK_FD_ENV: str(lock.fileno())})
         with (directory / "runner.log").open("w") as log:
-            with subprocess.Popen(request["argv"], env=env, pass_fds=(lock.fileno(),),
-                                  stdout=log, stderr=subprocess.STDOUT) as runner:
+            if sys.platform == "win32":
+                process = fcntl.launch(request["argv"], env, lock, LOCK_FD_ENV, log)
+            else:
+                process = subprocess.Popen(request["argv"], env=env, pass_fds=(lock.fileno(),),
+                                           stdout=log, stderr=subprocess.STDOUT)
+            with process as runner:
                 set_status(directory, "running", pid=runner.pid)
                 code = runner.wait()
         check_battery(directory.parent)

@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from pad_device_identity import load_identity, resolve_serial, supported_models
+
 
 ROOT = Path(__file__).resolve().parents[1]
 USB = Path('/sys/bus/usb/devices')
@@ -113,9 +115,10 @@ def main():
         parser.error('Image does not match its manifest')
     if not 15 <= args.seconds <= 600:
         parser.error('Observation time must be 15 to 600 seconds')
-    config = json.loads((ROOT / 'device.json').read_text())
-    serial = config['adb_serial']
-    if config['fastboot_serial'] != serial or serial in config['excluded_serials']:
+    config = load_identity()
+    serial = resolve_serial('adb', autodetect=False, identity=config)
+    models = supported_models(config)
+    if not serial or config['fastboot_serial'] != serial or config['adb_serial'] != serial:
         parser.error('The tablet Fastboot serial is not bound')
     log_device = manifest.get('usb_log')
     if log_device and log_device['serial'] != config['reserved_cdc_serial']:
@@ -174,7 +177,7 @@ def main():
         boot_time = datetime.fromisoformat(previous.get('boot_time_utc', previous['observation_started_utc']))
     else:
         before = call(adb + identity_args, 8)['stdout'].split()
-        if len(before) != 4 or before[:3] != ['OPD2404', serial, '1']:
+        if len(before) != 4 or before[0] not in models or before[1:3] != [serial, '1']:
             raise SystemExit('Bound Android has not completed boot')
         data['android_boot_id_before'] = before[3]
         route = call(adb + ['get-devpath'], 8)['stdout'].strip().removeprefix('usb:')
@@ -253,7 +256,7 @@ def main():
             print('Bound tablet crash mode. ' + result['stdout'].strip(), flush=True)
         if is_android_device(device, serial):
             current = call(adb + identity_args, 7)['stdout'].split()
-            if (len(current) == 4 and current[:3] == ['OPD2404', serial, '1']
+            if (len(current) == 4 and current[0] in models and current[1:3] == [serial, '1']
                     and current[3] != data['android_boot_id_before']):
                 data['android_boot_id_after'] = current[3]
                 if data.get('boot_filesystem_log_path') == '/EFI/UniXNU/opd2404-uefi.log':

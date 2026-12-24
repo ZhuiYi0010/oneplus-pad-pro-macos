@@ -209,6 +209,13 @@ def main():
             }
         )
         summary["saved_local_config"] = str(saved.relative_to(ROOT)).replace("\\", "/")
+        if has_root and model in allowed:
+            from calibrate_pad_clock import calibrate
+            try:
+                clock = calibrate(serial, model, fdt_info["sha256"] if fdt_info else None)
+                summary["clock_calibration"] = clock.relative_to(ROOT).as_posix()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                warnings.append(f"RTC 校准失败 {exc}")
 
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0

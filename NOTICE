@@ -86,8 +86,14 @@ Apple Open Source XNU (APSL-2.0)
 
 yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
   https://github.com/yzddmr6/onepluspad-2pro-macos
-  Reference for repository documentation structure, engineering contribution
-  standards, and security disclosure format.
+  Commit f28ed30f854dd3304d0c65c71bffe3bf76ce8f70:
+  Adapted Stage 0 pre-OS boot selector (boot/stage0/), dual-slot CRC-32 boot
+  guard (boot/guard/boot_guard.h, installer/boot_guard.py), Android v4 boot_a
+  AVB hooking/unhooking design (tools/boot_hook.py), cross-OS boot-switch
+  architecture (userland/boot-switch/), and repository documentation/security
+  standards. Also carries upstream attribution to Project-SunUEFI
+  (e195e1c7f11a2beb89648abf5c74b72d9071a66d) and lenzhang/UniXNU-xiaomipad8pro
+  (626df2c13c9c7af5fab29d2bdb9c8386e18b1e47) in boot/stage0/.
 
 limingerf/UniXNU-tb710fu (BSD-2-Clause-Patent)
   https://github.com/limingerf/UniXNU-tb710fu

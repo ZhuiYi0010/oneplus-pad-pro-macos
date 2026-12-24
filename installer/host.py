@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""绑定单一 USB 序列号的 ADB、Recovery 与 Fastboot 传输。"""
+
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+from uuid import uuid4
+
+from scripts import pad_device_identity
+from . import boot_guard
+from .layout import GIB, SECTOR, START, region_sizes
+from .state import file_sha256
+
+DISK = "/dev/block/sda"
+BY_NAME = "/dev/block/by-name/"
+SWITCH = Path(__file__).resolve().parents[1] / "userland/boot-switch/android/pad-boot-switch.sh"
+
+
+def _integer(text):
+    return int(text, 16 if text.startswith("0x") else 10) if re.fullmatch(r"(0x[0-9a-fA-F]+|[0-9]+)", text) else None
+
+
+def _fat32(path):
+    with path.open("rb") as stream:
+        boot = stream.read(512)
+    if (path.stat().st_size != GIB or boot[510:512] != b"\x55\xaa"
+            or boot[82:90] != b"FAT32   " or struct.unpack_from("<H", boot, 11)[0] != SECTOR
+            or struct.unpack_from("<I", boot, 32)[0] * SECTOR != GIB):
+        raise ValueError("需要 1 GiB、4 KiB 扇区的 FAT32 ESP")
+
+
+def prepare_esp(source, output, *, previous=None, backup=None):
+    """仅修改主机副本，mtools 失败时不发布镜像。"""
+    _fat32(source)
+    with tempfile.TemporaryDirectory(dir=output.parent) as folder:
+        tmp = Path(folder)
+        image = tmp / "new.img"
+        shutil.copyfile(source, image)
+
+        def tool(name, *args, volume=image, check=True):
+            return subprocess.run([name, "-i", str(volume), *args], check=check,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE).returncode
+
+        def mkdir(directory):
+            if tool("mdir", directory, check=False):
+                tool("mmd", directory)
+
+        tool("mdir", "::/EFI")
+        if previous:
+            _fat32(previous)
+            tool("mcopy", "-s", "::/EFI", tmp, volume=previous)
+            efi = tmp / "EFI"
+            for item in efi.iterdir():
+                if item.name.upper() == "PREV":
+                    shutil.rmtree(item)
+                if item.name.upper() == "CAIHONG":
+                    for entry in item.iterdir():
+                        if entry.name.lower() == "backup":
+                            backup = entry
+            if not tool("mdir", "::/EFI/PREV", check=False):
+                tool("mdeltree", "::/EFI/PREV")
+            tool("mcopy", "-s", efi, "::/EFI/PREV")
+        if backup:
+            mkdir("::/EFI/CAIHONG")
+            mkdir("::/EFI/CAIHONG/backup")
+            for name in ("manifest.json", "gpt-primary.bin", "gpt-backup.bin"):
+                if (backup / name).is_file():
+                    tool("mcopy", "-o", backup / name, "::/EFI/CAIHONG/backup/")
+        image.replace(output)
+
+
+class HostTransport:
+    def __init__(self, serial=None, f2fs_shrink=None):
+        resolve = pad_device_identity.resolve_serial
+        try:
+            self.serial = resolve("adb", explicit=serial)
+        except (RuntimeError, FileNotFoundError) as exc:
+            if isinstance(exc, RuntimeError) and not str(exc).startswith("no adb USB"):
+                raise
+            self.serial = resolve("fastboot", explicit=serial)
+        self.helper = f2fs_shrink
+        self.mode = None
+        self.root = False
+        self.total = 0
+
+    def _run(self, tool, *args, **kwargs):
+        kwargs.setdefault("timeout", 30)
+        kwargs.setdefault("stdout", subprocess.PIPE)
+        kwargs.setdefault("check", True)
+        return subprocess.run([tool, "-s", self.serial, *args], stderr=subprocess.PIPE, **kwargs)
+
+    def _adb(self, *args, **kwargs):
+        return self._run("adb", *args, **kwargs).stdout
+
+    def _shell(self, command, *, root=True, **kwargs):
+        if root and not self.root:
+            command = "su -c " + shlex.quote(command)
+        return self._adb("shell", "-T", command, **kwargs)
+
+    def _text(self, command, **kwargs):
+        return self._shell(command, **kwargs).decode().strip()
+
+    def _fastboot_state(self):
+        result = self._run("fastboot", "getvar", "all", timeout=10)
+        text = (result.stderr + result.stdout).decode(errors="replace")
+        fields = dict(re.findall(r"(?m)^(?:\(bootloader\)\s*)?([\w-]+(?::[\w-]+)?):[ \t]*([^\r\n]+)", text))
+        sizes = {k.split(":")[1]: _integer(v) for k, v in fields.items() if k.startswith("partition-size:")}
+        layout = None
+        if sizes.get("unixnu-boot") == GIB and sizes.get("unixnu-root") == 17 * GIB and (
+                sizes.get("unixnu-data") or 0) >= 32 * GIB:
+            layout = "installed_v2" if sizes.get("macos_nvram") == 8 << 20 else "installed_legacy"
+        elif sizes.get("userdata") and not any(k.startswith("unixnu-") for k in sizes):
+            layout = "stock"
+        self.mode = "fastboot"
+        return dict(serial=self.serial, mode=self.mode, model=fields.get("model") or fields.get("product"),
+                    ram_bytes=_integer(fields.get("ram-size", "")), layout=layout,
+                    storage_bytes=_integer(fields.get("storage-size", "")),
+                    current_slot=fields.get("current-slot"), unlocked=fields.get("unlocked") == "yes",
+                    rollback_index=_integer(fields.get("rollback-index", "")),
+                    security_patch=fields.get("security-patch"), os_version=fields.get("os-version"))
+
+    def fetch_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "guard.img"
+            result = self._run("fastboot", "fetch", "macos_nvram", str(target), check=False)
+            if result.returncode or not target.exists() or target.stat().st_size != 8 << 20:
+                return None
+            return vars(boot_guard.load(target.read_bytes()))
+
+    def rollback_index(self):
+        if self.mode == "fastboot":
+            return None
+        text = self._text("avbctl get-rollback-index 0", check=False)
+        match = re.fullmatch(r"(?:Rollback Index \(0\) is )?([0-9]+)", text, re.I)
+        return int(match[1]) if match else None
+
+    def query(self):
+        try:
+            self.mode = self._adb("get-state", timeout=8).decode().strip()
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            return self._fastboot_state()
+        props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", self._text("getprop", root=False)))
+        if props.get("ro.bootmode") == "recovery":
+            self.mode = "recovery"
+        self.root = self._text("id -u", root=False) == "0"
+        model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
+        slot = props.get("ro.boot.slot_suffix", "").lstrip("_")
+        ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
+        # MemTotal 已扣除保留内存，优先读取标称值。
+        nominal = _integer(props.get("ro.boot.ram_size", ""))
+        gib = nominal if nominal in (8, 12, 16, 24) else next(
+            (n for n in (8, 12, 16, 24) if n * GIB >= ram > (n-2)*GIB), ram / GIB)
+        battery = _integer(self._text("cat /sys/class/power_supply/battery/capacity", root=False, check=False))
+        status = self._text("cat /sys/class/power_supply/battery/status", root=False, check=False)
+        sector = _integer(self._text("cat /sys/class/block/sda/queue/logical_block_size", root=False, check=False))
+        blocks = _integer(self._text("cat /sys/class/block/sda/size", root=False, check=False))
+        if not sector or not blocks:
+            sector = int(self._text(f"blockdev --getss {DISK}"))
+            blocks = int(self._text(f"blockdev --getsz {DISK}"))
+        self.total = blocks * 512 // sector
+        return dict(mode=self.mode, serial=self.serial, model=model, ram_gib=gib, ram_bytes=ram,
+                    storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
+                    current_slot=slot, unlocked=props.get("ro.boot.flash.locked") == "0"
+                    or (not props.get("ro.boot.flash.locked") and props.get("ro.boot.vbmeta.device_state") == "unlocked"),
+                    battery_percent=battery, charging=status in ("Charging", "Full"),
+                    android_api=_integer(props.get("ro.build.version.sdk", "")),
+                    os_version=props.get("ro.build.version.release"),
+                    security_patch=props.get("ro.build.version.security_patch"),
+                    rollback_index=_integer(props.get("ro.boot.rollback_index", "")))
+
+    def require_recovery(self):
+        if (self.mode != "recovery" or not self.root or self._text("getprop ro.bootmode") != "recovery"
+                or self._text("getprop ro.boot.slot_suffix") != "_a"
+                or self._text("getprop sys.boot_completed") == "1"):
+            raise RuntimeError("请进入已解锁的 A 槽 root Recovery")
+        if (int(self._text(f"blockdev --getss {DISK}")) != SECTOR
+                or int(self._text(f"blockdev --getsize64 {DISK}")) != self.total * SECTOR):
+            raise RuntimeError("UFS 容量或扇区大小变化")
+
+    def _region(self, start, count):
+        return self._shell(f"dd if={DISK} bs=4096 skip={start} count={count} status=none")
+
+    def read_gpt(self):
+        a, b = region_sizes(self._region(1, 1))
+        return self._region(0, a), self._region(self.total-b, b)
+
+    def write_gpt(self, primary, backup):
+        self.require_recovery()
+        if self._text("awk '$2==\"/data\" {print $1}' /proc/mounts"):
+            self._shell("sync && umount /data")
+        for start, data in ((self.total-len(backup)//SECTOR, backup), (0, primary)):
+            self._shell(f"dd of={DISK} bs=4096 seek={start} conv=notrunc,fsync status=none", input=data)
+            if self._region(start, len(data)//SECTOR) != data:
+                raise RuntimeError("GPT 回读失败，请保留 Recovery")
+
+    def refresh(self, gpt):
+        if self._text("blockdev --getsize64 " + BY_NAME + "userdata", check=False) != str(
+                gpt.partitions[14].size_bytes):
+            self._adb("reboot", "recovery")
+            self._wait_recovery()
+        for index, p in gpt.partitions.items():
+            if index < 14:
+                continue
+            node = BY_NAME + p.name
+            if (self._text("readlink -f " + node) != DISK + str(index)
+                    or self.partition_size(p.name) != p.size_bytes
+                    or int(self._text(f"cat /sys/class/block/sda{index}/start")) != p.first_lba * 8):
+                raise RuntimeError(f"{p.name} 映射未刷新，请重新进入 Recovery")
+
+    def partition_size(self, name):
+        return int(self._text("blockdev --getsize64 " + BY_NAME + name))
+
+    def read_partition(self, name):
+        if self.partition_size(name) > 256 << 20:
+            raise ValueError("分区超出内存读取限制")
+        return self._shell(f"dd if={BY_NAME}{name} bs=1M status=none", timeout=180)
+
+    def dump_esp(self, path):
+        with path.open("wb") as stream:
+            self._shell(f"dd if={BY_NAME}unixnu-boot bs=4M status=none", stdout=stream, timeout=600)
+        if self.digest("unixnu-boot", GIB) != file_sha256(path):
+            raise RuntimeError("原 ESP 读取校验失败")
+
+    def _check_target(self, name):
+        if name not in {"userdata", "metadata", "init_boot_a", "vendor_boot_a", "boot_a",
+                        "unixnu-root", "unixnu-data", "unixnu-boot", "macos_nvram"}:
+            raise ValueError("写入目标不在许可范围")
+        path = self._text("readlink -f " + BY_NAME + name)
+        if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", path):
+            raise RuntimeError("分区节点无效")
+        labels = self._text(f"cat /sys/class/block/{Path(path).name}/uevent").splitlines()
+        if f"PARTNAME={name}" not in labels or (name == "userdata" and path != DISK + "14"):
+            raise RuntimeError(f"{name} 分区映射不符")
+        return path
+
+    def write_partition(self, name, path):
+        self.require_recovery()
+        if name in ("userdata", "metadata"):
+            raise ValueError("禁止直接写入 Android 数据分区")
+        node = self._check_target(name)
+        with path.open("rb") as stream:
+            self._shell(f"dd of={node} bs=4M conv=notrunc,fsync status=none",
+                        stdin=stream, timeout=14400)
+
+    def digest(self, name, size):
+        return self._text(f"set -o pipefail; dd if={BY_NAME}{name} bs=4M iflag=count_bytes "
+                          f"count={size} status=none | sha256sum", timeout=7200).split()[0]
+
+    def erase(self, name):
+        self.require_recovery()
+        if name not in ("userdata", "metadata"):
+            raise ValueError("禁止清除该分区")
+        mount = "/data" if name == "userdata" else "/metadata"
+        node = self._check_target(name)
+        self._text(f"set -e; if grep -q ' {mount} ' /proc/mounts; then umount {mount}; fi; "
+                   f"dev=$(readlink -f {node}); test -b \"$dev\"; "
+                   'test -z "$(ls /sys/class/block/$(basename "$dev")/holders)"; '
+                   'blkdiscard "$dev"; sync', timeout=900)
+
+    def shrink(self, old_size, new_size):
+        self.require_recovery()
+        raw = DISK + "14"
+        if (self._text("readlink -f " + BY_NAME + "userdata") != raw
+                or int(self._text("cat /sys/class/block/sda14/start")) != START * 8):
+            raise RuntimeError("userdata 映射不匹配")
+        tool = "f2fs-shrink"
+        if self.helper:
+            tool = "/tmp/f2fs-shrink-" + uuid4().hex
+            self._adb("push", str(self.helper), tool)
+            if self._text("sha256sum " + tool).split()[0] != file_sha256(self.helper):
+                raise RuntimeError("缩容工具摘要不符")
+            self._shell("chmod 700 " + tool)
+        probe = json.loads(self._text(f"{tool} probe {raw}"))
+        blocks = int(probe["blocks"])
+        limit = new_size // SECTOR
+        if probe["partition_bytes"] != old_size or limit >= old_size // SECTOR:
+            raise RuntimeError("F2FS 原始容量不符")
+        expected = blocks - max(0, (blocks-limit + 511)//512)*512
+        self._shell(f"{tool} shrink {raw} {old_size} {blocks} {limit}", timeout=7200)
+        self._shell("sync && umount /data")
+        self._shell(f"{tool} offline {raw} {old_size} {expected} {limit} "
+                    + shlex.quote(probe["mapped"]))
+
+    def _wait_recovery(self):
+        time.sleep(3)
+        self._adb("wait-for-recovery", timeout=600)
+        old_total = self.total
+        device = self.query()
+        if not device["unlocked"] or self.total != old_total:
+            raise RuntimeError("重新连接后的设备状态变化")
+        self.require_recovery()
+
+    def trial_boot(self, image):
+        before = boot_guard.load(self.read_partition("macos_nvram"))
+        self._adb("reboot", "bootloader")
+        self._run("fastboot", "boot", str(image), timeout=150)
+        print("试启动后请等待桌面加载，再返回 A 槽 Recovery 读取启动计数。", flush=True)
+        self._wait_recovery()
+        return boot_guard.confirmed_trial(self.read_partition("macos_nvram"), before)
+
+    def switch(self, target, no_reboot):
+        command = "sh -s -- next " + target + (" --no-reboot" if no_reboot else "")
+        self._shell(command, input=SWITCH.read_bytes().replace(b"\r\n", b"\n"))

@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""动态 GPT 和固件基线检查。"""
+
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from uuid import UUID
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from installer import baseline as b, layout as l
+from tools import boot_hook
+if __package__:
+    from .test_boot_hook_and_guard import stock_boot
+else:
+    from test_boot_hook_and_guard import stock_boot
+
+
+class LayoutTest(unittest.TestCase):
+    def test_dynamic_sizes(self):
+        for total, gib in ((60_817_408, 64), (123_786_240, 128), (l.MIN_SECTORS, 64),
+                           (400*l.GIB//4096, 128)):
+            with self.subTest(total=total):
+                gpt = l.parse_gpt(*l.build_synthetic_gpt(total), total)
+                self.assertEqual(l.detect_layout(gpt), "stock")
+                plan = l.plan_layout(gpt)
+                after = l.parse_gpt(plan.new_primary, plan.new_backup, total)
+                self.assertEqual(l.detect_layout(after), "installed_v2")
+                self.assertEqual(plan.new_primary[:4096], gpt.primary[:4096])
+                for i in range(1, 14):
+                    self.assertEqual(after.partitions[i].raw, gpt.partitions[i].raw)
+                self.assertTrue(0 <= after.partitions[14].size_bytes - gib*l.GIB < 8 << 20)
+                for i in range(15, 19):
+                    self.assertEqual(after.partitions[i].first_lba % 2048, 0)
+                self.assertEqual(after.partitions[15].raw[:16], UUID(l.EFI).bytes_le)
+                self.assertEqual(after.partitions[16].type_guid, l.NVRAM)
+                self.assertEqual(after.partitions[18].last_lba, total-6)
+                self.assertGreaterEqual(after.partitions[18].size_bytes, 32*l.GIB)
+                self.assertIn("--change-name=16:macos_nvram", plan.sgdisk_commands()[0])
+                self.assertEqual(l.plan_layout(after, keep_existing=True).sgdisk_commands(), [])
+
+    def test_custom_and_legacy(self):
+        total = 60_817_408
+        gpt = l.parse_gpt(*l.build_synthetic_gpt(total, layout="installed_legacy"), total)
+        self.assertEqual(l.detect_layout(gpt), "installed_legacy")
+        android = l.plan_layout(gpt, android_gib=35).gpt
+        self.assertEqual(android.partitions[14].size_bytes // l.GIB, 35)
+        custom = l.plan_layout(gpt, macos_gib=100).gpt
+        self.assertEqual(sum(custom.partitions[i].size_bytes for i in range(15, 19)) // l.GIB, 100)
+        for options in (dict(android_gib=23), dict(macos_gib=50), dict(macos_gib=220),
+                        dict(android_gib=210), dict(android_gib=24, macos_gib=100)):
+            with self.assertRaises(ValueError):
+                l.plan_layout(gpt, **options)
+
+    def test_corruption(self):
+        total = 60_817_408
+        primary, backup = l.build_synthetic_gpt(total)
+        for index, pos in ((0, 450), (0, 510), (0, 4096+16), (0, 8200), (1, 0), (1, -4096+16)):
+            raw = [bytearray(primary), bytearray(backup)]
+            raw[index][pos] ^= 1
+            with self.assertRaises(ValueError):
+                l.parse_gpt(*raw, total)
+        bad = bytearray(backup)
+        struct.pack_into("<Q", bad, len(bad)-4096+32, 7)
+        struct.pack_into("<I", bad, len(bad)-4096+16, 0)
+        struct.pack_into("<I", bad, len(bad)-4096+16, zlib.crc32(bad[-4096:-4096+92]))
+        with self.assertRaisesRegex(ValueError, "LBA"):
+            l.parse_gpt(primary, bad, total)
+        with self.assertRaises(ValueError):
+            l.parse_gpt(primary, backup, total, 512)
+        with self.assertRaises(ValueError):
+            l.parse_gpt(*l.build_synthetic_gpt(total, userdata_first_lba=l.START+1), total)
+        with self.assertRaises(ValueError):
+            l.parse_gpt(*l.build_synthetic_gpt(l.MIN_SECTORS-1), l.MIN_SECTORS-1)
+
+
+DEVICE = dict(model="OPD2403", ram_gib=12, storage_gib=232, current_slot="a", unlocked=True,
+              rollback_index=43, os_version="16", security_patch="2026-04-05", android_api=36)
+
+
+class BaselineTest(unittest.TestCase):
+    def test_boot_and_vbmeta(self):
+        data = stock_boot()
+        info = b.parse_boot_header(data)
+        self.assertEqual((info["os_version"], info["os_patch_level"]), ("16.0.0", "2026-04"))
+        self.assertEqual(info["security_patch"], "2026-04-05")
+        offset, size = struct.unpack_from(">QQ", data, len(data)-44)
+        avb = data[offset:offset+size]
+        parsed = b.parse_vbmeta(avb)
+        self.assertEqual((parsed["rollback_index"], parsed["flags"]), (43, 1))
+        self.assertEqual(parsed["properties"], boot_hook.parse_avb_footer(data)["props"])
+        with self.assertRaises(ValueError):
+            b.parse_vbmeta(avb[:-8])
+        for version in range(5):
+            header = bytearray(4096)
+            header[:8] = b"ANDROID!"
+            struct.pack_into("<I", header, 40, version)
+            struct.pack_into("<I", header, 16 if version >= 3 else 44, (15 << 25) | (25 << 4) | 2)
+            self.assertEqual(b.parse_boot_header(header)["security_patch"], "2025-02")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "vbmeta.img").write_bytes(avb)
+            (path / "boot.img").write_bytes(data)
+            package = b.inspect_stock_package(path)
+            self.assertEqual(b.evaluate_baseline_and_downgrade(DEVICE, package).status, "READY")
+
+    def test_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "payload.bin"
+            manifest = b"\x18\x80\x01\x6a\x06\x0a\x04boot\x6a\x08\x0a\x06system"
+            header = struct.pack(">4sQQI", b"CrAU", 2, len(manifest), 0)
+            path.write_bytes(header + manifest)
+            info = b.inspect_stock_package(path)
+            self.assertEqual(info.partitions, ("boot", "system"))
+            self.assertEqual(b.evaluate_baseline_and_downgrade(DEVICE, info).status, "BLOCKED_INCOMPLETE")
+            for damaged in (manifest[:-1], bytes([128])*len(manifest), zlib.compress(manifest)):
+                path.write_bytes(header + damaged)
+                self.assertTrue(b.inspect_payload_bin(path).warnings)
+            for magic, version, size in ((b"BAD!", 2, 1), (b"CrAU", 1, 1), (b"CrAU", 2, 1 << 50)):
+                path.write_bytes(struct.pack(">4sQQI", magic, version, size, 0))
+                with self.assertRaises(ValueError):
+                    b.inspect_payload_bin(path)
+
+    def test_blocking(self):
+        for overrides, status in ((dict(ram_gib=8), "BLOCKED_UNSUPPORTED_HW"),
+                                  (dict(storage_gib=199), "BLOCKED_UNSUPPORTED_HW"),
+                                  (dict(model="other"), "BLOCKED_UNSUPPORTED_HW"),
+                                  (dict(current_slot="b"), "BLOCKED_SLOT_B"),
+                                  (dict(unlocked=False), "BLOCKED_LOCKED"),
+                                  (dict(android_api=34), "BLOCKED_BASELINE")):
+            result = b.evaluate_baseline_and_downgrade(dict(DEVICE, **overrides))
+            self.assertEqual(result.status, status)
+            if status == "BLOCKED_SLOT_B":
+                self.assertIn("请勿运行 fastboot --set-active=a", result.message)
+        for info in (dict(rollback_index=42), dict(security_patch="2026-03-05"),
+                     dict(os_version="15", rollback_index=44), dict(os_version="15")):
+            result = b.evaluate_baseline_and_downgrade(DEVICE, info)
+            self.assertEqual(result.status, "BLOCKED_ARB_RISK")
+            self.assertFalse(result.commands)
+
+    def test_flash_allowlist(self):
+        for part in b.PROTECTED_CALIBRATION_PARTITIONS:
+            for suffix in ("", "_a", "_b"):
+                with self.assertRaises(ValueError):
+                    b.generate_safe_fastboot_plan(b.PackageInspection(("boot", part+suffix)))
+        plan = b.generate_safe_fastboot_plan(b.PackageInspection(("system", "boot", "userdata")))
+        self.assertEqual([cmd[2] for cmd in plan], ["boot_a", "fastboot", "system_a"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -147,4 +147,59 @@ unixnu = "sources/UniXNU"
 [package.defconfig]
 "macos-27.3-26C5035r" = "opd2404_macos_defconfig"
 
+# Hardware button mapping (package/PadPowerButton.cpp & OPD2404 stock FDT):
+# Power = PMK8550 PON bit 7 (active high), VolUp = PON RESIN bit 6 (active high),
+# VolDown = PM8550 GPIO6 bit 0 (active low).
+[input]
+pon_ppid = 0x013
+pon_power_bit = 0x80
+pon_vol_up_bit = 0x40
+pon_vol_down_bit = 0x00
+gpio_ppid = 0x18d
+gpio_vol_down_bit = 0x01
+gpio_vol_up_bit = 0x00
+
+# SM8650 SPMI PMIC Arbiter v7 EE 0 MMIO windows (package/PadPowerButton.cpp).
+[spmi]
+spmi_core = 0x0c400000
+spmi_cnfg = 0x0c42d000
+spmi_obsv = 0x0c440000
+spmi_chnl = 0x0c500000
+
+# Stage 0 pre-OS boot selector & cross-reset PMK8550 SDAM2 handoff parameters.
+# mailbox_base uses the second-to-last 4 KiB page of UEFI_Log (0x81CE4000..0x81CF4000,
+# mapped MEM_RES/UNCACHEABLE/UNCACHED_UNBUFFERED_XN in caihongPkg MemoryMapLib.c),
+# keeping clear of PAD_CLOCK_SNAPSHOT_BASE at 0x81CF3000.
+[boot.stage0]
+mailbox_base = 0x81CF2000
+splash_base = 0xD5100000
+splash_size = 0x01843000
+sdam_ppid = 0x071
+sdam_offset = 0x50
+sdam_stage_offset = 0x70
+sdam_of_suffix = "pmic@0/nvram@7100"
+sdam_header_offset = 0x44
+sdam_header_value = 0x04
+kernel_load = 0xA8000000
+initrd_top = 0xB7FFF000
+dtb_window = 0x201000
+boot_bytes = 0x6000000
+charger_bootargs = ["oplusboot.mode=charger", "androidboot.mode=charger"]
+recovery_bootargs = ["oplusboot.mode=recovery", "androidboot.mode=recovery"]
+
+# Generic OPD2404 / OPD2403 Direct-UFS installer geometry & safety thresholds.
+[installer]
+sector_bytes = 4096
+alignment_bytes = 8388608
+userdata_index = 14
+userdata_first_lba = 3769068
+boot_gib = 1
+macos_nvram_mib = 8
+root_gib = 17
+min_data_gib = 32
+min_android_gib = 24
+min_ram_gib = 12
+supported_models = ["OPD2404", "OPD2403"]
+supported_project_ids = ["23926"]
+
 # The qualified direct UFS build selects the GOP backend. XNU presentation is a later checkpoint.

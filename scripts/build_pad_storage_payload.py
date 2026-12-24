@@ -1303,7 +1303,10 @@ def main():
         if not opts.direct_ufs or not opts.cpu_limit or opts.cpu_limit < 2:
             parser.error("SPI IPIs require a direct UFS boot with multiple CPUs")
         routes = json.loads((ROOT / "evidence/opd2404-ipi-inputs.json").read_text())
-        serial = json.loads((ROOT / "device.json").read_text())["adb_serial"]
+        from pad_device_identity import load_identity, resolve_serial
+        serial = resolve_serial("adb", autodetect=False, identity=load_identity())
+        if not serial:
+            raise SystemExit("缺少 IPI 采集设备绑定")
         selected_spis = set(range(1008, 1008 + opts.cpu_limit))
         if (routes["serial"] != serial or max(selected_spis) > routes["implemented_intid_max"]
                 or not selected_spis.issubset(routes["unused_in_stock_fdt"])):

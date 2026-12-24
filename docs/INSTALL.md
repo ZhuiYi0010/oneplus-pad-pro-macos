@@ -1,0 +1,224 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# 安装、降级准备、多系统切换与恢复
+
+本指南说明如何在一加平板 Pro（`OPD2404`，海外同板 `OPD2403` 实验性识别）上完成环境预检、原厂固件基线对齐与安全降级、双系统安装、保留数据无损升级、系统切换以及防变砖恢复。
+
+> **风险提示**：解锁 Bootloader、跨大版本降级、清空模式安装及恢复原厂 Android 都会清空个人数据。操作前请务必将平板中的重要数据备份到电脑或云端。
+
+---
+
+## 一、设备与环境要求
+
+### 平板条件
+
+| 项目 | 要求 |
+| --- | --- |
+| 机型 | 一加平板 Pro 国行版（`OPD2404` / 骁龙 8 Gen 3）已实机验证；海外同板 OnePlus Pad 2（`OPD2403`）已接入型号识别，尚未经维护者实机验证 |
+| 内存 | **12 GB 或 16 GB**（8 GB 内存机型在原生 16 KiB 页与桌面图形常驻下余量不足，安装器会拒绝写入） |
+| 存储 | **256 GB 或 512 GB** UFS 4.0（要求总可用空间不低于 200 GiB） |
+| Bootloader | 已解锁（`fastboot getvar unlocked` 显示 `yes`） |
+| 活动槽位 | 必须位于 **A 槽**（`fastboot getvar current-slot` 显示 `a`） |
+| 原厂系统基线 | 推荐使用 **ColorOS 16（Android 16，GKI v4 引导镜像）**，兼容 ColorOS 15（Android 15） |
+| 电量 | 未接充电器时电量不低于 **30%**；连接充电器时不低于 **15%** |
+
+### 主机条件
+
+- 已安装 Google Platform-Tools（`adb`、`fastboot`）和 Python 3.11+（构建内核、系统镜像及修改 FAT32 启动分区需 Linux 或 WSL2 环境并安装 `mtools`）。
+- 一根稳定的 USB-C 数据线，直接连接主机原生 USB 口，避免经由不稳定扩展坞刷写。
+
+---
+
+## 二、原厂系统基线、解锁与安全降级路线
+
+不同出厂批次或升级历史的一加平板 Pro 可能处于不同 ColorOS 版本和槽位。开始装机前，先连接电脑运行一次只读体检：
+
+```sh
+python3 scripts/pad_install.py inspect
+```
+
+### 1. 解锁 Bootloader
+
+- **ColorOS 14.1 / 15 早期未受限版本**：在“设置 → 关于本机 → 版本信息”连续点击版本号开启开发者选项，打开“OEM 解锁”与“USB 调试”，连接电脑执行 `adb reboot bootloader`，进入 Fastboot 后运行 `fastboot flashing unlock`，在平板屏幕上用音量键选定解锁并按电源键确认。
+- **ColorOS 16 及后续受限版本**：若直接 `fastboot flashing unlock` 被拒绝，需先通过一加官方“深度测试”应用提交解锁申请；审核通过后，在应用内点击进入 Fastboot，再执行 `fastboot flashing unlock`。
+
+### 2. 活动槽位处于 B 槽时的正确切换方法
+
+接收过 OTA 更新的平板常见处于 **B 槽**（`current-slot: b`）。
+
+> **严禁执行 `fastboot --set-active=a` 强行切槽**：该命令不会同步切换动态分区与 `vbmeta` 校验，A 槽中残留的仍是旧版系统，会导致 Android 无法正常启动，安装器也会直接拦截。
+
+正确做法：在当前 B 槽的 ColorOS 系统中，打开“设置 → 系统与更新 → 软件更新 → 右上角本地安装”，导入一份与当前系统同版本的官方完整全量包并完成安装；重启后系统会自动写入并落入完整对齐的 **A 槽**。
+
+### 3. 高版本受限系统的三级安全降级路线（防 ARB 熔断）
+
+高通骁龙 8 Gen 3 平台启用了硬件级防回滚机制（Anti-Rollback，ARB）。如果盲目用旧版 ColorOS 14.1 底包强刷已经升级到高安全补丁版本的平板，可能因底层回滚计数不匹配触发高通硬件锁死。请严格按以下优先级操作：
+
+1. **首选：使用官方降级助手或机型专用降级全量包**
+   - 无论 Bootloader 是否解锁，优先通过一加官方 ColorOS 升级/降级助手，或在开发者选项开启后使用官方发布的 `OPD2404` 专用降级全量包回退到 **ColorOS 16 稳定版**。官方降级包经过同代或递增防回滚签名，不会触发 ARB 熔断。
+2. **次选（仅限已解锁 BL）：先运行防回滚预检，再通过 Fastboot / Fastbootd 平刷对齐**
+   - 下载对应机型官方全量包并解包出镜像目录（或直接指定 `payload.bin`），先执行只读预检：
+     ```sh
+     python3 scripts/pad_install.py baseline-check --ota /path/to/coloros-package-or-payload.bin
+     ```
+   - 预检会解析包内引导头、安全补丁日期与 AVB 回滚索引，并与连机平板实时比对：
+     - 返回 `READY` 时才允许继续按标准 `bootloader fastboot` 与 `fastbootd` 顺序刷入 A 槽；
+     - 返回 `BLOCKED_ARB_RISK` 时存在跨回滚索引降级风险，**必须停止线刷**，改回第 1 条官方降级包方案。
+   - **单机校准分区保护红线**：任何手动或脚本线刷都**严禁擦写** `persist`、`modemst1`、`modemst2`、`fsg`、`fsc`、`oplusstanvbk`、`oplusreserve*`、`cdt`、`ddr`、`secdata`、`frp`、`devinfo` 等单机射频与传感器校准分区。
+3. **底层引导保护铁律**
+   - 本项目全程只读提取底层固件，**绝不修改 `xbl`、`abl`、`tz`、`hyp`、`aop`、`devcfg`、`uefi`**；
+   - **严禁执行 `fastboot erase boot_a`**：原厂 ABL 在 `boot_a` 缺失 AVB 尾部时会拒绝 `fastboot boot` 临时引导。只要遵守以上两条，平板在任何状态下长按 **电源键 + 音量下键约 10 秒** 均可直接进入 `bootloader fastboot`。
+
+### 4. 双系统装好后关闭 Android 自动更新
+
+装好双系统后，请在 ColorOS 系统的软件更新设置中关闭“自动下载”和“夜间自动安装”。系统 OTA 会改写 A/B 动态分区并可能覆盖 `boot_a`，导致双系统引导失效。
+
+---
+
+## 三、全新安装（默认只读预览）
+
+统一安装入口为 [scripts/pad_install.py](../scripts/pad_install.py)。所有写入命令默认仅执行**只读预览**，不会向平板写入任何字节；确认分区表与计划无误后，再附加 `--execute` 执行。
+
+### 1. 两种分区方案与容量分配
+
+安装器会保留前 13 个原厂系统与校准分区逐字节不变，仅调整第 14 号 `userdata` 并在其后以 8 MiB 对齐创建 4 个 macOS 分区：
+
+| 序号 | 分区名 | 用途 | 512 GB 默认分配 | 256 GB 默认分配 |
+| :---: | --- | --- | --- | --- |
+| 14 | `userdata` | 原厂 Android 用户数据 | 128 GiB（可 `--android-gib` 自定义，最低 24 GiB） | 64 GiB（最低 24 GiB） |
+| 15 | `unixnu-boot` | 1 GiB FAT32 启动分区（内核、设备树、驱动与 `EFI/PREV/` 回退备份） | 1 GiB | 1 GiB |
+| 16 | `macos_nvram` | 8 MiB 启动守卫双槽计数分区 | 8 MiB | 8 MiB |
+| 17 | `unixnu-root` | macOS 27.3 系统卷容器 | 17 GiB | 17 GiB |
+| 18 | `unixnu-data` | macOS 可写 APFS 用户数据分区（最低 32 GiB） | 约 311 GiB | 约 135 GiB |
+
+> 已有旧版三分区（无 `macos_nvram`）的平板仍可正常启动与识别，无需强制重分区。
+
+### 2. 两种引导模式
+
+- **`--boot-mode stage0`（默认，常驻双系统引导）**：在不破坏原厂 Android 内核的前提下，用 [tools/boot_hook.py](../tools/boot_hook.py) 将 `Stage 0` 预引导程序与板级 UEFI 挂接到 `boot_a`（完整继承原厂 `os_version` 与 `security_patch` AVB 尾部）。安装器会先通过 `fastboot boot` 临时试启动并确认 macOS 正常到达桌面后，最后一步才将挂接后的镜像写入 `boot_a` 并整分区校验 `SHA-256`。
+- **`--boot-mode tethered`（零改写 `boot_a` 托管模式）**：完全不改动原厂 `boot_a`；平板日常重启默认直接进入原厂 Android，需要进入 macOS 时通过电脑 USB 临时引导或单次恢复通道启动。
+
+### 3. 执行安装命令
+
+先进入已解锁的 A 槽 Root Recovery（支持 F2FS 在线缩容的 OrangeFox / TWRP），连接 USB 运行只读预览：
+
+```sh
+# 预览：清空 Android 数据模式（也可将 --erase-userdata 换为 --keep-android-data --f2fs-shrink <工具路径> 保留 Android 数据）
+python3 scripts/pad_install.py install \
+  --work out/install-my-pad \
+  --erase-userdata \
+  --boot-mode stage0 \
+  --root-image <unixnu-root.img> \
+  --data-image <unixnu-data.apfs> \
+  --esp-image <boot.fat> \
+  --stage0 <stage0.bin> \
+  --uefi <Mu-caihong.img>
+```
+
+核对预览打印的新旧分区范围无误后，追加 `--execute` 开始写入：
+
+```sh
+python3 scripts/pad_install.py install \
+  --work out/install-my-pad \
+  --erase-userdata \
+  --boot-mode stage0 \
+  --root-image <unixnu-root.img> \
+  --data-image <unixnu-data.apfs> \
+  --esp-image <boot.fat> \
+  --stage0 <stage0.bin> \
+  --uefi <Mu-caihong.img> \
+  --execute
+```
+
+### 4. 中途断电或拔线续跑
+
+每一步完成后状态会原子写入 `--work/install-state.json`，原厂分区表与 A 槽引导三件套（`boot_a`、`init_boot_a`、`vendor_boot_a`）在改分区前就已备份到 `--work/backup/` 并同步写入 `unixnu-boot`。如果刷写中途断电或 USB 断开，重新进入 A 槽 Recovery 并运行同一条命令，安装器会自动核对 GPT 一致性并跳过已完成的写入步骤继续执行。
+
+---
+
+## 四、多系统切换
+
+在 `Stage 0` 双系统模式下，日常切换系统完全通过 PMK8550 PMIC SDAM2 跨复位标志位传递一次性请求，**不擦写 `boot_a` 或 `recovery_a`**，零闪存损耗。
+
+### 1. 开机物理按键直选
+
+| 开机操作 | 行为 |
+| --- | --- |
+| 直接开机（不按键） | 按默认流程进入 macOS |
+| 按住 **音量下键** 开机 | `Stage 0` 绕过 UEFI 与 macOS，**直接启动原厂 Android 内核**（最高优先级硬件救生通道） |
+| 按住 **音量上键** 开机 | 强制进入 UEFI 启动菜单 |
+| 长按 **电源键 + 音量下键** 约 10 秒 | 进入原厂 `bootloader fastboot` |
+| 关机插线充电 / 进 Recovery | `Stage 0` 自动识别充电与恢复模式并直通原厂 Android |
+
+### 2. 在 macOS 内切换系统
+
+```sh
+# 一次性重启进入原厂 Android（加 --no-reboot 仅写入标记不立即重启）
+sudo boot-switch next android
+
+# 查看当前一次性目标与启动守卫计数
+boot-switch status
+```
+
+### 3. 在 Android（Root）或主机端切换系统
+
+```sh
+# 在平板 Android Root Shell 中切回 macOS
+sh pad-boot-switch.sh next macos
+
+# 或从电脑通过 USB 一键切换
+python3 scripts/pad_install.py switch macos
+```
+
+---
+
+## 五、保留数据无损升级
+
+升级新版本内核、驱动或 `NativeMetal` 图形栈时，完全不触碰 `userdata`、`unixnu-root` 与 `unixnu-data` 中的个人文件：
+
+```sh
+# 1. 先只读预览
+python3 scripts/pad_install.py update \
+  --work out/install-my-pad \
+  --esp-image <new-boot.fat>
+
+# 2. 确认无误后执行（如需同步升级 boot_a 引导，追加 --update-boot-a --stage0 <stage0.bin> --uefi <Mu-caihong.img>）
+python3 scripts/pad_install.py update \
+  --work out/install-my-pad \
+  --esp-image <new-boot.fat> \
+  --execute
+```
+
+升级前安装器会自动将当前正常的启动载荷备份到 `unixnu-boot` 的 `EFI/PREV/` 目录，并清零 `macos_nvram` 尝试计数；若同步更新 `boot_a` 过程中回读校验失败，会自动回滚旧 `boot_a`。
+
+---
+
+## 六、三层防变砖机制与一键恢复原厂 Android
+
+### 异常自救速查
+
+| 遇到的问题 | 背后保护机制与恢复操作 |
+| --- | --- |
+| 新版 macOS 卡死或崩溃无法进入桌面 | 硬件看门狗自动复位；连续 2 次未能进入桌面清零 `macos_nvram` 计数时，自动回退 `EFI/PREV/` 上一版载荷，仍失败则暂停 macOS 自动启动避免死循环 |
+| 无法进入 UEFI 或 macOS 启动异常 | 强制关机后 **按住音量下键开机**，由 `Stage 0` 直接跳回原厂 Android |
+| 内核崩溃黑屏且无 ADB / Fastboot（高通 `900E`） | 连接电脑运行 `python3 scripts/pad_sahara_recover.py` 一键软复位 |
+| 需要彻底回到安装前的纯净状态 | 长按 **电源键 + 音量下键** 进 `bootloader fastboot`，或进入 A 槽 Recovery 运行下方的恢复命令 |
+
+### 一键恢复原厂 Android
+
+请保留首次安装生成的 `--work/backup/` 目录。进入 A 槽 Root Recovery 后先预览再执行：
+
+```sh
+# 1. 只读预览（核对备份序列号、磁盘 GUID 与 SHA-256）
+python3 scripts/pad_install.py restore-android \
+  --work out/restore-run \
+  --backup out/install-my-pad/backup
+
+# 2. 确认清空全部数据并恢复原厂分区表与引导
+python3 scripts/pad_install.py restore-android \
+  --work out/restore-run \
+  --backup out/install-my-pad/backup \
+  --erase-userdata \
+  --execute
+```
+
+恢复过程按防断电顺序执行：先刷回并校验原厂 `init_boot_a`、`vendor_boot_a`、`boot_a`，再还原安装前主备 GPT，最后擦除 `userdata` 与 `metadata`。完成后重启即可回到原厂 Android 开机向导（Bootloader 保持解锁状态）。

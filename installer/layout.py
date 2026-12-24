@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""按 LUN 0 实际容量校验和规划 4 KiB GPT。"""
+
+from dataclasses import dataclass
+from pathlib import Path
+import struct
+import tomllib
+from uuid import UUID, uuid4, uuid5
+from zlib import crc32
+
+from .boot_guard import PART_TYPE
+
+with (Path(__file__).resolve().parents[1] / "board.toml").open("rb") as stream:
+    BOARD = tomllib.load(stream)
+CFG = BOARD["installer"]
+SECTOR = CFG["sector_bytes"]
+GIB = 1 << 30
+ALIGN = CFG["alignment_bytes"] // SECTOR
+USER = CFG["userdata_index"]
+START = CFG["userdata_first_lba"]
+MIN_SECTORS = 200 * GIB // SECTOR
+if (SECTOR != 4096 or BOARD["userdata"]["lba_bytes"] != SECTOR or USER != 14
+        or BOARD["userdata"]["first_lba"] != START or ALIGN != 2048):
+    raise ValueError("板级分区参数不一致")
+
+EFI = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+APFS = "7C3457EF-0000-11AA-AA11-00306543ECAC"
+ANDROID = "1B81E7E6-F50D-419B-A739-2AEEF8DA3335"
+NVRAM = PART_TYPE.upper()
+TAIL = (
+    ("unixnu-boot", EFI, CFG["boot_gib"] * GIB),
+    ("macos_nvram", NVRAM, CFG["macos_nvram_mib"] << 20),
+    ("unixnu-root", APFS, CFG["root_gib"] * GIB),
+    ("unixnu-data", APFS, CFG["min_data_gib"] * GIB),
+)
+_HEADER = struct.Struct("<8sIIIIQQQQ16sQIII")
+_ENTRY = struct.Struct("<16s16sQQQ72s")
+
+
+def _require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def _guid(raw):
+    return str(UUID(bytes_le=raw)).upper()
+
+
+@dataclass(frozen=True)
+class Partition:
+    index: int
+    name: str
+    first_lba: int
+    last_lba: int
+    type_guid: str
+    guid: str
+    attributes: int
+    raw: bytes
+
+    @property
+    def size_bytes(self):
+        return (self.last_lba - self.first_lba + 1) * SECTOR
+
+
+@dataclass(frozen=True)
+class GPT:
+    primary: bytes
+    backup: bytes
+    total_sectors: int
+    disk_guid: str
+    first_usable_lba: int
+    last_usable_lba: int
+    entry_count: int
+    entry_size: int
+    partitions: dict[int, Partition]
+
+
+@dataclass(frozen=True)
+class LayoutPlan:
+    original: GPT
+    gpt: GPT
+
+    @property
+    def new_primary(self):
+        return self.gpt.primary
+
+    @property
+    def new_backup(self):
+        return self.gpt.backup
+
+    @property
+    def summary_rows(self):
+        return [f"{p.index:2} {p.name:14} {p.first_lba}..{p.last_lba}  "
+                f"{p.size_bytes / GIB:.3f} GiB"
+                for p in self.gpt.partitions.values() if p.index >= USER]
+
+    def sgdisk_commands(self, disk="/dev/block/sda"):
+        if self.original == self.gpt:
+            return []
+        args = ["sgdisk", "--set-alignment=1"]
+        args.extend(f"--delete={i}" for i in sorted(self.original.partitions, reverse=True)
+                    if i >= USER)
+        for i, p in self.gpt.partitions.items():
+            if i >= USER:
+                args.extend([f"--new={i}:{p.first_lba}:{p.last_lba}",
+                             f"--change-name={i}:{p.name}", f"--typecode={i}:{p.type_guid}",
+                             f"--partition-guid={i}:{p.guid}",
+                             f"--attributes={i}:=:0x{p.attributes:016x}"])
+        return [args + [str(disk)]]
+
+
+def region_sizes(header):
+    """先限制数组大小，再根据主表头读取两端扇区。"""
+    _require(len(header) == SECTOR and header[:8] == b"EFI PART", "GPT 头无效")
+    count, size = struct.unpack_from("<II", header, 80)
+    _require(count >= 18 and size >= 128 and size & (size - 1) == 0
+             and count * size <= 16 << 20, "GPT 分区数组大小无效")
+    blocks = (count * size + SECTOR - 1) // SECTOR
+    return blocks + 2, blocks + 1
+
+
+def _check_header(header, total, primary):
+    blocks = region_sizes(header)[1] - 1
+    (_, rev, length, checksum, reserved, here, other, first, last,
+     guid, array_lba, count, size, array_crc) = _HEADER.unpack_from(header)
+    _require(rev == 0x10000 and _HEADER.size <= length <= SECTOR and not reserved,
+             "GPT 头格式无效")
+    _require(crc32(header[:16] + bytes(4) + header[20:length]) == checksum, "GPT 头 CRC 错误")
+    _require((here, other) == ((1, total - 1) if primary else (total - 1, 1))
+             and array_lba == (2 if primary else total - 1 - blocks)
+             and blocks + 2 <= first <= last < total - 1 - blocks and any(guid),
+             "GPT LBA 或磁盘 GUID 无效")
+    return first, last, guid, count, size, array_crc
+
+
+def parse_gpt(primary_bytes, backup_bytes, total_sectors, sector_size=4096):
+    _require(sector_size == SECTOR and total_sectors >= MIN_SECTORS, "需要 4 KiB 扇区和至少 200 GiB")
+    primary, backup = bytes(primary_bytes), bytes(backup_bytes)
+    mbr = primary[:SECTOR]
+    _require(mbr[510:512] == b"\x55\xaa" and mbr[446] == 0 and mbr[450] == 0xee
+             and struct.unpack_from("<II", mbr, 454) == (1, min(total_sectors - 1, 0xffffffff))
+             and not any(mbr[462:510]), "保护 MBR 无效")
+    header = primary[SECTOR:2 * SECTOR]
+    a, b = region_sizes(header)
+    _require((len(primary), len(backup)) == (a * SECTOR, b * SECTOR), "GPT 区域长度错误")
+    values = _check_header(header, total_sectors, True)
+    _require(values == _check_header(backup[-SECTOR:], total_sectors, False), "主备 GPT 头不一致")
+    first, last, guid, count, size, checksum = values
+    entries = primary[2 * SECTOR:2 * SECTOR + count * size]
+    _require(entries == backup[:count * size] and crc32(entries) == checksum, "主备 GPT 数组或 CRC 错误")
+    parts = {}
+    seen = set()
+    for i in range(count):
+        raw = entries[i * size:(i + 1) * size]
+        kind, ident, start, end, flags, name = _ENTRY.unpack_from(raw)
+        if not any(kind):
+            continue
+        name = name.decode("utf-16-le").rstrip("\0")
+        _require("\0" not in name and first <= start <= end <= last
+                 and any(ident) and ident not in seen, f"GPT 分区 {i+1} 无效")
+        seen.add(ident)
+        parts[i+1] = Partition(i+1, name, start, end, _guid(kind), _guid(ident), flags, raw)
+    previous = first - 1
+    for part in sorted(parts.values(), key=lambda p: p.first_lba):
+        _require(part.first_lba > previous, "GPT 分区重叠")
+        previous = part.last_lba
+    _require(all(i in parts and parts[i].last_lba < START for i in range(1, USER))
+             and USER in parts and parts[USER].name == "userdata"
+             and parts[USER].first_lba == START, "保护分区或 userdata 起点错误")
+    _require(all(p.name not in {"userdata", *(spec[0] for spec in TAIL)}
+                 for i, p in parts.items() if i < USER), "保护分区名称冲突")
+    return GPT(primary, backup, total_sectors, _guid(guid), first, last, count, size, parts)
+
+
+def detect_layout(gpt):
+    parts = gpt.partitions
+    n = len(parts)
+    _require(set(parts) == set(range(1, n + 1)) and parts[n].last_lba == gpt.last_usable_lba,
+             "分区编号或尾部范围异常")
+    if n == USER:
+        return "stock"
+    _require(n in (17, 18), "未知分区布局")
+    specs = TAIL if n == 18 else (TAIL[0], *TAIL[2:])
+    for i, (name, kind, size) in enumerate(specs, USER + 1):
+        part = parts[i]
+        _require(part.name == name and part.first_lba == parts[i-1].last_lba + 1
+                 and (part.size_bytes >= size if i == n else part.size_bytes == size)
+                 and (name not in ("macos_nvram", "unixnu-boot") or part.type_guid == kind),
+                 f"{name} 分区不匹配")
+    return "installed_v2" if n == 18 else "installed_legacy"
+
+
+def _rebuild(primary, backup, entries):
+    for region, offset, start in ((primary, SECTOR, 2 * SECTOR), (backup, len(backup)-SECTOR, 0)):
+        region[start:start+len(entries)] = entries
+        length = struct.unpack_from("<I", region, offset + 12)[0]
+        struct.pack_into("<I", region, offset + 88, crc32(entries))
+        struct.pack_into("<I", region, offset + 16, 0)
+        struct.pack_into("<I", region, offset + 16, crc32(region[offset:offset+length]))
+    return bytes(primary), bytes(backup)
+
+
+def _entry(kind, guid, first, last, name, size):
+    return _ENTRY.pack(UUID(kind).bytes_le, guid.bytes_le, first, last, 0,
+                       name.encode("utf-16-le")).ljust(size, b"\0")
+
+
+def build_synthetic_gpt(total_sectors=60_817_408, *, userdata_first_lba=START, disk_guid=None,
+                        layout="stock", sector_size=4096):
+    """生成独立主备区，允许构造容量或起点不符的反例。"""
+    _require(sector_size == SECTOR, "需要 4096 字节扇区")
+    disk = UUID(str(disk_guid)) if disk_guid else uuid4()
+    primary, backup = bytearray(6 * SECTOR), bytearray(5 * SECTOR)
+    struct.pack_into("<B3sB3sII", primary, 446, 0, b"\0\2\0", 0xee, b"\xff"*3,
+                     1, min(total_sectors-1, 0xffffffff))
+    primary[510:512] = b"\x55\xaa"
+    end = total_sectors - 6
+    for region, offset, here, other, array in (
+            (primary, SECTOR, 1, total_sectors-1, 2),
+            (backup, 4 * SECTOR, total_sectors-1, 1, total_sectors-5)):
+        _HEADER.pack_into(region, offset, b"EFI PART", 0x10000, _HEADER.size, 0, 0,
+                          here, other, 6, end, disk.bytes_le, array, 128, 128, 0)
+    entries = bytearray(128 * 128)
+    for i in range(1, USER):
+        entries[(i-1)*128:i*128] = _entry(ANDROID, uuid4(), i*128, i*128+127, f"part{i}", 128)
+    entries[(USER-1)*128:USER*128] = _entry(ANDROID, uuid4(), userdata_first_lba, end, "userdata", 128)
+    raw = _rebuild(primary, backup, entries)
+    if layout == "stock":
+        return raw
+    _require(layout in ("installed_legacy", "installed_v2"), "未知布局")
+    plan = plan_layout(parse_gpt(*raw, total_sectors))
+    if layout == "installed_v2":
+        return plan.new_primary, plan.new_backup
+    entries[:] = plan.new_primary[2*SECTOR:]
+    entries[15*128:18*128] = entries[16*128:18*128] + bytes(128)
+    for idx in (15, 16):
+        start, last = struct.unpack_from("<QQ", entries, idx*128 + 32)
+        delta = TAIL[1][2] // SECTOR
+        struct.pack_into("<QQ", entries, idx*128 + 32, start-delta, last-delta if idx == 15 else last)
+    return _rebuild(primary, backup, entries)
+
+
+def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
+    current = detect_layout(gpt)
+    _require(sum(x is not None for x in (macos_gib, android_gib)) + bool(keep_existing) <= 1,
+             "分区大小选项互斥")
+    if keep_existing:
+        _require(current != "stock" and gpt.partitions[USER].size_bytes >= CFG["min_android_gib"] * GIB,
+                 "没有可保留的安装布局")
+        return LayoutPlan(gpt, gpt)
+    for value in (macos_gib, android_gib):
+        _require(value is None or type(value) is int and value > 0, "容量必须为正整数")
+    end = gpt.last_usable_lba + 1
+    if macos_gib is not None:
+        # macos_gib 是四个分区的总预算，向前对齐以保证至少分到请求的容量。
+        start = (end - macos_gib * GIB // SECTOR) // ALIGN * ALIGN
+    else:
+        if android_gib is None:
+            android_gib = 128 if gpt.total_sectors * SECTOR >= 400 * GIB else 64
+        start = (START + android_gib * GIB // SECTOR + ALIGN - 1) // ALIGN * ALIGN
+    _require((start-START) * SECTOR >= CFG["min_android_gib"] * GIB, "Android 至少需要 24 GiB")
+    _require((end-start) * SECTOR >= sum(s[2] for s in TAIL), "数据分区至少需要 32 GiB")
+    size = gpt.entry_size
+    entries = bytearray(gpt.primary[2*SECTOR:2*SECTOR + size*gpt.entry_count])
+    struct.pack_into("<Q", entries, (USER-1)*size + 40, start-1)
+    for i, (name, kind, length) in enumerate(TAIL, USER+1):
+        stop = end if name == "unixnu-data" else start + length // SECTOR
+        ident = uuid5(UUID(gpt.disk_guid), name)
+        entries[(i-1)*size:i*size] = _entry(kind, ident, start, stop-1, name, size)
+        start = stop
+    raw = _rebuild(bytearray(gpt.primary), bytearray(gpt.backup), entries)
+    result = parse_gpt(*raw, gpt.total_sectors)
+    _require(detect_layout(result) == "installed_v2" and all(
+        result.partitions[i].raw == gpt.partitions[i].raw for i in range(1, USER)),
+        "保护分区发生变化")
+    return LayoutPlan(gpt, result)

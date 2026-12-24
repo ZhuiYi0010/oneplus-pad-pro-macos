@@ -1,7 +1,6 @@
 """Exercise Codex lease handoff with a temporary lock and no phone commands."""
 
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
 import json
 from pathlib import Path
 import subprocess
@@ -15,6 +14,10 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+if sys.platform == "win32":
+    import pad_windows_lock as fcntl
+else:
+    import fcntl
 import pad_device_lease as lease
 import pad_lease_battery as battery
 

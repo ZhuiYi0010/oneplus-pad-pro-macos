@@ -835,15 +835,26 @@ def main():
             namespace["compile_cpp"](DEVICE / "package/PadPowerButton.cpp", power_button,
                                      ("-I", str(reference.parent.parent / "package")))
             provider_objects.append(power_button)
+            boot_control = namespace["OUT"] / "PadBootControl.o"
+            namespace["compile_cpp"](DEVICE / "package/PadBootControl.cpp", boot_control,
+                                     ("-I", str(DEVICE), "-I", str(DEVICE / "package")))
+            provider_objects.append(boot_control)
             shared_power = reference.parent.parent / "package"
-            clock = json.loads((DEVICE / "evidence/opd2404-clock-calibration.json").read_text())
-            binding = json.loads((DEVICE / "device.json").read_text())
-            if clock["serial"] != binding["adb_serial"] or clock["model"] != binding["label"]:
-                raise ValueError("PMIC clock calibration belongs to a different tablet")
-            counter, offset = clock["reference_counter"], clock["epoch_offset"]
-            if not (0 < counter < 0xffffffff and 0 < offset < 0xffffffff and
-                    counter + offset == clock["reference_unix_time"] <= 0xffffffff):
-                raise ValueError("Invalid PMIC clock calibration")
+            clock_file = DEVICE / "evidence/opd2404-clock-calibration.json"
+            counter, offset = 1, 1767225600
+            if clock_file.is_file():
+                sys.path.insert(0, str(DEVICE / "scripts"))
+                from pad_device_identity import load_identity, resolve_serial, supported_models
+                binding = load_identity()
+                serial = resolve_serial("adb", autodetect=False, identity=binding)
+                clock = json.loads(clock_file.read_text(encoding="utf-8"))
+                if not serial or clock["serial"] != serial or clock["model"] not in supported_models(binding):
+                    raise ValueError("RTC 校准设备不匹配")
+                counter, offset = clock["reference_counter"], clock["epoch_offset"]
+                if not (type(counter) is int and type(offset) is int and
+                        0 < counter < 0xffffffff and 0 < offset < 0xffffffff and
+                        counter + offset == clock["reference_unix_time"] <= 0xffffffff):
+                    raise ValueError("RTC 校准参数无效")
             clock_obj = namespace["OUT"] / "PadBoardClock.o"
             namespace["compile_cpp"](DEVICE / "package/PadBoardClock.cpp", clock_obj, (
                 "-I", str(shared_power), f"-DPAD_RTC_REFERENCE={counter}u", f"-DPAD_RTC_OFFSET={offset}u"))

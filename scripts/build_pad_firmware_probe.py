@@ -11,6 +11,8 @@ import sys
 import tempfile
 from uuid import UUID
 
+from pad_device_identity import load_identity
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'sources/UniXNU/scripts'))
@@ -676,7 +678,7 @@ def main():
         manifest = out.parent / 'boot.json'
         report = json.loads(manifest.read_text())
         if opts.usb_log:
-            binding = json.loads((ROOT / 'device.json').read_text())
+            binding = load_identity()
             report['usb_log'] = {
                 'idVendor': '1209', 'idProduct': '0001', 'serial': binding['reserved_cdc_serial'],
                 'product': 'OPD2404 UEFI Log',
