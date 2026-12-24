@@ -23,8 +23,24 @@ extern "C" int opd2404_gpu_fault_reset(int mode)
     (void)armcpu_spi_mask(kPadA750GpuContextSpi, false);
     return 0;
 }
-static constexpr unsigned kPadA750SqePayloadBytes = PAD_A750_SQE_BYTES - sizeof(uint32_t);
-static constexpr unsigned kPadA750SqeMapBytes = (kPadA750SqePayloadBytes + kPadA750GpuPage - 1) & ~(kPadA750GpuPage - 1);
+// 为跨 ColorOS 底包版本的 SQE 微码预留 128 KiB 映射空间（与 GpuSqeBytes=0x20000 对齐）。
+static constexpr unsigned kPadA750SqeMapBytes = 0x20000u;
+static bool padA750LoadSqeBytes(const uint8_t *&payload, size_t &payloadBytes)
+{
+    const uint8_t *sqeImg = nullptr;
+    size_t sqeSize = 0;
+    if (!padA750ResolveChosenFirmware("opd2404-a750-sqe-fw", pad_a750_sqe_image, pad_a750_sqe_image_size,
+            sqeImg, sqeSize))
+        return false;
+    if (sqeSize <= sizeof(uint32_t) || (sqeSize & 3u) != 0)
+        return false;
+    const size_t body = sqeSize - sizeof(uint32_t);
+    if (body < 4096 || body > kPadA750SqeMapBytes)
+        return false;
+    payload = sqeImg + sizeof(uint32_t);
+    payloadBytes = body;
+    return true;
+}
 // Use the existing A7xx kernel buffer layout, below the programmed OPD2404
 // GMEM window. The GPU uses three 4 KiB table levels, independent of XNU.
 static constexpr PadA750GmuExtent padA750GpuExtents[] = {
@@ -182,11 +198,9 @@ static IOReturn padProgramA750GpuDma(PadA750GpuDmaObservation &seen)
     if (ArmSmmu4KCheckFaultedStreams(&smmu, padA750GpuStreams, kPadA750GpuStreamCount, 0, &seen.streams) !=
         ArmSmmu4KSuccess)
         return kIOReturnBusy;
-    uint8_t digest[sizeof(pad_a750_sqe_sha256)];
-    if (pad_a750_sqe_image_size != PAD_A750_SQE_BYTES)
-        return kIOReturnBadArgument;
-    NativeAdrenoSha256::hash(pad_a750_sqe_image, pad_a750_sqe_image_size, digest);
-    if (memcmp(digest, pad_a750_sqe_sha256, sizeof(digest)))
+    const uint8_t *sqePayload = nullptr;
+    size_t sqePayloadBytes = 0;
+    if (!padA750LoadSqeBytes(sqePayload, sqePayloadBytes))
         return kIOReturnBadArgument;
     seen.imageHash = 1;
 #if defined(XNU_PAD_A750_CLIENT_VM)
@@ -210,8 +224,8 @@ static IOReturn padProgramA750GpuDma(PadA750GpuDmaObservation &seen)
     if (status)
         return status;
     auto &sqe = padA750GpuBuffers[0];
-    // The original GPU loader skips the image's initial version dword.
-    memcpy(sqe.cpu, pad_a750_sqe_image + sizeof(uint32_t), kPadA750SqePayloadBytes);
+    memset(sqe.cpu, 0, kPadA750SqeMapBytes);
+    memcpy(sqe.cpu, sqePayload, sqePayloadBytes);
     CleanPoC_DcacheRegion_Force(reinterpret_cast<vm_offset_t>(sqe.cpu), padA750CpuCapacity(kPadA750SqeMapBytes));
 
     seen.phase = 2;

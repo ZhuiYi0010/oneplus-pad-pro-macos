@@ -87,6 +87,53 @@ class BootHookTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "digest"):
                 hook.read_android_v4(data[:4096] + b"x" + data[4097:])
 
+    def test_duplicate_avb_property_idempotent_and_conflict_rejected(self):
+        def make_boot_with_extra_prop(extra_key: str, extra_val: str) -> bytes:
+            header = bytearray(4096)
+            struct.pack_into("<8s4I", header, 0, b"ANDROID!", 8192, 3, (16 << 25) | (26 << 4) | 4, 1584)
+            struct.pack_into("<I", header, 40, 4)
+            struct.pack_into("<I", header, 1580, 7)
+            payload = bytes(header) + arm64() + b"ram".ljust(4096, b"\0") + b"gki-sig".ljust(4096, b"\0")
+            items = list(sorted(PROPS.items())) + [(extra_key, extra_val)]
+            props = bytearray()
+            for key, value in items:
+                k, v = key.encode(), value.encode()
+                props += hook.descriptor(0, struct.pack(">QQ", len(k), len(v)) + k + b"\0" + v + b"\0")
+            salt = b"\x11" * 32
+            import hashlib
+            digest = hashlib.sha256(salt + payload).digest()
+            hash_body = struct.pack(">Q32s4I60x", len(payload), b"sha256", 4, 32, 32, 0)
+            table = hook.descriptor(2, hash_body + b"boot" + salt + digest) + props
+            aux = table.ljust(hook.align(len(table), 64), b"\0")
+            vb_hdr = struct.pack(">4s2I2QI11Q2I48s80x", b"AVB0", 1, 0, 0, len(aux), 0,
+                                 0, 0, 0, 0, len(table), 0, len(table), 0, 0, len(table),
+                                 43, 1, 2, b"test-dup-avb")
+            vb = vb_hdr + aux
+            capacity = 4 * MIB
+            vb_off = hook.align(len(payload), 4096)
+            footer = struct.pack(">4s2I3Q28x", b"AVBf", 1, 0, len(payload), vb_off, len(vb))
+            image = bytearray(capacity)
+            image[:len(payload)] = payload
+            image[vb_off:vb_off + len(vb)] = vb
+            image[-64:] = footer
+            return bytes(image)
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            stage, uefi = stage_files(folder)
+            dup_same = make_boot_with_extra_prop("com.android.build.boot.security_patch", "2026-04-05")
+            meta = hook.parse_avb_footer(dup_same)
+            self.assertEqual(meta["props"], PROPS)
+            base, hooked, restored = (folder / n for n in ("dup.img", "hooked.img", "restored.img"))
+            base.write_bytes(dup_same)
+            hook.main(["--stage0", str(stage), "--uefi", str(uefi), "--android", str(base), "-o", str(hooked)])
+            hook.main(["--unhook", str(hooked), "-o", str(restored)])
+            self.assertEqual(restored.read_bytes(), dup_same)
+
+            dup_conflict = make_boot_with_extra_prop("com.android.build.boot.security_patch", "2026-05-01")
+            with self.assertRaisesRegex(ValueError, "duplicate AVB property"):
+                hook.parse_avb_footer(dup_conflict)
+
 
 class GuardTest(unittest.TestCase):
     def test_ping_pong_wrap_and_corruption(self):

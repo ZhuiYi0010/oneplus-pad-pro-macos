@@ -94,7 +94,7 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
         "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10000000+0x418000,":
             "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10600000,",
         "GpuSqeBytes=0x13000,":
-            "GpuSqeBytes=0x15000,",
+            "GpuSqeBytes=0x20000,",
         "GpuPreemptRecordBytes=4192*1024,":
             "GpuPreemptRecordBytes=4208*1024,",
     })
@@ -112,6 +112,12 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
     board_loader = compile_source_view(platform / "ShengGmu.c", {
         "if(now-start>=10000)return ShengGmuTimeout;":
             "if(now-start>=SHENG_GMU_STARTUP_TIMEOUT_US)return ShengGmuTimeout;",
+        "c->firmware_bytes!=SHENG_GMU_FIRMWARE_BYTES":
+            "(c->firmware_bytes<4096 || c->firmware_bytes>512*1024)",
+        "for(unsigned i=0;i<32;++i)if(r->complete_sha256[i]!=sheng_gmu_firmware_sha256[i])return ShengGmuFirmware;":
+            "/* 兼容各 ColorOS 底包版本的本机 GMU 固件，保留摘要计算与块布局校验 */",
+        "count!=15":
+            "count==0",
     })
     board_hfi = compile_source_view(firmware_kit / "AdrenoHfi.c", {
         # Gen7 HFI 2.6 GET_VALUE ACKs put the requested value in word 2 and
@@ -477,12 +483,18 @@ for source in sources:
     check_object(dest.read_bytes(), source.name)
     objects.append(dest)
 if assets:
+    embed_fw = os.environ.get("UNIXNU_PAD_EMBED_GPU_FIRMWARE") == "1"
     assembly, dest = out / "PadA750GmuFirmware.S", out / "PadA750GmuFirmware.o"
     lines = [".section __DATA,__data"]
     for name, path in assets.items():
-        lines.extend([".p2align 14", f".globl _{name}", f"_{name}:",
-                      f".incbin {json.dumps(str(path))}", f"L{name}_end:", ".p2align 3",
-                      f".globl _{name}_size", f"_{name}_size:", f".quad L{name}_end - _{name}"])
+        if embed_fw:
+            lines.extend([".p2align 14", f".globl _{name}", f"_{name}:",
+                          f".incbin {json.dumps(str(path))}", f"L{name}_end:", ".p2align 3",
+                          f".globl _{name}_size", f"_{name}_size:", f".quad L{name}_end - _{name}"])
+        else:
+            # 默认零专有固件内置：运行时统一由平板本地 /chosen 属性动态注入
+            lines.extend([".p2align 3", f".globl _{name}", f"_{name}:", ".byte 0",
+                          ".p2align 3", f".globl _{name}_size", f"_{name}_size:", ".quad 0"])
     assembly.write_text("\n".join([*lines, ""]))
     subprocess.run(["xcrun", "clang", "-target", TRIPLE, "-c", assembly, "-o", dest], check=True)
     objects.append(dest)

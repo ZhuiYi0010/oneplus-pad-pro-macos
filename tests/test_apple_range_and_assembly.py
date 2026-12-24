@@ -338,6 +338,92 @@ class AppleTests(unittest.TestCase):
         self.assertEqual(result.outputs["boot_image"], result.outputs["boot_a"])
         self.assertEqual(set(result.outputs), {"boot", "boot_a", "boot_image"})
 
+    def test_stamp_structured_adt_injects_identity_and_local_firmware(self):
+        # 构造真实结构的最小 Apple Device Tree（root + /chosen）
+        def pack_prop(name: str, val: bytes) -> bytes:
+            return struct.pack("<32sI", name.encode("ascii"), len(val)) + val + bytes(-len(val) % 4)
+
+        tpl = a.derive_device_identity("template")
+        chosen_props = [
+            ("name", b"chosen\0"),
+            ("mac-address-wifi0", bytes(6)),
+            ("mac-address-bluetooth0", bytes(6)),
+            ("mlb", bytes(len(tpl["mlb"]))),
+            ("system-id", bytes(len(tpl["system_uuid"]))),
+            ("random-seed", bytes(256)),
+        ]
+        root_props = [
+            ("name", b"device-tree\0"),
+            ("serial-number", bytes(len(tpl["board_serial"])) + b"\0"),
+        ]
+        adt = bytearray()
+        adt.extend(struct.pack("<II", len(root_props), 1))
+        offsets = {}
+        for k, v in root_props:
+            val_off = len(adt) + 36
+            adt.extend(pack_prop(k, v))
+            if k == "serial-number":
+                offsets["board_serial"] = [val_off]
+        adt.extend(struct.pack("<II", len(chosen_props), 0))
+        for k, v in chosen_props:
+            val_off = len(adt) + 36
+            adt.extend(pack_prop(k, v))
+            if k == "mac-address-wifi0":
+                offsets["wifi_mac"] = [val_off]
+            elif k == "mac-address-bluetooth0":
+                offsets["bt_mac"] = [val_off]
+            elif k == "mlb":
+                offsets["mlb"] = [val_off]
+            elif k == "system-id":
+                offsets["system_uuid"] = [val_off]
+
+        stage = self.base / "adt-stage"
+        (stage / "boot").mkdir(parents=True)
+        (stage / "boot/kernel.macho.adt").write_bytes(adt)
+        (stage / "boot/identity-offsets.json").write_text(json.dumps(offsets))
+        cache = self.base / "adt-cache"
+        cache.mkdir()
+        policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
+        (cache / "root-policies.bin").write_bytes(policy)
+
+        fw_dir = self.base / "fw-dir"
+        (fw_dir / "novatek").mkdir(parents=True)
+        (fw_dir / "qcom/sm8650/Oneplus/caihong").mkdir(parents=True)
+        (fw_dir / "novatek/odm-nt36532.bin").write_bytes(b"TOUCH_FW" * 16)
+        (fw_dir / "qcom/gmu_gen70900.bin").write_bytes(b"GMU_FW")
+        (fw_dir / "qcom/gen70900_sqe.fw").write_bytes(b"SQE_FW")
+        (fw_dir / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn").write_bytes(b"ZAP_FW")
+
+        plan = a.AssemblyPlan(
+            prebuilt_dir=self.base, apple_cache_dir=cache, work_dir=self.base,
+            mode="install", identity=a.derive_device_identity("5e07380e"),
+            manifest={}, inputs={}, steps=(), windows=(), firmware_dir=None,
+            root_device=self.base / "root.img", data_device=self.base / "data.img",
+            boot_device=self.base / "boot.img", dry_run=False, slot="b",
+        )
+        with patch.dict("os.environ", {"CAIHONG_LINUX_FW_DIR": str(fw_dir),
+                                       "CAIHONG_PARTLABELS_DIR": str(self.base / "no-labels")}):
+            a._stamp(plan, stage)
+
+        stamped = (stage / "board.adt").read_bytes()
+        nodes = {}
+        self.assertEqual(a._walk_adt(stamped, 0, (), nodes)[0], len(stamped))
+        root_p = nodes[()][3]
+        chosen_p = nodes[("chosen",)][3]
+        sn_off, sn_len = root_p["serial-number"]
+        self.assertEqual(stamped[sn_off:sn_off + sn_len], plan.identity["board_serial"].encode() + b"\0")
+        wifi_off, wifi_len = chosen_p["mac-address-wifi0"]
+        self.assertEqual(stamped[wifi_off:wifi_off + wifi_len],
+                         bytes.fromhex(plan.identity["wifi_mac"].replace(":", "")))
+        for prop, expected in (
+            ("opd2404-nt36532-fw", b"TOUCH_FW" * 16),
+            ("opd2404-a750-gmu-fw", b"GMU_FW"),
+            ("opd2404-a750-sqe-fw", b"SQE_FW"),
+            ("opd2404-a750-zap-fw", b"ZAP_FW"),
+        ):
+            off, length = chosen_p[prop]
+            self.assertEqual(stamped[off:off + length], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

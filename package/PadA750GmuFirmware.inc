@@ -10,6 +10,29 @@ extern "C" const uint8_t pad_a750_gmu_image[];
 extern "C" const uint64_t pad_a750_gmu_image_size;
 extern "C" void CleanPoC_DcacheRegion_Force(vm_offset_t, size_t);
 
+// 优先从 IODeviceTree:/chosen 读取平板本地注入的专有固件，缺失时仅在存在非空内置回退时才使用符号。
+static bool padA750ResolveChosenFirmware(const char *prop, const uint8_t *fallback, uint64_t fallbackSize,
+    const uint8_t *&outPtr, size_t &outSize)
+{
+    outPtr = nullptr;
+    outSize = 0;
+    if (prop) {
+        OSSharedPtr<IORegistryEntry> chosen(IORegistryEntry::fromPath("/chosen", gIODTPlane), OSNoRetain);
+        auto *data = chosen ? OSDynamicCast(OSData, chosen->getProperty(prop)) : nullptr;
+        if (data && data->getLength() > 0) {
+            outPtr = static_cast<const uint8_t *>(data->getBytesNoCopy());
+            outSize = data->getLength();
+            return outPtr != nullptr;
+        }
+    }
+    if (fallback && fallbackSize > 0) {
+        outPtr = fallback;
+        outSize = static_cast<size_t>(fallbackSize);
+        return true;
+    }
+    return false;
+}
+
 static char padA750GmuFirmwareReport[520];
 static unsigned padA750GmuFirmwareReady;
 static ShengGmuDevice padA750GmuDevice;
@@ -110,10 +133,15 @@ static int padA750GmuReleaseWrite(void *cookie, unsigned window, size_t offset, 
 
 static uint32_t padCheckA750GmuIcache()
 {
+    const uint8_t *gmuImg = nullptr;
+    size_t gmuSize = 0;
+    if (!padA750ResolveChosenFirmware("opd2404-a750-gmu-fw", pad_a750_gmu_image, pad_a750_gmu_image_size,
+            gmuImg, gmuSize))
+        return UINT32_MAX;
     const AdrenoFirmwareRegion regions[] = {{0, 0x4000, 1}, {0x4000, 0xffc000, 2}, {0x10004000, 0x4000, 3}};
     AdrenoFirmwareBlock blocks[32];
     size_t count = 0;
-    if (AdrenoFirmwarePlanGmu(pad_a750_gmu_image, pad_a750_gmu_image_size,
+    if (AdrenoFirmwarePlanGmu(gmuImg, gmuSize,
             regions, sizeof(regions) / sizeof(regions[0]), blocks, sizeof(blocks) / sizeof(blocks[0]), &count))
         return UINT32_MAX;
     const auto *cached = static_cast<const volatile uint8_t *>(padA750GmuBuffers[0].cpu);
@@ -122,7 +150,7 @@ static uint32_t padCheckA750GmuIcache()
         if (block.region_identifier != 2)
             continue;
         for (size_t at = 0; at < block.bytes; ++at) {
-            if (cached[block.address - 0x4000 + at] != pad_a750_gmu_image[block.payload_offset + at])
+            if (cached[block.address - 0x4000 + at] != gmuImg[block.payload_offset + at])
                 return static_cast<uint32_t>(block.address + at);
         }
     }
@@ -185,7 +213,12 @@ static ShengGmuStatus padLoadA750Gmu(ShengGmuResult &result, uint32_t &priorRese
         const auto &extent = padA750GmuExtents[index];
         return {static_cast<volatile uint32_t *>(padA750GmuBuffers[index].cpu), extent.bytes, extent.iova};
     };
-    const ShengGmuConfig config{SHENG_GMU_CHIP_ID, pad_a750_gmu_image, pad_a750_gmu_image_size,
+    const uint8_t *gmuImg = nullptr;
+    size_t gmuSize = 0;
+    if (!padA750ResolveChosenFirmware("opd2404-a750-gmu-fw", pad_a750_gmu_image, pad_a750_gmu_image_size,
+            gmuImg, gmuSize))
+        return ShengGmuFirmware;
+    const ShengGmuConfig config{SHENG_GMU_CHIP_ID, gmuImg, gmuSize,
         memory(0), memory(1), memory(4), memory(2), memory(3), SHENG_GMU_STARTUP_TIMEOUT_US / 100};
     if (io.write32(io.cookie, ShengGmuCore, resetOffset, 1) || io.barrier(io.cookie))
         return ShengGmuIoError;

@@ -268,12 +268,37 @@ def _write_bytes(dst: Path, data: bytes, copied: list[str], root: Path) -> None:
     copied.append(dst.relative_to(root).as_posix())
 
 
+def extract_nt36532_from_fwup(data: bytes) -> bytes:
+    """从 OnePlus FwUp 封装或裸二进制中提取 NT36532 触控固件负载。"""
+    if len(data) < 65536:
+        raise ValueError("NT36532 触控固件数据过短")
+    if data[:4] == b"FwUp":
+        if len(data) < 80:
+            raise ValueError("FwUp 触控固件头部截断")
+        payload_len, = struct.unpack_from("<I", data, 12)
+        if payload_len < 65536 or 80 + payload_len > len(data):
+            raise ValueError(f"FwUp 触控固件负载长度异常: {payload_len}")
+        return data[80:80 + payload_len]
+    return data
+
+
 def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str]) -> None:
     fw = mnt / "firmware"
     for name in ("gen70900_sqe.fw", "gen70900_aqe.fw", "gmu_gen70900.bin"):
         _copy_if_exists(fw / name, dest / "qcom" / name, copied, dest)
     for name in ("gen70900_zap.mbn", "vpu33_4v.mbn"):
         _copy_if_exists(fw / name, dest / "qcom/sm8650/Oneplus/caihong" / name, copied, dest)
+    tp_dir = fw / "tp"
+    if tp_dir.is_dir():
+        for item in sorted(tp_dir.rglob("FW_NT36532*")):
+            if not item.is_file():
+                continue
+            try:
+                payload = extract_nt36532_from_fwup(item.read_bytes())
+            except (OSError, ValueError):
+                continue
+            _write_bytes(dest / "novatek/odm-nt36532.bin", payload, copied, dest)
+            break
     for bt_dir in (fw, mnt / "bt_firmware", mnt / "bt_firmware/image"):
         if not bt_dir.is_dir():
             continue
@@ -345,6 +370,23 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
     else:
         warnings.append(f"缺少分区 modem_{slot}")
 
+    # 3.5 只读挂载独立蓝牙固件分区 bluetooth_<slot> / bt_firmware_<slot>（若存在）
+    for bt_label in (f"bluetooth_{slot}", f"bt_firmware_{slot}"):
+        bt_dev = labels / bt_label
+        if not bt_dev.exists():
+            continue
+        try:
+            with mount_vfat_ro(bt_dev, runner=runner) as mnt:
+                for bt_dir in (mnt, mnt / "image"):
+                    if not bt_dir.is_dir():
+                        continue
+                    _copy_if_exists(bt_dir / "hmtbtfw20.tlv", dest / "qca/hmtbtfw20.tlv", copied, dest)
+                    for item in sorted(bt_dir.glob("hmtnv20*")):
+                        if item.is_file():
+                            _copy_if_exists(item, dest / "qca" / item.name, copied, dest)
+        except (OSError, subprocess.SubprocessError) as exc:
+            warnings.append(f"{bt_label}: {exc}")
+
     # 4. 合并主机端按需注入的 kernel.org 上游 WCN7850 固件（缺失时回退原厂 modem 固件）
     up_amss = upstream / "fw_amss"
     up_m3 = upstream / "fw_m3"
@@ -364,6 +406,52 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
     _copy_if_exists(up_b2, ath_root / "board-2.bin", copied, dest)
 
     return {"slot": slot, "files": sorted(set(copied)), "warnings": warnings}
+
+
+def collect_macos_adt_firmware(*, slot=None, labels_dir="/dev/disk/by-partlabel",
+                               linux_fw_dir="/run/fw", runner=subprocess.run) -> dict[str, bytes]:
+    """收集需在平板本地注入 macOS board.adt /chosen 节点的本机原厂专有固件。"""
+    fw = Path(linux_fw_dir)
+    labels = Path(labels_dir)
+    slot = baseline.normalize_slot(slot) if slot else detect_active_slot()
+    if (not (fw / "qcom/gmu_gen70900.bin").is_file()
+            and ((labels / "super").exists() or (labels / f"dtbo_{slot}").exists())):
+        stage_linux_firmware(fw, slot=slot, labels_dir=labels, runner=runner)
+
+    def _read_first(*candidates: Path) -> bytes | None:
+        for path in candidates:
+            if path.is_file():
+                data = path.read_bytes()
+                if data:
+                    return data
+        return None
+
+    result: dict[str, bytes] = {}
+    probe_touch = _read_first(fw / "novatek/DT-novatek-nt36532.bin", fw / "novatek/odm-nt36532.bin")
+    main_touch = _read_first(fw / "novatek/odm-nt36532.bin", fw / "novatek/DT-novatek-nt36532.bin")
+    if probe_touch:
+        result["opd2404-nt36532-probe-fw"] = probe_touch
+    if main_touch:
+        result["opd2404-nt36532-fw"] = main_touch
+
+    for prop, path in (
+        ("opd2404-a750-gmu-fw", fw / "qcom/gmu_gen70900.bin"),
+        ("opd2404-a750-sqe-fw", fw / "qcom/gen70900_sqe.fw"),
+        ("opd2404-a750-zap-fw", fw / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn"),
+        ("opd2404-bt-rampatch", fw / "qca/hmtbtfw20.tlv"),
+    ):
+        blob = _read_first(path)
+        if blob:
+            result[prop] = blob
+
+    qca_dir = fw / "qca"
+    nvm_candidates: list[Path] = [qca_dir / "hmtnv20.bin"]
+    if qca_dir.is_dir():
+        nvm_candidates.extend(sorted(p for p in qca_dir.glob("hmtnv20*") if p.name != "hmtnv20.bin"))
+    bt_nvm = _read_first(*nvm_candidates)
+    if bt_nvm:
+        result["opd2404-bt-nvm"] = bt_nvm
+    return result
 
 
 def stage_macos_vendor_addon(addon_dir: Path, *, slot=None, labels_dir="/dev/disk/by-partlabel",

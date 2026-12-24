@@ -309,6 +309,65 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertIn("firmware/ath12k/WCN7850/hw2.0/board.bin", mac_report["files"])
         self.assertEqual((addon / "firmware/ath12k/WCN7850/hw2.0/join.txt").read_bytes(), b"\n\n")
 
+    def test_extract_fwup_bluetooth_partition_and_macos_adt_firmware(self):
+        payload = bytes(range(256)) * 976  # 249,856 bytes
+        fwup_hdr = bytearray(80)
+        fwup_hdr[0:4] = b"FwUp"
+        struct.pack_into("<I", fwup_hdr, 12, len(payload))
+        fwup_blob = bytes(fwup_hdr) + payload + bytes(128)
+        self.assertEqual(df.extract_nt36532_from_fwup(fwup_blob), payload)
+        self.assertEqual(df.extract_nt36532_from_fwup(payload), payload)
+        with self.assertRaises(ValueError):
+            df.extract_nt36532_from_fwup(b"FwUp" + bytes(40))
+
+        labels = self.root / "by-partlabel-adt"
+        labels.mkdir()
+        dtbo_touch = b"DTBO_TP_" * 9000
+        (labels / "dtbo_b").write_bytes(_make_dtbo([_make_fdt([
+            ("nt36532@0", {"firmware-data-0": dtbo_touch}),
+        ])]))
+        (labels / "super").write_bytes(b"placeholder")
+        (labels / "bluetooth_b").write_bytes(b"placeholder")
+
+        vendor_mnt = self.root / "vendor_mnt_adt"
+        (vendor_mnt / "firmware").mkdir(parents=True)
+        (vendor_mnt / "firmware/gmu_gen70900.bin").write_bytes(b"GMU_BIN")
+        (vendor_mnt / "firmware/gen70900_sqe.fw").write_bytes(b"SQE_BIN")
+        (vendor_mnt / "firmware/gen70900_zap.mbn").write_bytes(b"ZAP_BIN")
+
+        odm_mnt = self.root / "odm_mnt_adt"
+        (odm_mnt / "firmware/tp/23926").mkdir(parents=True)
+        (odm_mnt / "firmware/tp/23926/FW_NT36532_HUAXING.img").write_bytes(fwup_blob)
+
+        bt_mnt = self.root / "bt_mnt_adt"
+        (bt_mnt / "image").mkdir(parents=True)
+        (bt_mnt / "image/hmtbtfw20.tlv").write_bytes(b"BT_TLV")
+        (bt_mnt / "image/hmtnv20.b0a").write_bytes(b"BT_NVM_B0A")
+
+        @contextmanager
+        def fake_super(_dev, name, **_kwargs):
+            yield vendor_mnt if name == "vendor_b" else odm_mnt
+
+        @contextmanager
+        def fake_vfat(dev, **_kwargs):
+            if Path(dev).name == "bluetooth_b":
+                yield bt_mnt
+            else:
+                raise AssertionError(f"unexpected vfat {dev}")
+
+        dest = self.root / "fw_adt"
+        with patch.object(df, "mount_super_partition_ro", side_effect=fake_super), \
+             patch.object(df, "mount_vfat_ro", side_effect=fake_vfat):
+            adt_fw = df.collect_macos_adt_firmware(slot="b", labels_dir=labels, linux_fw_dir=dest)
+
+        self.assertEqual(adt_fw["opd2404-nt36532-probe-fw"], dtbo_touch)
+        self.assertEqual(adt_fw["opd2404-nt36532-fw"], payload)
+        self.assertEqual(adt_fw["opd2404-a750-gmu-fw"], b"GMU_BIN")
+        self.assertEqual(adt_fw["opd2404-a750-sqe-fw"], b"SQE_BIN")
+        self.assertEqual(adt_fw["opd2404-a750-zap-fw"], b"ZAP_BIN")
+        self.assertEqual(adt_fw["opd2404-bt-rampatch"], b"BT_TLV")
+        self.assertEqual(adt_fw["opd2404-bt-nvm"], b"BT_NVM_B0A")
+
     def test_fetch_upstream_wcn7850_cache_and_offline_fallback(self):
         cache = self.root / "cache"
         folder = cache / "linux-firmware-wcn7850"

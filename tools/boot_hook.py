@@ -155,7 +155,7 @@ def parse_avb_footer(data):
                 val = body[kend + 1:vend].decode('utf-8')
             except UnicodeDecodeError as exc:
                 fail(f'invalid UTF-8 in AVB property descriptor: {exc}')
-            need(key not in props and '\0' not in key and '\0' not in val and ':' not in key,
+            need((key not in props or props[key] == val) and '\0' not in key and '\0' not in val and ':' not in key,
                  f'invalid or duplicate AVB property key {key!r}')
             props[key] = val
         elif tag == 2:  # AvbHashDescriptor

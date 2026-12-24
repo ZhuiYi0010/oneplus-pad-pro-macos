@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -17,7 +18,7 @@ import tempfile
 import tomllib
 import uuid
 
-from . import macos_seed
+from . import device_firmware, macos_seed
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
@@ -468,8 +469,61 @@ def _compose(plan, stage):
     merge_compacted_trustcache([plan.inputs[k] for k in TRUST], hashes, stage / "trustcache")
 
 
+def _walk_adt(data, start, path=(), nodes=None):
+    """遍历扁平 Apple Device Tree，返回节点结束位置、属性数、属性区终点及属性偏移表。"""
+    if start + 8 > len(data):
+        raise ValueError("ADT 节点头截断")
+    count, children = struct.unpack_from("<II", data, start)
+    pos = start + 8
+    properties = {}
+    for _ in range(count):
+        if pos + 36 > len(data):
+            raise ValueError("ADT 属性头截断")
+        key, length = struct.unpack_from("<32sI", data, pos)
+        length &= 0x7FFFFFFF
+        pos += 36
+        if pos + length > len(data):
+            raise ValueError("ADT 属性内容越界")
+        properties[key.rstrip(b"\0").decode("ascii")] = (pos, length)
+        pos += (length + 3) & ~3
+    props_end = pos
+    name_prop = properties.get("name")
+    name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0").decode("ascii") if name_prop else ""
+    cur_path = (*path, name) if path or name != "device-tree" else ()
+    for _ in range(children):
+        pos = _walk_adt(data, pos, cur_path, nodes)[0]
+    if nodes is not None and len(cur_path) <= 2:
+        nodes[cur_path] = (start, count, props_end, properties)
+    return pos, count, props_end, properties
+
+
+def _set_adt_property(adt: bytearray, node_path: tuple[str, ...], prop_name: str, value: bytes) -> None:
+    """向指定 ADT 节点写入或替换属性，并校验整棵 ADT 二进制长度一致。"""
+    encoded_name = prop_name.encode("ascii")
+    if not encoded_name or len(encoded_name) >= 32:
+        raise ValueError(f"ADT 属性名长度非法: {prop_name!r}")
+    nodes = {}
+    if _walk_adt(adt, 0, (), nodes)[0] != len(adt):
+        raise ValueError("写入属性前 ADT 结构校验失败")
+    target = nodes.get(node_path)
+    if target is None:
+        raise ValueError(f"ADT 缺少目标节点: {node_path!r}")
+    start, count, props_end, properties = target
+    padded_new = value + bytes(-len(value) % 4)
+    if prop_name in properties:
+        off, old_len = properties[prop_name]
+        old_padded = old_len + (-old_len % 4)
+        adt[off - 4:off + old_padded] = struct.pack("<I", len(value)) + padded_new
+    else:
+        entry = struct.pack("<32sI", encoded_name, len(value)) + padded_new
+        struct.pack_into("<I", adt, start, count + 1)
+        adt[props_end:props_end] = entry
+    if _walk_adt(adt, 0)[0] != len(adt):
+        raise ValueError(f"写入属性 {prop_name} 后 ADT 结构损坏")
+
+
 def _stamp(plan, stage):
-    """按模板的固定宽度槽位写入身份，禁止修改 ADT 结构长度。"""
+    """先按模板固定宽度槽位写入设备身份，再刷新随机熵并动态注入本机专有固件。"""
     boot = stage / "boot"
     adt = bytearray((boot / "kernel.macho.adt").read_bytes())
     slots = json.loads((boot / "identity-offsets.json").read_bytes())
@@ -483,6 +537,42 @@ def _stamp(plan, stage):
             if start < 0 or end > len(adt) or any(adt[start:end]):
                 raise ValueError(f"ADT 身份槽位无效 {name}")
             adt[start:end] = raw
+
+    is_block = bool(plan.root_device and plan.root_device.is_block_device())
+    nodes = {}
+    valid_adt = False
+    try:
+        valid_adt = _walk_adt(adt, 0, (), nodes)[0] == len(adt) and ("chosen",) in nodes
+    except (ValueError, UnicodeDecodeError):
+        valid_adt = False
+
+    if not valid_adt:
+        if is_block:
+            raise ValueError("模板 kernel.macho.adt 结构无效，无法注入本机运行参数与固件")
+    else:
+        chosen_props = nodes[("chosen",)][3]
+        if "random-seed" in chosen_props and chosen_props["random-seed"][1] == 256:
+            seed_off = chosen_props["random-seed"][0]
+            adt[seed_off:seed_off + 256] = secrets.token_bytes(256)
+        _set_adt_property(adt, (), "serial-number", plan.identity["board_serial"].encode("ascii") + b"\x00")
+        fw_blobs = device_firmware.collect_macos_adt_firmware(
+            slot=plan.slot,
+            labels_dir=os.environ.get("CAIHONG_PARTLABELS_DIR", "/dev/disk/by-partlabel"),
+            linux_fw_dir=os.environ.get("CAIHONG_LINUX_FW_DIR", "/run/fw"),
+        )
+        for prop_name, blob in sorted(fw_blobs.items()):
+            _set_adt_property(adt, ("chosen",), prop_name, blob)
+        if is_block:
+            required_fw = (
+                "opd2404-nt36532-fw",
+                "opd2404-a750-gmu-fw",
+                "opd2404-a750-sqe-fw",
+                "opd2404-a750-zap-fw",
+            )
+            missing_fw = [key for key in required_fw if key not in fw_blobs]
+            if missing_fw:
+                raise ValueError(f"缺少平板本机必需固件，无法生成完整启动设备树: {', '.join(missing_fw)}")
+
     (stage / "board.adt").write_bytes(adt)
     policy = plan.apple_cache_dir / "root-policies.bin"
     if plan.preserve_previous_efi:

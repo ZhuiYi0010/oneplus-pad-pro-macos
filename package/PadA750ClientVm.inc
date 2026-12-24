@@ -66,9 +66,14 @@ static IOReturn padPrepareA750ClientVm(PadA750GpuDmaObservation &seen)
         ++seen.allocation;
         seen.nativeLeaves += buffer.bytes() / kPadA750GpuPage;
     }
-    // Load the checked original SQE image into the mapped kernel BO.
+    // 从本机 /chosen 动态加载 SQE 微码至内核 BO 并清零尾部未用空间。
+    const uint8_t *sqePayload = nullptr;
+    size_t sqePayloadBytes = 0;
+    if (!padA750LoadSqeBytes(sqePayload, sqePayloadBytes))
+        return kIOReturnBadArgument;
     auto *sqe = padA750GpuBuffers[0].cpu;
-    memcpy(sqe, pad_a750_sqe_image + sizeof(uint32_t), kPadA750SqePayloadBytes);
+    memset(sqe, 0, kPadA750SqeMapBytes);
+    memcpy(sqe, sqePayload, sqePayloadBytes);
     CleanPoC_DcacheRegion_Force(reinterpret_cast<vm_offset_t>(sqe), padA750CpuCapacity(kPadA750SqeMapBytes));
     seen.phase = 4;
     return kIOReturnSuccess;

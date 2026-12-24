@@ -286,28 +286,26 @@ void closeNativeStats() {
     __atomic_add_fetch(&closedGeneration, 1u, __ATOMIC_RELEASE);
 }
 int getFirmware(void *, const char *name, const uint8_t **bytes, size_t *size) {
-    static const struct { const char *name, *property; size_t length; uint8_t digest[32]; } stock[] = {
-#include "PadBluetoothFirmware.inc"
-    };
-    OSSharedPtr<IORegistryEntry> chosen(IORegistryEntry::fromPath("/chosen", gIODTPlane), OSNoRetain);
     *bytes = nullptr;
     *size = 0;
-    for (const auto &f : stock) {
-        if (strcmp(name, f.name)) continue;
-        auto *data = chosen ? OSDynamicCast(OSData, chosen->getProperty(f.property)) : nullptr;
-        if (!data || data->getLength() != f.length) return -ENOENT;
-        auto *blob = static_cast<const uint8_t *>(data->getBytesNoCopy());
-        uint8_t digest[SHA256_DIGEST_LENGTH];
-        SHA256_CTX hash;
-        SHA256_Init(&hash);
-        SHA256_Update(&hash, blob, f.length);
-        SHA256_Final(digest, &hash);
-        if (memcmp(digest, f.digest, sizeof(digest))) return -EIO;
-        *bytes = blob;
-        *size = f.length;
-        return 0;
+    if (!name) return -ENOENT;
+    const char *property = nullptr;
+    if (!strcmp(name, "qca/hmtbtfw20.tlv")) {
+        property = "opd2404-bt-rampatch";
+    } else if (!strncmp(name, "qca/hmtnv20", 11)) {
+        property = "opd2404-bt-nvm";
+    } else {
+        return -ENOENT;
     }
-    return -ENOENT;
+    OSSharedPtr<IORegistryEntry> chosen(IORegistryEntry::fromPath("/chosen", gIODTPlane), OSNoRetain);
+    auto *data = chosen ? OSDynamicCast(OSData, chosen->getProperty(property)) : nullptr;
+    if (!data) return -ENOENT;
+    const size_t length = data->getLength();
+    // 从本机 /chosen 动态加载蓝牙固件，交由 btqca 解析并校验 TLV 头部以兼容各底包版本。
+    if (length < 64 || length > 2u * 1024u * 1024u) return -EIO;
+    *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
+    *size = length;
+    return 0;
 }
 void dropFirmware(void *,const uint8_t *,size_t) {}
 void logBt(void *,int level,const char *line) {if(level<=3) printf("[caihong bluetooth] %s\n",line);}

@@ -9,7 +9,7 @@ struct PadIrisFirmware {
     QcomMdtImage image;
     uint64_t offsets[QCOM_MDT_MAX_SEGMENTS];
     uint8_t *file, *metadata;
-    uint64_t metadata_bytes;
+    uint64_t file_bytes, metadata_bytes;
     unsigned loads;
 };
 // The caller supplies an empty object and releases it on every path.

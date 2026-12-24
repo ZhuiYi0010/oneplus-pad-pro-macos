@@ -148,11 +148,6 @@ def board_objects(tree, compiler):
     build = json.loads((ROOT / "out/bluetooth-wcn7850/portable-build.json").read_bytes())
     objects = [ROOT / r["object"] for r in build["objects"] if Path(r["object"]).stem != "qbt_geni"]
     folder = compiler["OUT"]
-    rows = []
-    for name, (prop, blob) in firmware_properties().items():
-        digest_bytes = ", ".join(f"0x{b:02x}" for b in hashlib.sha256(blob).digest())
-        rows.append(f'{{"qca/{name}", "{prop}", {len(blob)}, {{{digest_bytes}}}}},')
-    (folder / "PadBluetoothFirmware.inc").write_text("\n".join(rows) + "\n")
     obj = folder / "PadBluetooth.o"
     compiler["compile_cpp"](ROOT / "package/PadBluetooth.cpp", obj,
         ("-I", str(COMPONENT / "include"), "-I", str(COMPONENT / "src"), "-I", str(folder)))
