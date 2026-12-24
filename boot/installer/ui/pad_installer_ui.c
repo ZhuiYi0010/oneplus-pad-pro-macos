@@ -369,7 +369,7 @@ static void render_virtual_keyboard(void)
 
 static void render_network(void)
 {
-    char label[128];
+    char label[256];
     draw_header(L("步骤 2 / 3 · 连接 Wi-Fi 与代理（或使用电脑 USB 推送）",
                   "Step 2 / 3 · Wi-Fi & Proxy (or PC USB Transfer)"));
 
@@ -419,7 +419,7 @@ static void render_network(void)
 
 static void render_confirm(void)
 {
-    char line[192];
+    char line[256];
     draw_header(L("步骤 3 / 3 · 确认操作摘要", "Step 3 / 3 · Review & Confirm"));
 
     draw_round_box_px(sx(240), sy(300), sx(2520), sy(1120), COL_SURFACE, COL_BORDER, COL_BG, 1);
@@ -633,7 +633,7 @@ static void parse_wifi_array(const char *line)
 
 static void activate_button(const char *id)
 {
-    char buf[384], e1[128], e2[128], e3[128];
+    char buf[512], e1[128], e2[128], e3[128];
 
     if (strcmp(id, "btn_lang") == 0) {
         g_st.lang = (g_st.lang == UI_LANG_ZH) ? UI_LANG_EN : UI_LANG_ZH;
@@ -835,7 +835,7 @@ static int apply_stdin_line(const char *line)
     json_get_str(line, "detail", g_st.error_detail, sizeof(g_st.error_detail));
     json_get_str(line, "status", g_st.host_status, sizeof(g_st.host_status));
     if (json_get_str(line, "ssid", tmp, sizeof(tmp)) && tmp[0]) {
-        snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", tmp);
+        snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%.63s", tmp);
     }
 
     if (json_get_int(line, "ram_gb", &v)) g_st.ram_gb = v;
