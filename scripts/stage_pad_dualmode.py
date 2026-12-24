@@ -19,30 +19,49 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 
-def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
+def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
     """校验整个构建结果后再一起写入，避免失败时留下部分文件或信任项。"""
-    directory = Path(boot_switch_dir)
+    directory = Path(directory)
     manifest = directory / "report.json"
     if not required and not manifest.exists():
         return None
     report = json.loads(manifest.read_bytes())
     if not isinstance(report, dict) or report.get("built") is not True or not isinstance(report.get("files"), dict):
-        raise ValueError("boot-switch 构建报告无效")
+        raise ValueError(f"{directory.name} 构建报告无效")
+    if not {spec.BINARY, *resources} <= report["files"].keys():
+        raise ValueError(f"{directory.name} 缺少必要文件")
     cdhash = report.get("cdhash")
     if not isinstance(cdhash, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", cdhash):
-        raise ValueError("boot-switch CDHash 无效")
+        raise ValueError(f"{directory.name} CDHash 无效")
     staged = {}
-    for name, mode in (("bin/boot-switch", 0o755),
-                       ("Library/LaunchDaemons/org.opd2404.boot-healthy.plist", 0o644)):
-        data = (directory / name).read_bytes()
+    for name, expected in report["files"].items():
+        path = directory / name
+        if (not re.fullmatch(r"[a-zA-Z0-9_.+/-]+", name) or set(name.split("/")) & {"", ".", ".."}
+                or path.is_symlink() or not path.resolve().is_relative_to(directory.resolve())):
+            raise ValueError(f"无效的插件路径 {name}")
+        data = path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
-        if report["files"].get(name) != digest or (name == "bin/boot-switch" and report.get("sha256") != digest):
+        if expected != digest or (name == spec.BINARY and report.get("sha256") != digest):
             raise ValueError(f"{name} SHA-256 不匹配")
-        staged[name] = (mode, data)
+        staged[name] = (0o755 if name == spec.BINARY else 0o644, data)
+    from build_pad_boot_switch import verify_macho_cdhash
+    if verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT)["cdhash"] != cdhash.lower():
+        raise ValueError(f"{directory.name} 签名与清单不匹配")
     files.update(staged)
     if not any(h.lower() == cdhash.lower() for h in extra_cdhashes):
         extra_cdhashes.append(cdhash)
     return report
+
+
+def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
+    import build_pad_boot_switch as switch
+    return _stage_signed(files, extra_cdhashes, boot_switch_dir, required, switch, (switch.PLIST,))
+
+
+def stage_companion_into_addon(files, extra_cdhashes, companion_dir, required=False):
+    import build_pad_companion as companion
+    return _stage_signed(files, extra_cdhashes, companion_dir, required, companion,
+                         (companion.INFO, companion.PLIST))
 
 
 def upgrade_nvram_proxy(data):
@@ -149,6 +168,8 @@ def main() -> None:
                     default=ROOT / "out/power-caihong/coverd")
     ap.add_argument("--boot-switch", type=Path, default=ROOT / "out/power-caihong/boot-switch")
     ap.add_argument("--require-boot-switch", action="store_true")
+    ap.add_argument("--companion", type=Path, default=ROOT / "out/power-caihong/pad-companion")
+    ap.add_argument("--require-companion", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
@@ -310,6 +331,9 @@ def main() -> None:
         boot_switch = stage_boot_switch_into_addon(files, extra_cdhashes, args.boot_switch, args.require_boot_switch)
         if boot_switch:
             payload.update(boot_switch_sha256=boot_switch["sha256"], boot_switch_cdhash=boot_switch["cdhash"])
+        companion = stage_companion_into_addon(files, extra_cdhashes, args.companion, args.require_companion)
+        if companion:
+            payload.update(companion_sha256=companion["sha256"], companion_cdhash=companion["cdhash"])
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")

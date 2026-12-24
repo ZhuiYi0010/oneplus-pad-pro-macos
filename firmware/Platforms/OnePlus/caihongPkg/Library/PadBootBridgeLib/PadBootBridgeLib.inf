@@ -10,6 +10,8 @@
 [Sources]
   PadBootBridge.c
   PadBootBridgeLib.h
+  PadUiPicker.c
+  PadUiPicker.h
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -21,6 +23,7 @@
   DebugLib
   IoLib
   MemoryAllocationLib
+  PrintLib
   UefiBootServicesTableLib
   UefiRuntimeServicesTableLib
   ArmSmcLib

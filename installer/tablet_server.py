@@ -85,7 +85,7 @@ def receive(reader, path, size, digest, *, offset=None, ready=None):
     return digest
 
 
-def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands=()):
+def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands=(), host_marker=None):
     """测试可注入独立目录。设备进程只向事务已开放的输入区写入。"""
     reader = reader if reader is not None else sys.stdin.buffer
     writer = writer if writer is not None else sys.stdout.buffer
@@ -158,6 +158,10 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                 if not match:
                     continue
                 tag = match[1].decode()
+                # 仅打开 ttyGS0 时主机可能尚未连接，收到首个有效帧再交接。
+                if host_marker is not None:
+                    host_marker.touch()
+                    host_marker = None
                 heartbeat()
                 emit("BEGIN " + tag)
                 rc = 1
@@ -209,5 +213,4 @@ if __name__ == "__main__":
     # 子进程继承日志描述符，避免 mkfs 等工具把输出混入协议。
     with os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as channel:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        Path("/run/installer-host").touch()
-        serve(writer=channel, runtime=TabletRuntime())
+        serve(writer=channel, runtime=TabletRuntime(), host_marker=Path("/run/installer-host"))

@@ -9,6 +9,7 @@ param(
     [string]$Action = "",
 
     [switch]$TabletWifi,
+    [switch]$EraseAndroidData,
     [string]$Proxy = "",
     [string]$Serial = "",
     [string]$Ipsw = "",
@@ -19,6 +20,7 @@ param(
     [ValidateSet("auto", "serial", "adb")]
     [string]$Transport = "auto",
     [string]$Port = "",
+    [int]$AndroidGib = 0,
     [int]$DataGib = 0,
     [string]$WifiSsid = "",
     [string]$WifiPsk = "",
@@ -43,11 +45,13 @@ function Show-Usage {
     Write-Host ""
     Write-Host "常用参数："
     Write-Host "  -Action <操作>       install（首次安装）、upgrade（无损升级）、restore（恢复原厂）、status（状态查询）"
-    Write-Host "  -TabletWifi          由平板内存环境直连 Wi-Fi 拉取并修补，默认由电脑端缓存后通过 USB 推送"
+    Write-Host "  -EraseAndroidData    首次安装时清空原有 Android 用户数据（默认保留原有 Android 数据并无损缩容）"
+    Write-Host "  -AndroidGib <数值>   指定保留给 Android 的容量（单位 GiB，最小 24，与 -DataGib 互斥）"
+    Write-Host "  -DataGib <数值>      指定 macOS 数据分区容量（单位 GiB，最小 32，与 -AndroidGib 互斥）"
+    Write-Host "  -TabletWifi          引导平板触控安装向导并由平板直连 Wi-Fi 拉取修补，默认由电脑缓存后经 USB 推送"
     Write-Host "  -Proxy <地址>        指定下载代理，例如 http://127.0.0.1:7897（默认自动读取系统代理）"
     Write-Host "  -Ipsw <路径或地址>   使用本地 macOS 镜像文件或自定义下载地址"
     Write-Host "  -InstallerImg <路径> 使用本地平板内存安装镜像"
-    Write-Host "  -DataGib <数值>      指定 macOS 数据分区容量（单位 GiB，最小 32）"
     Write-Host "  -Serial <序列号>     多台设备同时连接时指定目标平板序列号"
     Write-Host "  -DryRun              仅检查设备并预览执行步骤，不重启也不写入存储"
     Write-Host "  -Yes                 预览后直接执行，跳过交互确认"
@@ -123,6 +127,11 @@ if ($Help) {
     exit 0
 }
 
+if ($AndroidGib -gt 0 -and $DataGib -gt 0) {
+    Write-Host "-AndroidGib 与 -DataGib 只能指定其中一项。" -ForegroundColor Red
+    exit 2
+}
+
 if (-not (Test-Path -LiteralPath $PadInstall)) {
     Write-Host "未找到核心引导脚本：$PadInstall" -ForegroundColor Red
     exit 1
@@ -162,11 +171,21 @@ if (-not $Action) {
             exit 2
         }
     }
+    if ($Action -eq "install" -and -not $EraseAndroidData) {
+        Write-Host ""
+        Write-Host "原厂 Android 数据处理方式："
+        Write-Host "  1. 保留原有 Android 数据并自动无损缩容（默认推荐）"
+        Write-Host "  2. 清空原有 Android 用户数据后重新分盘"
+        $dataChoice = Read-Host "请选择数据策略 [1]"
+        if ($dataChoice.Trim() -eq "2") {
+            $EraseAndroidData = $true
+        }
+    }
     if ($Action -in @("install", "upgrade") -and -not $TabletWifi) {
         Write-Host ""
         Write-Host "下载与修补方式："
         Write-Host "  1. 电脑端下载缓存并通过 USB 推送至平板组装（默认）"
-        Write-Host "  2. 仅引导内存安装器，由平板端连接 Wi-Fi 独立拉取修补"
+        Write-Host "  2. 引导平板触控安装向导，由平板连接 Wi-Fi 独立拉取修补"
         $modeChoice = Read-Host "请选择方式 [1]"
         if ($modeChoice.Trim() -eq "2") {
             $TabletWifi = $true
@@ -192,20 +211,28 @@ if ($Action -eq "status") {
 $modeName = if ($TabletWifi) { "tablet-wifi" } else { "host-usb" }
 $argsList = @($py.Prefix + @($PadInstall, "bootstrap", "--action", $Action, "--mode", $modeName, "--transport", $Transport))
 
-if ($effectiveProxy) { $argsList += @("--proxy", $effectiveProxy) }
-if ($Serial)         { $argsList += @("--serial", $Serial) }
-if ($Ipsw)           { $argsList += @("--ipsw", $Ipsw) }
-if ($InstallerImg)   { $argsList += @("--installer-img", $InstallerImg) }
-if ($ReleaseBase)    { $argsList += @("--release-base", $ReleaseBase) }
-if ($Version)        { $argsList += @("--version", $Version) }
-if ($CacheDir)       { $argsList += @("--cache-dir", $CacheDir) }
-if ($Port)           { $argsList += @("--port", $Port) }
-if ($DataGib -gt 0)  { $argsList += @("--data-gib", [string]$DataGib) }
-if ($WifiSsid)       { $argsList += @("--wifi-ssid", $WifiSsid) }
-if ($WifiPsk)        { $argsList += @("--wifi-psk", $WifiPsk) }
-if ($TabletProxy)    { $argsList += @("--tablet-proxy", $TabletProxy) }
-if ($DryRun)         { $argsList += "--dry-run" }
-if ($Yes)            { $argsList += "--yes" }
+if ($Action -eq "install") {
+    if ($EraseAndroidData) {
+        $argsList += "--erase-userdata"
+    } else {
+        $argsList += "--keep-android-data"
+    }
+}
+if ($effectiveProxy)  { $argsList += @("--proxy", $effectiveProxy) }
+if ($Serial)          { $argsList += @("--serial", $Serial) }
+if ($Ipsw)            { $argsList += @("--ipsw", $Ipsw) }
+if ($InstallerImg)    { $argsList += @("--installer-img", $InstallerImg) }
+if ($ReleaseBase)     { $argsList += @("--release-base", $ReleaseBase) }
+if ($Version)         { $argsList += @("--version", $Version) }
+if ($CacheDir)        { $argsList += @("--cache-dir", $CacheDir) }
+if ($Port)            { $argsList += @("--port", $Port) }
+if ($AndroidGib -gt 0){ $argsList += @("--android-gib", [string]$AndroidGib) }
+if ($DataGib -gt 0)   { $argsList += @("--data-gib", [string]$DataGib) }
+if ($WifiSsid)        { $argsList += @("--wifi-ssid", $WifiSsid) }
+if ($WifiPsk)         { $argsList += @("--wifi-psk", $WifiPsk) }
+if ($TabletProxy)     { $argsList += @("--tablet-proxy", $TabletProxy) }
+if ($DryRun)          { $argsList += "--dry-run" }
+if ($Yes)             { $argsList += "--yes" }
 
 & $py.Exe @argsList
 exit $LASTEXITCODE

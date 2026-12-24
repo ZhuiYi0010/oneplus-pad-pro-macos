@@ -2,6 +2,8 @@
 /* OPD2404 / OPD2403 单次启动目标及启动计数。 */
 #if defined(__linux__)
 #define _GNU_SOURCE
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
 #endif
 #include <errno.h>
 #include <stdio.h>
@@ -21,9 +23,28 @@ static const char *const targets[] = {
     [STAGE0_ID_FASTBOOT] = "fastboot",
 };
 
+static unsigned target_id(const char *name)
+{
+    unsigned id;
+    for (id = STAGE0_ID_NONE; id <= STAGE0_ID_FASTBOOT; ++id)
+        if (targets[id] && !strcmp(targets[id], name)) break;
+    return id;
+}
+
 #ifdef __APPLE__
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <time.h>
 #include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/ucred.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 
 static int next_target(unsigned id)
 {
@@ -47,6 +68,189 @@ static int status(void)
     if (sysctlbyname("hw.opd2404_boot_next", name, &length, NULL, 0)) return -1;
     printf("next=%s\n", name);
     return guard(0);
+}
+
+#define BOOT_SOCKET "/private/var/run/opd2404-boot.sock"
+#define AGENT "/Library/LaunchAgents/org.opd2404.companion.plist"
+#define SOURCE_AGENT "/private/var/ngpu" AGENT
+
+static int write_all(int fd, const char *bytes, size_t size)
+{
+    while (size) {
+        ssize_t n = write(fd, bytes, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        bytes += n;
+        size -= n;
+    }
+    return 0;
+}
+
+static int sync_agent(void)
+{
+    int src = open(SOURCE_AGENT, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (src < 0) return -1;
+    struct stat st;
+    char tmp[] = AGENT ".XXXXXX";
+    int result = -1;
+    if (fstat(src, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022))
+        goto done;
+    if (mkdir("/Library/LaunchAgents", 0755)) {
+        if (errno != EEXIST) goto done;
+    } else if (chmod("/Library/LaunchAgents", 0755)) {
+        goto done;
+    }
+    int dest = mkstemp(tmp);
+    if (dest < 0) goto done;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(src, buf, sizeof(buf))) > 0)
+        if (write_all(dest, buf, (size_t)n)) { n = -1; break; }
+    int failed = n < 0 || fchown(dest, 0, 0) || fchmod(dest, 0644) || fsync(dest);
+    if (!close(dest) && !failed) result = rename(tmp, AGENT);
+    if (result) unlink(tmp);
+done:
+    close(src);
+    return result;
+}
+
+static uid_t console_owner(void)
+{
+    struct stat st;
+    return stat("/dev/console", &st) ? (uid_t)-1 : st.st_uid;
+}
+
+static void refresh_agent(void)
+{
+    static uid_t previous;
+    static int synced;
+    uid_t uid = console_owner();
+    if (synced && uid == previous) return;
+    if (sync_agent()) return;
+    if (uid != (uid_t)-1 && uid >= 500) {
+        pid_t pid = fork();
+        if (pid < 0) return;
+        if (!pid) {
+            char domain[32];
+            snprintf(domain, sizeof(domain), "gui/%u", (unsigned)uid);
+            execl("/bin/launchctl", "launchctl", "bootstrap", domain, AGENT, (char *)NULL);
+            _exit(127);
+        }
+    }
+    previous = uid;
+    synced = 1;
+}
+
+static int authorized(int fd)
+{
+    struct xucred cred = {0};
+    socklen_t size = sizeof(cred);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &size) ||
+        size != sizeof(cred) || cred.cr_version != XUCRED_VERSION) return 0;
+    return cred.cr_uid == 0 || (cred.cr_uid != (uid_t)-1 && cred.cr_uid == console_owner());
+}
+
+static void restart_helper(void)
+{
+    /* 等待脚本的退出状态，只有调用失败时才走系统关机程序。 */
+    signal(SIGCHLD, SIG_DFL);
+    pid_t child = fork();
+    if (!child) {
+        execl("/usr/bin/osascript", "osascript", "-e",
+              "tell application \"System Events\" to restart", (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    if (child > 0 && waitpid(child, &status, 0) == child &&
+        WIFEXITED(status) && !WEXITSTATUS(status)) _exit(0);
+    execl("/sbin/shutdown", "shutdown", "-r", "now", (char *)NULL);
+    _exit(127);
+}
+
+static void serve_client(int fd)
+{
+    char line[64], reply[192];
+    size_t used = 0;
+    int restart = 0;
+    const char *response = "ERR unauthorized\n";
+    struct timeval timeout = { .tv_sec = 2 };
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout))) return;
+    if (!authorized(fd)) goto send_reply;
+    response = "ERR invalid command\n";
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    for (;;) {
+        if (used == sizeof(line) || clock_gettime_nsec_np(CLOCK_MONOTONIC) - start > 2000000000ULL)
+            goto send_reply;
+        ssize_t n = read(fd, line + used, sizeof(line) - used);
+        if (n <= 0 || memchr(line + used, '\0', (size_t)n)) goto send_reply;
+        used += (size_t)n;
+        char *end = memchr(line, '\n', used);
+        if (!end) continue;
+        if (end != line + used - 1) goto send_reply;
+        *end = 0;
+        break;
+    }
+    if (!authorized(fd)) {
+        response = "ERR unauthorized\n";
+    } else if (!strcmp(line, "status")) {
+        char name[16] = {0}, counters[80] = {0};
+        size_t length = sizeof(name);
+        response = "ERR status\n";
+        if (sysctlbyname("hw.opd2404_boot_next", name, &length, NULL, 0)) goto send_reply;
+        length = sizeof(counters);
+        if (sysctlbyname("hw.opd2404_boot_guard", counters, &length, NULL, 0))
+            strcpy(counters, "guard=unavailable");
+        snprintf(reply, sizeof(reply), "OK next=%s %s\n", name, counters);
+        response = reply;
+    } else {
+        int request = !strncmp(line, "restart ", 8);
+        if (!request && strncmp(line, "set-next ", 9)) goto send_reply;
+        unsigned id = target_id(line + (request ? 8 : 9));
+        if (id > STAGE0_ID_FASTBOOT || (request && !id)) goto send_reply;
+        response = "ERR set-next\n";
+        if (next_target(id)) goto send_reply;
+        response = "OK\n";
+        restart = request;
+    }
+send_reply:
+    if (!write_all(fd, response, strlen(response)) && restart && fork() == 0) {
+        close(fd);
+        restart_helper();
+    }
+}
+
+static int run_daemon(void)
+{
+    if (geteuid()) { errno = EPERM; return -1; }
+    umask(0007);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_len = sizeof(addr)};
+    strlcpy(addr.sun_path, BOOT_SOCKET, sizeof(addr.sun_path));
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) ||
+        (unlink(BOOT_SOCKET) && errno != ENOENT) ||
+        bind(fd, (struct sockaddr *)&addr, sizeof(addr)) ||
+        chmod(BOOT_SOCKET, 0666) || listen(fd, 8)) goto fail;
+    struct pollfd listener = {.fd = fd, .events = POLLIN};
+    for (;;) {
+        refresh_agent();
+        int ready = poll(&listener, 1, 3000);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0 || !(listener.revents & POLLIN)) break;
+        int client = accept(fd, NULL, NULL);
+        if (client < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            break;
+        }
+        serve_client(client);
+        close(client);
+    }
+fail:
+    close(fd);
+    return -1;
 }
 
 #elif defined(__linux__)
@@ -93,24 +297,29 @@ static int open_sdam(int flags)
     return found;
 }
 
-static int next_target(unsigned id)
+static int access_target(unsigned id, int writing)
 {
-    int fd = open_sdam(id ? O_RDWR : O_RDONLY);
+    int fd = open_sdam(writing ? O_RDWR : O_RDONLY);
     if (fd < 0) return -1;
-    uint8_t pair[2], check[2];
-    stage0_pair_encode((uint8_t)id, pair);
-    if ((id && pwrite(fd, pair, 2, 0x50) != 2) || pread(fd, check, 2, 0x50) != 2 ||
-        (id && memcmp(check, pair, 2))) {
+    uint8_t pair[2] = {0}, check[2];
+    if (id) stage0_pair_encode((uint8_t)id, pair);
+    if ((writing && pwrite(fd, pair, 2, 0x50) != 2) || pread(fd, check, 2, 0x50) != 2 ||
+        (writing && memcmp(check, pair, 2))) {
         close(fd);
         errno = EIO;
         return -1;
     }
-    if (!id) {
+    if (!writing) {
         unsigned target;
         stage0_sdam_decode_request(check, &target);
         printf("next=%s\n", targets[target] ? targets[target] : "none");
     }
     return close(fd);
+}
+
+static int next_target(unsigned id)
+{
+    return access_target(id, 1);
 }
 
 struct disk {
@@ -164,7 +373,7 @@ static int guard(int clear)
 
 static int status(void)
 {
-    if (next_target(STAGE0_ID_NONE)) return -1;
+    if (access_target(STAGE0_ID_NONE, 0)) return -1;
     return guard(0);
 }
 #else
@@ -174,6 +383,12 @@ static int status(void)
 int main(int argc, char **argv)
 {
     int rc;
+#ifdef __APPLE__
+    if (argc == 2 && !strcmp(argv[1], "daemon")) {
+        if (run_daemon()) perror("boot-switch daemon");
+        return 1;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "status")) {
         rc = status();
         if (rc && (errno == ENOTSUP || errno == ENOENT)) {
@@ -184,15 +399,13 @@ int main(int argc, char **argv)
         rc = guard(1);
     } else if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "--no-reboot"))) &&
                !strcmp(argv[1], "next")) {
-        unsigned id;
-        for (id = STAGE0_ID_ANDROID; id <= STAGE0_ID_FASTBOOT; ++id)
-            if (targets[id] && !strcmp(targets[id], argv[2])) break;
-        if (id > STAGE0_ID_FASTBOOT) goto usage;
+        unsigned id = target_id(argv[2]);
+        if (id > STAGE0_ID_FASTBOOT || (!id && argc != 4)) goto usage;
         rc = next_target(id);
         if (!rc && argc == 3) rc = reboot(RB_AUTOBOOT);
     } else {
 usage:
-        fputs("boot-switch status | clear-attempts | next android|macos|menu|fastboot [--no-reboot]\n", stderr);
+        fputs("boot-switch status | clear-attempts | next none --no-reboot | next android|macos|menu|fastboot [--no-reboot]\n", stderr);
         return 2;
     }
     if (rc) perror("boot-switch");

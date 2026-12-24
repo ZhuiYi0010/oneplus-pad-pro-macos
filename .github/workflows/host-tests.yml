@@ -32,6 +32,7 @@ jobs:
           #include "boot/guard/boot_guard.h"
           #include "boot/picker_ui.h"
           #include "boot/handoff_policy.h"
+          #include "boot/ui_assets.h"
           int main(void) { return 0; }
           EOF
           g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ - <<'EOF'
@@ -39,8 +40,14 @@ jobs:
           #include "boot/guard/boot_guard.h"
           #include "boot/picker_ui.h"
           #include "boot/handoff_policy.h"
+          #include "boot/ui_assets.h"
           int main() { return 0; }
           EOF
+      - name: Build and smoke-test tablet touch installer UI
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Werror boot/installer/ui/pad_installer_ui.c -o /tmp/pad-installer-ui
+          printf '{"screen":"welcome","model":"OPD2404","ram_gb":16,"disk_gb":512,"battery":88,"charging":1,"unlocked":1,"layout":"stock","can_upgrade":0,"can_restore":0}\n{"shot":"/tmp/welcome.ppm"}\n{"quit":true}\n' | /tmp/pad-installer-ui --headless 1600 1060
+          test -s /tmp/welcome.ppm
       - name: Check Python script syntax
         run: python3 -m py_compile scripts/*.py toolchain/*.py tools/*.py installer/*.py tests/*.py
       - name: Run host unit tests

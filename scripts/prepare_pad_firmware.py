@@ -75,12 +75,13 @@ def package_series():
 
 def stage_bridge_headers(pkg):
     include = pkg / "Include"
-    for name in ("stage0/handoff.h", "guard/boot_guard.h", "picker_ui.h", "handoff_policy.h"):
+    for name in ("stage0/handoff.h", "guard/boot_guard.h", "picker_ui.h", "handoff_policy.h", "ui_assets.h"):
         target = include / "PadBoot" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / "boot" / name, target)
     (include / "Library").mkdir(exist_ok=True)
-    shutil.copy2(pkg / "Library/PadBootBridgeLib/PadBootBridgeLib.h", include / "Library")
+    for name in ("PadBootBridgeLib.h", "PadUiPicker.h"):
+        shutil.copy2(pkg / "Library/PadBootBridgeLib" / name, include / "Library")
 
 
 def main():

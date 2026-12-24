@@ -409,13 +409,19 @@ def _compose(plan, stage):
                     raise ValueError(f"插件条目冲突或为链接 {name}")
                 entries[name] = source
     hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
-    switch = stage / "userland/boot-switch"
-    if switch.is_dir():
-        from scripts.stage_pad_dualmode import stage_boot_switch_into_addon
-        verified = {}
-        stage_boot_switch_into_addon(verified, hashes, switch, required=True)
-        for name in verified:
-            entries[name] = switch / name
+    from scripts.stage_pad_dualmode import stage_boot_switch_into_addon, stage_companion_into_addon
+    modes = {}
+    for package, verify in (("boot-switch", stage_boot_switch_into_addon),
+                            ("pad-companion", stage_companion_into_addon)):
+        folder = stage / "userland" / package
+        if folder.is_dir():
+            verified = {}
+            verify(verified, hashes, folder, required=True)
+            for name, (mode, _) in verified.items():
+                if name in modes:
+                    raise ValueError(f"插件条目重复 {name}")
+                entries[name] = folder / name
+                modes[name] = mode
     if not entries:
         raise ValueError("缺少插件目录")
     with (stage / "addon.bin").open("wb") as out:
@@ -436,7 +442,7 @@ def _compose(plan, stage):
             out.write(bytes(-length % 8))
             end = out.tell()
             out.seek(start)
-            mode = 0o755 if source.stat().st_mode & 0o111 or name == "bin/boot-switch" else 0o644
+            mode = modes.get(name, 0o755 if source.stat().st_mode & 0o111 else 0o644)
             out.write(struct.pack("<IIQQ", len(raw), mode, source.stat().st_size, length))
             out.seek(end)
         out.seek(0)

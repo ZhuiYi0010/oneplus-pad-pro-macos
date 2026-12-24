@@ -68,6 +68,7 @@ class RangeFile(io.RawIOBase):
             raise ValueError("范围块大小或重试次数无效")
         self.url, self.block, self.retries = url, block, retries
         self.position = 0
+        self.progress = None
         self.opener = build_url_opener(proxy)
         self.stats = {} if stats is None else stats
         self.stats.setdefault("requests", 0)
@@ -180,6 +181,8 @@ class RangeFile(io.RawIOBase):
                 view[done:done + count] = self._request(pos, pos + count - 1)
             done += count
             self.position += count
+            if self.progress and self._window and self._window[0] <= pos < self._window[1]:
+                self.progress(self.position - self._window[0])
         return done
 
 

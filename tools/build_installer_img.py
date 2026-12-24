@@ -16,12 +16,38 @@ HEADER = 1580
 SUMS = "PREBUILT-SHA256SUMS"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
-    "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "executor",
-                  "host", "layout", "prebuilt", "state", "tablet_server", "tablet_setup", "usb_transport"),
+    "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "executor", "f2fs_shrink",
+                  "host", "layout", "prebuilt", "state", "tablet_server", "tablet_setup", "usb_transport",
+                  "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
-                "make_pad_data_linux", "stage_pad_dualmode"),
+                "make_pad_data_linux", "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
+PRIVATE_PARTS = {".git", "__pycache__", "evidence", "private", "device.local.json", "device.json", "local.toml"}
+
+
+def _private(path):
+    return any(part.lower() in PRIVATE_PARTS for part in path.parts)
+
+
+def _add_binary(files, spec):
+    # Windows 盘符中的冒号属于主机路径。归档只记录目标路径。
+    spec = str(spec)
+    split = spec.find(":", len(Path(spec).drive))
+    source = Path(spec if split < 0 else spec[:split])
+    dest = "bin/" + source.name if split < 0 else spec[split + 1:].removeprefix("/")
+    path = PurePosixPath(dest)
+    if (not dest or str(path) != dest or path.is_absolute() or ".." in path.parts or not path.name
+            or "\\" in dest or ":" in dest or "\0" in dest or dest == "TRAILER!!!" or _private(path)):
+        raise ValueError("附加程序目标路径无效")
+    if (not source.is_file() or source.is_symlink() or _private(source.resolve())
+            or not source.stat().st_size):
+        raise ValueError("附加程序需要非空普通文件且禁止私有路径")
+    if (dest in files or dest == "opt/caihong/" + SUMS or any(str(p) in files for p in path.parents)
+            or dest.startswith("opt/caihong/" + SUMS + "/")
+            or any(name.startswith(dest + "/") for name in files)):
+        raise ValueError(f"附加程序路径冲突 {dest}")
+    files[dest] = (0o755, source.read_bytes())
 
 
 def _align(n, unit=PAGE):
@@ -47,7 +73,7 @@ def _newc(files):
     return bytes(out) + bytes(-len(out) % 512)
 
 
-def build_overlay(root=ROOT, *, sums=None):
+def build_overlay(root=ROOT, *, sums=None, extra_bin=()):
     root = Path(root).resolve()
 
     def read(name):
@@ -71,6 +97,8 @@ def build_overlay(root=ROOT, *, sums=None):
         for module in modules:
             name = f"{folder}/{module}.py"
             files["opt/caihong/" + name] = (0o644, read(name))
+    for spec in extra_bin:
+        _add_binary(files, spec)
     if sums is not None:
         checksums = Path(sums).read_bytes()
     elif (root / SUMS).is_file():
@@ -113,9 +141,7 @@ def _members(data):
             pos = start + _align(end - start, 4)
             if pos + size > len(data):
                 raise ValueError("newc 文件截断")
-            if (name.is_absolute() or ".." in name.parts or
-                    {s.lower() for s in name.parts} & {".git", "__pycache__", "evidence", "private",
-                                                       "device.local.json", "device.json", "local.toml"}):
+            if name.is_absolute() or ".." in name.parts or _private(name):
                 raise ValueError(f"根文件系统含私有路径 {name}")
             pos = start + _align(pos + size - start, 4)
             if str(name) == "TRAILER!!!":
@@ -148,7 +174,7 @@ def inspect_installer_img(path):
 
 
 def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROOT,
-                        gzip_overlay=False, sums=None, cmdline=""):
+                        gzip_overlay=False, sums=None, cmdline="", extra_bin=()):
     image = Path(kernel).read_bytes()
     if not image or b"\0" in cmdline.encode() or len(cmdline.encode()) >= 1536:
         raise ValueError("内核为空或启动参数无效")
@@ -157,7 +183,7 @@ def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROO
     ramdisk = Path(base_ramdisk).read_bytes() if base_ramdisk else b""
     if ramdisk:
         dict(_members(ramdisk))
-    overlay = build_overlay(root, sums=sums)
+    overlay = build_overlay(root, sums=sums, extra_bin=extra_bin)
     if gzip_overlay:
         overlay = gzip.compress(overlay, compresslevel=9, mtime=0)
         overlay = overlay[:9] + b"\xff" + overlay[10:]
@@ -182,6 +208,8 @@ def main():
     parser.add_argument("--output", "-o", type=Path, default=Path("installer.img"))
     parser.add_argument("--gzip", action="store_true", dest="gzip_overlay")
     parser.add_argument("--sums", type=Path)
+    parser.add_argument("--extra-bin", action="append", default=[], metavar="HOST_PATH[:DEST_PATH]",
+                        help="额外打包的可执行文件，可重复指定，默认放入 /bin")
     parser.add_argument("--cmdline", default="")
     args = parser.parse_args()
     build_installer_img(**vars(args))

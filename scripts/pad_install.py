@@ -35,7 +35,12 @@ def _bootstrap_options(sub):
     sub.add_argument("--wifi-ssid")
     sub.add_argument("--wifi-psk")
     sub.add_argument("--tablet-proxy", help="平板可访问的下载代理")
-    sub.add_argument("--data-gib", type=int, help="macOS 数据分区容量")
+    capacity = sub.add_mutually_exclusive_group()
+    capacity.add_argument("--data-gib", type=int, help="macOS 数据分区容量")
+    capacity.add_argument("--android-gib", type=int, help="Android 用户数据分区容量")
+    mode = sub.add_mutually_exclusive_group()
+    mode.add_argument("--keep-android-data", action="store_true", help="保留 Android 数据（安装默认）")
+    mode.add_argument("--erase-userdata", action="store_true", help="清空 Android 数据")
     sub.add_argument("--dry-run", action="store_true", help="只读预览")
     sub.add_argument("--yes", action="store_true", help="预览后直接执行")
 
@@ -125,6 +130,14 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
 
 def plan_bootstrap(args, info):
     _check_device(info)
+    if args.action == "restore" and args.keep_android_data:
+        raise ValueError("恢复原厂布局需要清空数据")
+    if args.action == "upgrade" and args.erase_userdata:
+        raise ValueError("升级不允许清空 Android 数据")
+    erase = args.action == "restore" or args.erase_userdata
+    if args.android_gib is not None and (args.action != "install" or
+                                         args.android_gib < layout.CFG["min_android_gib"]):
+        raise ValueError("首次安装的 Android 数据分区至少需要 24 GiB")
     if args.data_gib is not None and (args.action != "install" or args.data_gib < layout.CFG["min_data_gib"]):
         raise ValueError("首次安装的 Data 分区至少需要 32 GiB")
     wifi = args.mode == "tablet-wifi" and args.action != "restore"
@@ -151,18 +164,25 @@ def plan_bootstrap(args, info):
     if wifi:
         steps.append("交接 Wi-Fi 配置，平板独立执行后续步骤")
     steps.append("检查电量、磁盘和分区表，核对原厂备份")
+    if args.action == "install" and not erase:
+        steps.append("只读检查 Android 数据卷和剩余空间，元数据未解锁时停止")
     if args.action == "restore":
         steps.append("恢复原厂引导和分区表，清空 Android 与 macOS 数据")
     else:
         steps.append("平板下载并校验发布包" if wifi else "通过 USB 传输并校验发布包")
         if args.action == "install":
-            steps.append("清空 Android 数据，准备磁盘暂存区")
+            if erase:
+                steps.append("清空 Android 数据，使用 unixnu-data 暂存安装文件")
+            else:
+                steps.append("保留 Android 数据，离线缩小 F2FS 后使用 unixnu-data 暂存安装文件")
             steps.append("平板下载并校验根镜像" if wifi else "通过 USB 分块写入并校验根镜像")
             steps.append("组装根镜像和 Data 卷，提交分区表及双系统引导")
         else:
             steps.append("保留上一版 EFI，更新引导并保留数据卷")
     steps.append("校验写入结果并锁定磁盘")
-    return dict(info=info, cache=cache, release=release, image=image, version=version, wifi=wifi, steps=steps)
+    return dict(info=info, cache=cache, release=release, image=image, version=version, wifi=wifi,
+                steps=steps, keep_android_data=not erase, erase_userdata=erase,
+                android_gib=args.android_gib, data_gib=args.data_gib)
 
 
 def _cache_inputs(args, plan):
@@ -222,7 +242,12 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     state = "已存在" if plan["image"].is_file() else "待下载"
     print(f"安装镜像  {plan['image']}（{state}）")
     if args.action == "install":
-        print(f"Data 容量  至少 {args.data_gib} GiB" if args.data_gib else "Data 容量  按磁盘大小分配")
+        if plan["android_gib"] is not None:
+            print(f"Android 容量  至少 {plan['android_gib']} GiB")
+        elif plan["data_gib"] is not None:
+            print(f"Data 容量  至少 {plan['data_gib']} GiB")
+        else:
+            print("Data 容量  按磁盘大小分配")
     for index, step in enumerate(plan["steps"], 1):
         print(f"{index}. {step}")
     if args.dry_run:
@@ -232,7 +257,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         print("已取消")
         return plan
     params = dict(action=args.action, version=plan["version"], serial=serial, confirmed=True,
-                  erase_userdata=args.action in ("install", "restore"), data_gib=args.data_gib)
+                  keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
+                  android_gib=plan["android_gib"], data_gib=plan["data_gib"])
     if plan["wifi"]:
         ssid = args.wifi_ssid or (None if args.yes else input("Wi-Fi 名称  ").strip())
         if not ssid:

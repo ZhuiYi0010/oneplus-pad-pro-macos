@@ -16,6 +16,7 @@ SRC = ROOT / "userland/boot-switch/boot-switch.c"
 IDENT = "org.opd2404.boot-switch"
 BINARY = "bin/boot-switch"
 PLIST = "Library/LaunchDaemons/org.opd2404.boot-healthy.plist"
+BOOTD = "Library/LaunchDaemons/org.opd2404.bootd.plist"
 
 
 def verify_macho_cdhash(data, expected_ident):
@@ -84,15 +85,15 @@ def verify_macho_cdhash(data, expected_ident):
                 code_directory_page_bytes=page_size)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def build_signed(description, package, src, ident, executable, resources, flags=()):
+    """两个用户态程序共用交叉工具链、签名校验和发布清单格式。"""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--work", type=Path, default=ROOT / ".cache/pad-metal-linux")
-    parser.add_argument("--output", type=Path, default=ROOT / "out/power-caihong/boot-switch")
+    parser.add_argument("--output", type=Path, default=ROOT / "out/power-caihong" / package)
     args = parser.parse_args()
     work, out = args.work.resolve(), args.output.resolve()
-    binary, plist = out / BINARY, out / PLIST
+    binary = out / executable
     binary.parent.mkdir(parents=True, exist_ok=True)
-    plist.parent.mkdir(parents=True, exist_ok=True)
     llvm = work / "llvm-apt/sysroot/usr"
     sdk = work / "sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk"
     tools = work / "bin"
@@ -101,16 +102,24 @@ def main():
                PAD_METAL_BIN=str(tools), PAD_METAL_LLVM=str(llvm_bin),
                LD_LIBRARY_PATH=f"{llvm}/lib/x86_64-linux-gnu:{llvm}/lib/llvm-24/lib")
     subprocess.run([tools / "clang", "-target", "arm64e-apple-macos27.0", "-isysroot", sdk,
-                    "-O2", "-Wall", "-Wextra", "-Werror", "-o", binary, SRC], env=env, check=True)
+                    "-O2", "-Wall", "-Wextra", "-Werror", *flags, "-o", binary, src], env=env, check=True)
     subprocess.run([llvm_bin / "llvm-strip", "-x", binary], env=env, check=True)
-    subprocess.run([tools / "ldid-metal", f"-S{SRC.with_name('entitlements.plist')}",
-                    "-Hsha256", f"-I{IDENT}", binary], env=env, check=True)
-    info = verify_macho_cdhash(binary.read_bytes(), IDENT)
-    shutil.copyfile(SRC.with_name(plist.name), plist)
-    report = dict(built=True, target="macos27", source=SRC.relative_to(ROOT).as_posix(), **info,
-                  files={BINARY: info["sha256"], PLIST: hashlib.sha256(plist.read_bytes()).hexdigest()})
+    subprocess.run([tools / "ldid-metal", f"-S{src.with_name('entitlements.plist')}",
+                    "-Hsha256", f"-I{ident}", binary], env=env, check=True)
+    info = verify_macho_cdhash(binary.read_bytes(), ident)
+    files = {executable: info["sha256"]}
+    for name in resources:
+        dest = out / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src.with_name(dest.name), dest)
+        files[name] = hashlib.sha256(dest.read_bytes()).hexdigest()
+    report = dict(built=True, target="macos27", source=src.relative_to(ROOT).as_posix(), **info, files=files)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"boot-switch 构建完成，CDHash {info['cdhash']}")
+    print(f"{package} 构建完成，CDHash {info['cdhash']}")
+
+
+def main():
+    build_signed(__doc__, "boot-switch", SRC, IDENT, BINARY, (PLIST, BOOTD))
 
 
 if __name__ == "__main__":

@@ -75,7 +75,9 @@ for entry in /sys/class/block/*/uevent; do
     case "$name" in ''|.*|*[!A-Za-z0-9_.-]*) continue ;; esac
     ln -s "/dev/$dev" "/dev/disk/by-partlabel/$name"
 done
-if grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||
+if [ -x /bin/pad-installer-ui ] && [ -e /dev/fb0 ]; then
+    python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1 &
+elif grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||
    grep -qw 'pad\.wifi_setup=1' /run/caihong/mode 2>/dev/null; then
     touch /run/caihong/wifi
     python3 /opt/caihong/installer/tablet_setup.py </dev/null >/run/caihong/setup.log 2>&1 &

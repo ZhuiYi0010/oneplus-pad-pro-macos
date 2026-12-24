@@ -1,0 +1,346 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""平板触控安装控制器。前端只接收逐行 JSON，事务与 USB 共用磁盘保护。"""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from installer import f2fs_shrink, layout, tablet_setup
+from installer.tablet_server import heartbeat
+
+GIB = layout.GIB
+HOST = Path("/run/installer-host")
+
+
+def parse_scan(text):
+    """按信号取每个可显示 SSID 的最强接入点，保留名称中的空格。"""
+    found = {}
+    for block in re.split(r"(?m)^BSS\s+", text)[1:]:
+        name = re.search(r"(?m)^[ \t]*SSID: ?([^\r\n]*)", block)
+        signal = re.search(r"(?m)^\s*signal:\s*(-?\d+(?:\.\d+)?)\s*dBm", block)
+        if not name or not signal:
+            continue
+        raw = re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes.fromhex(m[1].decode()), name[1].encode())
+        try:
+            ssid = raw.decode()
+        except UnicodeDecodeError:
+            continue
+        if not 1 <= len(raw) <= 32 or not ssid.isprintable():
+            continue
+        strength = max(0, min(100, round(2 * (float(signal[1]) + 100))))
+        secure = bool(re.search(r"(?m)^\s*(?:RSN:|WPA:|capability:.*\bPrivacy\b)", block))
+        if ssid not in found or strength > found[ssid]["signal"]:
+            found[ssid] = dict(ssid=ssid, signal=strength, secure=int(secure))
+    return sorted(found.values(), key=lambda item: -item["signal"])[:5]
+
+
+def check_proxy(value, dial=socket.create_connection):
+    if not value:
+        return ""
+    url = value if "://" in value else "http://" + value
+    parsed = urlsplit(url)
+    if (parsed.scheme != "http" or not parsed.hostname or not parsed.port or parsed.username is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+        raise ValueError("proxy_invalid")
+    with dial((parsed.hostname, parsed.port), timeout=5):
+        pass
+    return url
+
+
+def json_line(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def probe_device():
+    info = tablet_setup.device_info()
+    disk = tablet_setup.LocalDisk()
+    table = tablet_setup.executor._parse(info, disk.read_gpt())
+    info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba)
+    if info["layout"] == "installed_v2":
+        info.update(android_gib=table.partitions[layout.USER].size_bytes // GIB,
+                    macos_gib=table.partitions[18].size_bytes // GIB)
+    return info
+
+
+class WizardController:
+    def __init__(self, output, *, device_info=probe_device, probe=f2fs_shrink.probe_f2fs_volume,
+                 bounds=f2fs_shrink.compute_safe_android_bounds, runner=subprocess.run,
+                 connect=tablet_setup.connect_wifi, proxy_check=check_proxy, execute=tablet_setup.setup_wifi,
+                 reboot=None, host_marker=HOST, beat=heartbeat, clock=time.monotonic):
+        self.output = output
+        self.device_info, self.probe, self.bounds = device_info, probe, bounds
+        self.runner, self.connect, self.proxy_check = runner, connect, proxy_check
+        self.execute, self.reboot = execute, reboot or tablet_setup.TabletRuntime().reboot
+        self.host_marker, self.beat, self.clock = Path(host_marker), beat, clock
+        self.screen = None
+        self.host_connected = False
+        self.networks = []
+        self.ssid = self.proxy = ""
+        self.lock = threading.RLock()
+
+    def show(self, screen, **fields):
+        with self.lock:
+            if self.screen == "host_usb" and screen != "host_usb":
+                return
+            self.screen = screen
+            try:
+                self.output.write(json_line(dict(screen=screen, **fields)))
+                self.output.flush()
+            except BrokenPipeError:
+                # 前端意外退出不能打断已经确认的写盘和回读。
+                if screen != "progress":
+                    raise
+
+    def check_host(self):
+        with self.lock:
+            # 已经开始写盘时由 TabletRuntime 持有事务锁，先完成或回滚再交接。
+            if not self.host_connected and self.screen != "progress" and self.host_marker.exists():
+                self.host_connected = True
+                self.show("host_usb", status="connected")
+            return self.screen == "host_usb"
+
+    def welcome(self):
+        self.info = info = self.device_info()
+        self.kind = info["layout"]
+        installed = self.kind == "installed_v2"
+        self.show("welcome", model=info["model"], ram_gb=info["ram_gib"],
+                  disk_gb=round(info["total_sectors"] * layout.SECTOR / 10**9),
+                  battery=info.get("battery_percent") or 0, charging=int(info["charging"]),
+                  unlocked=int(info["unlocked"]), layout=self.kind,
+                  can_upgrade=int(installed), can_restore=int(installed))
+
+    def storage(self):
+        sectors = self.info["total_sectors"]
+        end = self.info.get("last_usable_lba", sectors - 6) + 1
+        start = layout.START + (-layout.START % layout.ALIGN)
+        self.capacity = ((end - start) * layout.SECTOR - sum(t[2] for t in layout.TAIL[:-1])) // GIB
+        self.erase_limits = (layout.CFG["min_android_gib"], self.capacity - layout.CFG["min_data_gib"])
+        self.locked = self.erase_selected = False
+        self.used = 0
+        try:
+            volume = self.probe(tablet_setup.LABELS / "userdata")
+            safe = self.bounds(sectors, volume)
+            self.used = math.ceil(safe.used_bytes / GIB)
+            padding = (start - layout.START) * layout.SECTOR
+            self.keep_limits = (max(self.erase_limits[0], math.ceil(safe.min_android_bytes / GIB)),
+                                min(self.erase_limits[1], safe.max_android_bytes // GIB,
+                                    (volume.total_bytes - padding) // GIB))
+            self.android = math.ceil(safe.default_android_bytes / GIB)
+        except f2fs_shrink.F2fsMetadataLockedError:
+            self.locked = True
+            self.android = 128 if sectors * layout.SECTOR >= 400 * GIB else 64
+        self.keep = not self.locked
+        self.update_storage({})
+
+    def update_storage(self, event):
+        keep = event.get("keep_android", int(self.keep))
+        size = event.get("android_gib", self.android)
+        if keep not in (0, 1) or type(size) is not int:
+            raise ValueError("invalid_storage")
+        if keep and self.locked:
+            raise f2fs_shrink.F2fsMetadataLockedError("f2fs_locked")
+        # 容量加减也会发送 set_storage。仅模式按钮原样回传当前容量。
+        if keep:
+            self.erase_selected = False
+        elif event.get("event") == "set_storage" and size == self.android and "keep_android" in event:
+            self.erase_selected = True
+        low, high = self.keep_limits if keep else self.erase_limits
+        if low > high:
+            raise ValueError("insufficient_space")
+        self.keep = bool(keep)
+        self.android = min(high, max(low, size))
+        self.macos = self.capacity - self.android
+        if event.get("event") == "next_storage":
+            if not keep and not self.erase_selected:
+                if self.locked:
+                    raise f2fs_shrink.F2fsMetadataLockedError("select_erase")
+                raise ValueError("select_erase")
+            self.scan()
+            return
+        self.show("storage", keep_android=int(self.keep), f2fs_locked=int(self.locked),
+                  android_gib=self.android, macos_gib=self.macos, min_android_gib=low,
+                  max_android_gib=high, used_android_gib=self.used)
+
+    def network(self, status="idle"):
+        self.show("network", wifi_scanning=int(status == "scanning"), wifi_status=status,
+                  wifi_connected=self.ssid, proxy=self.proxy, networks=self.networks)
+
+    def scan(self):
+        self.network("scanning")
+        try:
+            self.runner(["ip", "link", "set", "wlan0", "up"], check=True, capture_output=True, timeout=10)
+            result = self.runner(["iw", "dev", "wlan0", "scan"], check=True, capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=30)
+            self.networks = parse_scan(result.stdout)
+        except (OSError, subprocess.SubprocessError):
+            self.network("scan_failed")
+            return
+        self.network()
+
+    def join(self, event):
+        ssid = event["ssid"]
+        if not any(item["ssid"] == ssid for item in self.networks):
+            self.network("ssid_unavailable")
+            return
+        self.network("connecting")
+        try:
+            if ssid != self.ssid:
+                self.connect(ssid, event.get("psk") or None)
+                self.ssid = ssid
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.network("join_failed")
+            return
+        try:
+            self.proxy = self.proxy_check(event.get("proxy", "").strip())
+        except (OSError, ValueError):
+            self.network("proxy_failed")
+            return
+        self.review()
+
+    def review(self):
+        local = self.action == "restore"
+        self.show("confirm", action=self.action, keep_android=int(self.keep),
+                  android_gib=self.android, macos_gib=self.macos, network_mode="local" if local else "wifi",
+                  ssid="" if local else self.ssid, proxy="" if local else self.proxy)
+
+    def progress(self, step, done=0, total=0):
+        # 预编译包和 IPSW 各按清单内的字节数加权，保留最后一段给写入和回读。
+        now = self.clock()
+        if step != self.step:
+            self.started, self.step = now, step
+        elif total and done < total and now - self.last_frame < 0.25:
+            return
+        self.last_frame = now
+        weights = (0, 12, 18, 80, 94, 100) if self.action != "restore" else (0, 0, 0, 0, 10, 100)
+        percent = weights[step]
+        if total:
+            percent += (min(99, weights[step + 1]) - percent) * min(total, done) // total
+        rate = done / max(0.001, now - self.started)
+        self.show("progress", action=self.action, percent=percent, step_index=min(step, 4),
+                  eta_s=math.ceil(max(0, total - done) / rate) if rate else 0,
+                  rate_mbps=round(rate / 10**6))
+
+    def apply(self):
+        params = dict(action=self.action, confirmed=True, serial=self.info["serial"],
+                      version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
+                      keep_android_data=self.keep, erase_userdata=not self.keep, proxy=self.proxy)
+        if self.action == "install":
+            params["android_gib"] = self.android
+        with self.lock:
+            if self.check_host():
+                return
+            self.step = -1
+            self.progress(0)
+        stop = threading.Event()
+
+        def watch():
+            while not stop.wait(10):
+                self.beat()
+
+        worker = threading.Thread(target=watch, daemon=True)
+        worker.start()
+        try:
+            self.execute(params, connected=True, progress=self.progress)
+        finally:
+            stop.set()
+            worker.join()
+        self.progress(5)
+        self.show("done", action=self.action)
+
+    def handle(self, event):
+        if self.check_host():
+            return
+        self.beat()
+        name = event.get("event")
+        try:
+            if name == "ready" and self.screen is None:
+                self.welcome()
+            elif name == "use_host_usb":
+                self.show("host_usb", status="waiting")
+            elif name == "select_action" and self.screen == "welcome":
+                self.action = event["action"]
+                if self.action == "install" and self.kind == "stock":
+                    self.storage()
+                elif self.kind == "installed_v2" and self.action in ("upgrade", "restore"):
+                    self.android, self.macos = self.info["android_gib"], self.info["macos_gib"]
+                    self.keep = self.action == "upgrade"
+                    if self.keep:
+                        self.scan()
+                    else:
+                        self.review()
+                else:
+                    raise ValueError("invalid_layout")
+            elif name in ("set_storage", "next_storage") and self.screen == "storage":
+                self.update_storage(event)
+            elif name == "scan_wifi" and self.screen == "network":
+                self.scan()
+            elif name == "join_wifi" and self.screen == "network":
+                self.join(event)
+            elif name == "confirm" and self.screen == "confirm":
+                self.apply()
+            elif name == "back":
+                if self.screen == "confirm" and self.action != "restore":
+                    self.network()
+                elif self.screen == "network" and self.action == "install":
+                    self.update_storage({})
+                else:
+                    self.welcome()
+            elif name == "reboot" and event.get("target") in ("android", "macos", "fastboot"):
+                self.reboot(event["target"])
+        except f2fs_shrink.F2fsMetadataLockedError as exc:
+            self.show("error", code="f2fs_locked", detail=str(exc)[:240])
+        except Exception as exc:
+            self.show("error", code="runtime_error", detail=str(exc)[:240])
+        self.check_host()
+
+    def run(self, stream):
+        stop = threading.Event()
+
+        def monitor():
+            while not stop.wait(0.25):
+                if self.check_host() and self.host_connected:
+                    break
+
+        watcher = threading.Thread(target=monitor, daemon=True)
+        watcher.start()
+        try:
+            for line in stream:
+                self.handle(json.loads(line))
+        finally:
+            stop.set()
+            watcher.join()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ui")
+    args = parser.parse_args()
+    if not args.ui:
+        # 独立保留协议描述符，子进程继承的标准输出只用于日志。
+        with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as channel:
+            os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+            WizardController(channel).run(sys.stdin)
+        return
+    with subprocess.Popen([args.ui], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          encoding="utf-8", bufsize=1) as ui:
+        try:
+            WizardController(ui.stdin).run(ui.stdout)
+        finally:
+            if ui.poll() is None:
+                ui.terminate()
+
+
+if __name__ == "__main__":
+    main()

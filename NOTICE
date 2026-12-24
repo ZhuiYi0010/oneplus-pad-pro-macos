@@ -95,10 +95,12 @@ yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, with standalone GPL-2.0-only
   Commit f28ed30f854dd3304d0c65c71bffe3bf76ce8f70:
   Adapted Stage 0 pre-OS boot selector (boot/stage0/), dual-slot CRC-32 boot
   guard (boot/guard/boot_guard.h, installer/boot_guard.py), UEFI boot handoff
-  and picker layout policies (boot/handoff_policy.h, boot/picker_ui.h),
+  and graphical picker layout/rendering references (boot/handoff_policy.h,
+  boot/picker_ui.h, firmware/Platforms/OnePlus/caihongPkg/Library/PadBootBridgeLib/PadUiPicker.c),
   Android v4 boot_a AVB hooking/unhooking design (tools/boot_hook.py),
   zero-Apple prebuilt archive layout (installer/prebuilt.py), USB framed
   transport protocol (installer/usb_transport.py, installer/tablet_server.py),
+  on-tablet wizard JSON-lines architecture (installer/wizard_controller.py),
   cross-OS boot-switch architecture (userland/boot-switch/), standalone
   GPL-2.0-only RAM installer init (boot/installer/init, originally derived
   from yzddmr6/onepluspad-2pro-mainline 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf)

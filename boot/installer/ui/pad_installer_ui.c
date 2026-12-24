@@ -1,0 +1,1055 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * 一加平板 Pro（OPD2404 / OPD2403）平板内存触控安装向导前端实现。
+ * 零第三方库依赖：直接渲染至 /dev/fb0（或无头内存画布用于自动化截图校验），
+ * 采集 /dev/input/event* 多点触控与物理音量/电源键事件，并通过 JSON-Lines 与后端联动。
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "pad_installer_ui.h"
+#include "../../ui_assets.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#endif
+
+/* Dark slate palette (ARGB8888 / BGRA memory layout on little-endian) */
+#define COL_BG         0xFF0A0C10U
+#define COL_SURFACE    0xFF141821U
+#define COL_SURFACE_HI 0xFF1D2433U
+#define COL_BORDER     0xFF283040U
+#define COL_BORDER_HI  0xFFE5ECF6U
+#define COL_ACCENT     0xFF3B82F6U
+#define COL_ACCENT_DIM 0xFF1D3A6BU
+#define COL_SUCCESS    0xFF10B981U
+#define COL_AMBER      0xFFF5B971U
+#define COL_DANGER     0xFFEF4444U
+#define COL_FG         0xFFF3F6FBU
+#define COL_MUTED      0xFF8F99ABU
+#define COL_KEY_BG     0xFF1C222EU
+#define COL_KEY_ALT    0xFF263042U
+
+struct pad_canvas {
+    int       w;
+    int       h;
+    int       stride_px;
+    uint32_t *pixels;
+    int       fb_fd;
+    void     *fb_map;
+    size_t    fb_map_size;
+    int       headless;
+};
+
+static struct pad_canvas    g_cv;
+static struct pad_ui_state  g_st;
+static struct pad_ui_button g_btns[PAD_UI_MAX_BUTTONS];
+static int                  g_btn_count;
+
+/* ---------- Drawing Primitives ---------- */
+
+static inline uint32_t blend_2bit(uint32_t fg, uint32_t bg, uint8_t a)
+{
+    if (a == 0U) return bg;
+    if (a >= 3U) return fg;
+    uint32_t fr = (fg >> 16) & 0xFFU, fg_c = (fg >> 8) & 0xFFU, fb = fg & 0xFFU;
+    uint32_t br = (bg >> 16) & 0xFFU, bg_c = (bg >> 8) & 0xFFU, bb = bg & 0xFFU;
+    uint32_t r  = (fr * a + br * (3U - a) + 1U) / 3U;
+    uint32_t g  = (fg_c * a + bg_c * (3U - a) + 1U) / 3U;
+    uint32_t b  = (fb * a + bb * (3U - a) + 1U) / 3U;
+    return 0xFF000000U | (r << 16) | (g << 8) | b;
+}
+
+static inline int sx(int v) { return (int)((long long)v * g_cv.w / PAD_UI_BASE_W); }
+static inline int sy(int v) { return (int)((long long)v * g_cv.h / PAD_UI_BASE_H); }
+
+static void fill_rect_px(int x, int y, int w, int h, uint32_t col)
+{
+    if (w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g_cv.w) w = g_cv.w - x;
+    if (y + h > g_cv.h) h = g_cv.h - y;
+    if (w <= 0 || h <= 0) return;
+    for (int row = y; row < y + h; ++row) {
+        uint32_t *dst = g_cv.pixels + (size_t)row * (size_t)g_cv.stride_px + (size_t)x;
+        for (int col_i = 0; col_i < w; ++col_i) {
+            dst[col_i] = col;
+        }
+    }
+}
+
+static void draw_round_box_px(int x, int y, int w, int h, uint32_t fill, uint32_t border, uint32_t bg, int with_bdr)
+{
+    const int r = (int)PAD_UI_CORNER_R;
+    if (w < 2 * r + 4 || h < 2 * r + 4) {
+        fill_rect_px(x, y, w, h, fill);
+        return;
+    }
+    fill_rect_px(x + r, y, w - 2 * r, h, with_bdr ? border : fill);
+    fill_rect_px(x, y + r, w, h - 2 * r, with_bdr ? border : fill);
+    if (with_bdr) {
+        fill_rect_px(x + r, y + 2, w - 2 * r, h - 4, fill);
+        fill_rect_px(x + 2, y + r, w - 4, h - 2 * r, fill);
+    }
+    for (int q = 0; q < 4; ++q) {
+        int cx = (q & 1) ? (x + w - r) : x;
+        int cy = (q & 2) ? (y + h - r) : y;
+        for (int dy = 0; dy < r; ++dy) {
+            int my = (q & 2) ? (r - 1 - dy) : dy;
+            int py = cy + dy;
+            if (py < 0 || py >= g_cv.h) continue;
+            uint32_t *row = g_cv.pixels + (size_t)py * (size_t)g_cv.stride_px;
+            for (int dx = 0; dx < r; ++dx) {
+                int px = cx + dx;
+                if (px < 0 || px >= g_cv.w) continue;
+                int mx = (q & 1) ? (r - 1 - dx) : dx;
+                uint8_t a = g_pad_ui_corner[my][mx];
+                int edge = with_bdr && a > 0 &&
+                           (mx < 2 || my < 2 || g_pad_ui_corner[my - 2][mx] == 0 || g_pad_ui_corner[my][mx - 2] == 0);
+                row[px] = blend_2bit(edge ? border : fill, bg, a);
+            }
+        }
+    }
+}
+
+static void blit_rle_px(int x, int y, int w, int h, const ui_u8 *rle, uint32_t fg, uint32_t bg)
+{
+    int total = w * h;
+    int idx = 0;
+    while (idx < total) {
+        uint8_t b = *rle++;
+        int run = (int)(b >> 2) + 1;
+        uint8_t a = b & 3U;
+        uint32_t pix = blend_2bit(fg, bg, a);
+        while (run-- > 0 && idx < total) {
+            int px = x + (idx % w);
+            int py = y + (idx / w);
+            if (a > 0 && px >= 0 && px < g_cv.w && py >= 0 && py < g_cv.h) {
+                g_cv.pixels[(size_t)py * (size_t)g_cv.stride_px + (size_t)px] = pix;
+            }
+            ++idx;
+        }
+    }
+}
+
+static void draw_text_px(int x, int y, int max_x, const char *utf8, int is_title, uint32_t fg, uint32_t bg)
+{
+    const struct pad_ui_glyph *tbl = is_title ? g_pad_ui_title_glyphs : g_pad_ui_body_glyphs;
+    const ui_u8 *rle = is_title ? g_pad_ui_title_rle : g_pad_ui_body_rle;
+    ui_u32 cnt = is_title ? PAD_UI_TITLE_COUNT : PAD_UI_BODY_COUNT;
+    const char *p = utf8;
+    while (p && *p) {
+        ui_u32 cp = pad_ui_utf8_next(&p);
+        if (cp == 0U) break;
+        const struct pad_ui_glyph *g = pad_ui_find_glyph(tbl, cnt, (ui_u16)(cp <= 0xFFFFU ? cp : '?'));
+        int gx = x + (int)g->dx;
+        int gy = y + (int)g->dy;
+        if (g->w > 0 && g->h > 0 && gx + (int)g->w <= max_x) {
+            blit_rle_px(gx, gy, (int)g->w, (int)g->h, &rle[g->off], fg, bg);
+        }
+        x += (int)g->adv;
+        if (x >= max_x) break;
+    }
+}
+
+static void draw_text_centered_px(int x, int y, int w, int h, const char *utf8, int is_title, uint32_t fg, uint32_t bg)
+{
+    int tw = (int)pad_ui_text_width_utf8(utf8, is_title);
+    int fh = is_title ? (int)PAD_UI_TITLE_FONT_H : (int)PAD_UI_BODY_FONT_H;
+    int tx = x + ((tw < w) ? (w - tw) / 2 : 12);
+    int ty = y + ((fh < h) ? (h - fh) / 2 : 4);
+    draw_text_px(tx, ty, x + w - 8, utf8, is_title, fg, bg);
+}
+
+static void register_btn(const char *id, int bx, int by, int bw, int bh, int enabled)
+{
+    if (g_btn_count >= PAD_UI_MAX_BUTTONS) return;
+    struct pad_ui_button *b = &g_btns[g_btn_count++];
+    snprintf(b->id, sizeof(b->id), "%s", id);
+    b->x = sx(bx);
+    b->y = sy(by);
+    b->w = sx(bw);
+    b->h = sy(bh);
+    b->enabled = enabled;
+}
+
+static const char *L(const char *zh, const char *en)
+{
+    return (g_st.lang == UI_LANG_ZH) ? zh : en;
+}
+
+static void draw_card_btn(const char *id, int bx, int by, int bw, int bh,
+                          const char *title, const char *sub, int active, int enabled, uint32_t accent_bdr)
+{
+    int idx = g_btn_count;
+    register_btn(id, bx, by, bw, bh, enabled);
+    int focused = (idx == g_st.focus_idx);
+    uint32_t fill = active ? COL_ACCENT_DIM : (focused ? COL_SURFACE_HI : COL_SURFACE);
+    uint32_t bdr  = active ? accent_bdr : (focused ? COL_BORDER_HI : COL_BORDER);
+    uint32_t fg   = enabled ? COL_FG : COL_MUTED;
+    int px = sx(bx), py = sy(by), pw = sx(bw), ph = sy(bh);
+    draw_round_box_px(px, py, pw, ph, fill, bdr, COL_BG, 1);
+    if (sub && sub[0]) {
+        draw_text_px(px + sx(36), py + sy(40), px + pw - sx(24), title, 1, fg, fill);
+        draw_text_px(px + sx(36), py + sy(126), px + pw - sx(24), sub, 0, active ? COL_FG : COL_MUTED, fill);
+    } else {
+        draw_text_centered_px(px, py, pw, ph, title, 0, fg, fill);
+    }
+}
+
+static void draw_pill_btn(const char *id, int bx, int by, int bw, int bh,
+                          const char *label, int primary, int enabled)
+{
+    int idx = g_btn_count;
+    register_btn(id, bx, by, bw, bh, enabled);
+    int focused = (idx == g_st.focus_idx);
+    uint32_t fill = !enabled ? COL_SURFACE : (primary ? COL_ACCENT : (focused ? COL_SURFACE_HI : COL_KEY_ALT));
+    uint32_t bdr  = focused ? COL_BORDER_HI : (primary ? COL_ACCENT : COL_BORDER);
+    uint32_t fg   = enabled ? COL_FG : COL_MUTED;
+    int px = sx(bx), py = sy(by), pw = sx(bw), ph = sy(bh);
+    draw_round_box_px(px, py, pw, ph, fill, bdr, COL_BG, 1);
+    draw_text_centered_px(px, py, pw, ph, label, 0, fg, fill);
+}
+
+static void draw_header(const char *subtitle)
+{
+    char info[160];
+    fill_rect_px(0, 0, g_cv.w, g_cv.h, COL_BG);
+    draw_text_px(sx(80), sy(48), sx(1500),
+                 L("一加平板 Pro · 双系统安装向导", "OnePlus Pad Pro · Setup"), 1, COL_FG, COL_BG);
+    if (subtitle && subtitle[0]) {
+        draw_text_px(sx(80), sy(122), sx(1800), subtitle, 0, COL_MUTED, COL_BG);
+    }
+    snprintf(info, sizeof(info), "%s  %d GB / %d GB  %s %d%%%s",
+             g_st.model[0] ? g_st.model : "OPD2404",
+             g_st.ram_gb, g_st.disk_gb,
+             L("电量", "Bat"), g_st.battery,
+             g_st.charging ? L(" · 充电中", " · Charging") : "");
+    int iw = (int)pad_ui_text_width_utf8(info, 0);
+    draw_text_px(sx(2600) - iw, sy(66), sx(2640), info, 0, COL_MUTED, COL_BG);
+    draw_pill_btn("btn_lang", 2680, 44, 240, 84, L("English", "中文"), 0, 1);
+    fill_rect_px(0, sy(184), g_cv.w, 2, COL_BORDER);
+}
+
+/* ---------- Screen Renderers ---------- */
+
+static void render_welcome(void)
+{
+    char sub[128];
+    snprintf(sub, sizeof(sub), "%s · %s",
+             g_st.unlocked ? L("Bootloader 已解锁", "Bootloader Unlocked")
+                           : L("Bootloader 未解锁", "Bootloader Locked"),
+             strcmp(g_st.layout, "installed_v2") == 0 ? L("双系统布局", "Dual-Boot Layout")
+                                                      : L("原厂布局", "Stock Layout"));
+    draw_header(sub);
+
+    draw_card_btn("act_install", 160, 320, 1280, 340,
+                  L("安装 macOS 双系统", "Install macOS Dual-Boot"),
+                  L("与原厂 Android 共存于内置闪存，默认保留原有 Android 数据",
+                    "Coexists with stock Android; preserves Android data by default"),
+                  0, 1, COL_ACCENT);
+
+    draw_card_btn("act_upgrade", 1560, 320, 1280, 340,
+                  L("无损升级现有 macOS", "Upgrade Existing macOS"),
+                  L("保留所有个人数据，自动将旧版启动槽备份至回退目录",
+                    "Keeps user data and backs up previous boot slot for rollback"),
+                  0, g_st.can_upgrade, COL_ACCENT);
+
+    draw_card_btn("act_restore", 160, 740, 1280, 340,
+                  L("恢复原厂 Android", "Restore Stock Android"),
+                  L("还原安装前分区表与原厂引导镜像，回到出厂分区结构",
+                    "Restores stock GPT and boot images from backup"),
+                  0, g_st.can_restore, COL_AMBER);
+
+    draw_card_btn("act_reboot_fb", 1560, 740, 1280, 340,
+                  L("重启并进入 Fastboot", "Reboot to Fastboot"),
+                  L("退出内存安装环境并返回原厂引导加载程序",
+                    "Exit RAM installer and return to Fastboot"),
+                  0, 1, COL_BORDER_HI);
+
+    draw_pill_btn("act_reboot_android", 1160, 1880, 680, 104,
+                  L("退出并重启至原厂系统", "Exit & Reboot"), 0, 1);
+}
+
+static void render_storage(void)
+{
+    char line[160];
+    draw_header(L("步骤 1 / 3 · 存储分配与 Android 数据策略", "Step 1 / 3 · Storage & Android Data"));
+
+    draw_card_btn("mode_keep", 160, 260, 1280, 260,
+                  L("保留原有 Android 数据（无损缩容）", "Keep Android Data (Lossless Shrink)"),
+                  g_st.f2fs_locked
+                      ? L("检测到 Android 元数据加密未解锁，为保护数据需先解锁或改选清空",
+                          "Android metadata encryption locked; unlock in Recovery or select wipe")
+                      : L("不删除 Android 应用与个人文件，从空闲空间划出 macOS 分区",
+                          "Preserves Android apps and files; shrinks free F2FS space"),
+                  g_st.keep_android && !g_st.f2fs_locked, !g_st.f2fs_locked, COL_SUCCESS);
+
+    draw_card_btn("mode_erase", 1560, 260, 1280, 260,
+                  L("清空 Android 数据重新分盘", "Erase Android Data & Repartition"),
+                  L("清空 Android 用户数据并自由分配双系统容量（原厂系统仍保留）",
+                    "Wipes Android user data for a clean dual-boot partition layout"),
+                  !g_st.keep_android, 1, COL_AMBER);
+
+    /* Visual capacity bar */
+    int bar_x = sx(160), bar_y = sy(620), bar_w = sx(2680), bar_h = sy(120);
+    int total_g = g_st.android_gib + g_st.macos_gib;
+    if (total_g <= 0) total_g = 1;
+    int and_w = (int)((long long)bar_w * g_st.android_gib / total_g);
+    draw_round_box_px(bar_x, bar_y, bar_w, bar_h, COL_SURFACE, COL_BORDER, COL_BG, 1);
+    fill_rect_px(bar_x + 8, bar_y + 8, and_w - 12, bar_h - 16, COL_SUCCESS);
+    fill_rect_px(bar_x + and_w + 4, bar_y + 8, bar_w - and_w - 12, bar_h - 16, COL_ACCENT);
+
+    snprintf(line, sizeof(line),
+             L("Android 空间：%d GB（已用约 %d GB）    ·    macOS 数据卷：%d GB",
+               "Android: %d GB (used ~%d GB)    ·    macOS Data: %d GB"),
+             g_st.android_gib, g_st.used_android_gib, g_st.macos_gib);
+    draw_text_centered_px(bar_x, sy(780), bar_w, sy(70), line, 1, COL_FG, COL_BG);
+
+    snprintf(line, sizeof(line),
+             L("可调范围：Android %d GB ～ %d GB（每次步进 16 GB）",
+               "Adjustable range: Android %d GB to %d GB (16 GB step)"),
+             g_st.min_android_gib, g_st.max_android_gib);
+    draw_text_centered_px(bar_x, sy(880), bar_w, sy(60), line, 0, COL_MUTED, COL_BG);
+
+    draw_pill_btn("cap_minus", 940, 1020, 480, 112,
+                  L("Android -16 GB", "Android -16 GB"), 0, g_st.android_gib > g_st.min_android_gib);
+    draw_pill_btn("cap_plus", 1580, 1020, 480, 112,
+                  L("Android +16 GB", "Android +16 GB"), 0, g_st.android_gib < g_st.max_android_gib);
+
+    draw_pill_btn("btn_back", 160, 1880, 360, 108, L("上一步", "Back"), 0, 1);
+    draw_pill_btn("btn_next", 2400, 1880, 440, 108, L("下一步", "Next"), 1, 1);
+}
+
+static void render_virtual_keyboard(void)
+{
+    static const char *rows_lower[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm.-:" };
+    static const char *rows_upper[3] = { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM_/@" };
+    static const char *rows_sym[3]   = { "1234567890", "!@#$%^&*()", "+=[]{}?,/:" };
+    const char **rows = (g_st.kb_layer == KB_LAYER_UPPER) ? rows_upper
+                        : ((g_st.kb_layer == KB_LAYER_SYM) ? rows_sym : rows_lower);
+
+    fill_rect_px(sx(80), sy(1180), sx(2840), sy(860), COL_SURFACE);
+    draw_round_box_px(sx(80), sy(1180), sx(2840), sy(860), COL_SURFACE, COL_BORDER, COL_BG, 1);
+
+    for (int r = 0; r < 3; ++r) {
+        const char *keys = rows[r];
+        int n = (int)strlen(keys);
+        int kw = 240, kg = 22;
+        int start_x = (PAD_UI_BASE_W - (n * kw + (n - 1) * kg)) / 2;
+        int y = 1220 + r * 176;
+        for (int i = 0; i < n; ++i) {
+            char id[32], lbl[4];
+            snprintf(id, sizeof(id), "kb_c_%d_%d", r, i);
+            lbl[0] = keys[i];
+            lbl[1] = '\0';
+            draw_pill_btn(id, start_x + i * (kw + kg), y, kw, 148, lbl, 0, 1);
+        }
+    }
+    draw_pill_btn("kb_shift", 160, 1756, 360, 148,
+                  g_st.kb_layer == KB_LAYER_UPPER ? "abc" : "ABC", 0, 1);
+    draw_pill_btn("kb_sym", 550, 1756, 320, 148,
+                  g_st.kb_layer == KB_LAYER_SYM ? "abc" : "123/#", 0, 1);
+    draw_pill_btn("kb_space", 900, 1756, 860, 148, L("空格", "Space"), 0, 1);
+    draw_pill_btn("kb_bksp", 1790, 1756, 360, 148, L("退格", "Del"), 0, 1);
+    draw_pill_btn("kb_clear", 2180, 1756, 280, 148, L("清空", "Clear"), 0, 1);
+    draw_pill_btn("kb_done", 2490, 1756, 350, 148, L("完成", "Done"), 1, 1);
+}
+
+static void render_network(void)
+{
+    char label[128];
+    draw_header(L("步骤 2 / 3 · 连接 Wi-Fi 与代理（或使用电脑 USB 推送）",
+                  "Step 2 / 3 · Wi-Fi & Proxy (or PC USB Transfer)"));
+
+    /* Left column: Wi-Fi list */
+    draw_text_px(sx(160), sy(230), sx(1200), L("可用无线网络", "Available Wi-Fi"), 1, COL_FG, COL_BG);
+    draw_pill_btn("btn_scan", 1120, 224, 300, 84,
+                  g_st.wifi_scanning ? L("扫描中…", "Scanning…") : L("刷新", "Refresh"), 0, !g_st.wifi_scanning);
+
+    for (int i = 0; i < g_st.wifi_count && i < PAD_UI_MAX_WIFI; ++i) {
+        char id[32];
+        snprintf(id, sizeof(id), "wifi_%d", i);
+        int selected = (strcmp(g_st.selected_ssid, g_st.wifi_list[i].ssid) == 0);
+        snprintf(label, sizeof(label), "%s  (%d%%)%s",
+                 g_st.wifi_list[i].ssid, g_st.wifi_list[i].signal,
+                 g_st.wifi_list[i].secure ? L(" · 加密", " · Lock") : "");
+        draw_card_btn(id, 160, 340 + i * 150, 1260, 128, label, NULL, selected, 1, COL_ACCENT);
+    }
+
+    /* Right column: password & proxy fields + join / USB buttons */
+    draw_text_px(sx(1560), sy(230), sx(2800), L("网络凭据与可选代理", "Credentials & Optional Proxy"), 1, COL_FG, COL_BG);
+
+    snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 密码", "Password"),
+             g_st.psk_buf[0] ? g_st.psk_buf : L("轻触输入", "Tap to enter"));
+    draw_card_btn("field_psk", 1560, 340, 1280, 140, label, NULL,
+                  g_st.active_field == FIELD_PSK, 1, COL_ACCENT);
+
+    snprintf(label, sizeof(label), "%s：%s", L("HTTP 代理", "HTTP Proxy"),
+             g_st.proxy_buf[0] ? g_st.proxy_buf : L("可选，例如 192.168.1.10:7897", "Optional, e.g. 192.168.1.10:7897"));
+    draw_card_btn("field_proxy", 1560, 520, 1280, 140, label, NULL,
+                  g_st.active_field == FIELD_PROXY, 1, COL_ACCENT);
+
+    draw_pill_btn("btn_join_wifi", 1560, 710, 620, 112,
+                  L("连接 Wi-Fi 并继续", "Join Wi-Fi & Continue"), 1, g_st.selected_ssid[0] != '\0');
+    draw_pill_btn("btn_usb_mode", 2220, 710, 620, 112,
+                  L("等待电脑 USB 推送", "Use PC USB Push"), 0, 1);
+
+    if (g_st.wifi_status[0] && strcmp(g_st.wifi_status, "idle") != 0) {
+        draw_text_px(sx(1560), sy(870), sx(2840), g_st.wifi_status, 0, COL_AMBER, COL_BG);
+    }
+
+    if (g_st.active_field != FIELD_NONE) {
+        render_virtual_keyboard();
+    } else {
+        draw_pill_btn("btn_back", 160, 1880, 360, 108, L("上一步", "Back"), 0, 1);
+    }
+}
+
+static void render_confirm(void)
+{
+    char line[192];
+    draw_header(L("步骤 3 / 3 · 确认操作摘要", "Step 3 / 3 · Review & Confirm"));
+
+    draw_round_box_px(sx(240), sy(300), sx(2520), sy(1120), COL_SURFACE, COL_BORDER, COL_BG, 1);
+    snprintf(line, sizeof(line), "%s：%s", L("执行模式", "Action"),
+             strcmp(g_st.action, "upgrade") == 0 ? L("无损升级 macOS", "Upgrade macOS")
+             : (strcmp(g_st.action, "restore") == 0 ? L("恢复原厂 Android", "Restore Android")
+                                                    : L("安装 macOS 双系统", "Install macOS Dual-Boot")));
+    draw_text_px(sx(320), sy(380), sx(2680), line, 1, COL_FG, COL_SURFACE);
+
+    snprintf(line, sizeof(line), "%s：%s", L("Android 数据", "Android Data"),
+             g_st.keep_android ? L("保留原有数据（无损缩容）", "Keep existing data (lossless shrink)")
+                               : L("清空用户数据重新分盘", "Erase user data"));
+    draw_text_px(sx(320), sy(520), sx(2680), line, 0, g_st.keep_android ? COL_SUCCESS : COL_AMBER, COL_SURFACE);
+
+    snprintf(line, sizeof(line), "%s：Android %d GB  ·  macOS %d GB",
+             L("容量分配", "Storage"), g_st.android_gib, g_st.macos_gib);
+    draw_text_px(sx(320), sy(640), sx(2680), line, 0, COL_FG, COL_SURFACE);
+
+    snprintf(line, sizeof(line), "%s：%s%s%s", L("输入来源", "Source"),
+             strcmp(g_st.network_mode, "usb") == 0 ? L("电脑 USB 推送", "PC USB Push") : g_st.selected_ssid,
+             g_st.proxy_buf[0] ? "  ·  " : "", g_st.proxy_buf);
+    draw_text_px(sx(320), sy(760), sx(2680), line, 0, COL_MUTED, COL_SURFACE);
+
+    draw_text_px(sx(320), sy(940), sx(2680),
+                 L("提示：开始写入前会自动备份原厂分区表与启动分区；过程中请勿断电或拔线。",
+                   "Note: Stock GPT and boot partitions are backed up before any write. Keep power connected."),
+                 0, COL_AMBER, COL_SURFACE);
+
+    draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回修改", "Back"), 0, 1);
+    draw_pill_btn("btn_confirm", 2240, 1880, 520, 108, L("确认并开始执行", "Start Now"), 1, 1);
+}
+
+static void render_progress(void)
+{
+    static const char *steps_zh[5] = {
+        "1. 设备核验与原厂备份",
+        "2. 调整分区与无损缩容",
+        "3. 获取预编译与系统组件",
+        "4. 本机合成内核与数据卷",
+        "5. 写入双系统引导并校验"
+    };
+    static const char *steps_en[5] = {
+        "1. Device check & stock backup",
+        "2. Partitioning & lossless shrink",
+        "3. Fetching prebuilt & OS components",
+        "4. Assembling kernel & Data volume",
+        "5. Writing dual-boot & verifying"
+    };
+    char status[160];
+    draw_header(L("正在执行，请勿关闭电源", "In Progress — Do Not Power Off"));
+
+    int bar_x = sx(240), bar_y = sy(340), bar_w = sx(2520), bar_h = sy(72);
+    int pct = g_st.percent < 0 ? 0 : (g_st.percent > 100 ? 100 : g_st.percent);
+    draw_round_box_px(bar_x, bar_y, bar_w, bar_h, COL_SURFACE, COL_BORDER, COL_BG, 1);
+    if (pct > 0) {
+        fill_rect_px(bar_x + 6, bar_y + 6, (bar_w - 12) * pct / 100, bar_h - 12, COL_ACCENT);
+    }
+
+    snprintf(status, sizeof(status), "%d%%   ·   %s %d MB/s   ·   %s %d s",
+             pct, L("速率", "Rate"), g_st.rate_mbps, L("预计剩余", "ETA"), g_st.eta_s);
+    draw_text_centered_px(bar_x, sy(450), bar_w, sy(64), status, 1, COL_FG, COL_BG);
+
+    for (int i = 0; i < 5; ++i) {
+        const char *txt = (g_st.lang == UI_LANG_ZH) ? steps_zh[i] : steps_en[i];
+        uint32_t col = (i < g_st.step_index) ? COL_SUCCESS : ((i == g_st.step_index) ? COL_FG : COL_MUTED);
+        draw_text_px(sx(320), sy(640 + i * 160), sx(2680), txt, 1, col, COL_BG);
+    }
+}
+
+static void render_done(void)
+{
+    draw_header(L("操作已完成", "Completed"));
+    draw_round_box_px(sx(400), sy(480), sx(2200), sy(720), COL_SURFACE, COL_SUCCESS, COL_BG, 1);
+    draw_text_centered_px(sx(400), sy(600), sx(2200), sy(100),
+                          L("全部步骤已完成并通过校验", "All Steps Completed & Verified"), 1, COL_SUCCESS, COL_SURFACE);
+    draw_text_centered_px(sx(400), sy(780), sx(2200), sy(80),
+                          L("重启后默认进入 macOS；开机按住音量下键可随时直通原厂 Android",
+                            "Reboots into macOS by default; hold Volume Down at power-on for Android"),
+                          0, COL_FG, COL_SURFACE);
+    draw_pill_btn("btn_reboot_macos", 1120, 1540, 760, 120, L("立即重启进入 macOS", "Reboot to macOS"), 1, 1);
+}
+
+static void render_error(void)
+{
+    draw_header(L("操作已中止", "Operation Stopped"));
+    draw_round_box_px(sx(240), sy(400), sx(2520), sy(880), COL_SURFACE, COL_DANGER, COL_BG, 1);
+    draw_text_px(sx(320), sy(500), sx(2680),
+                 strcmp(g_st.error_code, "f2fs_locked") == 0
+                     ? L("Android 元数据加密已锁定，已中止写入以保护原有数据",
+                         "Android metadata encryption is locked; write aborted to protect data")
+                     : L("执行过程中发生错误，内置闪存已恢复只读保护",
+                         "An error occurred; storage has been re-locked read-only"),
+                 1, COL_AMBER, COL_SURFACE);
+    if (g_st.error_detail[0]) {
+        draw_text_px(sx(320), sy(660), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
+    }
+    draw_pill_btn("btn_back", 240, 1880, 440, 108, L("返回主界面", "Back to Home"), 0, 1);
+    draw_pill_btn("btn_reboot_fb", 2240, 1880, 520, 108, L("重启至 Fastboot", "Reboot Fastboot"), 1, 1);
+}
+
+static void render_host_usb(void)
+{
+    draw_header(L("电脑 USB 引导模式", "PC USB Guided Mode"));
+    draw_round_box_px(sx(360), sy(520), sx(2280), sy(680), COL_SURFACE, COL_ACCENT, COL_BG, 1);
+    draw_text_centered_px(sx(360), sy(680), sx(2280), sy(100),
+                          L("已连接电脑，正在通过 USB 接收安装指令", "Connected to PC — Waiting for USB Commands"),
+                          1, COL_FG, COL_SURFACE);
+    draw_text_centered_px(sx(360), sy(860), sx(2280), sy(80),
+                          g_st.host_status[0] ? g_st.host_status : L("请保持 USB 数据线连接稳定", "Keep USB cable connected"),
+                          0, COL_MUTED, COL_SURFACE);
+}
+
+static void render_all(void)
+{
+    g_btn_count = 0;
+    switch (g_st.screen) {
+    case SCREEN_WELCOME:  render_welcome(); break;
+    case SCREEN_STORAGE:  render_storage(); break;
+    case SCREEN_NETWORK:  render_network(); break;
+    case SCREEN_CONFIRM:  render_confirm(); break;
+    case SCREEN_PROGRESS: render_progress(); break;
+    case SCREEN_DONE:     render_done(); break;
+    case SCREEN_ERROR:    render_error(); break;
+    case SCREEN_HOST_USB: render_host_usb(); break;
+    }
+    if (!g_cv.headless && g_cv.fb_map && g_cv.pixels != g_cv.fb_map) {
+        memcpy(g_cv.fb_map, g_cv.pixels, (size_t)g_cv.h * (size_t)g_cv.stride_px * sizeof(uint32_t));
+    }
+}
+
+/* ---------- Minimal JSON Helpers (zero external deps) ---------- */
+
+static void emit_json(const char *fmt_json)
+{
+    fputs(fmt_json, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
+
+static void json_escape(const char *src, char *dst, size_t cap)
+{
+    size_t o = 0;
+    for (; src && *src && o + 2 < cap; ++src) {
+        if (*src == '"' || *src == '\\') {
+            dst[o++] = '\\';
+        }
+        if ((unsigned char)*src >= 0x20U) {
+            dst[o++] = *src;
+        }
+    }
+    dst[o] = '\0';
+}
+
+static int json_get_str(const char *line, const char *key, char *out, size_t cap)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(line, pat);
+    if (!p) {
+        snprintf(pat, sizeof(pat), "\"%s\": \"", key);
+        p = strstr(line, pat);
+    }
+    if (!p) return 0;
+    p += strlen(pat);
+    size_t o = 0;
+    while (*p && *p != '"' && o + 1 < cap) {
+        if (*p == '\\' && p[1]) ++p;
+        out[o++] = *p++;
+    }
+    out[o] = '\0';
+    return 1;
+}
+
+static int json_get_int(const char *line, const char *key, int *out)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(line, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') ++p;
+    if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
+    if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
+    if (*p != '-' && !isdigit((unsigned char)*p)) return 0;
+    *out = atoi(p);
+    return 1;
+}
+
+static void parse_wifi_array(const char *line)
+{
+    const char *p = strstr(line, "\"networks\":");
+    if (!p) return;
+    g_st.wifi_count = 0;
+    while ((p = strstr(p, "\"ssid\":")) != NULL && g_st.wifi_count < PAD_UI_MAX_WIFI) {
+        struct pad_wifi_item *item = &g_st.wifi_list[g_st.wifi_count];
+        memset(item, 0, sizeof(*item));
+        json_get_str(p, "ssid", item->ssid, sizeof(item->ssid));
+        json_get_int(p, "signal", &item->signal);
+        json_get_int(p, "secure", &item->secure);
+        if (item->ssid[0]) {
+            if (!g_st.selected_ssid[0]) {
+                snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", item->ssid);
+            }
+            ++g_st.wifi_count;
+        }
+        p += 7;
+    }
+}
+
+/* ---------- Button Dispatch ---------- */
+
+static void activate_button(const char *id)
+{
+    char buf[384], e1[128], e2[128], e3[128];
+
+    if (strcmp(id, "btn_lang") == 0) {
+        g_st.lang = (g_st.lang == UI_LANG_ZH) ? UI_LANG_EN : UI_LANG_ZH;
+        render_all();
+        return;
+    }
+    if (strcmp(id, "act_install") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"install\"}"); return; }
+    if (strcmp(id, "act_upgrade") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"upgrade\"}"); return; }
+    if (strcmp(id, "act_restore") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"restore\"}"); return; }
+    if (strcmp(id, "act_reboot_fb") == 0 || strcmp(id, "btn_reboot_fb") == 0) {
+        emit_json("{\"event\":\"reboot\",\"target\":\"fastboot\"}"); return;
+    }
+    if (strcmp(id, "act_reboot_android") == 0) {
+        emit_json("{\"event\":\"reboot\",\"target\":\"android\"}"); return;
+    }
+    if (strcmp(id, "btn_reboot_macos") == 0) {
+        emit_json("{\"event\":\"reboot\",\"target\":\"macos\"}"); return;
+    }
+    if (strcmp(id, "btn_back") == 0) {
+        g_st.active_field = FIELD_NONE;
+        emit_json("{\"event\":\"back\"}");
+        return;
+    }
+    if (strcmp(id, "mode_keep") == 0) {
+        g_st.keep_android = 1;
+        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":1,\"android_gib\":%d}", g_st.android_gib);
+        emit_json(buf);
+        render_all();
+        return;
+    }
+    if (strcmp(id, "mode_erase") == 0) {
+        g_st.keep_android = 0;
+        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":0,\"android_gib\":%d}", g_st.android_gib);
+        emit_json(buf);
+        render_all();
+        return;
+    }
+    if (strcmp(id, "cap_minus") == 0 || strcmp(id, "cap_plus") == 0) {
+        int delta = (strcmp(id, "cap_plus") == 0) ? 16 : -16;
+        int next = g_st.android_gib + delta;
+        if (next < g_st.min_android_gib) next = g_st.min_android_gib;
+        if (next > g_st.max_android_gib) next = g_st.max_android_gib;
+        int total = g_st.android_gib + g_st.macos_gib;
+        g_st.android_gib = next;
+        if (total > next) g_st.macos_gib = total - next;
+        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":%d,\"android_gib\":%d}",
+                 g_st.keep_android, g_st.android_gib);
+        emit_json(buf);
+        render_all();
+        return;
+    }
+    if (strcmp(id, "btn_next") == 0) {
+        snprintf(buf, sizeof(buf), "{\"event\":\"next_storage\",\"keep_android\":%d,\"android_gib\":%d}",
+                 g_st.keep_android, g_st.android_gib);
+        emit_json(buf);
+        return;
+    }
+    if (strcmp(id, "btn_scan") == 0) { emit_json("{\"event\":\"scan_wifi\"}"); return; }
+    if (strncmp(id, "wifi_", 5) == 0) {
+        int idx = atoi(id + 5);
+        if (idx >= 0 && idx < g_st.wifi_count) {
+            snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", g_st.wifi_list[idx].ssid);
+            render_all();
+        }
+        return;
+    }
+    if (strcmp(id, "field_psk") == 0) { g_st.active_field = FIELD_PSK; render_all(); return; }
+    if (strcmp(id, "field_proxy") == 0) { g_st.active_field = FIELD_PROXY; render_all(); return; }
+    if (strcmp(id, "btn_join_wifi") == 0) {
+        g_st.active_field = FIELD_NONE;
+        json_escape(g_st.selected_ssid, e1, sizeof(e1));
+        json_escape(g_st.psk_buf, e2, sizeof(e2));
+        json_escape(g_st.proxy_buf, e3, sizeof(e3));
+        snprintf(buf, sizeof(buf), "{\"event\":\"join_wifi\",\"ssid\":\"%s\",\"psk\":\"%s\",\"proxy\":\"%s\"}", e1, e2, e3);
+        emit_json(buf);
+        return;
+    }
+    if (strcmp(id, "btn_usb_mode") == 0) {
+        g_st.active_field = FIELD_NONE;
+        emit_json("{\"event\":\"use_host_usb\"}");
+        return;
+    }
+    if (strcmp(id, "btn_confirm") == 0) { emit_json("{\"event\":\"confirm\"}"); return; }
+
+    /* Virtual keyboard handling */
+    if (strncmp(id, "kb_", 3) == 0) {
+        char *dst = (g_st.active_field == FIELD_PROXY) ? g_st.proxy_buf : g_st.psk_buf;
+        size_t cap = sizeof(g_st.psk_buf);
+        size_t len = strlen(dst);
+        if (strcmp(id, "kb_shift") == 0) {
+            g_st.kb_layer = (g_st.kb_layer == KB_LAYER_UPPER) ? KB_LAYER_LOWER : KB_LAYER_UPPER;
+        } else if (strcmp(id, "kb_sym") == 0) {
+            g_st.kb_layer = (g_st.kb_layer == KB_LAYER_SYM) ? KB_LAYER_LOWER : KB_LAYER_SYM;
+        } else if (strcmp(id, "kb_space") == 0 && len + 1 < cap) {
+            dst[len] = ' '; dst[len + 1] = '\0';
+        } else if (strcmp(id, "kb_bksp") == 0 && len > 0) {
+            dst[len - 1] = '\0';
+        } else if (strcmp(id, "kb_clear") == 0) {
+            dst[0] = '\0';
+        } else if (strcmp(id, "kb_done") == 0) {
+            g_st.active_field = FIELD_NONE;
+        } else if (strncmp(id, "kb_c_", 5) == 0 && len + 1 < cap) {
+            static const char *rl[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm.-:" };
+            static const char *ru[3] = { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM_/@" };
+            static const char *rs[3] = { "1234567890", "!@#$%^&*()", "+=[]{}?,/:" };
+            const char **rows = (g_st.kb_layer == KB_LAYER_UPPER) ? ru : ((g_st.kb_layer == KB_LAYER_SYM) ? rs : rl);
+            int r = 0, c = 0;
+            if (sscanf(id + 5, "%d_%d", &r, &c) == 2 && r >= 0 && r < 3 && c >= 0 && c < (int)strlen(rows[r])) {
+                dst[len] = rows[r][c];
+                dst[len + 1] = '\0';
+            }
+        }
+        render_all();
+    }
+}
+
+static void handle_tap_px(int px, int py)
+{
+    for (int i = g_btn_count - 1; i >= 0; --i) {
+        const struct pad_ui_button *b = &g_btns[i];
+        if (b->enabled && px >= b->x && px < b->x + b->w && py >= b->y && py < b->y + b->h) {
+            g_st.focus_idx = i;
+            activate_button(b->id);
+            return;
+        }
+    }
+}
+
+static void write_ppm(const char *path)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return;
+    fprintf(fp, "P6\n%d %d\n255\n", g_cv.w, g_cv.h);
+    unsigned char *row = (unsigned char *)malloc((size_t)g_cv.w * 3U);
+    if (!row) { fclose(fp); return; }
+    for (int y = 0; y < g_cv.h; ++y) {
+        const uint32_t *src = g_cv.pixels + (size_t)y * (size_t)g_cv.stride_px;
+        for (int x = 0; x < g_cv.w; ++x) {
+            row[x * 3 + 0] = (unsigned char)((src[x] >> 16) & 0xFFU);
+            row[x * 3 + 1] = (unsigned char)((src[x] >> 8) & 0xFFU);
+            row[x * 3 + 2] = (unsigned char)(src[x] & 0xFFU);
+        }
+        fwrite(row, 1U, (size_t)g_cv.w * 3U, fp);
+    }
+    free(row);
+    fclose(fp);
+}
+
+static int apply_stdin_line(const char *line)
+{
+    char tmp[256];
+    int v;
+    if (g_cv.headless) {
+        if (strstr(line, "\"quit\"")) return 0;
+        if (json_get_str(line, "shot", tmp, sizeof(tmp))) {
+            write_ppm(tmp);
+            return 1;
+        }
+        if (json_get_str(line, "tap_id", tmp, sizeof(tmp))) {
+            for (int i = 0; i < g_btn_count; ++i) {
+                if (strcmp(g_btns[i].id, tmp) == 0 && g_btns[i].enabled) {
+                    g_st.focus_idx = i;
+                    activate_button(g_btns[i].id);
+                    break;
+                }
+            }
+            return 1;
+        }
+        const char *tp = strstr(line, "\"tap\":[");
+        if (tp) {
+            int tx = 0, ty = 0;
+            if (sscanf(tp + 7, "%d,%d", &tx, &ty) == 2) {
+                handle_tap_px(tx, ty);
+            }
+            return 1;
+        }
+    }
+
+    if (json_get_str(line, "screen", tmp, sizeof(tmp))) {
+        g_st.focus_idx = 0;
+        g_st.active_field = FIELD_NONE;
+        if (strcmp(tmp, "welcome") == 0) g_st.screen = SCREEN_WELCOME;
+        else if (strcmp(tmp, "storage") == 0) g_st.screen = SCREEN_STORAGE;
+        else if (strcmp(tmp, "network") == 0) g_st.screen = SCREEN_NETWORK;
+        else if (strcmp(tmp, "confirm") == 0) g_st.screen = SCREEN_CONFIRM;
+        else if (strcmp(tmp, "progress") == 0) g_st.screen = SCREEN_PROGRESS;
+        else if (strcmp(tmp, "done") == 0) g_st.screen = SCREEN_DONE;
+        else if (strcmp(tmp, "error") == 0) g_st.screen = SCREEN_ERROR;
+        else if (strcmp(tmp, "host_usb") == 0) g_st.screen = SCREEN_HOST_USB;
+    }
+    json_get_str(line, "model", g_st.model, sizeof(g_st.model));
+    json_get_str(line, "layout", g_st.layout, sizeof(g_st.layout));
+    json_get_str(line, "action", g_st.action, sizeof(g_st.action));
+    json_get_str(line, "wifi_status", g_st.wifi_status, sizeof(g_st.wifi_status));
+    json_get_str(line, "wifi_connected", g_st.wifi_connected, sizeof(g_st.wifi_connected));
+    json_get_str(line, "proxy", g_st.proxy_buf, sizeof(g_st.proxy_buf));
+    json_get_str(line, "network_mode", g_st.network_mode, sizeof(g_st.network_mode));
+    json_get_str(line, "code", g_st.error_code, sizeof(g_st.error_code));
+    json_get_str(line, "detail", g_st.error_detail, sizeof(g_st.error_detail));
+    json_get_str(line, "status", g_st.host_status, sizeof(g_st.host_status));
+    if (json_get_str(line, "ssid", tmp, sizeof(tmp)) && tmp[0]) {
+        snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", tmp);
+    }
+
+    if (json_get_int(line, "ram_gb", &v)) g_st.ram_gb = v;
+    if (json_get_int(line, "disk_gb", &v)) g_st.disk_gb = v;
+    if (json_get_int(line, "battery", &v)) g_st.battery = v;
+    if (json_get_int(line, "charging", &v)) g_st.charging = v;
+    if (json_get_int(line, "unlocked", &v)) g_st.unlocked = v;
+    if (json_get_int(line, "can_upgrade", &v)) g_st.can_upgrade = v;
+    if (json_get_int(line, "can_restore", &v)) g_st.can_restore = v;
+    if (json_get_int(line, "keep_android", &v)) g_st.keep_android = v;
+    if (json_get_int(line, "f2fs_locked", &v)) g_st.f2fs_locked = v;
+    if (json_get_int(line, "android_gib", &v)) g_st.android_gib = v;
+    if (json_get_int(line, "macos_gib", &v)) g_st.macos_gib = v;
+    if (json_get_int(line, "min_android_gib", &v)) g_st.min_android_gib = v;
+    if (json_get_int(line, "max_android_gib", &v)) g_st.max_android_gib = v;
+    if (json_get_int(line, "used_android_gib", &v)) g_st.used_android_gib = v;
+    if (json_get_int(line, "wifi_scanning", &v)) g_st.wifi_scanning = v;
+    if (json_get_int(line, "percent", &v)) g_st.percent = v;
+    if (json_get_int(line, "step_index", &v)) g_st.step_index = v;
+    if (json_get_int(line, "eta_s", &v)) g_st.eta_s = v;
+    if (json_get_int(line, "rate_mbps", &v)) g_st.rate_mbps = v;
+    parse_wifi_array(line);
+
+    render_all();
+    return 1;
+}
+
+static int init_display(int headless, int req_w, int req_h)
+{
+    memset(&g_cv, 0, sizeof(g_cv));
+    g_cv.fb_fd = -1;
+    g_cv.headless = headless;
+
+#if defined(__linux__)
+    if (!headless) {
+        int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+        if (fd >= 0) {
+            struct fb_var_screeninfo vinfo;
+            struct fb_fix_screeninfo finfo;
+            if (ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) == 0 &&
+                ioctl(fd, FBIOGET_FSCREENINFO, &finfo) == 0 &&
+                vinfo.bits_per_pixel == 32 && vinfo.xres >= 800 && vinfo.yres >= 600) {
+                size_t map_sz = (size_t)finfo.line_length * (size_t)vinfo.yres;
+                void *map = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (map != MAP_FAILED) {
+                    g_cv.fb_fd = fd;
+                    g_cv.fb_map = map;
+                    g_cv.fb_map_size = map_sz;
+                    g_cv.w = (int)vinfo.xres;
+                    g_cv.h = (int)vinfo.yres;
+                    g_cv.stride_px = (int)(finfo.line_length / 4U);
+                    g_cv.pixels = (uint32_t *)calloc((size_t)g_cv.h * (size_t)g_cv.stride_px, sizeof(uint32_t));
+                    return g_cv.pixels != NULL ? 0 : -1;
+                }
+            }
+            close(fd);
+        }
+    }
+#endif
+    g_cv.w = req_w > 0 ? req_w : PAD_UI_BASE_W;
+    g_cv.h = req_h > 0 ? req_h : PAD_UI_BASE_H;
+    g_cv.stride_px = g_cv.w;
+    g_cv.pixels = (uint32_t *)calloc((size_t)g_cv.w * (size_t)g_cv.h, sizeof(uint32_t));
+    return g_cv.pixels != NULL ? 0 : -1;
+}
+
+int main(int argc, char **argv)
+{
+    int headless = 0;
+    int req_w = PAD_UI_BASE_W;
+    int req_h = PAD_UI_BASE_H;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--headless") == 0) {
+            headless = 1;
+            if (i + 2 < argc && isdigit((unsigned char)argv[i + 1][0]) && isdigit((unsigned char)argv[i + 2][0])) {
+                req_w = atoi(argv[++i]);
+                req_h = atoi(argv[++i]);
+            }
+        }
+    }
+
+    memset(&g_st, 0, sizeof(g_st));
+    g_st.lang = UI_LANG_ZH;
+    g_st.keep_android = 1;
+    snprintf(g_st.model, sizeof(g_st.model), "OPD2404");
+
+    if (init_display(headless, req_w, req_h) != 0) {
+        fprintf(stderr, "pad-installer-ui: display init failed\n");
+        return 1;
+    }
+
+    render_all();
+    emit_json("{\"event\":\"ready\"}");
+
+    if (headless) {
+        char line[4096];
+        while (fgets(line, sizeof(line), stdin) != NULL) {
+            if (!apply_stdin_line(line)) break;
+        }
+    } else {
+#if defined(__linux__)
+        int ev_fds[8];
+        int ev_min_x[8], ev_max_x[8], ev_min_y[8], ev_max_y[8];
+        int ev_cnt = 0;
+        for (int i = 0; i < 32 && ev_cnt < 8; ++i) {
+            char path[32];
+            snprintf(path, sizeof(path), "/dev/input/event%d", i);
+            int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) continue;
+            struct input_absinfo ax = {0}, ay = {0};
+            if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ax.maximum > ax.minimum &&
+                ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 && ay.maximum > ay.minimum) {
+                ev_fds[ev_cnt] = fd;
+                ev_min_x[ev_cnt] = ax.minimum; ev_max_x[ev_cnt] = ax.maximum;
+                ev_min_y[ev_cnt] = ay.minimum; ev_max_y[ev_cnt] = ay.maximum;
+                ++ev_cnt;
+            } else if (ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0 && ax.maximum > ax.minimum &&
+                       ioctl(fd, EVIOCGABS(ABS_Y), &ay) == 0 && ay.maximum > ay.minimum) {
+                ev_fds[ev_cnt] = fd;
+                ev_min_x[ev_cnt] = ax.minimum; ev_max_x[ev_cnt] = ax.maximum;
+                ev_min_y[ev_cnt] = ay.minimum; ev_max_y[ev_cnt] = ay.maximum;
+                ++ev_cnt;
+            } else {
+                unsigned long keybits[(KEY_MAX + 1) / (8 * sizeof(long)) + 1] = {0};
+                if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0 &&
+                    ((keybits[KEY_VOLUMEUP / (8 * sizeof(long))] >> (KEY_VOLUMEUP % (8 * sizeof(long)))) & 1UL)) {
+                    ev_fds[ev_cnt] = fd;
+                    ev_min_x[ev_cnt] = ev_max_x[ev_cnt] = ev_min_y[ev_cnt] = ev_max_y[ev_cnt] = 0;
+                    ++ev_cnt;
+                } else {
+                    close(fd);
+                }
+            }
+        }
+
+        struct pollfd pfds[9];
+        int last_x = -1, last_y = -1, touch_down = 0;
+        char inbuf[4096];
+        size_t inlen = 0;
+        fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
+
+        for (;;) {
+            pfds[0].fd = STDIN_FILENO;
+            pfds[0].events = POLLIN;
+            for (int i = 0; i < ev_cnt; ++i) {
+                pfds[i + 1].fd = ev_fds[i];
+                pfds[i + 1].events = POLLIN;
+            }
+            if (poll(pfds, (nfds_t)(ev_cnt + 1), 250) < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pfds[0].revents & POLLIN) {
+                ssize_t n = read(STDIN_FILENO, inbuf + inlen, sizeof(inbuf) - 1 - inlen);
+                if (n <= 0) break;
+                inlen += (size_t)n;
+                inbuf[inlen] = '\0';
+                char *nl;
+                while ((nl = strchr(inbuf, '\n')) != NULL) {
+                    *nl = '\0';
+                    if (!apply_stdin_line(inbuf)) goto done;
+                    size_t rem = inlen - (size_t)(nl - inbuf + 1);
+                    memmove(inbuf, nl + 1, rem);
+                    inlen = rem;
+                    inbuf[inlen] = '\0';
+                }
+            }
+            if (pfds[0].revents & (POLLHUP | POLLERR)) break;
+
+            for (int i = 0; i < ev_cnt; ++i) {
+                if (!(pfds[i + 1].revents & POLLIN)) continue;
+                struct input_event ev;
+                while (read(ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type == EV_ABS && ev_max_x[i] > ev_min_x[i]) {
+                        if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
+                            last_x = (int)((long long)(ev.value - ev_min_x[i]) * g_cv.w / (ev_max_x[i] - ev_min_x[i]));
+                        } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
+                            last_y = (int)((long long)(ev.value - ev_min_y[i]) * g_cv.h / (ev_max_y[i] - ev_min_y[i]));
+                        } else if (ev.code == ABS_MT_TRACKING_ID) {
+                            if (ev.value >= 0) touch_down = 1;
+                            else if (touch_down && last_x >= 0 && last_y >= 0) {
+                                touch_down = 0;
+                                handle_tap_px(last_x, last_y);
+                            }
+                        }
+                    } else if (ev.type == EV_KEY && ev.value == 0) {
+                        if (ev.code == BTN_TOUCH && touch_down && last_x >= 0 && last_y >= 0) {
+                            touch_down = 0;
+                            handle_tap_px(last_x, last_y);
+                        } else if (ev.code == KEY_VOLUMEUP && g_btn_count > 0) {
+                            g_st.focus_idx = (g_st.focus_idx + g_btn_count - 1) % g_btn_count;
+                            render_all();
+                        } else if (ev.code == KEY_VOLUMEDOWN && g_btn_count > 0) {
+                            g_st.focus_idx = (g_st.focus_idx + 1) % g_btn_count;
+                            render_all();
+                        } else if (ev.code == KEY_POWER && g_btn_count > 0 && g_btns[g_st.focus_idx].enabled) {
+                            activate_button(g_btns[g_st.focus_idx].id);
+                        }
+                    } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 1) {
+                        touch_down = 1;
+                    }
+                }
+            }
+        }
+done:
+        for (int i = 0; i < ev_cnt; ++i) close(ev_fds[i]);
+#endif
+    }
+
+    free(g_cv.pixels);
+#if defined(__linux__)
+    if (g_cv.fb_map) munmap(g_cv.fb_map, g_cv.fb_map_size);
+    if (g_cv.fb_fd >= 0) close(g_cv.fb_fd);
+#endif
+    return 0;
+}

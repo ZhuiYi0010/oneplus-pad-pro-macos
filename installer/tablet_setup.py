@@ -19,7 +19,7 @@ import uuid
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import apple_inputs, assemble, executor, layout, prebuilt
+from installer import apple_inputs, assemble, executor, f2fs_shrink, layout, prebuilt
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -106,13 +106,16 @@ def device_info():
                               if ram and n - 2 < int(ram[1]) / MIB <= n), 0))
 
 
-def checked_layout(info, table, action, data_gib=None):
+def checked_layout(info, table, action, data_gib=None, android_gib=None):
     executor._preflight(info)
     if action not in ACTIONS:
         raise ValueError("未知操作")
     if data_gib is not None and (action != "install" or type(data_gib) is not int
                                  or data_gib < layout.CFG["min_data_gib"]):
         raise ValueError("首次安装的 Data 分区至少需要 32 GiB")
+    if android_gib is not None and (action != "install" or type(android_gib) is not int
+                                    or android_gib < layout.CFG["min_android_gib"]):
+        raise ValueError("首次安装的 Android 数据分区至少需要 24 GiB")
     kind = layout.detect_layout(table)
     if action == "install":
         if kind != "stock":
@@ -120,7 +123,7 @@ def checked_layout(info, table, action, data_gib=None):
         # 分区规划器接受整 GiB 总预算，预留启动、计数和根分区。
         extra = sum(item[2] for item in layout.TAIL[:-1])
         total = data_gib + (extra + layout.GIB - 1) // layout.GIB if data_gib else None
-        return layout.plan_layout(table, macos_gib=total).gpt
+        return layout.plan_layout(table, macos_gib=total, android_gib=android_gib).gpt
     if kind != "installed_v2":
         raise ValueError("需要已安装的双系统布局")
     return table
@@ -128,14 +131,29 @@ def checked_layout(info, table, action, data_gib=None):
 
 class LocalDisk:
     """适配已有事务的块设备接口，只允许校验过的标签和 GPT 范围。"""
+
+    readback_progress = None
     def query(self):
         return device_info()
 
-    def require_recovery(self):
+    def require_recovery(self, mapped_dm=None):
         if not DISK.is_block_device() or not (RUN / "abl-cmdline").is_file():
             raise RuntimeError("需要平板内存安装环境")
         for entry in Path("/sys/class/block").glob("sd*"):
-            if any((entry / "holders").iterdir()):
+            holders = list((entry / "holders").iterdir())
+            if mapped_dm and entry.name == f"sda{layout.USER}":
+                # 只允许本次探测到的单层、等长且空闲的 userdata 映射。
+                dm = Path(mapped_dm).resolve()
+                size = _read(entry / "size")
+                if (len(holders) != 1 or holders[0].name != dm.name
+                        or any((holders[0] / "holders").iterdir())
+                        or not size or _read(holders[0] / "size") != size):
+                    raise RuntimeError("Android 数据映射已改变或仍在使用")
+                # status 只查询目标类型和范围，不读取密钥表。
+                status = _run("dmsetup", "status", mapped_dm)
+                if not re.fullmatch(rf"0\s+{size}\s+(?:default-key|crypt)(?:[ \t]+.*)?", status):
+                    raise RuntimeError("userdata 需要覆盖整个分区的单一加密映射")
+            elif holders:
                 raise RuntimeError(f"设备正在使用 {entry.name}")
             dev = _read(entry / "dev")
             if any(row.split()[2] == dev for row in Path("/proc/self/mountinfo").read_text().splitlines()):
@@ -183,6 +201,7 @@ class LocalDisk:
         node = (LABELS / name).resolve(strict=True)
         entry = Path("/sys/class/block") / node.name / "uevent"
         if (not node.is_block_device() or not re.fullmatch("sd[a-z][0-9]+", node.name)
+                or (name == "userdata" and node.name != f"sda{layout.USER}")
                 or "PARTNAME=" + name not in _read(entry).splitlines()):
             raise ValueError(f"分区标签不符 {name}")
         return node
@@ -210,6 +229,7 @@ class LocalDisk:
 
     def digest(self, name, size):
         digest = hashlib.sha256()
+        total = size
         with self.node(name).open("rb") as source:
             while size:
                 data = source.read(min(size, 4 * MIB))
@@ -217,6 +237,8 @@ class LocalDisk:
                     raise ValueError("分区回读不完整")
                 size -= len(data)
                 digest.update(data)
+                if self.readback_progress:
+                    self.readback_progress(name, total - size)
         return digest.hexdigest()
 
     def erase(self, name):
@@ -226,12 +248,17 @@ class LocalDisk:
 
 
 @contextmanager
-def _loop(part):
+def _loop(part, *, offset=0, size=None, read_only=False):
     """只暴露目标 GPT 中的单一窗口，即使分区表尚未提交。"""
-    dev = _run("losetup", "--find", "--show", "--offset", str(part.first_lba * layout.SECTOR),
-               "--sizelimit", str(part.size_bytes), DISK)
+    size = part.size_bytes if size is None else size
+    if (part.index not in range(15, 19) or part.name != layout.TAIL[part.index - 15][0]
+            or offset < 0 or size <= 0 or offset + size > part.size_bytes or (offset | size) % 512):
+        raise ValueError("分区窗口范围无效")
+    options = ["--read-only"] if read_only else []
+    dev = _run("losetup", "--find", "--show", *options, "--offset",
+               str(part.first_lba * layout.SECTOR + offset), "--sizelimit", str(size), DISK)
     try:
-        if int(_run("blockdev", "--getsize64", dev)) != part.size_bytes:
+        if int(_run("blockdev", "--getsize64", dev)) != size:
             raise ValueError("窗口容量错误")
         yield Path(dev)
     finally:
@@ -261,29 +288,63 @@ def _commit_boot(disk, boot, digest, stock, stock_digest):
         raise
 
 
-def _seed(plan, target):
+def _verify_roots(plan):
+    """回读根分区中的三个窗口，确认暂存文件可以安全释放。"""
+    if tuple(w.name for w in plan.windows) != tuple(apple_inputs.ROOT_COMPONENTS):
+        raise ValueError("根窗口不完整")
+    with plan.root_device.open("rb") as stream:
+        for window in plan.windows:
+            stream.seek(window.offset)
+            remaining = window.size
+            digest = hashlib.sha256()
+            while remaining:
+                chunk = stream.read(min(remaining, apple_inputs.CHUNK))
+                if not chunk:
+                    raise ValueError("根窗口回读不完整")
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if digest.hexdigest() != layout.BOARD["root"][window.name.lower() + "_image_sha256"]:
+                raise ValueError(f"{window.name} 根窗口回读摘要错误")
+
+
+def _seed(os_device, target):
     from scripts import make_pad_data_linux as seed
     _run("mkapfs", "-L", "Data", "-u", str(uuid.uuid4()), target)
     with tempfile.TemporaryDirectory(dir=RUN) as tmp:
-        mount = Path(tmp) / "data"
+        system, mount = Path(tmp) / "os", Path(tmp) / "data"
+        system.mkdir()
         mount.mkdir()
-        with seed.mounted(plan.inputs["OS"], Path(tmp) / "os") as system:
+        _run("mount", "-t", "apfs", "-o", "ro,cknodes", os_device, system)
+        try:
             _run("mount", "-t", "apfs", "-o", "readwrite,cknodes", target, mount)
             try:
                 seed.copy_tree(system / seed.project.TEMPLATE, mount)
                 seed.apply_links(mount)
             finally:
                 _run("umount", mount)
+        finally:
+            _run("umount", system)
     _run("apfsck", target)
 
 
-def fetch_apple(ipsw, directory, action, proxy=None, *, host=False):
+def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=None):
     """主机缓存原始成员。平板联网时直接向磁盘文件流式解密。"""
     files = {}
     with apple_inputs.IpswFetcher(ipsw, cache_dir=directory, proxy=proxy) as fetcher:
+        # 按 ZIP 成员的实际压缩字节累计，跳过目录和重复请求的流量。
+        if progress and fetcher.remote:
+            components = list(assemble.BOOT_INPUTS)
+            if action == "install":
+                components.extend(apple_inputs.ROOT_COMPONENTS)
+            sizes = {key: fetcher.zip.getinfo(fetcher.member(key)).compress_size for key in components}
+            total = sum(sizes.values())
+            completed = 0
+            fetcher.stream.progress = lambda n: progress(completed + n, total)
         for component in assemble.BOOT_INPUTS:
             source = fetcher.extract_member(component)
             files[component] = source
+            if progress and fetcher.remote:
+                completed += sizes[component]
         if action == "install":
             for name in apple_inputs.ROOT_COMPONENTS:
                 digest = layout.BOARD["root"][name.lower() + "_image_sha256"]
@@ -300,6 +361,8 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False):
                     files[key.name] = key
                 else:
                     files[dest] = fetcher.extract_member(name, expected_sha256=digest)
+                if progress and fetcher.remote:
+                    completed += sizes[name]
     return files
 
 
@@ -345,6 +408,8 @@ class TabletRuntime:
         self.session = None
         self.writable = False
         self.assembled = False
+        self.keep_android_data = True
+        self.mapped_dm = None
 
     def info(self):
         info = self.disk.query()
@@ -378,8 +443,16 @@ class TabletRuntime:
         if self.session is not None or params.get("confirmed") is not True:
             raise ValueError("需要明确确认安装事务")
         action = params["action"]
-        if action in ("install", "restore") and params.get("erase_userdata") is not True:
-            raise ValueError("需要确认清空数据")
+        erase = params.get("erase_userdata", False)
+        keep = params.get("keep_android_data", erase is not True)
+        if type(erase) is not bool or type(keep) is not bool or keep == erase:
+            raise ValueError("请明确选择保留或清空 Android 数据")
+        if action == "restore" and not erase:
+            raise ValueError("恢复需要确认清空数据")
+        if action == "upgrade" and erase:
+            raise ValueError("升级不允许清空 Android 数据")
+        self.keep_android_data = keep
+        self.mapped_dm = None
         self.session = ExitStack()
         self.windows = ExitStack()
         self.session.enter_context(work_lock(RUN))
@@ -388,18 +461,31 @@ class TabletRuntime:
         self.backup.mkdir()
         self.action = action
         self.params = params.copy()
-        self.disk.require_recovery()
         self.device = self.info()
         if params.get("serial") != self.device["serial"]:
             raise ValueError("平板序列号不匹配")
         self.before = executor._parse(self.device, self.disk.read_gpt())
-        self.after = checked_layout(self.device, self.before, action, params.get("data_gib"))
+        data_gib, android_gib = params.get("data_gib"), params.get("android_gib")
+        self.after = checked_layout(self.device, self.before, action, data_gib, android_gib)
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("安装前磁盘必须只读")
+        if action == "install" and keep:
+            self.userdata_node = self.disk.node("userdata")
+            volume = f2fs_shrink.probe_f2fs_volume(self.userdata_node)
+            self.mapped_dm = volume.mapped_dm
+            bounds = f2fs_shrink.compute_safe_android_bounds(self.before.total_sectors, volume)
+            if android_gib is None and data_gib is None:
+                default = (bounds.default_android_bytes + layout.GIB - 1) // layout.GIB
+                self.after = checked_layout(self.device, self.before, action, android_gib=default)
+            target = self.after.partitions[layout.USER].size_bytes
+            if not bounds.min_android_bytes <= target <= volume.total_bytes:
+                raise f2fs_shrink.F2fsShrinkError("目标容量超出 Android 数据卷的安全缩容范围")
+        self._require_recovery()
         if action == "install":
             executor._backup(self.disk, self.backup, self.device, self.before, None)
             executor._verify_backup(self.disk, self.backup, self.device, self.before)
-            self.disk.node("metadata")
+            if erase:
+                self.disk.node("metadata")
         else:
             self.disk.dump_esp(self.work / "boot.fat")
             for name in (*executor.GPT_FILES, *executor.BOOT_FILES, "manifest.json"):
@@ -409,6 +495,12 @@ class TabletRuntime:
         self.cache = self.work / "apple"
         self.release.mkdir(parents=True)
         self.cache.mkdir()
+
+    def _require_recovery(self):
+        if self.mapped_dm:
+            self.disk.require_recovery(mapped_dm=self.mapped_dm)
+        else:
+            self.disk.require_recovery()
 
     def _unlock(self):
         current = self.info()
@@ -429,8 +521,12 @@ class TabletRuntime:
         if (manifest["version"] != self.params["version"]
                 or not {"boot", "kernel", "userland"} <= manifest["archives"].keys()):
             raise ValueError("发布包不完整或版本不符")
-        for tool in ("mkfs.ext4", "losetup", "mount", "umount", "mkapfs", "apfsck", "mkfs.fat",
-                     "mcopy", "mmd", "mdir", "blkdiscard"):
+        tools = ["mkfs.ext4", "losetup", "mount", "umount", "mkapfs", "apfsck", "mkfs.fat",
+                 "mcopy", "mmd", "mdir"]
+        tools.extend(["fsck.f2fs", "resize.f2fs"] if self.keep_android_data else ["blkdiscard"])
+        if self.mapped_dm:
+            tools.append("dmsetup")
+        for tool in tools:
             if not shutil.which(tool):
                 raise ValueError(f"基础系统缺少 {tool}")
         core = ROOT / "sources/UniXNU"
@@ -445,14 +541,25 @@ class TabletRuntime:
                 if not (stage / "boot" / name).is_file():
                     raise ValueError(f"启动包缺少 {name}")
             _policies(stage, self.cache)
-        self.disk.require_recovery()
+        self._require_recovery()
         self._unlock()
-        # 清空模式下用未来 Android 数据区做临时文件系统。始终与根和 Data 分开。
-        scratch = self.windows.enter_context(_loop(self.after.partitions[14]))
-        _run("mkfs.ext4", "-F", "-q", "-m", "0", scratch)
+        if self.keep_android_data:
+            target = self.after.partitions[layout.USER].size_bytes
+            volume = f2fs_shrink.shrink_f2fs_volume(self.userdata_node, target)
+            if volume.mapped_dm != self.mapped_dm or volume.total_bytes > target:
+                raise f2fs_shrink.F2fsShrinkError("缩容回读与计划不符")
+            if self.mapped_dm:
+                # 刷新分区表前释放旧范围，避免映射继续覆盖 macOS 分区。
+                _run("dmsetup", "remove", self.mapped_dm)
+                self.mapped_dm = None
+                self.disk.require_recovery()
+        # 只借用未来的 Data，根窗口回读完成后单独关闭暂存挂载及其 loop。
+        self.scratch = self.windows.enter_context(ExitStack())
+        self.scratch_device = self.scratch.enter_context(_loop(self.after.partitions[18]))
+        _run("mkfs.ext4", "-F", "-q", "-m", "0", self.scratch_device)
         INPUT.mkdir(parents=True, exist_ok=True)
-        _run("mount", "-t", "ext4", "-o", "nodev,nosuid", scratch, INPUT)
-        self.windows.callback(_run, "umount", INPUT)
+        _run("mount", "-t", "ext4", "-o", "nodev,nosuid", self.scratch_device, INPUT)
+        self.scratch.callback(_run, "umount", INPUT)
         apple_inputs._guard_target(INPUT)
         self.cache = shutil.copytree(self.cache, INPUT / "apple")
 
@@ -491,7 +598,7 @@ class TabletRuntime:
                 raise ValueError("尚未接收根镜像")
             _prepare_roots(self.cache)
             devices["root_device"] = self.windows.enter_context(_loop(self.after.partitions[17]))
-            devices["data_device"] = self.windows.enter_context(_loop(self.after.partitions[18]))
+            devices["data_device"] = self.scratch_device
         plan = assemble.plan_assembly(self.release, self.cache, self.work, mode=self.action,
                                       serial=self.device["serial"], firmware_dir=self.backup, **devices)
         if plan.manifest["version"] != self.params["version"]:
@@ -501,7 +608,13 @@ class TabletRuntime:
 
             def step(name, current):
                 if name == "seed_data_volume":
-                    _seed(current, current.data_device)
+                    _verify_roots(current)
+                    self.scratch.close()
+                    os_window = current.windows[0]
+                    with (_loop(self.after.partitions[18]) as data,
+                          _loop(self.after.partitions[17], offset=os_window.offset,
+                                size=os_window.size, read_only=True) as system):
+                        _seed(system, data)
                 else:
                     local(name, current)
 
@@ -525,7 +638,8 @@ class TabletRuntime:
         self.windows.close()
         self.disk.require_recovery()
         self._unlock()
-        opts = dict(execute=True, work=self.work / "transaction", backup=self.backup, erase_userdata=True)
+        opts = dict(execute=True, work=self.work / "transaction", backup=self.backup,
+                    keep_android_data=self.keep_android_data, erase_userdata=not self.keep_android_data)
         if self.action == "restore":
             executor.cmd_restore_android(self.disk, opts)
             return
@@ -547,8 +661,9 @@ class TabletRuntime:
         tx.step("init_nvram", lambda: _stage_partition(self.after.partitions[16], guard,
                                                        file_sha256(guard)))
         tx.partition(self.after)
-        for name in ("userdata", "metadata"):
-            tx.step("erase_" + name, lambda: self.disk.erase(name))
+        if not self.keep_android_data:
+            for name in ("userdata", "metadata"):
+                tx.step("erase_" + name, lambda name=name: self.disk.erase(name))
         executor._preflight(self.info())
         if self.disk.read_gpt() != executor._raw(self.after):
             raise ValueError("提交启动镜像前 GPT 发生变化")
@@ -594,23 +709,59 @@ class TabletRuntime:
             raise
 
 
-def setup_wifi(params, *, runtime=None, runner=subprocess.run):
+def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, progress=None):
     runtime = runtime or TabletRuntime()
     proxy = params.get("proxy") or kernel_option("pad.http_proxy")
     action = params["action"]
-    if action != "restore":
+    if action != "restore" and not connected:
         connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"), runner=runner)
     try:
         runtime.execute("unlock-disk", params)
         if action != "restore":
+            downloads = {}
+            total = None
+
+            def release_progress(name, done, size):
+                nonlocal total
+                if size is None:
+                    return
+                if total is None:
+                    manifest = json.loads((runtime.release / prebuilt.MANIFEST_NAME).read_bytes())
+                    total = sum(entry["size"] for entry in manifest["archives"].values())
+                    total += manifest.get("installer", {}).get("size", 0)
+                downloads[name] = done
+                progress(0, sum(downloads.values()), total)
+
             prebuilt.download_release(runtime.release, version=params["version"],
                                       release_base=params.get("release_base", prebuilt.DEFAULT_RELEASE_BASE),
-                                      proxy=proxy)
+                                      proxy=proxy, progress_cb=release_progress if progress else None)
+            if progress:
+                progress(1)
             runtime.prepare_storage()
-            fetch_apple(params.get("ipsw"), runtime.cache, action, proxy)
+            if progress:
+                progress(2)
+                fetch_apple(params.get("ipsw"), runtime.cache, action, proxy,
+                            progress=lambda done, total: progress(2, done, total))
+                progress(3)
+            else:
+                fetch_apple(params.get("ipsw"), runtime.cache, action, proxy)
             runtime.execute("run-assemble", params)
+        if progress:
+            progress(4)
+            if action == "restore":
+                # 恢复完全离线，按三个原厂引导分区的实际回读量计进度。
+                verified = {}
+                total_bytes = sum((runtime.backup / name).stat().st_size for name in executor.BOOT_FILES)
+
+                def readback(name, done):
+                    verified[name] = done
+                    progress(4, sum(verified.values()), total_bytes)
+
+                runtime.disk.readback_progress = readback
         runtime.execute("run-apply", params)
     finally:
+        if progress and action == "restore":
+            runtime.disk.readback_progress = None
         runtime.close()
 
 
