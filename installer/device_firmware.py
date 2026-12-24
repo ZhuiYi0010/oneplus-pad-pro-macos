@@ -89,17 +89,23 @@ def _iter_fdt_nodes(data: bytes):
 
 
 def _extract_nt36532_from_fdt(fdt_bytes: bytes) -> bytes | None:
-    for _, props in _iter_fdt_nodes(fdt_bytes):
-        compat = props.get("compatible", b"").split(b"\0")
-        if b"novatek,nf_nt36532" not in compat:
-            continue
+    fallback: bytes | None = None
+    for node_path, props in _iter_fdt_nodes(fdt_bytes):
         status = props.get("status")
         if status is not None and status not in (b"ok\0", b"okay\0"):
             continue
         payload = props.get("firmware-data-0")
-        if payload and len(payload) >= 65536:
-            return payload
-    return None
+        if not payload or len(payload) < 65536:
+            continue
+        raw_compat = props.get("compatible")
+        if raw_compat is not None:
+            if b"novatek,nf_nt36532" in raw_compat.split(b"\0"):
+                return payload
+            continue
+        leaf = node_path.rsplit("/", 1)[-1].lower()
+        if fallback is None and leaf.startswith("nt36532"):
+            fallback = payload
+    return fallback
 
 
 def extract_nt36532_from_dtbo(dtbo_bytes: bytes) -> bytes:

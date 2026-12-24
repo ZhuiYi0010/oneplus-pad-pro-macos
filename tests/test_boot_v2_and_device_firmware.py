@@ -213,6 +213,33 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertEqual(df.extract_nt36532_from_dtbo(dtbo), fw_bytes)
         self.assertEqual(df.extract_nt36532_from_dtbo(enabled), fw_bytes)
 
+    def test_extract_nt36532_unmerged_overlay_and_strict_compat(self):
+        fw_overlay = bytes(range(256)) * 280
+        fw_compat = bytes(reversed(range(256))) * 280
+        # 模拟真机未合并 DTBO：nt36532@0 overlay 节点仅含 firmware-data-0，无 compatible
+        unmerged_overlay = _make_fdt([
+            ("nt36532@0", {"firmware-data-0": fw_overlay}),
+        ])
+        self.assertEqual(df.extract_nt36532_from_dtbo(_make_dtbo([unmerged_overlay])), fw_overlay)
+        # 带其他 compatible 的同名节点必须被拒绝
+        wrong_compat = _make_fdt([
+            ("nt36532@0", {
+                "compatible": b"other,vendor-touch\0",
+                "firmware-data-0": b"Z" * 70000,
+            }),
+        ])
+        with self.assertRaises(ValueError):
+            df.extract_nt36532_from_dtbo(_make_dtbo([wrong_compat]))
+        # 同时存在未合并 overlay 与显式 compatible 时，优先命中显式 compatible
+        both = _make_fdt([
+            ("nt36532@0", {"firmware-data-0": fw_overlay}),
+            ("tp@0", {
+                "compatible": b"novatek,nf_nt36532\0",
+                "firmware-data-0": fw_compat,
+            }),
+        ])
+        self.assertEqual(df.extract_nt36532_from_dtbo(both), fw_compat)
+
     def test_parse_lp_linear_extents(self):
         super_img = _make_super_image(
             self.root / "super.img",
