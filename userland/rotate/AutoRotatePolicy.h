@@ -138,10 +138,33 @@ static inline int32_t opd2404_abs_i32(int32_t v) {
  * 解析 hw.opd2404_sensors_status 中如下格式的加速度计行：
  *   accel(icm4x607): suid=1 ev=42 m_s2_milli=(120,-9750,800) st=0
  */
+static inline bool opd2404_is_docked_cover_transport(const char *transport,
+                                                     bool has_attach_prop,
+                                                     bool attach_prop) {
+    if (has_attach_prop) return attach_prop;
+    return transport != NULL && strcmp(transport, "Serial") == 0;
+}
+
+static inline void opd2404_rotate_notify_failed(PadRotateState *st, uint64_t now_ms) {
+    if (!st) return;
+    st->last_requested = st->current_degrees;
+    st->has_changed = true;
+    st->last_change_ms = now_ms;
+}
+
 static inline bool opd2404_parse_accel_status(const char *report, PadAccelReading *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!report) return false;
+
+    /* 若传感器服务离线（ssc 未就绪或 stage < 3），拒绝消费冻结的陈旧样本 */
+    if (strstr(report, "ssc(0x190): found=0") != NULL) return false;
+    const char *stage_p = strstr(report, "OPD2404 sensors: stage=");
+    if (stage_p) {
+        char *stage_end = NULL;
+        long stg = strtol(stage_p + 23, &stage_end, 10);
+        if (stage_end != stage_p + 23 && stg < 3) return false;
+    }
 
     const char *p = strstr(report, "accel(");
     if (!p) return false;
@@ -261,6 +284,8 @@ static inline void opd2404_rotate_set_cover(PadRotateState *st, bool attached,
     } else if (attached) {
         st->detach_hold_active = false;
         st->pending_edge = PAD_EDGE_NONE;
+        /* 物理吸合磁吸键盘瞬间立即归位横屏，不受此前重力旋转冷却限制 */
+        if (!st->cover_attached) st->has_changed = false;
     }
     st->cover_attached = attached;
 }
@@ -289,6 +314,10 @@ static inline int opd2404_rotate_step(PadRotateState *st, const PadRotateConfig 
     if (st->cover_attached) {
         int dock_deg = (int)cfg->edge_degrees[PAD_EDGE_TOP];
         if (st->current_degrees != dock_deg && st->last_requested != dock_deg) {
+            if (st->has_changed && now_ms >= st->last_change_ms &&
+                (now_ms - st->last_change_ms) < cfg->min_interval_ms) {
+                return -1;
+            }
             st->last_requested = dock_deg;
             st->has_changed = true;
             st->last_change_ms = now_ms;

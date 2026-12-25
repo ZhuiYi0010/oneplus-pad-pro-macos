@@ -122,6 +122,31 @@ int main(void) {
     assert(mapped[1] == 270u && mapped[3] == 90u);
     assert(!opd2404_rotate_parse_map("0,45,180,90", mapped));
     assert(!opd2404_rotate_parse_map("0,90,180", mapped));
+
+    /* M4-02: 仅物理 Pogo 有线 Serial 算吸合，拆离后的 Bluetooth 无线键盘不锁横屏 */
+    assert(opd2404_is_docked_cover_transport("Serial", false, false) == true);
+    assert(opd2404_is_docked_cover_transport("Bluetooth", false, false) == false);
+    assert(opd2404_is_docked_cover_transport(NULL, false, false) == false);
+    assert(opd2404_is_docked_cover_transport("Bluetooth", true, true) == true);
+    assert(opd2404_is_docked_cover_transport("Serial", true, false) == false);
+
+    /* M4-03: 磁吸归位请求失败时冷却 1 秒后允许自动重试 */
+    PadRotateState rfail;
+    opd2404_rotate_init(&rfail);
+    opd2404_rotate_note_shown(&rfail, 90);
+    opd2404_rotate_set_cover(&rfail, true, &cfg, 10000ULL);
+    assert(opd2404_rotate_step(&rfail, &cfg, PAD_EDGE_LEFT, 10000ULL) == 0);
+    opd2404_rotate_notify_failed(&rfail, 10000ULL);
+    assert(opd2404_rotate_step(&rfail, &cfg, PAD_EDGE_LEFT, 10500ULL) == -1);
+    assert(opd2404_rotate_step(&rfail, &cfg, PAD_EDGE_LEFT, 11000ULL) == 0);
+
+    /* M4-04: ADSP 传感器断链离线（ssc found=0 或 stage < 3）时拒绝消费冻结样本 */
+    const char *offlineSample =
+        "OPD2404 sensors: stage=2 hall_gpio66=(cfg=0x1)\n"
+        "  ssc(0x190): found=0(0:0)\n"
+        "  accel(icm4x607): suid=1 ev=88 m_s2_milli=(-9600,120,450) st=0\n";
+    PadAccelReading arOff;
+    assert(!opd2404_parse_accel_status(offlineSample, &arOff));
     return 0;
 }
 '''
@@ -188,6 +213,7 @@ class AutoRotatePolicyTests(unittest.TestCase):
         self.assertIn("opd2404_touch_set_rotation", touch_cpp)
         pen_inc = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
         self.assertIn("opd2404_touch_map_scaled", pen_inc)
+        self.assertIn("panelPenTipDown", pen_inc)
         kernel_c = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
         self.assertIn("opd2404_touch_rotation", kernel_c)
         rotated_m = (ROOT / "userland/rotate/pad-rotated.m").read_text(encoding="utf-8")

@@ -185,8 +185,7 @@ static void refresh_touch_service(void) {
     gTouchSvc = svc;
 }
 
-static bool push_touch_rotation(int deg) {
-    if (!opd2404_rot_valid_deg(deg)) return false;
+static bool push_touch_rotation_once(int deg) {
     if (gTouchSvc == IO_OBJECT_NULL) refresh_touch_service();
     if (gTouchSvc == IO_OBJECT_NULL || !gTouchSyncReady) return false;
 
@@ -199,6 +198,20 @@ static bool push_touch_rotation(int deg) {
         return true;
     }
     return false;
+}
+
+static bool push_touch_rotation(int deg) {
+    if (!opd2404_rot_valid_deg(deg)) return false;
+    if (push_touch_rotation_once(deg)) return true;
+    /* 驱动服务可能已重启或句柄失效，释放后重新匹配并重试一次 */
+    if (gTouchSvc != IO_OBJECT_NULL) {
+        IOObjectRelease(gTouchSvc);
+        gTouchSvc = IO_OBJECT_NULL;
+    }
+    gTouchSyncReady = false;
+    gLastSyncedTouchDeg = -1;
+    refresh_touch_service();
+    return push_touch_rotation_once(deg);
 }
 
 static bool read_sensors_status_text(char *buf, size_t cap) {
@@ -249,17 +262,51 @@ static bool read_lock_pref(void) {
 
 static bool query_cover_attached_from_service(io_service_t svc) {
     if (svc == IO_OBJECT_NULL) return false;
+    bool hasAttach = false;
+    bool attachVal = false;
     CFTypeRef v = IORegistryEntryCreateCFProperty(svc, CFSTR(PAD_COVER_ATTACH_KEY), kCFAllocatorDefault, 0);
-    if (!v) return true; /* 服务存在但未显式提供属性时视为已吸合 */
-    bool attached = true;
-    if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
-        attached = CFBooleanGetValue((CFBooleanRef)v);
-    } else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
-        long num = 0;
-        if (CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &num)) attached = (num != 0);
+    if (v) {
+        if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+            hasAttach = true;
+            attachVal = CFBooleanGetValue((CFBooleanRef)v);
+        } else if (CFGetTypeID(v) == CFNumberGetTypeID()) {
+            long num = 0;
+            if (CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &num)) {
+                hasAttach = true;
+                attachVal = (num != 0);
+            }
+        }
+        CFRelease(v);
     }
-    CFRelease(v);
-    return attached;
+
+    char transportBuf[32] = {0};
+    const char *transport = NULL;
+    CFTypeRef tv = IORegistryEntryCreateCFProperty(svc, CFSTR("Transport"), kCFAllocatorDefault, 0);
+    if (tv) {
+        if (CFGetTypeID(tv) == CFStringGetTypeID() &&
+            CFStringGetCString((CFStringRef)tv, transportBuf, sizeof(transportBuf), kCFStringEncodingUTF8)) {
+            transport = transportBuf;
+        }
+        CFRelease(tv);
+    }
+    return opd2404_is_docked_cover_transport(transport, hasAttach, attachVal);
+}
+
+static bool scan_any_docked_cover(void) {
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(PAD_COVER_CLASS), &iter) != KERN_SUCCESS) {
+        return false;
+    }
+    bool docked = false;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        if (!docked && query_cover_attached_from_service(svc)) {
+            docked = true;
+        }
+        IOObjectRelease(svc);
+    }
+    IOObjectRelease(iter);
+    return docked;
 }
 
 static void release_cover_watch(void) {
@@ -316,31 +363,46 @@ static void step_rotation_once(bool forceReadSensor) {
     if (target < 0) return;
     if (target != 0 && !gTouchSyncReady && !gAllowUnrotatedTouch) return;
 
+    int prevDeg = (shown >= 0) ? shown : 0;
     char errBuf[200];
     if (apply_display_rotation(disp, target, errBuf, sizeof(errBuf))) {
         int actual = read_display_degrees(disp);
         if (actual >= 0) {
+            if (!gAllowUnrotatedTouch && !push_touch_rotation(actual)) {
+                os_log(gLog, "触控旋转同步失败，自动回退内屏至 %d° 以防坐标错位", prevDeg);
+                if (actual != prevDeg) {
+                    char revertErr[200];
+                    (void)apply_display_rotation(disp, prevDeg, revertErr, sizeof(revertErr));
+                    int reverted = read_display_degrees(disp);
+                    if (reverted >= 0) opd2404_rotate_note_shown(&gState, reverted);
+                }
+                opd2404_rotate_notify_failed(&gState, monotonic_ms());
+                return;
+            }
             opd2404_rotate_note_shown(&gState, actual);
-            if (gTouchSyncReady) {
-                (void)push_touch_rotation(actual);
+            if (actual != target) {
+                opd2404_rotate_notify_failed(&gState, monotonic_ms());
             }
             os_log(gLog, "自动旋屏：目标 %d° -> 实际 %d°", target, actual);
+        } else {
+            opd2404_rotate_notify_failed(&gState, monotonic_ms());
         }
     } else {
+        opd2404_rotate_notify_failed(&gState, monotonic_ms());
         os_log(gLog, "自动旋屏请求失败（目标 %d°）：%{public}s", target, errBuf);
     }
 }
 
 static void cover_interest_cb(void *refCon, io_service_t service, natural_t messageType, void *messageArgument) {
     (void)refCon;
+    (void)service;
     (void)messageArgument;
     if (messageType == kIOMessageServiceIsTerminated) {
         release_cover_watch();
-        opd2404_rotate_set_cover(&gState, false, &gCfg, monotonic_ms());
+        opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
         step_rotation_once(true);
     } else if (messageType == kIOMessageServicePropertyChange) {
-        bool attached = query_cover_attached_from_service(service);
-        opd2404_rotate_set_cover(&gState, attached, &gCfg, monotonic_ms());
+        opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
         step_rotation_once(true);
     }
 }
@@ -349,29 +411,32 @@ static void drain_cover_matched(void *refCon, io_iterator_t iter) {
     (void)refCon;
     io_service_t svc;
     while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
-        release_cover_watch();
-        gCoverSvc = svc;
-        (void)IOServiceAddInterestNotification(gIoPort, gCoverSvc, kIOGeneralInterest,
-                                               cover_interest_cb, NULL, &gCoverInterest);
-        bool attached = query_cover_attached_from_service(gCoverSvc);
-        opd2404_rotate_set_cover(&gState, attached, &gCfg, monotonic_ms());
+        if (query_cover_attached_from_service(svc)) {
+            release_cover_watch();
+            gCoverSvc = svc;
+            (void)IOServiceAddInterestNotification(gIoPort, gCoverSvc, kIOGeneralInterest,
+                                                   cover_interest_cb, NULL, &gCoverInterest);
+        } else {
+            IOObjectRelease(svc);
+        }
     }
+    opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
     step_rotation_once(true);
 }
 
 static void drain_cover_terminated(void *refCon, io_iterator_t iter) {
     (void)refCon;
     io_service_t svc;
-    bool removed = false;
+    bool any = false;
     while ((svc = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+        any = true;
         if (gCoverSvc != IO_OBJECT_NULL && IOObjectIsEqualTo(svc, gCoverSvc)) {
             release_cover_watch();
-            removed = true;
         }
         IOObjectRelease(svc);
     }
-    if (removed) {
-        opd2404_rotate_set_cover(&gState, false, &gCfg, monotonic_ms());
+    if (any) {
+        opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
         step_rotation_once(true);
     }
 }
@@ -396,12 +461,7 @@ static int run_probe(void) {
     int shown = read_display_degrees(disp);
     refresh_touch_service();
 
-    io_service_t cover = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PAD_COVER_CLASS));
-    bool coverAttached = false;
-    if (cover != IO_OBJECT_NULL) {
-        coverAttached = query_cover_attached_from_service(cover);
-        IOObjectRelease(cover);
-    }
+    bool coverAttached = scan_any_docked_cover();
 
     char status[2048];
     bool hasStatus = read_sensors_status_text(status, sizeof(status));
@@ -445,14 +505,21 @@ static int run_set_degrees(int deg) {
         return 1;
     }
     CGDirectDisplayID disp = builtin_panel_display();
+    int prevDeg = read_display_degrees(disp);
+    if (prevDeg < 0) prevDeg = 0;
     char errBuf[200];
     if (!apply_display_rotation(disp, deg, errBuf, sizeof(errBuf))) {
         fprintf(stderr, "错误：设置屏幕旋转失败（%s）。\n", errBuf);
         return 1;
     }
     int actual = read_display_degrees(disp);
-    if (actual >= 0 && gTouchSyncReady) {
-        (void)push_touch_rotation(actual);
+    if (actual >= 0 && !gAllowUnrotatedTouch && !push_touch_rotation(actual)) {
+        if (actual != prevDeg) {
+            char revertErr[200];
+            (void)apply_display_rotation(disp, prevDeg, revertErr, sizeof(revertErr));
+        }
+        fprintf(stderr, "错误：触控坐标旋转同步失败，已回退内屏方向以防坐标错位。\n");
+        return 1;
     }
     printf("屏幕当前旋转角度：%d°\n", actual);
     return (actual == deg) ? 0 : 1;

@@ -260,7 +260,9 @@ public:
         if (opd2404_builtin_display_uuid(uuid)) {
             setProperty("displayUUID", uuid);
         }
-        setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, 0ULL, 32u);
+        if (&opd2404_touch_set_rotation) {
+            setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, 0ULL, 32u);
+        }
         if (!IOHIDDevice::start(provider)) return false;
         timer = IOTimerEventSource::timerEventSource(this, tick);
         if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
@@ -284,11 +286,12 @@ public:
         if (!num) return kIOReturnBadArgument;
         const uint32_t deg = num->unsigned32BitValue();
         if (!opd2404_touch_rot_valid(deg)) return kIOReturnBadArgument;
-        if (&opd2404_touch_set_rotation && opd2404_touch_set_rotation(static_cast<int>(deg)) != 0) {
+        if (!&opd2404_touch_set_rotation) return kIOReturnUnsupported;
+        if (opd2404_touch_set_rotation(static_cast<int>(deg)) != 0) {
             return kIOReturnBadArgument;
         }
-        setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, static_cast<unsigned long long>(deg), 32u);
-        return kIOReturnSuccess;
+        return setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, static_cast<unsigned long long>(deg), 32u)
+            ? kIOReturnSuccess : kIOReturnNoMemory;
     }
 
     void stop(IOService *provider) override {

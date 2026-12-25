@@ -55,7 +55,7 @@ OSDefineMetaClassAndStructors(PadPanelPen, PadTouchPointer)
 
 static PadPanelPen *panelPen;
 static PadTouchRotationState panelPenRot = {0u, 0u, 0u};
-static bool panelPenActive = false;
+static bool panelPenTipDown = false;
 
 extern "C" void opd2404_pen_start(IOService *provider)
 {
@@ -72,7 +72,7 @@ extern "C" void opd2404_pen_start(IOService *provider)
 
 extern "C" void opd2404_pen_reset()
 {
-    panelPenActive = false;
+    panelPenTipDown = false;
     if (panelPen) panelPen->leaveRange();
 }
 
@@ -84,7 +84,7 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
     if (sum) return;
     const unsigned pressure = (unsigned(p[5]) << 8) | p[6];
     if (p[0] == 0xff || (!pressure && !p[9] && !p[10])) {
-        panelPenActive = false;
+        panelPenTipDown = false;
         panelPen->leaveRange();
         return;
     }
@@ -96,8 +96,9 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
         const int reqDeg = opd2404_touch_get_rotation();
         if (reqDeg >= 0) (void)opd2404_touch_rot_request(&panelPenRot, static_cast<uint32_t>(reqDeg));
     }
-    const uint32_t rot = opd2404_touch_rot_latch(&panelPenRot, panelPenActive ? 0 : 1);
-    panelPenActive = true;
+    /* 悬停（pressure == 0）或新落笔首帧允许锁存新角度；连续落笔书写途中保持原角度防跳变 */
+    const uint32_t rot = opd2404_touch_rot_latch(&panelPenRot, panelPenTipDown ? 0 : 1);
+    panelPenTipDown = (pressure != 0);
     uint32_t outX = y;
     uint32_t outY = 21199u - x;
     int outTiltX = tiltY;
