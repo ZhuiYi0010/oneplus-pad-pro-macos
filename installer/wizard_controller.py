@@ -24,7 +24,7 @@ GIB = layout.GIB
 HOST = Path("/run/installer-host")
 
 
-def parse_scan(text, limit=12):
+def parse_scan(text, limit=8):
     """按信号取每个可显示 SSID 的最强接入点，保留名称中的空格。"""
     found = {}
     for block in re.split(r"(?m)^BSS\s+", text)[1:]:
@@ -42,16 +42,18 @@ def parse_scan(text, limit=12):
         strength = max(0, min(100, round(2 * (float(signal[1]) + 100))))
         secure = bool(re.search(r"(?m)^\s*(?:RSN:|WPA:|capability:.*\bPrivacy\b)", block))
         is_sae = bool(re.search(r"(?m)^\s*\*\s*Authentication suites:.*\bSAE\b", block))
-        entry = dict(ssid=ssid, signal=strength, secure=int(secure))
-        if is_sae:
-            entry["security"] = "wpa3-sae"
-        prev = found.get(ssid)
-        if prev is None or strength > prev["signal"]:
-            if prev is not None and prev.get("security") == "wpa3-sae" and "security" not in entry:
-                entry["security"] = "wpa3-sae"
-            found[ssid] = entry
-        elif is_sae and "security" not in prev:
-            prev["security"] = "wpa3-sae"
+        suites = re.findall(r"(?m)^\s*\*\s*Authentication suites:\s*(.+)$", block)
+        if suites and not any(re.search(r"\b(?:PSK|SAE)\b", s) for s in suites):
+            continue  # 不将企业认证、OWE 等不支持的网络显示为个人密码网络
+        # A transition AP offers two choices. Do not borrow another BSSID's
+        # security mode or signal merely because it advertises the same name.
+        modes = ["wpa3-sae"] if is_sae else []
+        if not is_sae or any(re.search(r"\bPSK\b", suite) for suite in suites):
+            modes.append("wpa2-psk" if secure or suites else "open")
+        for mode in modes:
+            key = (ssid, mode)
+            if key not in found or strength > found[key]["signal"]:
+                found[key] = dict(ssid=ssid, signal=strength, secure=int(mode != "open"), security=mode)
     return sorted(found.values(), key=lambda item: -item["signal"])[:limit]
 
 
@@ -75,7 +77,16 @@ def json_line(obj):
 def probe_device():
     info = tablet_setup.device_info()
     disk = tablet_setup.LocalDisk()
-    table = tablet_setup.executor._parse(info, disk.read_gpt())
+    raw = disk.read_gpt()
+    try:
+        table, pending = tablet_setup.read_layout_for_restore(disk, info, raw)
+    except ValueError:
+        _, table, record = tablet_setup.read_interrupted_install(disk, info, raw)
+        info.update(layout="install_pending", install_receipt=record,
+                    android_gib=table.userdata.size_bytes // GIB,
+                    macos_gib=table.by_name("unixnu-data").size_bytes // GIB)
+        return info
+    info["restore_gpt_pending"] = bool(pending)
     u_part = table.userdata
     info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba,
                 userdata_first_lba=u_part.first_lba, userdata_index=u_part.index)
@@ -125,7 +136,10 @@ class WizardController:
         with self.lock:
             # 已经开始写盘时由 TabletRuntime 持有事务锁，先完成或回滚再交接。
             if not self.host_connected and self.screen != "progress" and self.host_marker.exists():
+                self.ssid = ""
+                self._connected_psk = self._connected_sec = None
                 self.host_connected = True
+                tablet_setup._stop_wifi()
                 self.show("host_usb", status="connected")
             return self.screen == "host_usb"
 
@@ -143,7 +157,8 @@ class WizardController:
                   unlocked=int(info["unlocked"]), layout=self.kind,
                   slot=info.get("current_slot") or "",
                   ota_snapshot=int(ota_blocked_welcome),
-                  can_upgrade=int(installed and not info.get("ota_snapshot_unknown")),
+                  can_upgrade=int(installed and not info.get("ota_snapshot_unknown")
+                                  and not info.get("restore_gpt_pending")),
                   can_restore=int(installed))
 
     def _ota_blocked(self, *, allow_blank_restore: bool = False):
@@ -239,24 +254,35 @@ class WizardController:
             self.network("ssid_unavailable")
             return
         psk = event.get("psk") or None
-        sec = event.get("security") or next(
-            (item.get("security") for item in self.networks if item.get("ssid") == ssid), None
-        )
-        if not psk and sec == "wpa3-sae":
-            sec = None
+        sec = event.get("security")
+        matching = [net for net in self.networks if net["ssid"] == ssid]
+        if not sec:
+            if not psk and any(net["secure"] for net in matching):
+                self.network("join_failed")
+                return
+            modes = {net.get("security") for net in matching if bool(net["secure"]) == bool(psk)}
+            if len(modes) > 1:
+                self.network("choose_security")
+                return
+            sec = next(iter(modes), None)
         try:
             # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
             tablet_setup.wifi_config(ssid, psk, security=sec)
+            if self.action == "install":
+                macos_seed.format_wifi_profile(ssid, psk, security=sec)
         except ValueError:
             self.network("join_failed")
             return
         self.network("connecting")
         try:
-            if ssid != self.ssid or psk != self._connected_psk or sec != self._connected_sec:
-                if sec == "wpa3-sae":
-                    self.connect(ssid, psk, security=sec)
-                else:
-                    self.connect(ssid, psk)
+            if sec == "wpa3-sae":
+                self.connect(ssid, psk, security=sec)
+            else:
+                self.connect(ssid, psk)
+            with self.lock:
+                if self.check_host():
+                    tablet_setup._stop_wifi()
+                    return
                 self.ssid = ssid
                 self._connected_psk = psk
                 self._connected_sec = sec
@@ -274,7 +300,7 @@ class WizardController:
         self.review()
 
     def review(self):
-        local = self.action == "restore"
+        local = self.action in ("restore", "recover-gpt")
         self.show("confirm", action=self.action, keep_android=int(self.keep),
                   android_gib=self.android, macos_gib=self.macos, network_mode="local" if local else "wifi",
                   ssid="" if local else self.ssid, proxy="" if local else self.proxy,
@@ -317,9 +343,22 @@ class WizardController:
     def apply(self):
         if self._ota_blocked(allow_blank_restore=(self.action == "restore" and self.kind == "installed_v2")):
             return
+        if self.action == "recover-gpt":
+            if self.kind != "install_pending":
+                raise ValueError("没有待修复的新装 GPT")
+            with self.lock:
+                if self.check_host():
+                    return
+                self.show("progress", action=self.action, percent=10, step_index=4)
+            tablet_setup.recover_install_gpt(self.info["install_receipt"])
+            self.show("done", action=self.action)
+            return
         params = dict(action=self.action, confirmed=True, serial=self.info["serial"],
                       version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
                       keep_android_data=self.keep, erase_userdata=not self.keep, proxy=self.proxy)
+        if self.action != "restore":
+            params.update(wifi_ssid=self.ssid, wifi_psk=self._connected_psk or "",
+                          wifi_security=self._connected_sec or "")
         if self.action == "install":
             params.update(android_gib=self.android, account_user=self.account_user,
                           account_password=self.account_password, auto_login=self.auto_login,
@@ -342,6 +381,7 @@ class WizardController:
         finally:
             stop.set()
             worker.join()
+        self._connected_psk = None
         self.progress(5)
         self.show("done", action=self.action)
 
@@ -354,9 +394,23 @@ class WizardController:
             if name == "ready" and self.screen is None:
                 self.welcome()
             elif name == "use_host_usb":
+                self.ssid = ""
+                self._connected_psk = self._connected_sec = None
+                tablet_setup._stop_wifi()
                 self.show("host_usb", status="waiting")
             elif name == "select_action" and self.screen == "welcome":
-                self.action = event["action"]
+                action = event["action"]
+                if self.kind == "install_pending":
+                    if action != "recover-gpt":
+                        raise ValueError("新装分区表写入中断，需先确认并修复 GPT")
+                    self.action = action
+                    self.android, self.macos = self.info["android_gib"], self.info["macos_gib"]
+                    self.keep = self.info["install_receipt"]["keep_android_data"]
+                    self.review()
+                    return
+                self.action = action
+                if self.info.get("restore_gpt_pending") and self.action != "restore":
+                    raise ValueError("检测到未完成的原厂 GPT 恢复，只能核实后继续恢复")
                 if self.kind == "installed_legacy":
                     raise ValueError(
                         "检测到旧版三分区双系统布局（缺少 macos_nvram 启动守卫分区），请连接电脑备份数据并先恢复原厂布局后再重新安装"
@@ -388,13 +442,14 @@ class WizardController:
                 else:
                     self.apply()
             elif name == "back":
-                if self.screen == "confirm" and self.action != "restore":
+                if self.screen == "confirm" and self.action not in ("restore", "recover-gpt"):
                     self.network()
                 elif self.screen == "network" and self.action == "install":
                     self.update_storage({})
                 else:
                     self.welcome()
             elif name == "reboot" and event.get("target") in ("android", "macos", "fastboot"):
+                tablet_setup.boot_slot.check_hold()
                 self.reboot(event["target"])
         except f2fs_shrink.F2fsMetadataLockedError as exc:
             self.show("error", code="f2fs_locked", detail=str(exc)[:240])
@@ -420,12 +475,12 @@ class WizardController:
         watcher = threading.Thread(target=monitor, daemon=True)
         watcher.start()
         try:
-            for line in stream:
+            for line in getattr(stream, "buffer", stream):
                 stripped = line.strip()
                 if not stripped:
                     continue
                 try:
-                    payload = json.loads(stripped)
+                    payload = json.loads(stripped.decode("utf-8") if isinstance(stripped, bytes) else stripped)
                 except (ValueError, UnicodeDecodeError):
                     continue
                 if not isinstance(payload, dict):

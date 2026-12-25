@@ -5,6 +5,7 @@
 import argparse
 import json
 from pathlib import Path, PurePosixPath
+import plistlib
 import re
 import shutil
 import subprocess
@@ -54,8 +55,13 @@ def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_pol
                          (root_policies, "root-policies.bin")):
         _copy(source, boot / name)
     _audit_adt(boot)
+    prebuilt.audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8"))
     for table in Path(root_policies).parent.glob("*.vroot"):
         _copy(table, boot / table.name)
+    try:
+        prebuilt.root_policy.load(boot / "root-policies.bin")
+    except ValueError as exc:
+        raise ComplianceError(str(exc)) from exc
 
 
 def _stage_kernel(dest, kernel, startup_json, unixnu_root):
@@ -64,6 +70,7 @@ def _stage_kernel(dest, kernel, startup_json, unixnu_root):
     if not kernel.name.startswith("mach."):
         raise ValueError("需要未预链接的 mach.* 原生内核")
     _copy(kernel, dest / kernel.name)
+    prebuilt.measure_kernel(dest)
     _copy(startup_json, dest / "startup.o.json")
     if unixnu_root:
         core = Path(unixnu_root)
@@ -103,11 +110,20 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         st_daemon.parent.mkdir(parents=True, exist_ok=True)
         st_daemon.write_bytes(macos_seed.securetoken_disable_daemon_plist())
         st_daemon.chmod(0o644)
+    # Reused addons can predate the current reconnect policy.
+    job = dest / "addon" / prebuilt.WIFI_SUPPLICANT[-1]
+    if job.is_file():
+        daemon = plistlib.loads(job.read_bytes())
+        daemon["ThrottleInterval"] = 1
+        job.write_bytes(plistlib.dumps(daemon))
     _copy(cdhashes, dest / "cdhashes.json")
     hashes = json.loads((dest / "cdhashes.json").read_bytes())
     if not isinstance(hashes, list) or any(not isinstance(h, str) or not re.fullmatch(
             r"[0-9a-fA-F]{40}", h) for h in hashes):
         raise ValueError("cdhashes.json 需要包含 40 位十六进制摘要的列表")
+    supplicant_hash = prebuilt.supplicant_cdhash(dest / "addon")
+    if supplicant_hash not in {h.lower() for h in hashes}:
+        hashes.append(supplicant_hash)
     for label, package, validate in (
             ("boot-switch", boot_switch, stage.stage_boot_switch_into_addon),
             ("pad-companion", companion, stage.stage_companion_into_addon),
@@ -132,6 +148,7 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             target.chmod(mode)
         validate({}, [], folder, required=True)
     (dest / "cdhashes.json").write_text(json.dumps(hashes) + "\n", encoding="utf-8")
+    prebuilt.require_board_userland(dest)
 
 
 REQUIRED_USERLAND_PACKAGES = (
@@ -143,7 +160,10 @@ REQUIRED_USERLAND_PACKAGES = (
 
 
 def _audit_image(image, *, expected_version=None):
-    info = inspect_installer_img(image)
+    try:
+        info = inspect_installer_img(image, action="install")
+    except ValueError as exc:
+        raise ComplianceError(str(exc)) from exc
     files = set(info["files"])
     for name in info["files"]:
         _audit_name(name)
@@ -156,7 +176,11 @@ def _audit_image(image, *, expected_version=None):
         raw_ver = extract_ramdisk_file(image, "opt/caihong/VERSION").decode("utf-8").strip()
     except (ValueError, UnicodeDecodeError) as exc:
         raise ComplianceError(f"发布安装镜像缺少有效的 /opt/caihong/VERSION: {exc}") from exc
+    if not raw_ver:
+        raise ComplianceError("发布安装镜像内置 VERSION 为空")
     img_version = prebuilt._version(raw_ver)
+    if raw_ver != img_version:
+        raise ComplianceError("发布安装镜像内置 VERSION 必须使用规范版本号")
     if expected_version is not None and img_version != prebuilt._version(expected_version):
         raise ComplianceError(
             f"发布安装镜像内置版本 {img_version!r} 与发布版本 {prebuilt._version(expected_version)!r} 不一致"
@@ -167,6 +191,7 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
+        prebuilt.require_board_userland(dest)
         cdhashes_path = dest / "cdhashes.json"
         if not cdhashes_path.is_file():
             raise ComplianceError("发布用户态归档缺少 cdhashes.json")
@@ -204,7 +229,7 @@ def verify_release(directory):
     has_installer = "installer" in manifest
     _audit_userland_archive(
         directory / manifest["archives"]["userland"]["filename"],
-        require_all_packages=has_installer,
+        require_all_packages=True,
     )
     if has_installer:
         _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])

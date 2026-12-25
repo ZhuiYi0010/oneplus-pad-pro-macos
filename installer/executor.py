@@ -8,10 +8,10 @@ import subprocess
 from typing import Protocol
 
 from tools import boot_hook
-from . import boot_guard
+from . import boot_guard, boot_slot
 from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot, parse_boot_header
 from .host import HostTransport, prepare_esp
-from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_layout
+from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_at_esp_lba, plan_layout
 from .state import InstallState, atomic_write, file_sha256, save_json, sha256, work_lock
 
 TRIPLET_A = ("init_boot_a", "vendor_boot_a", "boot_a")
@@ -64,7 +64,7 @@ class DeviceTransport(Protocol):
     def write_partition(self, name: str, path: Path) -> None: ...
     def digest(self, name: str, size: int) -> str: ...
     def erase(self, name: str) -> None: ...
-    def shrink(self, old_size: int, new_size: int) -> None: ...
+    def shrink(self, before: GPT, new_size: int) -> None: ...
     def trial_boot(self, image: Path) -> bool: ...
     def switch(self, target: str, no_reboot: bool) -> None: ...
 
@@ -146,9 +146,7 @@ def _preflight(info, *, expected_slot=None, allow_erased_metadata=False):
     checked = dict(info) if isinstance(info, dict) else info
     if (allow_erased_metadata and isinstance(checked, dict)
             and checked.get("ota_snapshot_unknown") and not checked.get("ota_snapshot_pending")):
-        # 仅豁免因本次已核实擦除（或全零空白）导致 metadata 分区无文件系统的单一未知来源，保留其他探测异常阻断
-        unknown_reason = checked.get("ota_unknown_reason")
-        if unknown_reason in (None, "", "metadata_unmountable", "metadata_blank", "metadata_erased", "metadata_missing"):
+        if checked.get("ota_unknown_reason") == "metadata_blank":
             checked["ota_snapshot_unknown"] = False
     result = evaluate_baseline_and_downgrade(checked)
     _need(result.ready, f"{result.status} {result.message}")
@@ -277,16 +275,77 @@ def _gpt_hash(table):
     return sha256(table.primary + table.backup)
 
 
-def _apply(t, before, after, *, on_gpt_written=None):
+def _apply(t, before, after, *, on_gpt_written=None, mixed_only=False):
     raw = t.read_gpt()
+    if mixed_only:
+        _need(raw == (before.primary, after.backup), "恢复写入前 GPT 发生变化")
     if raw != _raw(after):
         _need(raw in (_raw(before), (before.primary, after.backup)), "GPT 在执行期间变化")
         t.write_gpt(*_raw(after))
     _need(t.read_gpt() == _raw(after), "主备 GPT 回读不符")
-    if on_gpt_written is not None:
-        on_gpt_written()
-    t.refresh(after)
-    _need(t.read_gpt() == _raw(after), "刷新后的 GPT 不匹配")
+    try:
+        if on_gpt_written is not None:
+            on_gpt_written()
+    finally:
+        t.refresh(after)
+        _need(t.read_gpt() == _raw(after), "刷新后的 GPT 不匹配")
+
+
+def _external_gpt_plan(t, folder, record):
+    """Accept only the exact secondary-first transition described by this export."""
+    info = t.query()
+    t.require_recovery()
+    action = record.get("action")
+    _need(action in ("install", "restore") and info.get("serial") == record.get("serial")
+          and record.get("slot") == normalize_slot(info["current_slot"]), "外置事务设备、槽位或操作不匹配")
+    for key in ("model", "project_id"):
+        live = info.get("source_model", info.get("model")) if key == "model" else info.get(key)
+        _need(not record.get(key) or not live or str(live) == str(record[key]), "外置事务机型或项目号不匹配")
+    _preflight(info, expected_slot=record["slot"], allow_erased_metadata=action == "restore")
+    if action == "restore":
+        _need(info.get("ota_unknown_reason") == "metadata_blank" and info.get("ota_snapshot_unknown")
+              and not info.get("ota_snapshot_pending"), "恢复的 metadata 尚未确认全零")
+    names = ("manifest.json", *GPT_FILES, *slot_boot_files(record["slot"]))
+    _need(isinstance(record.get("files"), dict) and set(record["files"]) == set(names)
+          and isinstance(record.get("stages"), list) and "backup_verified" in record["stages"],
+          "外置事务备份未完成")
+    for name in names:
+        path, item = folder / name, record["files"][name]
+        _need(not path.is_symlink() and path.is_file() and isinstance(item, dict)
+              and type(item.get("size")) is int and 0 < path.stat().st_size == item["size"] <= 256 << 20
+              and file_sha256(path) == item["sha256"], f"外置备份不完整 {name}")
+    stock = _parse(info, tuple((folder / name).read_bytes() for name in GPT_FILES))
+    _need(record.get("disk_guid") == stock.disk_guid and detect_layout(stock) == "stock", "外置原厂表不匹配")
+    v2 = plan_at_esp_lba(stock, record.get("v2_esp_lba")).gpt
+    before, target = (stock, v2) if action == "install" else (v2, stock)
+    _need(record.get("original_gpt") == _gpt_hash(before) and record.get("planned_gpt") == _gpt_hash(target),
+          "外置事务布局摘要不符")
+    _, hashes = _verify_backup(t, folder, info, v2)
+    for part in slot_triplet(record["slot"]):
+        _need(t.digest(part, t.partition_size(part)) == hashes[part + ".img"], f"引导状态不匹配 {part}")
+    _need(t.read_gpt() == (before.primary, target.backup), "仅支持事务中旧主表与新备份表精确匹配的中间状态")
+    return before, target
+
+
+def cmd_recover_gpt(t, opts):
+    folder = Path(_opt(opts, "backup"))
+    with work_lock(folder):
+        record = json.loads((folder / "transaction.json").read_bytes())
+        _need(isinstance(record, dict), "外置事务格式错误")
+        before, target = _external_gpt_plan(t, folder, record)
+        print(f"已核对 {record['action']} 的中间状态，目标为 {detect_layout(target)}，不会继续安装或清除")
+        if not _opt(opts, "execute", False):
+            print("只读预览，未写入分区表")
+            return target
+        _need(_external_gpt_plan(t, folder, record) == (before, target), "恢复期间磁盘状态发生变化")
+        _apply(t, before, target, mixed_only=True)
+        record["stages"].append("gpt_recovered")
+        try:
+            save_json(folder / "transaction.json", record)
+        except OSError as exc:
+            raise RuntimeError("GPT 已回读并刷新，电脑记录保存失败，请核对双表后再操作") from exc
+        print("已提交并复核两份 GPT，请继续核对分区和引导状态")
+        return target
 
 
 def _input(opts, key):
@@ -319,12 +378,14 @@ class _Transaction:
             and self.state.serial == self.info.get("serial")
             and "erase_metadata" in self.state.completed_steps
         )
-        if resuming_erased and isinstance(self.info, dict) and not self.info.get("ota_unknown_reason"):
-            if self.info.get("ota_snapshot_unknown") and not self.info.get("ota_snapshot_pending"):
-                self.info = dict(self.info, ota_unknown_reason="metadata_erased")
-        _preflight(self.info, allow_erased_metadata=resuming_erased)
+        blank_restore = (operation == "restore-android" and _opt(opts, "erase_userdata") is True
+                         and self.info.get("ota_unknown_reason") == "metadata_blank")
+        _preflight(self.info, allow_erased_metadata=resuming_erased or blank_restore)
         self.slot = normalize_slot(self.info["current_slot"])
         if self.execute:
+            for directory in (work / "backup", _opt(opts, "backup")):
+                if directory:
+                    boot_slot.check_hold(Path(directory) / "boot-lun-gpt/installer-hold")
             t.require_recovery()
         self.live = t.read_gpt()
         if self.state:
@@ -337,6 +398,9 @@ class _Transaction:
         else:
             self.before = _parse(self.info, self.live)
         self.layout = detect_layout(self.before)
+        self.blank_restore = blank_restore and self.layout == "installed_v2"
+        if blank_restore:
+            _need(self.blank_restore or resuming_erased, "空白 metadata 仅允许恢复已安装的双系统")
 
     def start(self, target, folder, inputs):
         manifest = str((folder / "manifest.json").resolve()) if folder else None
@@ -362,7 +426,12 @@ class _Transaction:
         self.step("preflight", lambda: None)
 
     def step(self, name, action):
+        progress = getattr(self.t, "step_progress", None)
+        if progress and name not in self.state.completed_steps and name not in ("preflight", "complete"):
+            progress("tx_start:" + name)
         self.state.step(self.work, name, action)
+        if progress and name not in ("preflight", "complete"):
+            progress("tx:" + name)
 
     def partition(self, target, *, on_gpt_written=None):
         def apply():
@@ -417,6 +486,8 @@ def _install(tx):
         print("当前为只读预览，未写入任何分区；确认无误后添加 --execute 执行。")
         return plan
     _need(erase != keep, "执行需要 --erase-userdata 或 --keep-android-data")
+    if erase and hasattr(t, "check_metadata_target"):
+        t.check_metadata_target()
     paths = {k: _input(opts, k) for k in ("root_image", "data_image", "esp_image")}
     if mode == "stage0":
         paths.update(stage0=_input(opts, "stage0"), uefi=_input(opts, "uefi"))
@@ -424,6 +495,8 @@ def _install(tx):
         paths["stock_boot_backup"] = _input(opts, "stock_boot_backup")
     for key, part_name in (("root_image", "unixnu-root"), ("data_image", "unixnu-data")):
         _need(paths[key].stat().st_size <= plan.gpt.by_name(part_name).size_bytes, f"{key} 超出分区")
+    if hasattr(t, "validate_install_images"):
+        t.validate_install_images(paths["root_image"], paths["data_image"], paths["esp_image"])
     hashes = {key: file_sha256(path) for key, path in paths.items()}
     folder = work / "backup"
     tx.start(plan.gpt, folder, dict(hashes, erase=erase, boot_mode=mode))
@@ -445,29 +518,34 @@ def _install(tx):
     _need(t.read_gpt() == tx.live, "准备期间 GPT 已变化")
     erased_before_shrink = (not keep) and ("erase_metadata" in tx.state.completed_steps)
     live_before_shrink = t.query()
-    if erased_before_shrink and isinstance(live_before_shrink, dict) and not live_before_shrink.get("ota_unknown_reason"):
-        if live_before_shrink.get("ota_snapshot_unknown") and not live_before_shrink.get("ota_snapshot_pending"):
-            live_before_shrink = dict(live_before_shrink, ota_unknown_reason="metadata_erased")
     _preflight(live_before_shrink, expected_slot=slot, allow_erased_metadata=erased_before_shrink)
     if keep:
-        tx.step("shrink", lambda: t.shrink(tx.before.userdata.size_bytes,
+        tx.step("shrink", lambda: t.shrink(tx.before,
                                            plan.gpt.userdata.size_bytes))
-    else:
-        for name in ("userdata", "metadata"):
-            tx.step("erase_" + name, lambda name=name: t.erase(name))
     tx.partition(plan.gpt)
-    for step, name, key in (("write_root", "unixnu-root", "root_image"),
-                            ("write_data", "unixnu-data", "data_image")):
-        tx.step(step, lambda name=name, key=key: _write(t, name, paths[key], hashes[key], full=False))
     tx.step("write_boot_esp", lambda: _write(t, "unixnu-boot", esp, esp_hash))
 
     def init_guard():
         path = work / "guard.img"
-        data = bytes(plan.gpt.by_name("macos_nvram").size_bytes)
+        data = boot_guard.initial_image(plan.gpt.by_name("macos_nvram").size_bytes)
         atomic_write(path, data)
         _write(t, "macos_nvram", path, sha256(data))
 
     tx.step("init_nvram", init_guard)
+    # Keep the independently verified host backup until the new on-device
+    # recovery copy is readable. Never discard the old, pre-resize userdata node.
+    _need(t.read_gpt() == _raw(plan.gpt), "恢复分区写入后 GPT 发生变化")
+    _need(t.digest("unixnu-boot", esp.stat().st_size) == esp_hash, "平板原厂备份回读失败")
+    if erase:
+        _need(t.partition_size("userdata") == plan.gpt.userdata.size_bytes, "userdata 映射未刷新")
+        fresh = t.query()
+        _need(fresh["serial"] == tx.info["serial"], "设备序列号已改变")
+        _preflight(fresh, expected_slot=slot, allow_erased_metadata=erased_before_shrink)
+        for name in ("userdata", "metadata"):
+            tx.step("erase_" + name, lambda name=name: t.erase(name))
+    for step, name, key in (("write_root", "unixnu-root", "root_image"),
+                            ("write_data", "unixnu-data", "data_image")):
+        tx.step(step, lambda name=name, key=key: _write(t, name, paths[key], hashes[key], full=False))
     if mode == "stage0":
         def trial():
             _need(t.trial_boot(hooked) is True, f"试启动未确认，保留原 {boot_part}")
@@ -475,21 +553,26 @@ def _install(tx):
         tx.step("trial_boot", trial)
         erased_meta = (not keep) and ("erase_metadata" in tx.state.completed_steps)
         live_before_commit = t.query()
-        if erased_meta and isinstance(live_before_commit, dict) and not live_before_commit.get("ota_unknown_reason"):
-            if live_before_commit.get("ota_snapshot_unknown") and not live_before_commit.get("ota_snapshot_pending"):
-                live_before_commit = dict(live_before_commit, ota_unknown_reason="metadata_erased")
         _preflight(live_before_commit, expected_slot=slot, allow_erased_metadata=erased_meta)
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
                                                            original[stock.name], slot=slot))
-        if hasattr(t, "mark_boot_slot_successful"):
-            def _mark_install_slot():
-                try:
-                    t.mark_boot_slot_successful(slot, backup_dir=folder)
-                except TypeError:
-                    t.mark_boot_slot_successful(slot)
-            tx.step(f"mark_{boot_part}_successful", _mark_install_slot)
+        mark_transaction_slot(tx, folder)
     return tx.finish()
+
+
+def mark_transaction_slot(tx, backup_dir):
+    marker = getattr(tx.t, "mark_boot_slot_successful", None)
+    if marker is None:
+        return False
+
+    def mark():
+        changed = marker(tx.slot, backup_dir=backup_dir)
+        _need(type(changed) is bool, "启动槽未完成双表校验")
+        tx.state.details["boot_slot_changed"] = changed
+
+    tx.step(f"mark_{slot_boot_partition(tx.slot)}_successful", mark)
+    return True
 
 
 def _update(tx):
@@ -513,7 +596,10 @@ def _update(tx):
             paths["boot_image"] = _input(opts, "boot_image")
         else:
             paths.update(stage0=_input(opts, "stage0"), uefi=_input(opts, "uefi"))
-    tx.start(tx.before, None, {key: file_sha256(p) for key, p in paths.items()})
+    inputs = {key: file_sha256(p) for key, p in paths.items()}
+    if _opt(opts, "esp_preassembled", False):
+        inputs["previous_esp"] = _opt(opts, "previous_esp_digest")
+    tx.start(tx.before, None, inputs)
     if "complete" in tx.state.completed_steps:
         return tx.finish()
     t.refresh(tx.before)
@@ -522,11 +608,17 @@ def _update(tx):
         # 平板本地组装已在单次构建中写入 EFI/PREV 与 EFI/CAIHONG/backup，避免在 /run tmpfs 重复导出两份 1 GiB 镜像。
         esp = paths["esp_image"]
         digest = file_sha256(esp)
+        previous = _input(opts, "previous_esp")
+        saved = _opt(opts, "previous_esp_digest")
+        _need(saved and file_sha256(previous) == saved, "升级前 ESP 备份发生变化")
     else:
         previous = work / "previous-esp.img"
-        tx.stage("backup_esp", previous, lambda: t.dump_esp(previous))
+        saved = tx.stage("backup_esp", previous, lambda: t.dump_esp(previous))
         esp = work / "prepared-esp.img"
         digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
+        if hasattr(t, "esp_root_policy"):
+            _need(t.esp_root_policy(esp) == t.esp_root_policy(previous),
+                  "升级镜像的根窗口与现有系统不一致")
     if update_boot:
         old = work / "previous-boot.img"
         original = tx.stage("backup_boot", old, lambda: atomic_write(old, _full_read(t, boot_part)))
@@ -547,32 +639,140 @@ def _update(tx):
         updated = tx.stage("prepare_boot", new, build)
         _need(new.stat().st_size == old.stat().st_size, f"{boot_part} 容量不匹配")
 
-    _preflight(t.query(), expected_slot=slot)
-    tx.step("write_boot_esp", lambda: _write(t, "unixnu-boot", esp, digest))
+    before_guard = work / "previous-guard.img"
+    guard_digest = tx.stage("backup_guard", before_guard,
+                            lambda: atomic_write(before_guard, _full_read(t, "macos_nvram")))
+    guard = work / "guard.img"
 
-    def reset_guard():
-        data = bytearray(_full_read(t, "macos_nvram"))
+    def prepare_guard():
+        data = bytearray(before_guard.read_bytes())
         state = boot_guard.load(data)
         fresh = boot_guard.clear(state)
-        if fresh == state:
-            return
-        offset = fresh.slot * boot_guard.SLOT_BYTES
-        data[offset:offset + boot_guard.RECORD_BYTES] = boot_guard.encode(fresh)
-        path = work / "guard.img"
-        atomic_write(path, data)
-        _write(t, "macos_nvram", path, sha256(data))
+        if fresh != state:
+            offset = fresh.slot * boot_guard.SLOT_BYTES
+            data[offset:offset + boot_guard.RECORD_BYTES] = boot_guard.encode(fresh)
+        atomic_write(guard, data)
 
-    tx.step("reset_guard", reset_guard)
+    cleared = tx.stage("prepare_guard", guard, prepare_guard)
+    changes = [("write_boot_esp", "unixnu-boot", previous, saved, esp, digest),
+               ("reset_guard", "macos_nvram", before_guard, guard_digest, guard, cleared)]
     if update_boot:
-        tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, new, updated, old, original, slot=slot))
-    if hasattr(t, "mark_boot_slot_successful"):
-        def _mark_update_slot():
+        changes.append((f"commit_{boot_part}", boot_part, old, original, new, updated))
+    return _commit_update(tx, changes)
+
+
+class UpdateRollbackError(RuntimeError):
+    """The caller must retain undo files until the incomplete rollback is resolved."""
+
+
+
+def _commit_update(tx, changes):
+    """One undo set for both RAM and host upgrades, including partial writes."""
+    t, state = tx.t, tx.state
+
+    def check_target():
+        live = t.query()
+        _preflight(live, expected_slot=tx.slot)
+        _need(live["serial"] == state.serial and t.read_gpt() == _raw(tx.before),
+              "升级期间设备或 GPT 发生变化")
+        t.require_recovery()
+        if hasattr(t, "check_update_mapping"):
+            t.check_update_mapping(tx.before)
+
+    check_target()
+    # Validate every undo source before the first write. An interrupted
+    # transaction can be ahead of its journal by exactly the in-flight step.
+    done = state.completed_steps
+    details = state.details
+    residue = details.setdefault("rollback_residue", {})
+    sources = {part: saved for _, part, _, saved, _, _ in changes}
+    _need(details.setdefault("rollback_sources", sources) == sources, "恢复来源与原升级事务不符")
+    undo = []
+    for step, part, old, saved, new, wanted in changes:
+        size = t.partition_size(part)
+        _need(size == old.stat().st_size == new.stat().st_size and
+              file_sha256(old) == saved and file_sha256(new) == wanted,
+              f"{part} 镜像、备份或分区容量不匹配")
+        actual = t.digest(part, size)
+        if actual == saved:
+            if step in done and saved != wanted:
+                _need(details.get("rolling_back"), f"{part} 已提交内容发生变化")
+                done.remove(step)
+        else:
+            _need((step in done or details.get("writing_update") == step)
+                  and (actual == wanted or (details.get("rolling_back") and residue.get(part) == actual)),
+                  f"{part} 当前内容与升级事务不匹配")
+            undo.append((step, part, old, saved, wanted))
+            if step not in done and actual == wanted:
+                done.append(step)
+
+    writing = None
+    try:
+        if details.get("rolling_back"):
+            raise RuntimeError("上次升级回滚未完成，先恢复原版本")
+        for step, part, old, saved, new, wanted in changes:
+            if step in done or saved == wanted:
+                tx.step(step, lambda: None)
+                continue
+            check_target()
+            _need(t.digest(part, old.stat().st_size) == saved, f"写入前 {part} 已改变")
+            details["writing_update"] = step
+            state.save(tx.work)
+            undo.append((step, part, old, saved, wanted))
+            writing = step
+            tx.step(step, lambda: _write(t, part, new, wanted))
+            writing = None
+        details.pop("writing_update", None)
+        if slot_boot_partition(tx.slot) in sources:
+            check_target()
+            mark_transaction_slot(tx, tx.work / "backup")
+        return tx.finish()
+    except boot_slot.BootSlotDamagedError:
+        # Leave the ESP (including boot-LUN backups) and all undo sources intact.
+        raise
+    except Exception as error:
+        details["rolling_back"] = True
+        if "complete" in done:
+            done.remove("complete")
+        failures = []
+        # Even if the RAM journal is full, do not skip the actual recovery.
+        with suppress(OSError):
+            state.save(tx.work)
+        for step, part, old, saved, wanted in reversed(undo):
+            restoring = False
             try:
-                t.mark_boot_slot_successful(slot, backup_dir=work / "backup")
-            except TypeError:
-                t.mark_boot_slot_successful(slot)
-        tx.step(f"mark_{boot_part}_successful", _mark_update_slot)
-    return tx.finish()
+                check_target()
+                size = t.partition_size(part)
+                _need(size == old.stat().st_size and file_sha256(old) == saved,
+                      f"{part} 备份已改变")
+                actual = t.digest(part, size)
+                if actual != saved:
+                    _need(actual == wanted or step == writing or residue.get(part) == actual,
+                          f"{part} 已被其他操作修改")
+                    restoring = True
+                    _write(t, part, old, saved)
+                residue.pop(part, None)
+                if step in done:
+                    done.remove(step)
+            except Exception as rollback_error:
+                failures.append(f"{part} {rollback_error}")
+                if restoring or step == writing:
+                    with suppress(Exception):
+                        residue[part] = t.digest(part, old.stat().st_size)
+            with suppress(OSError):
+                state.save(tx.work)
+        if not failures:
+            details.pop("writing_update", None)
+            details.pop("rolling_back", None)
+        try:
+            state.save(tx.work)
+        except OSError as save_error:
+            if not failures:
+                raise RuntimeError(f"分区已恢复，写入事务记录失败 {save_error}") from error
+            failures.append(f"写入事务记录失败 {save_error}")
+        if failures:
+            raise UpdateRollbackError(f"升级失败 {error}，回滚未完成 " + "，".join(failures)) from error
+        raise
 
 
 def _restore(tx):
@@ -586,15 +786,17 @@ def _restore(tx):
         print("只读预览")
         return table
     _need(_opt(opts, "erase_userdata") is True, "恢复需要 --erase-userdata")
+    if hasattr(t, "check_metadata_target"):
+        t.check_metadata_target()
     tx.start(table, folder, dict(manifest=file_sha256(folder / "manifest.json")))
     if "complete" in tx.state.completed_steps:
         return tx.finish()
     erased_meta = "erase_metadata" in tx.state.completed_steps
     live_restore = t.query()
-    if erased_meta and isinstance(live_restore, dict) and not live_restore.get("ota_unknown_reason"):
-        if live_restore.get("ota_snapshot_unknown") and not live_restore.get("ota_snapshot_pending"):
-            live_restore = dict(live_restore, ota_unknown_reason="metadata_erased")
-    _preflight(live_restore, expected_slot=target_slot, allow_erased_metadata=erased_meta)
+    _need(live_restore["serial"] == tx.info["serial"], "恢复设备序列号已改变")
+    _need(t.read_gpt() == tx.live, "恢复前 GPT 发生变化")
+    _preflight(live_restore, expected_slot=target_slot,
+               allow_erased_metadata=erased_meta or tx.blank_restore)
     if not bool(_opt(opts, "allow_mismatched_baseline")):
         for companion_part in triplet[:2]:
             if "restore_" + companion_part in tx.state.completed_steps:
@@ -612,9 +814,21 @@ def _restore(tx):
             _need(t.digest(name, t.partition_size(name)) == hashes[filename], f"{name} 恢复后发生变化")
         else:
             tx.step("restore_" + name, lambda name=name, filename=filename: _write(t, name, folder / filename, hashes[filename]))
-    tx.partition(table)
-    for name in ("userdata", "metadata"):
-        tx.step("erase_" + name, lambda name=name: t.erase(name))
+    # 平板的恢复入口依赖当前 ESP。先清空并核实各数据区及 metadata，
+    # 将原厂 GPT 切换作为最后一步，恢复后无需再定位已消失的双系统标签。
+    discard = getattr(t, "discard_installed_volume", None)
+    if discard and tx.layout == "installed_v2":
+        for name in ("userdata", "unixnu-root", "unixnu-data"):
+            tx.step("erase_" + name, lambda name=name: discard(tx.before, name))
+        tx.step("erase_metadata", lambda: t.erase("metadata"))
+        prepare = getattr(t, "prepare_restore_commit", None)
+        if prepare:
+            tx.step("restore_checkpoint", lambda: prepare(tx.before, table, folder, tx.info, target_slot))
+        tx.partition(table)
+    else:
+        tx.partition(table)
+        for name in ("userdata", "metadata"):
+            tx.step("erase_" + name, lambda name=name: t.erase(name))
     return tx.finish()
 
 

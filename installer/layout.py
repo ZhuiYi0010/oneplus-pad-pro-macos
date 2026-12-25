@@ -298,7 +298,6 @@ def build_synthetic_gpt(total_sectors=60_817_408, *, userdata_first_lba=START,
 def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
     current = detect_layout(gpt)
     u_part = gpt.userdata
-    u_idx = u_part.index
     u_start = u_part.first_lba
     _require(sum(x is not None for x in (macos_gib, android_gib)) + bool(keep_existing) <= 1,
              "分区大小选项互斥")
@@ -316,6 +315,40 @@ def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
         if android_gib is None:
             android_gib = 128 if gpt.total_sectors * SECTOR >= 400 * GIB else 64
         start = (u_start + android_gib * GIB // SECTOR + ALIGN - 1) // ALIGN * ALIGN
+    return plan_at_esp_lba(gpt, start)
+
+
+def interrupted_install_tables(primary, backup, total):
+    """Recognize only a stock primary and the exact deterministic v2 secondary."""
+    _require(len(primary) >= 2 * SECTOR and len(backup) >= SECTOR and
+             backup[-SECTOR:][:8] == b"EFI PART", "缺少有效的两份 GPT 头")
+    header = primary[SECTOR:2 * SECTOR]
+    a, b = region_sizes(header)
+    _require((len(primary), len(backup)) == (a * SECTOR, b * SECTOR), "GPT 区域长度错误")
+    p, _ = _check_header(header, total, True)
+    q, lba = _check_header(backup[-SECTOR:], total, False)
+    _require(p[:-1] == q[:-1] and p[-1] != q[-1], "分区表不属于同一磁盘或未发生切换")
+    count, size = p[3:5]
+    entries = primary[2 * SECTOR:2 * SECTOR + count * size]
+    original = _rebuild(bytearray(primary), bytearray(backup), entries)
+    _require(original[0] == primary, "原厂主表摘要不符")
+    stock = parse_gpt(*original, total)
+    _require(detect_layout(stock) == "stock" and stock.userdata_index < count, "非原厂主表")
+    offset = (lba - total + b) * SECTOR
+    _require(0 <= offset and offset + count * size <= len(backup) - SECTOR, "备表数组越界")
+    esp_lba = _ENTRY.unpack_from(backup, offset + stock.userdata_index * size)[2]
+    target = plan_at_esp_lba(stock, esp_lba).gpt
+    _require(target.backup == backup, "备表与原厂表推导出的安装目标不符")
+    return stock, target
+
+
+def plan_at_esp_lba(gpt, start):
+    """Recreate the deterministic v2 entries from a verified stock table."""
+    u_idx = gpt.userdata_index
+    u_start = gpt.userdata.first_lba
+    end = gpt.last_usable_lba + 1
+    _require(type(start) is int and start % ALIGN == 0 and u_idx + len(TAIL) <= gpt.entry_count,
+             "ESP 对齐或分区表容量无效")
     _require((start - u_start) * SECTOR >= CFG["min_android_gib"] * GIB, "Android 至少需要 24 GiB")
     _require((end - start) * SECTOR >= sum(s[2] for s in TAIL), "数据分区至少需要 32 GiB")
     size = gpt.entry_size

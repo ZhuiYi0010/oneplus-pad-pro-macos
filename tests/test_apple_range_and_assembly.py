@@ -21,7 +21,11 @@ import zipfile
 from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
+from tests.synthetic_fixtures import zap_nodes, wifi_kernel
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy
+from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
+    make_board_userland,
     make_valid_adt_template,
     make_valid_gmu_fw,
     make_valid_nt36532_fw,
@@ -216,12 +220,16 @@ class AppleTests(unittest.TestCase):
         stage.mkdir()
         boot_stage.mkdir()
         cache.mkdir()
-        (stage / "test").write_bytes(b"stage")
+        (stage / "mach.native").write_bytes(wifi_kernel() + make_policy_anchor())
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
+        (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
+        (boot_stage / "root-policies.bin").write_bytes(make_root_policy())
         (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
         release = self.base / "release"
-        pack_release({"boot": boot_stage, "kernel": stage, "userland": stage}, release)
+        userland = self.base / "board-userland"
+        make_board_userland(userland)
+        pack_release({"boot": boot_stage, "kernel": stage, "userland": userland}, release)
         for key, data in inputs().items():
             (cache / key).write_bytes(data)
 
@@ -303,11 +311,12 @@ class AppleTests(unittest.TestCase):
         adt_tpl, slots = make_valid_adt_template()
         (boot / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot / "identity-offsets.json").write_text(json.dumps(slots))
-        (boot / "unixnu.toml").write_text('version = "new"')
-        (dirs["kernel"] / "mach.native").write_bytes(b"native")
+        (boot / "unixnu.toml").write_bytes(BOOT_TOML)
+        (boot / "root-policies.bin").write_bytes(make_root_policy())
+        (dirs["kernel"] / "mach.native").write_bytes(wifi_kernel() + make_policy_anchor())
         (userland / "addon").mkdir()
         (userland / "addon/app").write_bytes(b"app")
-        (userland / "cdhashes.json").write_text(json.dumps(["ef" * 20]))
+        make_board_userland(userland)
         release, cache, vendor = [self.base / n for n in ("release", "cache", "vendor")]
         cache.mkdir()
         vendor.mkdir()
@@ -320,7 +329,7 @@ class AppleTests(unittest.TestCase):
         work.mkdir()
         (work / "boot.fat").write_bytes(b"old")
         plan = a.plan_assembly(release, cache, work, mode="upgrade", serial="mock-alpha", firmware_dir=vendor)
-        policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
+        policy = make_root_policy()
         legacy_ecid = bytes.fromhex("0102030405060708")
         old_installed_adt, _ = make_valid_adt_template(chip_id_bytes=legacy_ecid)
 
@@ -348,7 +357,7 @@ class AppleTests(unittest.TestCase):
                 (previous / "kernel.macho.adt").write_bytes(old_installed_adt)
 
         def prelink(_, stage):
-            (stage / "kernel.macho").write_bytes(b"kernel")
+            (stage / "kernel.macho").write_bytes(make_policy_anchor())
 
         empty_fw = self.base / "empty-fw"
         empty_fw.mkdir()
@@ -373,8 +382,9 @@ class AppleTests(unittest.TestCase):
         (stage / "boot/identity-offsets.json").write_text(json.dumps(offsets))
         cache = self.base / "adt-cache"
         cache.mkdir()
-        policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
+        policy = make_root_policy()
         (cache / "root-policies.bin").write_bytes(policy)
+        (stage / "kernel.macho").write_bytes(make_policy_anchor())
 
         touch_payload = make_valid_nt36532_fw(seed=3)
         gmu_payload = make_valid_gmu_fw()
@@ -393,7 +403,7 @@ class AppleTests(unittest.TestCase):
         fdt_12g = self.base / "live_12g.fdt"
         mem_reg = struct.pack(">QQQQ", 0x80000000, 0x80000000, 0x880000000, 0x280000000)
         from tests.test_boot_v2_and_device_firmware import _make_fdt
-        fdt_12g.write_bytes(_make_fdt([("memory@80000000", {"device_type": b"memory\0", "reg": mem_reg})]))
+        fdt_12g.write_bytes(_make_fdt([*zap_nodes(), ("memory@80000000", {"device_type": b"memory\0", "reg": mem_reg})]))
 
         plan = a.AssemblyPlan(
             prebuilt_dir=self.base, apple_cache_dir=cache, work_dir=self.base,
@@ -438,7 +448,7 @@ class AppleTests(unittest.TestCase):
 
         # 验证跨 4 GiB 边界的单个连续 12 GiB 内存段（0x80000000 起 12 GiB -> 上窗口 4..14 GiB = 10 GiB）
         fdt_single_span = self.base / "live_span.fdt"
-        fdt_single_span.write_bytes(_make_fdt([
+        fdt_single_span.write_bytes(_make_fdt([*zap_nodes(),
             ("memory@80000000", {"device_type": b"memory\0", "reg": struct.pack(">QQ", 0x80000000, 0x300000000)})
         ]))
         with patch.dict("os.environ", {"CAIHONG_LINUX_FW_DIR": str(fw_dir),

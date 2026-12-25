@@ -9,7 +9,7 @@ from read_pad_boot_trace import desktop_charging_intervals
 def _is_valid_boot_esp_target(record: dict) -> bool:
     target = str(record.get("target") or "")
     label = record.get("target_partlabel")
-    if label is not None and label != "unixnu-boot":
+    if label != "unixnu-boot":
         return False
     return target == "/dev/block/by-name/unixnu-boot" or bool(re.fullmatch(r"/dev/block/sda[1-9][0-9]*", target))
 

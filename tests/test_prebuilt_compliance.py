@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from installer import prebuilt as p
+from tests.synthetic_fixtures import wifi_kernel
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
@@ -71,7 +72,7 @@ class PrebuiltTests(unittest.TestCase):
         self.stage = self.root / "stage"
         (self.stage / "bin").mkdir(parents=True)
         self.binary = self.stage / "bin/mach.native"
-        self.binary.write_bytes(b"native")
+        self.binary.write_bytes(wifi_kernel())
         self.output = self.root / "release"
         self.archive = self.output / p.ARCHIVE_NAMES["kernel"]
 
@@ -86,9 +87,16 @@ class PrebuiltTests(unittest.TestCase):
         self.assertEqual(original, {path.name: path.read_bytes() for path in self.output.iterdir()})
         self.assertEqual(p.verify_release_dir(self.output), manifest)
         p.extract_archive(self.archive, self.root / "out", kind="kernel")
-        self.assertEqual((self.root / "out/bin/mach.native").read_bytes(), b"native")
+        self.assertEqual((self.root / "out/bin/mach.native").read_bytes(), wifi_kernel())
         self.assertEqual(manifest["archives"]["kernel"]["sha256"],
                          hashlib.sha256(self.archive.read_bytes()).hexdigest())
+
+    def test_kernel_requires_each_linked_unit(self):
+        for marker in p.WIFI_KERNEL_MARKERS:
+            self.binary.write_bytes(wifi_kernel().replace(marker, b""))
+            with self.subTest(marker=marker), self.assertRaises(p.ComplianceError):
+                self.pack()
+
 
     def test_forbidden_names_and_payloads(self):
         names = ["../escape", "/absolute", "C:/path", r"..\x", "A/./B", "A/../B", "x:stream"]

@@ -56,6 +56,8 @@ class MemoryDevice:
                                "unixnu-boot": b"0000", "macos_nvram": bytes(8 << 20)})
 
     def partition_size(self, name):
+        if name == "userdata":
+            return layout.parse_gpt(*self.raw, self.info["total_sectors"]).userdata.size_bytes
         return len(self.parts[name])
 
     def read_partition(self, name):
@@ -68,7 +70,7 @@ class MemoryDevice:
         self.parts[name] = path.read_bytes()
 
     def digest(self, name, size):
-        if name == "boot_a" and self.mismatch:
+        if name == "boot_a" and self.mismatch and self.events[-1:] == [name]:
             self.mismatch = False
             return "corrupt"
         return sha256(self.parts[name][:size])
@@ -80,8 +82,8 @@ class MemoryDevice:
     def erase(self, name):
         self.events.append("erase " + name)
 
-    def shrink(self, old_size, new_size):
-        if old_size <= new_size:
+    def shrink(self, before, new_size):
+        if before.userdata.size_bytes <= new_size:
             raise ValueError("缩容大小无效")
         self.events.append("shrink")
 
@@ -125,6 +127,61 @@ class Transactions(unittest.TestCase):
     def restore(self, **kwargs):
         return e.cmd_restore_android(self.t, dict(self.opts, backup=self.backup) | kwargs)
 
+    def test_only_exact_stock_to_v2_secondary_can_locate_recovery_esp(self):
+        stock = e._parse(self.t.info, self.raw)
+        self.install()
+        installed = e._parse(self.t.info, self.t.read_gpt())
+        self.assertEqual(layout.interrupted_install_tables(stock.primary, installed.backup,
+                                                          stock.total_sectors), (stock, installed))
+        bad = bytearray(installed.backup)
+        bad[-layout.SECTOR + 16] ^= 1
+        for primary, secondary in (e._raw(stock), e._raw(installed), (stock.primary, bad),
+                                   (installed.primary, stock.backup)):
+            with self.assertRaises(ValueError):
+                layout.interrupted_install_tables(primary, secondary, stock.total_sectors)
+
+
+    def test_resume_only_the_recorded_secondary_gpt(self):
+        from installer import tablet_setup as setup
+        target = e._parse(self.t.info, self.t.read_gpt())
+        self.install()
+        before = e._parse(self.t.info, self.t.read_gpt())
+        info = dict(self.t.info, ota_snapshot_unknown=True, ota_unknown_reason="metadata_blank")
+        record = setup._restore_receipt(before, target, info, info["current_slot"], "manifest")
+        mixed = (before.primary, target.backup)
+        self.assertEqual(e._raw(setup._interrupted_restore(info, mixed, record)), e._raw(before))
+        for change in ({"serial": "another"}, {"ota_unknown_reason": "probe_failed"}, {"ota_snapshot_pending": True}):
+            with self.assertRaises(ValueError):
+                setup._interrupted_restore(info | change, mixed, record)
+        for raw in (e._raw(before), e._raw(target)):
+            with self.assertRaises(ValueError):
+                setup._interrupted_restore(info, raw, record)
+
+    def test_blank_metadata_restore_without_old_workdir(self):
+        self.install()
+        self.t.events.clear()
+        self.t.info.update(ota_snapshot_unknown=True, ota_unknown_reason="metadata_blank")
+        self.restore(work=self.base / "after-reboot")
+        self.assertEqual(self.t.raw, self.raw)
+        self.assertEqual(self.t.events[-2:], ["erase userdata", "erase metadata"])
+
+    def test_restore_rechecks_unknown_reason_before_first_write(self):
+        self.install()
+        self.t.events.clear()
+        blank = dict(self.t.info, ota_snapshot_unknown=True, ota_unknown_reason="metadata_blank")
+        unreadable = dict(blank, ota_unknown_reason="probe_failed")
+        with patch.object(self.t, "query", side_effect=[blank, unreadable]):
+            with self.assertRaisesRegex(ValueError, "BLOCKED_OTA_UNKNOWN"):
+                self.restore(work=self.base / "after-reboot")
+        self.assertFalse(self.t.events)
+
+    def test_esp_write_failure_prevents_discard(self):
+        self.t.interrupt = "unixnu-boot"
+        with self.assertRaises(InterruptedError):
+            self.install()
+        self.assertNotIn("erase userdata", self.t.events)
+        self.assertNotIn("erase metadata", self.t.events)
+
     def test_preview_and_gates(self):
         self.install(execute=False, erase_userdata=False)
         self.assertFalse(self.work.exists())
@@ -143,10 +200,10 @@ class Transactions(unittest.TestCase):
             stage0_path=self.opts["stage0"], uefi_path=self.opts["uefi"], android_path=source,
             boot_bytes=len(self.original))
         self.install()
-        self.assertEqual(self.t.events, ["erase userdata", "erase metadata", "GPT", "unixnu-root",
-                                         "unixnu-data", "unixnu-boot", "macos_nvram", "trial", "boot_a"])
+        self.assertEqual(self.t.events, ["GPT", "unixnu-boot", "macos_nvram", "erase userdata",
+                                         "erase metadata", "unixnu-root", "unixnu-data", "trial", "boot_a"])
         self.assertEqual((self.backup / "boot_a.img").read_bytes(), self.original)
-        self.assertFalse(any(self.t.parts["macos_nvram"][:8192]))
+        self.assertEqual(boot_guard.load(self.t.parts["macos_nvram"]), boot_guard.BootGuard(sequence=1, slot=0))
         self.t.events.clear()
         self.restore(execute=False)
         with self.assertRaises(ValueError):
@@ -198,8 +255,8 @@ class Transactions(unittest.TestCase):
             self.install(android_gib=70, **opts)
         self.install(**opts)
         self.assertEqual(manifest.stat().st_mtime_ns, before)
-        self.assertEqual(self.t.events, ["shrink", "GPT", "unixnu-root", "unixnu-data",
-                                         "unixnu-data", "unixnu-boot", "macos_nvram"])
+        self.assertEqual(self.t.events, ["shrink", "GPT", "unixnu-boot", "macos_nvram",
+                                         "unixnu-root", "unixnu-data", "unixnu-data"])
 
     def test_power_loss_between_gpt_copies(self):
         self.t.interrupt = "GPT"
@@ -234,8 +291,9 @@ class Transactions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "回读"):
             e.cmd_update(self.t, opts)
         self.assertEqual(self.t.events, ["backup_esp", "EFI/PREV/", "unixnu-boot", "macos_nvram",
-                                         "boot_a", "boot_a"])
-        self.assertEqual(boot_guard.load(self.t.parts["macos_nvram"]).macos, 0)
+                                         "boot_a", "boot_a", "macos_nvram", "unixnu-boot"])
+        self.assertEqual(self.t.parts["macos_nvram"], before["macos_nvram"])
+        self.assertEqual(self.t.parts["unixnu-boot"], before["unixnu-boot"])
         self.assertEqual(self.t.parts["boot_a"], before["boot_a"])
         e.cmd_update(self.t, opts)
         self.assertNotEqual(self.t.parts["boot_a"], before["boot_a"])

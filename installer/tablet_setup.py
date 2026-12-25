@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """OPD2404 内存安装器的本地事务和 Wi-Fi 下载入口。"""
 
+import atexit
 import argparse
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 import hashlib
 import json
 import os
@@ -18,8 +19,8 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import (apple_inputs, assemble, baseline, boot_slot, device_firmware, executor,
-                       f2fs_shrink, layout, macos_seed, prebuilt)
+from installer import (apple_inputs, assemble, baseline, boot_guard, boot_slot, device_firmware, executor,
+                       f2fs_shrink, layout, macos_seed, prebuilt, root_policy)
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -41,10 +42,6 @@ def kernel_option(key, cmdline=None):
     return next((item.split("=", 1)[1] for item in text.split() if item.startswith(key + "=")), None)
 
 
-def _escape_wpa_quoted(text):
-    return text.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def wifi_config(ssid, psk=None, *, security=None):
     if not ssid or len(ssid.encode()) > 32:
         raise ValueError("需要有效的 Wi-Fi 名称")
@@ -61,59 +58,89 @@ def wifi_config(ssid, psk=None, *, security=None):
         raw_pw = psk.encode()
         if not (8 <= len(raw_pw) <= 64) or any(b < 0x20 or b == 0x7F for b in raw_pw):
             raise ValueError("WPA3-SAE 密码长度需为 8 至 64 字节可打印字符")
-        quoted = _escape_wpa_quoted(psk)
-        if len(raw_pw) <= 63:
-            pmk = hashlib.pbkdf2_hmac("sha1", raw_pw, ssid.encode(), 4096, 32).hex()
-            auth = f'key_mgmt=SAE WPA-PSK\n ieee80211w=1\n sae_password="{quoted}"\n psk={pmk}'
-        else:
-            auth = f'key_mgmt=SAE\n ieee80211w=2\n sae_password="{quoted}"'
+        if re.fullmatch("[0-9a-fA-F]{64}", psk):
+            raise ValueError("WPA3-SAE 不能使用 64 位十六进制密钥")
+        # Hex preserves quotes, backslashes and UTF-8 in wpa_config_parse_string.
+        auth = f'key_mgmt=SAE\n    ieee80211w=2\n    sae_password={raw_pw.hex()}'
     elif re.fullmatch("[0-9a-fA-F]{64}", psk):
         auth = "psk=" + psk
-    elif 8 <= len(psk.encode()) <= 63:
+    elif 8 <= len(psk.encode()) <= 63 and not any(b < 0x20 or b == 0x7f for b in psk.encode()):
         auth = "psk=" + hashlib.pbkdf2_hmac("sha1", psk.encode(), ssid.encode(), 4096, 32).hex()
     else:
         raise ValueError("Wi-Fi 密码长度无效")
     return f"network={{\n ssid={ssid.encode().hex()}\n scan_ssid=1\n {auth}\n}}\n".encode()
 
 
-def _parse_seeded_wifi_profile(raw_bytes):
-    """从内存暂存的 profile 字节提取 (ssid, psk, security)。"""
-    values = {}
-    for line in raw_bytes.decode("utf-8").splitlines():
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        values[k] = v
-    ssid = values.get("ssid", "")
-    psk = values.get("psk", "")
-    sec = values.get("security", "")
-    macos_seed.format_wifi_profile(ssid, psk, sec)
-    return ssid, psk, sec
+_wifi_process = _dhcp_process = None
+_wifi_lock = threading.RLock()
 
 
-def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interface="wlan0", directory=RUN):
+def _stop_wifi():
+    global _wifi_process, _dhcp_process
+    with _wifi_lock:
+        for process in (_dhcp_process, _wifi_process):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        _wifi_process = _dhcp_process = None
+
+
+atexit.register(_stop_wifi)
+
+
+def _associated_ssid(interface, runner):
+    link = runner(["iw", "dev", interface, "link"], capture_output=True, check=True, timeout=5)
+    match = re.search(rb"(?m)^[ \t]*SSID: ?([^\r\n]*)", link.stdout)
+    return re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes.fromhex(m[1].decode()),
+                  match[1]) if match else None
+
+
+def _wifi_ready(ssid, runner, interface="wlan0"):
+    with _wifi_lock:
+        if any(p is None or p.poll() is not None for p in (_wifi_process, _dhcp_process)):
+            return False
+        if _associated_ssid(interface, runner) != ssid.encode():
+            return False
+        addresses = runner(["ip", "-4", "addr", "show", "dev", interface],
+                           capture_output=True, check=True, timeout=5).stdout
+        return bool(re.search(rb"(?m)^\s*inet\s+\d+\.\d+\.\d+\.\d+/", addresses))
+
+
+def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interface="wlan0",
+                 directory=RUN, start=subprocess.Popen):
     """WCN7850 由基础系统加载。SSID 和密钥不经过 shell 或进程参数。"""
+    global _wifi_process, _dhcp_process
     content = wifi_config(ssid, psk, security=security)
-    profile_blob = macos_seed.format_wifi_profile(ssid, psk, security)
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
-        config = Path(tmp.name)
-        tmp.write(content)
-    try:
-        dhcp = ["udhcpc", "-q", "-n", "-t", "15", "-i", interface]
-        if Path("/etc/udhcpc.script").is_file():
-            dhcp.extend(["-s", "/etc/udhcpc.script"])
-        for command in (["ip", "link", "set", interface, "up"],
-                        ["wpa_supplicant", "-B", "-D", "nl80211", "-i", interface, "-c", str(config)],
-                        dhcp):
-            runner(command, check=True, timeout=90)
-        if profile_blob is not None:
-            seed_path = Path(directory) / "wifi-seed.profile"
-            atomic_write(seed_path, profile_blob)
-            with suppress(OSError):
-                seed_path.chmod(0o600)
-    finally:
-        config.unlink(missing_ok=True)
+    with _wifi_lock, tempfile.NamedTemporaryFile(dir=directory) as config:
+        config.write(content)
+        config.flush()
+        _stop_wifi()
+        # Keep a client alive through the download. Discard addresses from
+        # the previous SSID before accepting a new lease.
+        runner(["ip", "link", "set", interface, "up"], check=True, timeout=10)
+        runner(["ip", "-4", "addr", "flush", "dev", interface], check=True, timeout=10)
+        quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            _wifi_process = start(["wpa_supplicant", "-D", "nl80211", "-i", interface,
+                                   "-c", config.name], **quiet)
+            _dhcp_process = start(["udhcpc", "-f", "-t", "15", "-A", "5", "-i", interface,
+                                   "-s", "/etc/udhcpc.script"], **quiet)
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                if _wifi_process.poll() is not None or _dhcp_process.poll() is not None:
+                    raise ValueError("无线认证或 DHCP 客户端已退出")
+                if _wifi_ready(ssid, runner, interface):
+                    return
+                time.sleep(0.5)
+            raise ValueError("无线接口未关联到指定网络或未取得地址")
+        except BaseException:
+            _stop_wifi()
+            raise
 
 
 def _read(path):
@@ -132,6 +159,7 @@ def _inspect_mounted_metadata_ota(root: Path) -> tuple[bool, bool]:
             return False, False
         if ota.is_symlink() or not ota.is_dir():
             return False, True
+        list(ota.iterdir())
         snapshots = ota / "snapshots"
         if snapshots.exists() or snapshots.is_symlink():
             if snapshots.is_symlink() or not snapshots.is_dir():
@@ -163,15 +191,16 @@ def _is_blank_zeroed_partition(node: Path, *, max_bytes: int = 128 * MIB) -> boo
     """只读核查不可挂载的 metadata 分区是否整块全为零字节（例如上一事务已执行 blkdiscard 后中断重启）。"""
     try:
         with Path(node).open("rb") as stream:
-            total = 0
-            while True:
-                chunk = stream.read(MIB)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes or any(chunk):
+            remaining = stream.seek(0, os.SEEK_END)
+            if not 0 < remaining <= max_bytes:
+                return False
+            stream.seek(0)
+            while remaining:
+                chunk = stream.read(min(remaining, MIB))
+                if not chunk or any(chunk):
                     return False
-            return total > 0
+                remaining -= len(chunk)
+            return not stream.read(1)
     except OSError:
         return False
 
@@ -203,6 +232,20 @@ def inspect_tablet_ota_snapshot_detailed(*, metadata_node=None, mapper_dir=Path(
                                          sys_block=Path("/sys/class/block"),
                                          require_metadata: bool = False) -> tuple[bool, bool, str]:
     """返回 (ota_snapshot_pending, ota_snapshot_unknown, unknown_reason)，严格区分各未知来源。"""
+    # devtmpfs need not create /dev/mapper aliases. Inspect the kernel's dm
+    # inventory independently, including maps which have no userspace alias.
+    try:
+        for dm in Path(sys_block).iterdir():
+            if not re.fullmatch(r"dm-\d+", dm.name):
+                continue
+            name = (dm / "dm/name").read_text().strip()
+            if not name:
+                return False, True, "dm_name_unknown"
+            if "cow" in name.lower() and any((dm / "holders").iterdir()):
+                return True, False, ""
+    except (OSError, UnicodeError):
+        if require_metadata or Path(sys_block).exists():
+            return False, True, "dm_probe_failed"
     if mapper_dir is not None and Path(mapper_dir).exists():
         try:
             if any(_active_cow(entry, sys_block) for entry in Path(mapper_dir).iterdir()):
@@ -273,11 +316,17 @@ def device_info(*, allow_erased_metadata: bool = False):
     args = dict(item.split("=", 1) for item in cmdline_text.split() if "=" in item)
     serial = args.get("androidboot.serialno") or args.get("oplusboot.serialno")
     try:
-        slot = baseline.parse_active_slot_from_cmdline(cmdline_text, strict=False, default="")
+        slot = baseline.parse_active_slot_from_cmdline(cmdline_text, strict=True)
     except ValueError:
         slot = ""
     project = args.get("oplusboot.prjname", args.get("androidboot.project_name"))
+    for token in cmdline_text.split():
+        name, _, value = token.partition("=")
+        if (name in ("oplusboot.prjname", "androidboot.project_name") and value
+                and value not in layout.CFG["supported_project_ids"]):
+            raise ValueError("设备项目号与板级配置不匹配")
     model = args.get("androidboot.model", "")
+    inferred = False
     if not model:
         dt = _read(Path("/proc/device-tree/model")).strip("\0")
         compat = _read(Path("/proc/device-tree/compatible")).replace("\0", " ").lower()
@@ -286,30 +335,55 @@ def device_info(*, allow_erased_metadata: bool = False):
         elif (project in layout.CFG["supported_project_ids"] or "OnePlus Pad Pro" in dt
               or "opd2404" in compat or "oneplus,caihong" in compat):
             model = "OPD2404"
+            inferred = "opd2404" not in (dt + " " + compat).lower()
     battery = Path("/sys/class/power_supply/battery")
     capacity = _read(battery / "capacity")
     disk = Path("/sys/class/block/sda")
     ram = re.search(r"MemTotal:\s+(\d+)", _read(Path("/proc/meminfo")))
-    locked = args.get("androidboot.flash.locked")
+    flags = (item.split("=", 1) for item in cmdline_text.split() if "=" in item)
     is_live_tablet = DISK.is_block_device() and (RUN / "abl-cmdline").is_file()
     metadata = LABELS / "metadata"
     ota_pending, ota_unknown, ota_reason = inspect_tablet_ota_snapshot_detailed(
-        metadata_node=None if allow_erased_metadata else metadata,
-        require_metadata=(False if allow_erased_metadata else is_live_tablet),
+        metadata_node=metadata, require_metadata=is_live_tablet,
     )
-    return dict(serial=serial, model=model, current_slot=slot, soc="SM8650",
+    handed_off = {}
+    if is_live_tablet:
+        cmdline = _read(Path("/proc/cmdline"))
+        for key in ("android_api", "os_version", "wifi_sha256", "source_model"):
+            values = [arg.partition("=")[2] for arg in cmdline.split() if arg.partition("=")[0] == "pad." + key]
+            if values:
+                if len(values) != 1 or not values[0]:
+                    raise ValueError("平板启动参数缺值或重复")
+                handed_off[key] = values[0]
+    source = handed_off.get("source_model")
+    if source:
+        if source not in layout.CFG["supported_models"] or (not inferred and model != source):
+            raise ValueError("启动参数中的机型与本机识别结果不一致")
+        model = source
+        inferred = False
+    version = baseline.android_version_fields({
+        "ro.build.version.sdk": args.get("androidboot.build.version.sdk") or args.get("oplusboot.build.version.sdk"),
+        "ro.build.version.release": args.get("androidboot.build.version.release") or args.get("oplusboot.build.version.release"),
+    })
+    supplied = baseline.android_version_fields({"ro.build.version.sdk": handed_off.get("android_api"),
+                                                "ro.build.version.release": handed_off.get("os_version")})
+    for key, value in supplied.items():
+        if value is not None:
+            if version.get(key) and version[key] != value:
+                raise ValueError("Android 基线与安装器交接记录冲突")
+            version[key] = value
+    return dict(serial=serial, model=model, current_slot=slot, soc="SM8650", project_id=project, **version,
+                source_model=None if inferred else model, wifi_sha256=handed_off.get("wifi_sha256"),
                 ota_snapshot_pending=ota_pending,
                 ota_snapshot_unknown=ota_unknown,
                 ota_unknown_reason=ota_reason,
                 ota_metadata_blank=(ota_reason == "metadata_blank"),
-                unlocked=(locked == "0" if locked is not None else
-                          args.get("androidboot.vbmeta.device_state") == "unlocked"),
+                unlocked=baseline.flash_unlocked(flags),
                 battery_percent=int(capacity) if capacity.isdecimal() else None,
                 charging=_read(battery / "status") in ("Charging", "Full"),
                 sector_size=int(_read(disk / "queue/logical_block_size") or 0),
                 total_sectors=int(_read(disk / "size") or 0) * 512 // layout.SECTOR,
-                ram_gib=next((n for n in (8, 12, 16, 24)
-                              if ram and n - 2 < int(ram[1]) / MIB <= n), 0))
+                ram_gib=baseline.ram_class(int(ram[1]) << 10) if ram else 0)
 
 
 def plan_install_layout(table, data_gib=None, android_gib=None):
@@ -350,14 +424,136 @@ def checked_layout(info, table, action, data_gib=None, android_gib=None):
     return table
 
 
+RESTORE_RECEIPT = "::/EFI/CAIHONG/backup/restore.json"
+
+
+def _restore_receipt(before, after, info, slot, manifest):
+    return dict(format="opd2404-restore-gpt-v1", serial=info["serial"], slot=slot,
+                disk_guid=before.disk_guid, before=executor._gpt_hash(before),
+                after=executor._gpt_hash(after), installed_backup=before.backup.hex(),
+                verified_manifest=manifest, stage="boot_verified_data_erased")
+
+
+def _interrupted_restore(info, raw, record):
+    # Only the precise window after the secondary GPT was replaced and before
+    # the primary changed is resumable. Normal stock media never enter here.
+    if (not isinstance(record, dict) or info.get("ota_unknown_reason") != "metadata_blank"
+            or info.get("ota_snapshot_pending") or not isinstance(record.get("installed_backup"), str)
+            or len(record["installed_backup"]) != len(raw[1]) * 2):
+        raise ValueError("恢复检查点或 metadata 状态不符")
+    before = executor._parse(info, (raw[0], bytes.fromhex(record["installed_backup"])))
+    if (layout.detect_layout(before) != "installed_v2" or before.backup == raw[1]
+            or record.get("format") != "opd2404-restore-gpt-v1"
+            or record.get("serial") != info["serial"] or record.get("disk_guid") != before.disk_guid
+            or record.get("slot") != baseline.normalize_slot(info["current_slot"])
+            or record.get("stage") != "boot_verified_data_erased"
+            or record.get("before") != executor._gpt_hash(before)):
+        raise ValueError("恢复检查点与本机、槽位或主 GPT 不匹配")
+    return before
+
+
+def read_layout_for_restore(disk, info, raw):
+    try:
+        return executor._parse(info, raw), None
+    except ValueError:
+        if not isinstance(disk, LocalDisk) or info.get("ota_unknown_reason") != "metadata_blank":
+            raise
+    with tempfile.TemporaryDirectory(dir=RUN) as tmp:
+        dest = Path(tmp) / "restore.json"
+        node = disk.node("unixnu-boot")
+        _run("mcopy", "-i", node, RESTORE_RECEIPT, dest)
+        if dest.stat().st_size > 2 * len(raw[1]) + 4096:
+            raise ValueError("恢复检查点过大")
+        record = json.loads(dest.read_bytes())
+        before = _interrupted_restore(info, raw, record)
+        disk.check_esp_mapping(before)
+        for name in executor.GPT_FILES:
+            _run("mcopy", "-i", node, "::/EFI/CAIHONG/backup/" + name, Path(tmp) / name)
+        target = executor._parse(info, tuple((Path(tmp) / name).read_bytes() for name in executor.GPT_FILES))
+        if (layout.detect_layout(target) != "stock" or target.disk_guid != before.disk_guid
+                or raw[1] != target.backup or executor._gpt_hash(target) != record.get("after")):
+            raise ValueError("备 GPT 与恢复检查点目标不符")
+    return before, record
+
+
+INSTALL_RECEIPT_FORMAT = "opd2404-install-gpt-v1"
+INSTALL_RECEIPT = "::/EFI/CAIHONG/backup/install.json"
+
+
+def read_interrupted_install(disk, info, raw):
+    """No new partition labels exist yet. Locate the staged ESP via the old layout."""
+    before, target = layout.interrupted_install_tables(*raw, info["total_sectors"])
+    with tempfile.TemporaryDirectory(dir=RUN) as temp:
+        folder = Path(temp)
+        with _loop(target.by_name("unixnu-boot"), read_only=True) as node:
+            receipt = folder / "install.json"
+            _run("mcopy", "-i", node, INSTALL_RECEIPT, receipt)
+            if not 0 < receipt.stat().st_size <= 16384:
+                raise ValueError("安装检查点长度无效")
+            record = json.loads(receipt.read_bytes())
+            if (not isinstance(record, dict) or record.get("format") != INSTALL_RECEIPT_FORMAT
+                    or record.get("action") != "install" or record.get("serial") != info["serial"]
+                    or record.get("slot") != baseline.normalize_slot(info["current_slot"])
+                    or type(record.get("keep_android_data")) is not bool
+                    or record.get("original_gpt") != executor._gpt_hash(before)
+                    or record.get("planned_gpt") != executor._gpt_hash(target)):
+                raise ValueError("新装检查点与本机、活动槽位或磁盘布局不符")
+            for name in ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(record["slot"])):
+                _run("mcopy", "-i", node, "::/EFI/CAIHONG/backup/" + name, folder / name)
+        if executor._external_gpt_plan(disk, folder, record) != (before, target):
+            raise ValueError("新装检查点与原厂备份不一致")
+    with _loop(target.by_name("macos_nvram"), read_only=True) as guard:
+        size = target.by_name("macos_nvram").size_bytes
+        with guard.open("rb") as source:
+            if source.read(size) != boot_guard.initial_image(size):
+                raise ValueError("新装启动计数区已经变化")
+    return before, target, record
+
+
+def recover_install_gpt(expected):
+    """Explicitly confirmed GPT repair only. Never erase or hook boot here."""
+    disk = LocalDisk()
+    with work_lock(RUN):
+        if _run("blockdev", "--getro", DISK) != "1":
+            raise ValueError("提交前磁盘必须只读")
+        before, target, record = read_interrupted_install(disk, disk.query(), disk.read_gpt())
+        if not expected or record != expected:
+            raise ValueError("确认期间新装检查点发生变化")
+        disk.require_recovery()
+        try:
+            _run("blockdev", "--setrw", DISK)
+            live = disk.query()
+            executor._preflight(live, expected_slot=record["slot"])
+            if live["serial"] != record["serial"]:
+                raise ValueError("提交前设备发生变化")
+            executor._apply(disk, before, target, mixed_only=True)
+        finally:
+            os.sync()
+            _run("blockdev", "--setro", DISK)
+            if _run("blockdev", "--getro", DISK) != "1":
+                raise RuntimeError("修复后磁盘只读锁回读失败")
+
+
+def _verify_esp_backup(node, folder, slot):
+    with tempfile.TemporaryDirectory(dir=RUN) as tmp:
+        for name in ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(slot)):
+            dest = Path(tmp) / name
+            _run("mcopy", "-i", node, "::/EFI/CAIHONG/backup/" + name, dest)
+            if file_sha256(dest) != file_sha256(folder / name):
+                raise ValueError(f"ESP 原厂备份回读不符 {name}")
+            dest.unlink()
+
+
 class LocalDisk:
     """适配已有事务的块设备接口，只允许校验过的标签和 GPT 范围。"""
 
     readback_progress = None
+    gpt_progress = None
     def query(self):
         return device_info()
 
     def require_recovery(self, mapped_dm=None):
+        boot_slot.check_hold()
         if not DISK.is_block_device() or not (RUN / "abl-cmdline").is_file():
             raise RuntimeError("需要平板内存安装环境")
         entries = list(Path("/sys/class/block").glob("sd*"))
@@ -408,10 +604,18 @@ class LocalDisk:
     def write_gpt(self, primary, backup):
         with DISK.open("r+b") as stream:
             for offset, whence, data in ((-len(backup), os.SEEK_END, backup), (0, os.SEEK_SET, primary)):
+                label = "backup" if whence == os.SEEK_END else "primary"
+                if self.gpt_progress:
+                    self.gpt_progress(f"gpt_{label}_writing")
                 stream.seek(offset, whence)
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+                stream.seek(offset, whence)
+                if stream.read(len(data)) != data:
+                    raise ValueError(f"GPT {label} 回读不符")
+                if self.gpt_progress:
+                    self.gpt_progress(f"gpt_{label}_verified")
 
     def refresh(self, table):
         _run("blockdev", "--rereadpt", DISK)
@@ -486,43 +690,123 @@ class LocalDisk:
                     self.readback_progress(name, total - size)
         return digest.hexdigest()
 
+    def check_update_mapping(self, table):
+        self.check_esp_mapping(table)
+        part = table.by_name("macos_nvram")
+        node = self.node(part.name)
+        if (node.name != f"sda{part.index}" or self.partition_size(part.name) != part.size_bytes
+                or int(_read(Path("/sys/class/block") / node.name / "start")) * 512 != part.first_lba * layout.SECTOR):
+            raise ValueError("启动计数分区映射已变化")
+
+
+    def check_esp_mapping(self, table):
+        part = table.by_name("unixnu-boot")
+        node = self.node("unixnu-boot")
+        if (node.name != f"sda{part.index}" or part.size_bytes != layout.GIB
+                or self.partition_size("unixnu-boot") != part.size_bytes
+                or int(_read(Path("/sys/class/block") / node.name / "start")) * 512 != part.first_lba * layout.SECTOR):
+            raise ValueError("恢复检查点所在的 ESP 范围不符")
+        return node
+
+    def prepare_restore_commit(self, before, after, folder, info, slot):
+        if self.read_gpt() != executor._raw(before):
+            raise ValueError("写入恢复检查点前 GPT 发生变化")
+        node = self.check_esp_mapping(before)
+        record = _restore_receipt(before, after, info, slot, file_sha256(folder / "manifest.json"))
+        with tempfile.TemporaryDirectory(dir=RUN) as tmp:
+            src = Path(tmp) / "restore.json"
+            atomic_write(src, json.dumps(record, sort_keys=True).encode())
+            _run("mcopy", "-o", "-i", node, src, RESTORE_RECEIPT)
+            os.sync()
+            saved = Path(tmp) / "readback.json"
+            _run("mcopy", "-i", node, RESTORE_RECEIPT, saved)
+            if saved.read_bytes() != src.read_bytes():
+                raise ValueError("恢复检查点回读失败")
+        _verify_esp_backup(node, folder, slot)
+
+    def discard_installed_volume(self, table, name):
+        # 只允许已确认恢复事务清空当前 v2 用户数据区，保留含备份的 ESP。
+        if (name not in ("userdata", "unixnu-data", "unixnu-root")
+                or layout.detect_layout(table) != "installed_v2"
+                or self.read_gpt() != executor._raw(table)):
+            raise ValueError("恢复清理前的原始布局不符")
+        node = self.node(name)
+        part = table.by_name(name)
+        base = Path("/sys/class/block") / node.name
+        if (node.name != f"sda{part.index}" or int(_read(base / "start")) * 512 != part.first_lba * layout.SECTOR
+                or self.partition_size(name) != part.size_bytes):
+            raise ValueError(f"恢复清理分区范围不符 {name}")
+        _run("blkdiscard", node)
+
     def erase(self, name):
         if name not in ("metadata", "userdata"):
             raise ValueError("禁止清除该分区")
-        _run("blkdiscard", self.node(name))
+        node = self.node(name)
+        if name == "metadata":
+            size = self.partition_size(name)
+            if not 0 < size <= 128 * MIB:
+                raise ValueError("metadata 容量不在可验证范围内")
+            # Discard does not guarantee zeroes on readback. Only this small,
+            # explicitly authorized partition is cleared deterministically.
+            with node.open("r+b") as stream:
+                zero = bytes(MIB)
+                remaining = size
+                while remaining:
+                    n = stream.write(zero[:min(remaining, MIB)])
+                    if not n:
+                        raise OSError("metadata 写入不完整")
+                    remaining -= n
+                stream.flush()
+                os.fsync(stream.fileno())
+            if not _is_blank_zeroed_partition(node):
+                raise RuntimeError("metadata 清空回读失败")
+            return
+        _run("blkdiscard", node)
 
-    def mark_boot_slot_successful(self, slot: str) -> bool:
-        if not (DISK.is_block_device() and (RUN / "abl-cmdline").is_file()):
-            return False
-        norm_slot = baseline.normalize_slot(slot)
-        boot_name = f"boot_{norm_slot}"
-        part_node = self.node(boot_name)
-        esp_node = self.node("unixnu-boot")
-        parent_dev, sector, expected_part = boot_slot.resolve_sysfs_boot_partition(part_node)
-        was_ro = (_run("blockdev", "--getro", parent_dev) == "1")
-        if was_ro:
-            _run("blockdev", "--setrw", parent_dev)
-        try:
-            with closing(boot_slot.DirectSectorDisk(parent_dev, sector)) as lun_disk:
-                return boot_slot.mark_boot_slot(
-                    lun_disk,
-                    slot=norm_slot,
-                    expected_part=expected_part,
-                    backup_cb=lambda copies: boot_slot.save_copies_to_esp_image(esp_node, copies),
-                )
-        except boot_slot.BootSlotDamagedError as exc:
-            boot_slot.record_hold_on_damage(exc)
-            raise
-        except Exception as exc:
-            print(f"WARNING: 未能将 {boot_name} 标记为启动成功（{exc}）；安装已完成，若连续启动 7 次后停在 Fastboot，"
-                  f"请运行 fastboot --set-active={norm_slot} && fastboot reboot", flush=True)
-            return False
-        finally:
-            os.sync()
-            if was_ro:
-                _run("blockdev", "--setro", parent_dev)
-                if _run("blockdev", "--getro", parent_dev) != "1":
-                    raise RuntimeError(f"引导盘 {parent_dev} 只读锁恢复失败")
+    def _boot_mapping(self, slot):
+        boot_slot.check_hold()
+        if not DISK.is_block_device() or not (RUN / "abl-cmdline").is_file():
+            raise RuntimeError("需要平板内存安装环境才能标记启动槽")
+        slot = baseline.normalize_slot(slot)
+        if baseline.parse_active_slot_from_cmdline(_read(RUN / "abl-cmdline"), strict=True) != slot:
+            raise ValueError("活动槽位已改变")
+        parent, sector, expected = boot_slot.resolve_sysfs_boot_partition(self.node("boot_" + slot))
+        other, other_sector, inactive = boot_slot.resolve_sysfs_boot_partition(
+            self.node("boot_b" if slot == "a" else "boot_a"))
+        if (parent, sector) != (other, other_sector) or not parent.is_block_device():
+            raise ValueError("两槽引导盘映射不一致")
+        return parent, sector, expected, inactive
+
+    def stage_boot_backup(self, slot, esp):
+        parent, sector, expected, other = self._boot_mapping(slot)
+        with closing(boot_slot.DirectSectorDisk(parent, sector, read_only=True)) as disk:
+            copies = boot_slot.read_boot_pair(disk, slot, expected, other)
+        boot_slot.save_copies_to_esp_image(esp, copies)
+
+    def mark_boot_slot_successful(self, slot: str, *, backup_dir=None) -> bool:
+        parent, sector, expected, other = self._boot_mapping(slot)
+        esp = self.node("unixnu-boot")
+        ro = _run("blockdev", "--getro", parent)
+        if ro not in ("0", "1"):
+            raise RuntimeError("无法核对引导盘只读状态")
+        with boot_slot.hold_during_write(boot_slot.HOLD_PATH):
+            try:
+                if ro == "1":
+                    _run("blockdev", "--setrw", parent)
+                with closing(boot_slot.DirectSectorDisk(parent, sector)) as disk:
+                    return boot_slot.mark_boot_slot(
+                        disk, slot=slot, expected_part=expected, other_part=other,
+                        backup_cb=lambda copies: boot_slot.save_copies_to_esp_image(esp, copies, verify_only=True),
+                    )
+            finally:
+                if ro == "1":
+                    try:
+                        _run("blockdev", "--setro", parent)
+                        if _run("blockdev", "--getro", parent) != "1":
+                            raise RuntimeError("只读状态不符")
+                    except Exception as exc:
+                        raise boot_slot.BootSlotDamagedError(
+                            f"引导盘 {parent} 只读锁恢复失败，需核对双表，请勿重启或关机") from exc
 
 
 @contextmanager
@@ -584,11 +868,29 @@ def _seed(os_device, target, settings=None):
     macos_seed.format_and_seed_data(os_device, target, settings, runner=_run, run_dir=RUN)
 
 
+def _verify_archive_key(stream, *, key=None, proxy=None):
+    from tools import apple_aea
+    import urllib.request
+
+    if apple_aea.serialization is None:
+        raise ValueError("安装器缺少 AEA 解密依赖 cryptography")
+    profile, _, values = apple_aea.metadata(stream)
+    if profile & 0xFFFFFF != apple_aea.PROFILE_SYMMETRIC:
+        raise ValueError("不支持该 AEA 配置")
+    if key is None:
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), apple_aea.AppleRedirect())
+        key = apple_aea.fcs_key_pem(values, opener.open)
+    apple_aea.archive_key(values, key)
+    return key
+
+
 def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=None, before_roots=None):
     """主机缓存原始成员。平板联网时先在内存中取齐并校验引导输入，准备暂存卷后再流式解密根镜像。"""
     files = {}
     target_dir = Path(directory)
-    with apple_inputs.IpswFetcher(ipsw, cache_dir=target_dir, proxy=proxy) as fetcher:
+    with ExitStack() as stack:
+        fetcher = stack.enter_context(apple_inputs.IpswFetcher(ipsw, cache_dir=target_dir, proxy=proxy))
         # 打开 IPSW 后立即确认本次所需的全部引导与根组件条目均存在于归档清单中
         required_members = list(assemble.BOOT_INPUTS)
         if action == "install":
@@ -607,6 +909,23 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
             if progress and fetcher.remote:
                 completed += sizes[component]
         if action == "install":
+            keys = {}
+            if not host and before_roots is not None:
+                # 与将要复制到暂存卷的 apple 目录分离，密钥仅存于本次内存工作目录。
+                key_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=target_dir.parent)))
+                sizes_total = 0
+                for name in apple_inputs.ROOT_COMPONENTS:
+                    info = fetcher.zip.getinfo(fetcher.member(name))
+                    if info.file_size <= 0:
+                        raise ValueError(f"根组件为空 {name}")
+                    sizes_total += info.file_size
+                    if info.filename.lower().endswith(".aea"):
+                        with fetcher.zip.open(info) as stream:
+                            key = _verify_archive_key(stream, proxy=proxy)
+                        keys[name] = key_dir / (name + ".pem")
+                        atomic_write(keys[name], key)
+                if sizes_total > layout.CFG["root_gib"] << 30:
+                    raise ValueError("根组件总长度超出板级容量")
             if before_roots is not None:
                 new_dir = before_roots()
                 if new_dir is not None:
@@ -621,12 +940,19 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
                 dest = name + ".raw.dmg"
                 if not host:
                     files[dest] = fetcher.extract_to_file_or_window(
-                        name, target_dir / dest, expected_sha256=digest)
+                        name, target_dir / dest, expected_sha256=digest, key_file=keys.get(name))
                 elif fetcher.member(name).lower().endswith(".aea"):
                     source = fetcher.extract_member(name)
                     key = target_dir / (name + ".pem")
                     subprocess.run([sys.executable, ROOT / "tools/apple_aea.py", "fetch-key",
                                     source, "-o", key], env=apple_inputs._proxy_env(proxy), check=True)
+                    from tools import apple_aea
+                    header = target_dir / (name + ".header")
+                    with source.open("rb") as stream:
+                        _, auth, _ = apple_aea.metadata(stream)
+                        stream.seek(0)
+                        atomic_write(header, stream.read(12 + len(auth)))
+                    files[header.name] = header
                     files[name + ".aea"] = source
                     files[key.name] = key
                 else:
@@ -636,13 +962,13 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
     return files
 
 
-def _prepare_roots(cache):
+def _prepare_roots(cache, *, key_dir=None):
     for name in apple_inputs.ROOT_COMPONENTS:
         digest = layout.BOARD["root"][name.lower() + "_image_sha256"]
         archive = cache / (name + ".aea")
         output = cache / (name + ".raw.dmg")
         if archive.exists():
-            key = cache / (name + ".pem")
+            key = (key_dir or cache) / (name + ".pem")
             subprocess.run([sys.executable, ROOT / "tools/apple_aea.py", "decrypt", archive,
                             "--key-file", key, "--expected-sha256", digest, "-o", output], check=True)
             key.unlink()
@@ -654,25 +980,59 @@ def _prepare_roots(cache):
 def _policies(stage, cache):
     # 使用与预构建内核信任锚配套的已签名头和外部哈希表。
     source = stage / "boot/root-policies.bin"
-    if not source.exists():
-        source = ROOT / "root-policies.bin"
-    if not source.is_file():
-        raise ValueError("缺少与内核配套的 root-policies.bin")
-    with source.open("rb") as stream:
-        header = stream.read(32)
-    if header[:8] != b"VROOTB01" or int.from_bytes(header[24:32], "little") != source.stat().st_size:
-        raise ValueError("根策略头无效")
-    tables = [source.parent / (name + ".vroot") for name in apple_inputs.ROOT_COMPONENTS]
-    if any(p.is_file() for p in tables) and not all(p.is_file() for p in tables):
-        raise ValueError("根策略哈希表不完整")
+    objects = root_policy.load(source)
     shutil.copyfile(source, cache / source.name)
     for name in apple_inputs.ROOT_COMPONENTS:
         table = source.parent / (name + ".vroot")
         if table.is_file():
             shutil.copyfile(table, cache / table.name)
+    return objects
+
+
+def unpack_install_assets(release, manifest, stage):
+    """主机预缩容与平板首次写入共享同一组离线发布检查。"""
+    from tools import boot_hook
+    from scripts.stage_pad_dualmode import (
+        stage_boot_switch_into_addon, stage_companion_into_addon,
+        stage_osk_into_addon, stage_wifi_service_into_addon,
+    )
+
+    for kind in ("kernel", "userland", "boot"):
+        entry = manifest["archives"].get(kind) or {}
+        if not entry.get("filename"):
+            raise ValueError(f"发布包不完整，缺少 {kind} 归档")
+        prebuilt.extract_archive(release / entry["filename"], stage / kind, kind=kind)
+    if not (ROOT / layout.BOARD["kernel"]["prelink"]["tool"]).is_file():
+        raise ValueError("基础系统缺少预链接工具")
+    assemble.validate_prelink_inputs(stage)
+    userland = stage / "userland"
+    prebuilt.require_board_userland(userland)
+    cdhashes = json.loads((userland / "cdhashes.json").read_bytes())
+    listed = {h.lower() for h in cdhashes}
+    for name, verifier in (
+        ("boot-switch", stage_boot_switch_into_addon),
+        ("pad-companion", stage_companion_into_addon),
+        ("pad-osk", stage_osk_into_addon),
+        ("wifi-service", stage_wifi_service_into_addon),
+    ):
+        verified = {}
+        report = verifier(verified, cdhashes, userland / name, required=True)
+        if not verified or report["cdhash"].lower() not in listed:
+            raise ValueError(f"用户态组件 {name} 缺少签名摘要")
+    boot = stage / "boot"
+    for name in ("stage0.bin", "uefi.bin", "unixnu.toml", "kernel.macho.adt", "identity-offsets.json"):
+        if not (boot / name).is_file():
+            raise ValueError(f"启动包缺少 {name}")
+    prebuilt.audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8"))
+    boot_hook.validate_stage0_template(boot_hook.read_regular(boot / "stage0.bin", boot_hook.STAGE0_LIMIT))
+    boot_hook.read_uefi_input(boot_hook.read_regular(boot / "uefi.bin", boot_hook.MAX_BYTES))
+    return cdhashes
 
 
 class TabletRuntime:
+    stage_sink = None
+    progress_barrier = None
+
     def __init__(self):
         self.disk = LocalDisk()
         self.session = None
@@ -682,7 +1042,12 @@ class TabletRuntime:
         self.mapped_dm = None
         self.pre_shrunk_volume = None
         self.metadata_erased = False
+        self.lock_failure = None
+        self.prepared = {}
+        self.fw_blobs = None
         self.persistent_stages: list[str] = []
+        self.failure = None
+        self.read_only = None
         self.reference_utc = None
         self.reference_utc_anchor: tuple[float, float] | None = None
         self.action = None
@@ -711,6 +1076,30 @@ class TabletRuntime:
         if stage_name not in self.persistent_stages:
             self.persistent_stages.append(stage_name)
         self._persist_session_journal()
+        if self.stage_sink:
+            try:
+                self.stage_sink(stage_name)
+            except Exception:
+                # Notifications are advisory. Storage/verification errors still propagate.
+                self.stage_sink = None
+                self.progress_lost = True
+
+    def recovery_index(self):
+        if not self.session or self.writable or self.assembled:
+            raise ValueError("仅允许在只读预检后导出本次原厂备份")
+        return self._backup_index()
+
+    def _backup_index(self):
+        names = ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(self.slot))
+        files = {name: {"size": (self.backup / name).stat().st_size,
+                        "sha256": file_sha256(self.backup / name)} for name in names}
+        return dict(action=self.action, serial=self.device["serial"], slot=self.slot,
+                    wifi_sha256=self.device.get("wifi_sha256"),
+                    model=self.device.get("source_model"), project_id=self.device.get("project_id"),
+                    disk_guid=self.before.disk_guid, original_gpt=executor._gpt_hash(self.before),
+                    planned_gpt=executor._gpt_hash(self.after), files=files,
+                    v2_esp_lba=(self.after if self.action == "install" else self.before)
+                    .by_name("unixnu-boot").first_lba)
 
     def _sync_executor_stages(self) -> None:
         if self.work is None:
@@ -720,6 +1109,8 @@ class TabletRuntime:
             return
         with suppress(OSError, ValueError, TypeError):
             raw_state = json.loads(state_file.read_bytes())
+            if not isinstance(raw_state, dict) or not isinstance(raw_state.get("details", {}), dict):
+                return
             details = raw_state.get("details") or {}
             if details.get("gpt_written") and "gpt_committed" not in self.persistent_stages:
                 if "gpt_written" not in self.persistent_stages:
@@ -743,17 +1134,22 @@ class TabletRuntime:
         if isinstance(self.disk, LocalDisk):
             with suppress(Exception):
                 esp_node = self.disk.node("unixnu-boot")
-                res = subprocess.run(
-                    ["mdir", "-i", str(esp_node), "::/EFI/CAIHONG/backup/manifest.json"],
-                    capture_output=True,
-                    timeout=10,
-                )
-                return res.returncode == 0
+                with tempfile.TemporaryDirectory(dir=RUN) as tmp:
+                    for name in ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(self.slot)):
+                        dest = Path(tmp) / name
+                        subprocess.run(["mcopy", "-i", str(esp_node), "::/EFI/CAIHONG/backup/" + name, dest],
+                                       capture_output=True, timeout=45, check=True)
+                        if file_sha256(dest) != file_sha256(self.backup / name):
+                            return False
+                        dest.unlink()
+                    return True
             return False
         return True
 
     def _persist_session_journal(self, *, failed_error: str | None = None) -> None:
-        if not self.persistent_stages and failed_error is None:
+        if failed_error and not self.failure:
+            self.failure = failed_error
+        if not self.persistent_stages and not self.failure:
             return
         payload = {
             "action": self.action,
@@ -764,8 +1160,20 @@ class TabletRuntime:
             "metadata_erased": bool(self.metadata_erased),
             "updated_utc": int(time.time()),
         }
-        if failed_error:
-            payload["error"] = failed_error
+        payload["read_only"] = self.read_only
+        payload["progress_lost"] = getattr(self, "progress_lost", False)
+        if self.failure:
+            payload["error"] = self.failure
+        if self.lock_failure:
+            payload["lock_error"] = self.lock_failure
+        if hasattr(self.before, "primary") and hasattr(self.before, "backup"):
+            payload["original_gpt"] = executor._gpt_hash(self.before)
+        if hasattr(self.after, "primary") and hasattr(self.after, "backup"):
+            payload["planned_gpt"] = executor._gpt_hash(self.after)
+        if any(s.startswith("gpt_") for s in self.persistent_stages):
+            payload["gpt_readback"] = "unavailable"
+            with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                payload["gpt_readback"] = [hashlib.sha256(data).hexdigest() for data in self.disk.read_gpt()]
         with suppress(OSError):
             RUN.mkdir(parents=True, exist_ok=True)
             atomic_write(RUN / "last-transaction.json", json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
@@ -776,8 +1184,14 @@ class TabletRuntime:
             return ""
         stages = tuple(self.persistent_stages)
         stage_Set = set(stages)
-        if self._backup_readable_on_esp():
+        if "scratch_start" in stage_Set and "scratch_staged" not in stage_Set:
+            backup_hint = "暂存文件系统格式化已开始，原盘可能已部分改写，请勿当作未写盘"
+        elif "shrink_start" in stage_Set and "userdata_shrunk" not in stage_Set:
+            backup_hint = "F2FS 检查或缩容已开始，须核对实际卷容量和文件系统状态"
+        elif self._backup_readable_on_esp():
             backup_hint = "原厂备份已核实位于 unixnu-boot 分区 EFI/CAIHONG/backup/"
+        elif any(s.startswith("gpt_") for s in stages) and "gpt_committed" not in stages:
+            backup_hint = "GPT 写入已开始，主备表可能不一致，请先核对两份回读与恢复备份"
         elif not (stage_Set & {"gpt_committed", "gpt_written", "tx:partition", "boot_committed"}):
             if "scratch_staged" in stage_Set and "userdata_shrunk" not in stage_Set:
                 backup_hint = "原厂分区表与 Android 引导分区尚未改动，但原 userdata 尾部暂存区间已写入数据（unixnu-boot 备份分区尚未提交）"
@@ -787,7 +1201,8 @@ class TabletRuntime:
                 backup_hint = "原厂分区表与引导分区尚未提交（unixnu-boot 备份分区尚未生效）"
         else:
             backup_hint = "分区表已发生变更，但未能确认 unixnu-boot 分区内的备份可读，请先检查 /run/caihong/last-transaction.json"
-        return f"（中止前已执行的写盘阶段: {', '.join(stages)}；磁盘现已锁回只读，{backup_hint}）"
+        protection = "已核实磁盘只读" if self.read_only else "磁盘只读状态尚未确认"
+        return f"（中止前已执行的写盘阶段: {', '.join(stages)}，{protection}，{backup_hint}）"
 
     def wrap_failure(self, exc: Exception) -> Exception:
         note = self.format_stage_note()
@@ -816,34 +1231,60 @@ class TabletRuntime:
             info = device_info(allow_erased_metadata=allow_erased_metadata)
         else:
             info = self.disk.query()
-            if (allow_erased_metadata and info.get("ota_snapshot_unknown")
-                    and not info.get("ota_snapshot_pending")):
-                reason = info.get("ota_unknown_reason")
-                if reason in (None, "", "metadata_unmountable", "metadata_blank", "metadata_erased", "metadata_missing"):
-                    info = dict(info, ota_snapshot_unknown=False)
         info["setup_status"] = _read(RUN / "setup-status")
         return info
 
-    def close(self):
-        if self.session is not None:
-            self._sync_executor_stages()
+    def _lock_read_only(self):
+        try:
+            if self.writable:
+                os.sync()
+                _run("blockdev", "--setro", DISK)
+                if _run("blockdev", "--getro", DISK) != "1":
+                    raise RuntimeError("磁盘只读锁回读失败")
+                self.writable = False
+                self.read_only = True
+        except Exception as exc:
+            self.read_only = False
+            self.lock_failure = str(exc)
+            self._persist_session_journal(failed_error=str(exc))
+            raise
+        finally:
             self._persist_session_journal()
+
+    def close(self):
+        if self.session is None:
+            if self.writable:
+                # A previous close may have released the session before relock
+                # succeeded. Never acknowledge a retry without a fresh readback.
+                with work_lock(RUN):
+                    self._lock_read_only()
+            return
+        try:
             try:
-                self.windows.close()
+                self._sync_executor_stages()
             finally:
-                try:
-                    if self.writable:
-                        os.sync()
-                        _run("blockdev", "--setro", DISK)
-                        self.writable = False
-                finally:
-                    self.session.close()
-                    self.session = None
-                    self.assembled = False
-                    self.metadata_erased = False
+                self.windows.close()
+        finally:
+            try:
+                self._lock_read_only()
+            finally:
+                if isinstance(self.disk, LocalDisk):
+                    self.disk.gpt_progress = None
+                    self.disk.step_progress = None
+                self.session.close()
+                self.session = None
+                self.stage_sink = None
+                self.progress_barrier = None
+                self.params = None
+                self.seed_settings = {}
+                self.prepared = {}
+                self.fw_blobs = None
+                self.assembled = False
+                self.metadata_erased = False
 
     def reboot(self, mode):
         with work_lock(RUN):
+            boot_slot.check_hold()
             os.sync()
             if mode == "fastboot":
                 _run("reboot-bootloader")
@@ -853,7 +1294,8 @@ class TabletRuntime:
                 _run("reboot", "-f")
 
     def _begin(self, params):
-        if self.session is not None or params.get("confirmed") is not True:
+        boot_slot.check_hold()
+        if self.writable or self.session is not None or params.get("confirmed") is not True:
             raise ValueError("需要明确确认安装事务")
         action = params["action"]
         self._set_reference_utc(params.get("host_utc"))
@@ -871,11 +1313,6 @@ class TabletRuntime:
                 seed_raw["wifi_ssid"] = params["wifi_ssid"]
                 seed_raw["wifi_psk"] = params.get("wifi_psk") or ""
                 seed_raw["wifi_security"] = params.get("wifi_security") or ""
-            elif (RUN / "wifi-seed.profile").is_file():
-                with suppress(OSError, UnicodeDecodeError, ValueError):
-                    w_ssid, w_psk, w_sec = _parse_seeded_wifi_profile((RUN / "wifi-seed.profile").read_bytes())
-                    if w_ssid:
-                        seed_raw.update(wifi_ssid=w_ssid, wifi_psk=w_psk, wifi_security=w_sec)
             self.seed_settings = macos_seed.normalize_settings(seed_raw)
         erase = params.get("erase_userdata", False)
         keep = params.get("keep_android_data", erase is not True)
@@ -890,6 +1327,15 @@ class TabletRuntime:
         self.pre_shrunk_volume = None
         self.metadata_erased = False
         self.persistent_stages = []
+        self.progress_lost = False
+        self.prepared = {}
+        self.fw_blobs = None
+        self.lock_failure = None
+        self.failure = None
+        self.read_only = None
+        if isinstance(self.disk, LocalDisk):
+            self.disk.gpt_progress = self._record_stage
+            self.disk.step_progress = self._record_stage
         self.session = ExitStack()
         self.windows = ExitStack()
         self.session.enter_context(work_lock(RUN))
@@ -901,11 +1347,19 @@ class TabletRuntime:
         self.device = self.info()
         if params.get("serial") != self.device["serial"]:
             raise ValueError("平板序列号不匹配")
-        self.before = executor._parse(self.device, self.disk.read_gpt())
+        self.initial_gpt = self.disk.read_gpt()
+        self.resume_receipt = None
+        if action == "restore":
+            self.before, self.resume_receipt = read_layout_for_restore(self.disk, self.device, self.initial_gpt)
+        else:
+            self.before = executor._parse(self.device, self.initial_gpt)
         data_gib, android_gib = params.get("data_gib"), params.get("android_gib")
         self.after = checked_layout(self.device, self.before, action, data_gib, android_gib)
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("安装前磁盘必须只读")
+        self.read_only = True
+        if erase and isinstance(self.disk, LocalDisk) and not 0 < self.disk.partition_size("metadata") <= 128 * MIB:
+            raise ValueError("metadata 容量不在可验证范围内，已保持只读")
         if action == "install" and keep:
             self.userdata_node = self.disk.node("userdata")
             if isinstance(self.disk, LocalDisk):
@@ -935,17 +1389,14 @@ class TabletRuntime:
         self._require_recovery()
         if action == "install":
             self.slot = baseline.normalize_slot(self.device.get("current_slot"))
-            # 在打开磁盘写权限或调整任何分区之前，强制核验本机当前活动槽的必需硬件固件齐全可用。
-            if isinstance(self.disk, LocalDisk) or any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}")):
-                device_firmware.verify_required_firmware(slot=self.slot, labels_dir=LABELS)
             executor._backup(self.disk, self.backup, self.device, self.before, None)
             executor._verify_backup(self.disk, self.backup, self.device, self.before)
             if erase:
                 self.disk.node("metadata")
-            if any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}", f"modem_{self.slot}")):
-                device_firmware.stage_macos_vendor_addon(self.backup / "addon", slot=self.slot, labels_dir=LABELS)
         else:
             esp = self.work / "boot.fat"
+            if isinstance(self.disk, LocalDisk):
+                self.disk.check_esp_mapping(self.before)
             self.disk.dump_esp(esp)
             prefix = "::/EFI/CAIHONG/backup/"
             _run("mcopy", "-i", esp, prefix + "manifest.json", self.backup)
@@ -953,22 +1404,55 @@ class TabletRuntime:
             self.slot = executor._check_manifest_slot(manifest, self.device)
             for name in (*executor.GPT_FILES, *executor.slot_boot_files(self.slot)):
                 _run("mcopy", "-i", esp, prefix + name, self.backup)
-            executor._verify_backup(self.disk, self.backup, self.device, self.before)
-            if action == "upgrade":
-                if isinstance(self.disk, LocalDisk) or any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}")):
-                    device_firmware.verify_required_firmware(slot=self.slot, labels_dir=LABELS)
-                if any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}", f"modem_{self.slot}")):
-                    device_firmware.stage_macos_vendor_addon(self.backup / "addon", slot=self.slot, labels_dir=LABELS)
+            original, _ = executor._verify_backup(self.disk, self.backup, self.device, self.before)
+            if action == "restore":
+                self.after = original
+                if self.resume_receipt:
+                    self._verify_restore_commit()
+                if isinstance(self.disk, LocalDisk) and not self.resume_receipt and not shutil.which("blkdiscard"):
+                    raise ValueError("恢复前缺少 blkdiscard")
+        if action != "restore" and self._needs_hardware():
+            fw = self.work / "firmware"
+            self.fw_blobs = device_firmware.verify_required_firmware(
+                slot=self.slot, labels_dir=LABELS, linux_fw_dir=fw)
+            device_firmware.copy_verified_addon(self.backup / "addon", fw, self.slot)
+            if isinstance(self.disk, LocalDisk):
+                device_firmware.verify_live_fdt_zap_compatibility(
+                    Path("/sys/firmware/fdt").read_bytes(), self.fw_blobs["opd2404-a750-zap-fw"])
+                expected = self.device.get("wifi_sha256")
+                if expected:
+                    wifi = self.backup / "addon/firmware/ath12k/WCN7850/hw2.0"
+                    files = {name: (wifi / name).read_bytes() for name in device_firmware.WIFI_FIRMWARE}
+                    if device_firmware.wifi_digest(files) != expected:
+                        raise ValueError("平板选用的无线固件与本次预缩容记录不一致")
         self.release = self.work / "release"
         self.cache = self.work / "apple"
         self.release.mkdir(parents=True)
         self.cache.mkdir()
+
+    def _needs_hardware(self):
+        return isinstance(self.disk, LocalDisk) or any(
+            (LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}", f"modem_{self.slot}"))
 
     def _require_recovery(self):
         if self.mapped_dm:
             self.disk.require_recovery(mapped_dm=self.mapped_dm)
         else:
             self.disk.require_recovery()
+
+    def _verify_restore_commit(self):
+        current = self.info()
+        executor._preflight(current, expected_slot=self.slot, allow_erased_metadata=True)
+        live = self.disk.read_gpt()
+        before = _interrupted_restore(current, live, self.resume_receipt)
+        after, hashes = executor._verify_backup(self.disk, self.backup, current, before)
+        expected = _restore_receipt(before, after, current, self.slot, file_sha256(self.backup / "manifest.json"))
+        if (live != self.initial_gpt or live != (self.before.primary, self.after.backup)
+                or expected != self.resume_receipt or executor._raw(after) != executor._raw(self.after)):
+            raise ValueError("无法确认上次恢复的写入边界")
+        for name in executor.slot_triplet(self.slot):
+            if self.disk.digest(name, self.disk.partition_size(name)) != hashes[name + ".img"]:
+                raise ValueError(f"恢复检查点引导摘要不符 {name}")
 
     def _unlock(self):
         current = self.info(allow_erased_metadata=self.metadata_erased)
@@ -983,19 +1467,24 @@ class TabletRuntime:
             expected_slot=self.slot,
             allow_erased_metadata=(self.metadata_erased or allow_blank_restore),
         )
-        if current["serial"] != self.device["serial"]:
-            raise ValueError("平板序列号已改变")
-        if self.disk.read_gpt() != executor._raw(self.before):
+        for field in ("serial", "source_model", "project_id", "android_api", "os_version", "wifi_sha256"):
+            if self.device.get(field) != current.get(field):
+                raise ValueError(f"平板身份或交接信息已改变 {field}")
+        if self.disk.read_gpt() != self.initial_gpt:
             raise ValueError("磁盘布局已改变")
         if not self.writable:
-            _run("blockdev", "--setrw", DISK)
+            # 即使工具在切换后返回错误，也必须进入只读锁回流程。
+            self.read_only = False
             self.writable = True
+            _run("blockdev", "--setrw", DISK)
 
     def preflight_release_and_environment(self, *, check_boot_inputs: bool = False):
         """在打开磁盘写权限或格式化任何暂存区前，完整校验发布包、用户态签名模块、内核预链接套件与本机设备树内存布局。"""
         if self.action == "restore":
             return
         manifest = prebuilt.verify_release_dir(self.release, audit=True)
+        if isinstance(self.disk, LocalDisk) and manifest["version"] != (ROOT / "VERSION").read_text().strip():
+            raise ValueError("安装器与目标发布包版本不一致")
         if (manifest["version"] != self.params["version"]
                 or not {"boot", "kernel", "userland"} <= manifest["archives"].keys()):
             raise ValueError("发布包不完整或版本不符")
@@ -1011,68 +1500,12 @@ class TabletRuntime:
         for tool in tools:
             if not shutil.which(tool):
                 raise ValueError(f"基础系统缺少 {tool}")
-        require_dev = (
-            isinstance(self.disk, LocalDisk)
-            or any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}"))
-        )
+        require_dev = self._needs_hardware()
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
             stage = Path(tmp)
-            kernel_entry = manifest["archives"].get("kernel") or {}
-            if "filename" in kernel_entry:
-                prebuilt.extract_archive(self.release / kernel_entry["filename"],
-                                         stage / "kernel", kind="kernel")
-                for rel_item in (
-                    "kits/XnuPrelink/fileset_segmented.py",
-                    f"profiles/os/{layout.BOARD['board']['os_profile']}/profile.toml",
-                ):
-                    assemble._prelink_file(stage, rel_item)
-                prelink_tool = ROOT / layout.BOARD["kernel"]["prelink"]["tool"]
-                if not prelink_tool.is_file():
-                    raise ValueError(f"基础系统缺少预链接工具 {layout.BOARD['kernel']['prelink']['tool']}")
-                natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
-                if len(natives) != 1 or not (stage / "kernel/startup.o.json").is_file():
-                    raise ValueError("内核包缺少唯一的 mach.* 原生内核或 startup.o.json")
-            else:
-                item = "kits/XnuPrelink/fileset_segmented.py"
-                if not (ROOT / "sources/UniXNU" / item).is_file():
-                    raise ValueError(f"内核包和基础系统均缺少 {item}")
-
-            userland_entry = manifest["archives"].get("userland") or {}
-            cdhashes = []
-            if "filename" in userland_entry:
-                prebuilt.extract_archive(self.release / userland_entry["filename"],
-                                         stage / "userland", kind="userland")
-                cdhashes_path = stage / "userland/cdhashes.json"
-                if not cdhashes_path.is_file():
-                    raise ValueError("用户态归档缺少 cdhashes.json")
-                cdhashes = json.loads(cdhashes_path.read_bytes())
-                from scripts.stage_pad_dualmode import (
-                    stage_boot_switch_into_addon,
-                    stage_companion_into_addon,
-                    stage_osk_into_addon,
-                    stage_wifi_service_into_addon,
-                )
-                has_any_entry = any(p.is_file() for p in (stage / "userland/addon").rglob("*")) if (stage / "userland/addon").is_dir() else False
-                for pkg_name, verifier in (
-                    ("boot-switch", stage_boot_switch_into_addon),
-                    ("pad-companion", stage_companion_into_addon),
-                    ("pad-osk", stage_osk_into_addon),
-                    ("wifi-service", stage_wifi_service_into_addon),
-                ):
-                    pkg_dir = stage / "userland" / pkg_name
-                    if pkg_dir.is_dir():
-                        verified: dict = {}
-                        verifier(verified, cdhashes, pkg_dir, required=True)
-                        if verified:
-                            has_any_entry = True
-                if not has_any_entry:
-                    raise ValueError("用户态归档缺少可用插件条目")
-
-            prebuilt.extract_archive(self.release / manifest["archives"]["boot"]["filename"],
-                                     stage / "boot", kind="boot")
-            for name in ("stage0.bin", "uefi.bin", "unixnu.toml", "kernel.macho.adt", "identity-offsets.json"):
-                if not (stage / "boot" / name).is_file():
-                    raise ValueError(f"启动包缺少 {name}")
+            unpack_install_assets(self.release, manifest, stage)
+            if require_dev:
+                device_firmware.require_wifi_firmware(self.backup / "addon")
             adt_raw = (stage / "boot/kernel.macho.adt").read_bytes()
             offsets_raw = json.loads((stage / "boot/identity-offsets.json").read_bytes())
             prebuilt.audit_adt_template(adt_raw, offsets_raw)
@@ -1086,44 +1519,52 @@ class TabletRuntime:
                 require_hw=require_dev,
             )
             if self.action == "install":
-                _policies(stage, self.cache)
+                objects = _policies(stage, self.cache)
+                declared = self.params.get("root_uploads") or {}
+                for name in root_policy.NAMES:
+                    raw = declared.get("apple/" + name + ".raw.dmg")
+                    if raw and raw["size"] != objects[name][0]:
+                        raise ValueError(f"{name} 明文长度与根策略不一致")
 
             if check_boot_inputs:
-                boot_files = {}
-                for comp in assemble.BOOT_INPUTS:
-                    candidates = [self.cache / comp]
-                    if comp == "KernelCache":
-                        candidates.insert(0, self.cache / "kernelcache.decompressed")
-                    found = next((p for p in candidates if p.is_file() and p.stat().st_size > 0), None)
-                    if found is None:
-                        # 进一步通过 assemble._apple_files 支持收据或别名匹配
-                        break
-                    boot_files[comp] = found
-                if len(boot_files) < len(assemble.BOOT_INPUTS):
-                    boot_files = assemble._apple_files(self.cache, "upgrade")
-                assemble.merge_compacted_trustcache(
-                    [boot_files[k] for k in assemble.TRUST],
-                    cdhashes,
-                    stage / "trustcache.preflight",
-                )
-                kc_path = boot_files["KernelCache"]
-                kc_pin = layout.BOARD["kernel"]["prelink"]["kernelcache_sha256"]
-                if kc_path.name == "kernelcache.decompressed":
-                    if file_sha256(kc_path) != kc_pin:
-                        raise ValueError("KernelCache 与板级摘要不匹配")
-                else:
-                    apple_inputs.decode_kernelcache(
-                        kc_path.read_bytes(),
-                        stage / "kernelcache.preflight",
-                        expected_sha256=kc_pin,
-                    )
+                from types import SimpleNamespace
+                from tools.boot_hook import hook_boot_image
+
+                boot_files = assemble._apple_files(self.cache, "upgrade")
+                inputs = SimpleNamespace(inputs=boot_files, seed_settings=self.seed_settings,
+                                         require_device_inputs=require_dev,
+                                         root_device=None, boot_device=None)
+                if (self.backup / "addon").is_dir():
+                    shutil.copytree(self.backup / "addon", stage / "vendor/addon", symlinks=True)
+                assemble._compose(inputs, stage)
+                assemble._prelink(inputs, stage)
+                if self.action == "install":
+                    root_policy.load(self.cache / "root-policies.bin", kernel=stage / "kernel.macho")
+                filename = f"boot_{self.slot}.img"
+                stock = self.backup / filename
+                image = hook_boot_image(stage0_path=stage / "boot/stage0.bin",
+                                        uefi_path=stage / "boot/uefi.bin", android_path=stock,
+                                        boot_bytes=stock.stat().st_size)
+                if len(image) != stock.stat().st_size or executor._stock(image) != stock.read_bytes():
+                    raise ValueError("临时启动镜像无法还原本机原厂 boot")
+                (stage / filename).write_bytes(image)
+                prepared = self.work / "prepared"
+                prepared.mkdir()
+                for name in ("kernel.macho", "trustcache", "addon.bin", filename):
+                    source = stage / name
+                    if not source.stat().st_size:
+                        raise ValueError(f"只读组装输出为空 {name}")
+                    self.prepared[name] = (source.replace(prepared / name), file_sha256(prepared / name))
+                self.prepared_manifest = manifest
+                self.prepared_inputs = {key: file_sha256(path) for key, path in boot_files.items()}
 
     def prepare_storage(self, *, check_boot_inputs: bool = False):
         """收到第一份大镜像前完成全部发布包、签名组件、设备树内存图与引导输入核验，避免因缺少安装依赖提前缩容或改写数据。"""
         if self.action != "install" or self.cache.parent == INPUT:
             return
-        has_all_boot_inputs = all((self.cache / c).is_file() for c in assemble.BOOT_INPUTS)
-        self.preflight_release_and_environment(check_boot_inputs=(check_boot_inputs or has_all_boot_inputs))
+        # All entry points (including a USB root window) must satisfy the
+        # same check. Resolve IPSW receipts and aliases in preflight.
+        self.preflight_release_and_environment(check_boot_inputs=True)
         self._require_recovery()
         if self.keep_android_data and self.pre_shrunk_volume is not None:
             volume = self.pre_shrunk_volume
@@ -1137,6 +1578,7 @@ class TabletRuntime:
         self._unlock()
         if self.keep_android_data and self.pre_shrunk_volume is None:
             target = self.after.userdata.size_bytes
+            self._record_stage("shrink_start")
             volume = f2fs_shrink.shrink_f2fs_volume(self.userdata_node, target)
             if volume.mapped_dm != self.mapped_dm or volume.total_bytes > target:
                 raise f2fs_shrink.F2fsShrinkError("缩容回读与计划不符")
@@ -1149,6 +1591,7 @@ class TabletRuntime:
         # 只借用未来的 Data，禁用块级 discard，根窗口回读完成后单独关闭暂存挂载及其 loop。
         self.scratch = self.windows.enter_context(ExitStack())
         self.scratch_device = self.scratch.enter_context(_loop(self.after.by_name("unixnu-data")))
+        self._record_stage("scratch_start")
         _run("mkfs.ext4", "-F", "-q", "-m", "0", "-E", "nodiscard", self.scratch_device)
         self._record_stage("scratch_staged")
         INPUT.mkdir(parents=True, exist_ok=True)
@@ -1157,22 +1600,58 @@ class TabletRuntime:
         apple_inputs._guard_target(INPUT)
         self.cache = shutil.copytree(self.cache, INPUT / "apple")
 
-    def upload_path(self, name, offset, size):
+    def _check_root_uploads(self):
+        declared = self.params.get("root_uploads")
+        if not isinstance(declared, dict) or len(declared) != len(apple_inputs.ROOT_COMPONENTS):
+            raise ValueError("缺少完整的根组件上传清单，请更新电脑安装器")
+        lengths = []
+        for component in apple_inputs.ROOT_COMPONENTS:
+            raw, encrypted = (f"apple/{component}" + ext for ext in (".raw.dmg", ".aea"))
+            if (raw in declared) == (encrypted in declared):
+                raise ValueError(f"根组件必须只声明一种格式 {component}")
+            entry = declared[raw if raw in declared else encrypted]
+            if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
+                    or not re.fullmatch("[0-9a-f]{64}", str(entry.get("sha256", "")))):
+                raise ValueError(f"根组件长度或摘要无效 {component}")
+            lengths.append(entry["size"])
+            if raw in declared:
+                if entry["sha256"] != layout.BOARD["root"][component.lower() + "_image_sha256"]:
+                    raise ValueError(f"根组件摘要与板级配置不一致 {component}")
+            else:
+                key = (self.work / (component + ".pem")).read_bytes()
+                with (self.work / (component + ".header")).open("rb") as stream:
+                    _verify_archive_key(stream, key=key)
+                    if stream.tell() >= entry["size"] or stream.read(1):
+                        raise ValueError(f"AEA 组件头长度无效 {component}")
+        # Encrypted sizes describe the scratch space. The policy independently
+        # supplies the plaintext and table sizes for the final root windows.
+        if all(name.endswith(".raw.dmg") for name in declared):
+            root_policy.window_end(lengths)
+        if sum(lengths) > layout.CFG["root_gib"] << 30:
+            raise ValueError("根组件总长度超过板级容量")
+        return declared
+
+    def upload_path(self, name, offset, size, *, digest=None):
         if not self.session or self.assembled or self.action == "restore":
             raise ValueError("当前事务未开放上传")
         release = (prebuilt.MANIFEST_NAME, prebuilt.SUMS_NAME, prebuilt.INSTALLER_NAME,
                    *prebuilt.ARCHIVE_NAMES.values())
         if name in ("release/" + n for n in release) and offset is None and not self.writable:
             return self.work / name
-        if name in ("apple/" + n for n in assemble.BOOT_INPUTS) and offset is None:
+        if name in ("apple/" + n for n in assemble.BOOT_INPUTS) and offset is None and not self.writable:
             return self.cache / Path(name).name
         if self.action == "install" and name.startswith("apple/"):
             for component in apple_inputs.ROOT_COMPONENTS:
-                if name == f"apple/{component}.pem" and offset is None:
-                    return self.cache / Path(name).name
+                if name in (f"apple/{component}.pem", f"apple/{component}.header"):
+                    limit = (1 << 16) if name.endswith(".pem") else (1 << 20) + 12
+                    if self.writable or offset is not None or not 0 < size <= limit:
+                        raise ValueError("密钥或 AEA 头只能在只读阶段整文件上传")
+                    return self.work / Path(name).name
                 if name in (f"apple/{component}.raw.dmg", f"apple/{component}.aea"):
-                    if offset is None or offset < 0 or size <= 0 or offset + size > layout.CFG["root_gib"] << 30:
-                        raise ValueError("根窗口范围无效")
+                    declared = self._check_root_uploads()
+                    if (offset != 0 or declared.get(name) != {"size": size, "sha256": digest}
+                            or (self.cache / Path(name).name).exists()):
+                        raise ValueError("根组件上传与已确认清单不一致或重复上传")
                     self.prepare_storage()
                     path = self.cache / Path(name).name
                     apple_inputs._guard_target(path)
@@ -1190,37 +1669,78 @@ class TabletRuntime:
         if install:
             if not self.writable or self.cache.parent != INPUT:
                 raise ValueError("尚未接收根镜像")
-            _prepare_roots(self.cache)
+            _prepare_roots(self.cache, key_dir=self.work)
             devices["root_device"] = self.windows.enter_context(_loop(self.after.by_name("unixnu-root")))
             devices["data_device"] = self.scratch_device
-        require_dev = any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}"))
+        require_dev = self._needs_hardware()
         plan = assemble.plan_assembly(self.release, self.cache, self.work, mode=self.action,
                                       serial=self.device["serial"], firmware_dir=self.backup,
                                       seed_settings=self.seed_settings, slot=self.slot,
                                       require_device_inputs=require_dev,
                                       reference_utc=self._current_reference_utc(),
                                       reference_utc_anchor=self.reference_utc_anchor, **devices)
+        if isinstance(self.disk, LocalDisk) and plan.manifest["version"] != (ROOT / "VERSION").read_text().strip():
+            raise ValueError("安装镜像与发布版本不匹配")
         if plan.manifest["version"] != self.params["version"]:
             raise ValueError("发布版本不匹配")
+        if install:
+            if (not self.prepared or self.prepared_manifest != plan.manifest
+                    or any(file_sha256(plan.inputs[k]) != h for k, h in self.prepared_inputs.items())):
+                raise ValueError("只读组装之后引导输入或归档发生变化")
+            for source, expected in self.prepared.values():
+                if file_sha256(source) != expected:
+                    raise ValueError(f"只读组装输出损坏 {source.name}")
         with ExitStack() as stack:
             local = assemble._LocalRunner(plan, stack)
 
             def step(name, current):
-                if name == "seed_data_volume":
+                if install and name == "extract_vendor_firmware":
+                    # 厂商文件和引导备份已在只读组装中消费。
+                    return
+                if install and name in ("prelink_kernel", "compose_addon_and_trustcache"):
+                    files = ("kernel.macho",) if name == "prelink_kernel" else ("addon.bin", "trustcache")
+                    for filename in files:
+                        self.prepared[filename][0].replace(local.stage / filename)
+                elif install and name == "hook_boot_a":
+                    part = executor.slot_boot_partition(self.slot)
+                    filename = part + ".img"
+                    self.prepared[filename][0].replace(local.candidate(part, self.work / filename))
+                    local.outputs["boot_image"] = local.outputs[part]
+                elif name == "stamp_adt_and_vroot" and self.fw_blobs is not None:
+                    assemble._stamp(current, local.stage, verified_fw=self.fw_blobs)
+                elif name == "stage_root_windows":
+                    self._record_stage("root_write_start")
+                    local(name, current)
+                elif name == "seed_data_volume":
                     _verify_roots(current)
+                    objects = root_policy.load(self.cache / "root-policies.bin")
+                    root_policy.check_windows(current.root_device, objects)
+                    self._record_stage("root_verified")
                     self.scratch.close()
                     os_window = current.windows[0]
                     with (_loop(self.after.by_name("unixnu-data")) as data,
                           _loop(self.after.by_name("unixnu-root"), offset=os_window.offset,
                                 size=os_window.size, read_only=True) as system):
+                        self._record_stage("data_seed_start")
                         _seed(system, data, settings=current.seed_settings)
+                    self._record_stage("data_seeded")
                 else:
                     local(name, current)
 
             assemble.run_assembly(plan, runner=step)
+            if not install:
+                # Preserve the already verified dump without a second 1 GiB
+                # copy. Publishing replaces boot.fat with a different inode.
+                if isinstance(self.disk, LocalDisk):
+                    policy = root_policy.load(local.stage / "root.vroot", check_tables=False)
+                    root_policy.check_windows(self.disk.node("unixnu-root"), policy)
+                self.previous_esp = self.work / "previous-esp.fat"
+                os.link(self.work / "boot.fat", self.previous_esp)
+                self.previous_esp_digest = file_sha256(self.previous_esp)
             local.publish()
         boot = self.work / f"boot_{self.slot}.img"
-        if executor._stock(boot.read_bytes()) != (self.backup / boot.name).read_bytes():
+        if (boot.stat().st_size != (self.backup / boot.name).stat().st_size
+                or executor._stock(boot.read_bytes()) != (self.backup / boot.name).read_bytes()):
             raise ValueError("启动镜像与原厂备份不符")
         esp = self.work / "boot.fat"
         for directory in ("::/EFI/CAIHONG", "::/EFI/CAIHONG/backup"):
@@ -1229,10 +1749,25 @@ class TabletRuntime:
         for item in self.backup.iterdir():
             if item.is_file():
                 _run("mcopy", "-o", "-i", esp, item, "::/EFI/CAIHONG/backup/")
+        if self.action == "install" and isinstance(self.disk, LocalDisk):
+            receipt = dict(self._backup_index(), format=INSTALL_RECEIPT_FORMAT,
+                           stages=["backup_verified"], keep_android_data=self.keep_android_data)
+            marker = self.work / "install.json"
+            atomic_write(marker, json.dumps(receipt, sort_keys=True).encode())
+            _run("mcopy", "-o", "-i", esp, marker, INSTALL_RECEIPT)
+            copied = self.work / "install-readback.json"
+            _run("mcopy", "-i", esp, INSTALL_RECEIPT, copied)
+            if copied.read_bytes() != marker.read_bytes():
+                raise ValueError("安装检查点回读不符")
+        # A digest of the FAT image alone does not prove the backup is readable.
+        if isinstance(self.disk, LocalDisk):
+            self.disk.stage_boot_backup(self.slot, esp)
+            _verify_esp_backup(esp, self.backup, self.slot)
         self.hashes = {p.name: file_sha256(p) for p in (boot, esp)}
         self.assembled = True
 
     def _apply(self):
+        boot_slot.check_hold()
         if self.action != "restore" and not self.assembled:
             raise ValueError("请先完成组装")
         self.windows.close()
@@ -1241,7 +1776,15 @@ class TabletRuntime:
         opts = dict(execute=True, work=self.work / "transaction", backup=self.backup,
                     keep_android_data=self.keep_android_data, erase_userdata=not self.keep_android_data)
         if self.action == "restore":
-            executor.cmd_restore_android(self.disk, opts)
+            if self.resume_receipt:
+                # No discard and no boot rewrite on this path, even on retry.
+                self._verify_restore_commit()
+                self._record_stage("restore_gpt_resume")
+                executor._apply(self.disk, self.before, self.after,
+                                on_gpt_written=lambda: self._record_stage("gpt_written"))
+                self._record_stage("gpt_committed")
+            else:
+                executor.cmd_restore_android(self.disk, opts)
             self._record_stage("restore_committed")
             return
         esp = self.work / "boot.fat"
@@ -1250,7 +1793,21 @@ class TabletRuntime:
         if any(file_sha256(p) != self.hashes[p.name] for p in (esp, boot)):
             raise ValueError("待提交的启动镜像发生变化")
         if self.action == "upgrade":
-            executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True))
+            try:
+                executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True,
+                                                    previous_esp=self.previous_esp,
+                                                    previous_esp_digest=self.previous_esp_digest))
+            except (executor.UpdateRollbackError, boot_slot.BootSlotDamagedError) as exc:
+                # close() removes the session's TemporaryDirectory. Retain only
+                # recovery material, on the same tmpfs, without duplicating ESP.
+                retained = Path(tempfile.mkdtemp(prefix="upgrade-undo-", dir=RUN))
+                try:
+                    for path in (self.previous_esp, opts["work"] / "previous-guard.img",
+                                 opts["work"] / "previous-boot.img", opts["work"] / "install-state.json"):
+                        os.link(path, retained / path.name)
+                except OSError as preserve_error:
+                    raise RuntimeError(f"{exc}，未完整保留恢复材料 {retained} {preserve_error}") from exc
+                raise RuntimeError(f"{exc}，请勿重启，先导出内存中的升级前备份 {retained}") from exc
             self._record_stage("upgrade_committed")
             return
         tx = executor._Transaction(self.disk, opts, "install", opts["work"])
@@ -1261,7 +1818,7 @@ class TabletRuntime:
         guard = self.work / "guard.img"
         nvram_part = self.after.by_name("macos_nvram")
         boot_esp_part = self.after.by_name("unixnu-boot")
-        atomic_write(guard, bytes(nvram_part.size_bytes))
+        atomic_write(guard, boot_guard.initial_image(nvram_part.size_bytes))
         # 先把含完整原厂备份的启动卷落到目标范围，再发布指向该范围的 GPT。
         tx.step("write_boot_esp", lambda: _stage_partition(boot_esp_part, esp,
                                                           self.hashes[esp.name]))
@@ -1270,6 +1827,9 @@ class TabletRuntime:
         self._record_stage("esp_and_nvram_staged")
         tx.partition(self.after, on_gpt_written=lambda: self._record_stage("gpt_written"))
         self._record_stage("gpt_committed")
+        if getattr(self, "progress_lost", False) or (self.progress_barrier and not self.progress_barrier()):
+            self.progress_lost = True
+            raise RuntimeError("GPT 已提交并回读，USB 进度发送中断，已停止后续擦除与引导写入")
         if not self.keep_android_data:
             for name in ("userdata", "metadata"):
                 def _do_erase(target_name=name):
@@ -1293,9 +1853,7 @@ class TabletRuntime:
                                                           self.backup / boot.name, original[boot.name],
                                                           slot=self.slot))
         self._record_stage("boot_committed")
-        if hasattr(self.disk, "mark_boot_slot_successful"):
-            tx.step(f"mark_{boot_part}_successful",
-                    lambda: self.disk.mark_boot_slot_successful(self.slot))
+        if executor.mark_transaction_slot(tx, self.backup):
             self._record_stage("boot_slot_marked")
         tx.finish()
 
@@ -1345,8 +1903,13 @@ class TabletRuntime:
                 raise ValueError("事务步骤无效")
             return {"ok": True}
         except Exception as exc:
-            wrapped = self.wrap_failure(exc)
-            self.close()
+            try:
+                wrapped = self.wrap_failure(exc)
+            finally:
+                try:
+                    self.close()
+                except Exception as cleanup:
+                    raise RuntimeError(f"{exc}，清理失败，须核实磁盘只读状态 {cleanup}") from exc
             if isinstance(wrapped, BaseException) and wrapped is not exc:
                 raise wrapped from exc
             raise
@@ -1359,10 +1922,14 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
     runtime = runtime or TabletRuntime()
     proxy = params.get("proxy") or kernel_option("pad.http_proxy")
     action = params["action"]
-    if action != "restore" and not connected:
-        connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"),
-                     security=params.get("wifi_security"), runner=runner)
+    if action == "install" and params.get("wifi_ssid"):
+        macos_seed.format_wifi_profile(params["wifi_ssid"], params.get("wifi_psk"), params.get("wifi_security"))
     try:
+        if action != "restore" and connected and params.get("wifi_ssid"):
+            connected = _wifi_ready(params["wifi_ssid"], runner)
+        if action != "restore" and not connected:
+            connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"),
+                         security=params.get("wifi_security"), runner=runner)
         runtime.execute("unlock-disk", params)
         if action != "restore":
             downloads = {}
@@ -1393,24 +1960,14 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
             fetch_kwargs = {}
             if action == "install":
                 fetch_kwargs["before_roots"] = _prepare_before_roots
-            try:
-                if progress:
-                    progress(2)
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy,
-                                progress=lambda done, total: progress(2, done, total),
-                                **fetch_kwargs)
-                    progress(3)
-                else:
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy, **fetch_kwargs)
-            except TypeError:
-                # 兼容测试中未声明 before_roots 参数的自定义 fetch_apple 桩函数
-                runtime.prepare_storage()
-                if progress:
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy,
-                                progress=lambda done, total: progress(2, done, total))
-                    progress(3)
-                else:
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy)
+            if progress:
+                progress(2)
+                fetch_apple(params.get("ipsw"), runtime.cache, action, proxy,
+                            progress=lambda done, total: progress(2, done, total),
+                            **fetch_kwargs)
+                progress(3)
+            else:
+                fetch_apple(params.get("ipsw"), runtime.cache, action, proxy, **fetch_kwargs)
             if action == "install" and runtime.cache.parent != INPUT:
                 runtime.prepare_storage(check_boot_inputs=True)
             assemble_params = dict(params)
@@ -1440,7 +1997,17 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
     finally:
         if progress and action == "restore":
             runtime.disk.readback_progress = None
-        runtime.close()
+        primary = sys.exception()
+        try:
+            try:
+                runtime.close()
+            finally:
+                if action != "restore":
+                    _stop_wifi()
+        except Exception as cleanup:
+            if primary is not None:
+                raise RuntimeError(f"{primary}，锁盘清理失败 {cleanup}") from primary
+            raise
 
 
 def main():
@@ -1449,6 +2016,7 @@ def main():
     parser.add_argument("--proxy")
     parser.add_argument("--wifi-ssid")
     parser.add_argument("--wifi-psk")
+    parser.add_argument("--wifi-security", choices=("open", "wpa2-psk", "wpa3-sae"))
     parser.add_argument("--config", type=Path, default=RUN / "setup.json")
     args = parser.parse_args()
     if args.stdin:
@@ -1459,7 +2027,8 @@ def main():
         params = dict(action=kernel_option("pad.action") or "install",
                       confirmed=kernel_option("pad.apply") == "1",
                       erase_userdata=kernel_option("pad.erase_userdata") == "1",
-                      wifi_ssid=kernel_option("pad.wifi_ssid"))
+                      wifi_ssid=kernel_option("pad.wifi_ssid"),
+                      wifi_security=kernel_option("pad.wifi_security"))
     else:
         marker = RUN / "waiting"
         marker.touch()
@@ -1470,7 +2039,7 @@ def main():
             args.config.unlink()
         finally:
             marker.unlink(missing_ok=True)
-    for key in ("proxy", "wifi_ssid", "wifi_psk"):
+    for key in ("proxy", "wifi_ssid", "wifi_psk", "wifi_security"):
         if getattr(args, key):
             params[key] = getattr(args, key)
     params.setdefault("version", (ROOT / "VERSION").read_text().strip())

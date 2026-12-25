@@ -1561,7 +1561,7 @@ def main():
         target_dev = str(written.get("target") or "")
         target_label = written.get("target_partlabel")
         valid_boot_target = (
-            (target_label is None or target_label == "unixnu-boot")
+            target_label == "unixnu-boot"
             and (target_dev == "/dev/block/by-name/unixnu-boot" or bool(re.fullmatch(r"/dev/block/sda[1-9][0-9]*", target_dev)))
         )
         if not (saved["mapping_complete"] and not saved["missing"] and not saved["stubbed"] and

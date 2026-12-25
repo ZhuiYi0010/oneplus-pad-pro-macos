@@ -3,8 +3,11 @@
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+import hashlib
 import json
 import os
+import plistlib
+import tomllib
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
@@ -15,6 +18,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+from . import root_policy
 from .state import atomic_write, file_sha256
 
 MANIFEST_FORMAT = 1
@@ -121,7 +125,9 @@ def _check_items(items, kind):
         elif stat.S_ISDIR(mode):
             info.type, info.mode = tarfile.DIRTYPE, 0o755
         elif stat.S_ISREG(mode):
-            info.mode = 0o755 if mode & 0o111 else 0o644
+            executable = mode & 0o111 or (os.name == "nt" and kind == "userland"
+                                            and name == "addon/" + WIFI_SUPPLICANT[0])
+            info.mode = 0o755 if executable else 0o644
             info.size = path.stat().st_size
             with path.open("rb") as stream:
                 _scan(stream, name, kind)
@@ -304,6 +310,136 @@ def audit_prebuilt_archive(archive_path, *, kind=None):
         pass
 
 
+WIFI_ABI = "opd2404-wifi-v2"
+WIFI_KERNEL_MARKERS = tuple(f"{WIFI_ABI}-{unit}".encode() + b"\0" for unit in
+                            ("mainline", "control", "ethernet", "net", "runtime", "sleep")) + (
+                                b"opd2404_first_darwin\0",)
+
+
+def wifi_kernel_identity(stream):
+    """Measure the native Mach-O, including the independent linked board units."""
+    missing = set(WIFI_KERNEL_MARKERS)
+    digest = hashlib.sha256()
+    overlap = max(map(len, missing)) - 1
+    tail = b""
+    header = stream.read(32)
+    if (len(header) != 32 or header[:8] != b"\xcf\xfa\xed\xfe\x0c\0\0\x01"
+            or header[8] != 2 or header[12:16] != b"\x02\0\0\0"):
+        raise ComplianceError("无线内核需要 arm64e Mach-O 可执行文件")
+    digest.update(header)
+    while block := stream.read(1 << 20):
+        digest.update(block)
+        data = tail + block
+        missing = {marker for marker in missing if marker not in data}
+        tail = data[-overlap:]
+    if missing:
+        raise ComplianceError("请用当前无线栈重建内核，缺少 " +
+                              ", ".join(sorted(m[:-1].decode() for m in missing)))
+    return dict(abi=WIFI_ABI, sha256=digest.hexdigest())
+
+
+def measure_kernel(directory):
+    natives = [p for p in Path(directory).rglob("mach.*") if p.is_file()]
+    if len(natives) != 1 or natives[0].is_symlink():
+        raise ComplianceError("内核包需要唯一的原生 mach.* 文件")
+    with natives[0].open("rb") as source:
+        return wifi_kernel_identity(source)
+
+
+WIFI_SUPPLICANT = (
+    "bin/unixnu-wpa_supplicant", "etc/wifi/wpa_supplicant.conf",
+    "Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist",
+)
+BOARD_PACKAGES = ("boot-switch", "pad-companion", "pad-osk", "wifi-service")
+
+
+def supplicant_cdhash(addon):
+    from scripts.build_pad_boot_switch import verify_macho_cdhash
+
+    binary, config, job = (Path(addon) / name for name in WIFI_SUPPLICANT)
+    ident = "org.unixnu.wifi.supplicant"
+    try:
+        image = binary.read_bytes()
+        cdhash = verify_macho_cdhash(image, ident)["cdhash"]
+        if b"opd2404-join-akm-v1" not in image or (WIFI_ABI + "-supplicant").encode() not in image:
+            raise ValueError("请重建无线插件以匹配当前驱动和显式 WPA2、SAE 选择")
+        daemon = plistlib.loads(job.read_bytes())
+        body = config.read_text(encoding="utf-8")
+    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+        raise ComplianceError(f"unixnu-wpa_supplicant 程序、配置或启动任务无效 {exc}") from exc
+    if os.name != "nt" and not binary.stat().st_mode & 0o111:
+        raise ComplianceError("无线认证程序缺少可执行权限")
+    program = "/private/var/ngpu/" + WIFI_SUPPLICANT[0]
+    args = daemon.get("ProgramArguments") if isinstance(daemon, dict) else None
+    expected = [program, "-Dsheng", "-ien0", "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"]
+    if (args != expected
+            or daemon.get("Program", program) != program or daemon.get("Label") != ident
+            or daemon.get("RunAtLoad") is not True or daemon.get("KeepAlive") is not True
+            or not re.search(r"(?m)^\s*ap_scan\s*=\s*1\s*$", body)):
+        raise ComplianceError("无线认证程序启动参数或配置与板级运行环境不符")
+    return cdhash
+
+
+def require_board_userland(directory):
+    base = Path(directory)
+    for rel in [*(f"addon/{p}" for p in WIFI_SUPPLICANT),
+                *(f"{p}/report.json" for p in BOARD_PACKAGES)]:
+        path = base / rel
+        if not path.is_file() or path.is_symlink() or not path.stat().st_size:
+            raise ComplianceError(f"正式用户态归档缺少必需文件 {rel}")
+    digest = supplicant_cdhash(base / "addon")
+    from scripts.stage_pad_dualmode import stage_wifi_service_into_addon
+    stage_wifi_service_into_addon({}, [], base / "wifi-service", required=True)
+    hashes = json.loads((base / "cdhashes.json").read_bytes())
+    if (not isinstance(hashes, list) or not all(isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes)
+            or digest not in {h.lower() for h in hashes}):
+        raise ComplianceError("无线认证程序签名未收录在 cdhashes.json 中")
+
+
+
+def audit_kernel_args(value):
+    if isinstance(value, dict):
+        for key, entry in value.items():
+            if key == "wifi-aj":
+                raise ComplianceError("正式启动配置禁止 wifi-aj")
+            audit_kernel_args(entry)
+    elif isinstance(value, list):
+        for entry in value:
+            audit_kernel_args(entry)
+    elif isinstance(value, str):
+        for word in re.split(r"[\s\x00]+", value):
+            key, _, option = word.partition("=")
+            if key == "wifi-aj":
+                raise ComplianceError("正式启动参数禁止 wifi-aj")
+            expected = {"ethernet": "1", "opd2404-wifi-pcie": "4",
+                        "opd2404-a750-clock-observe": "1", "gpu-addon": "1"}
+            if key in expected and option != expected[key]:
+                raise ComplianceError(f"正式启动参数冲突 {key}")
+
+
+def audit_boot_config(text):
+    """核对实际传给 XNU 的参数，确保默认入口与可选内核入口一致。"""
+    try:
+        config = tomllib.loads(text)
+    except (ValueError, TypeError) as exc:
+        raise ComplianceError("无法解析 unixnu.toml") from exc
+    audit_kernel_args(config)
+    boot, entries = config.get("boot"), config.get("entry")
+    if (not isinstance(boot, dict) or not isinstance(entries, list) or
+            not all(isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] for e in entries)):
+        raise ComplianceError("unixnu.toml 缺少引导入口")
+    kernel = [e for e in entries if e.get("type") == "xnu"]
+    if (len({e["id"] for e in entries}) != len(entries) or
+            boot.get("default") not in {e["id"] for e in kernel}):
+        raise ComplianceError("默认引导入口必须唯一且指向 XNU")
+    for entry in kernel:
+        args = entry.get("args")
+        if (not isinstance(args, str) or "\0" in args or
+                args.split().count("opd2404-a750-clock-observe=1") != 1):
+            raise ComplianceError("正式引导入口必须启用 opd2404-a750-clock-observe=1")
+    return text
+
+
 def audit_adt_template(data: bytes, offsets: dict) -> None:
     """强制验证模板 kernel.macho.adt 为完整结构化 Apple Device Tree，且身份/内存/蓝牙属性精确对齐。"""
     from .assemble import _encode_identity_field, _walk_adt, derive_device_identity
@@ -333,6 +469,17 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
         raise ComplianceError("模板 kernel.macho.adt 未被完整消费或缺少根节点、/chosen、/arm-io/bluetooth 必需节点")
 
     chosen_props = nodes[("chosen",)][3]
+    defaults = nodes.get(("defaults",), (None, None, None, {}))[3]
+    off, size = defaults.get("opd2404-wifi-pcie", (0, 0))
+    if size != 4 or int.from_bytes(data[off:off + size], "little") != 4:
+        raise ComplianceError("正式 ADT 需要 /defaults/opd2404-wifi-pcie=4")
+    if any("wifi-aj" in node[3] for node in nodes.values()):
+        raise ComplianceError("正式 ADT 禁止启用诊断自动加入 wifi-aj")
+    for node in nodes.values():
+        for key in ("boot-args", "bootargs", "kernel-args"):
+            if key in node[3]:
+                start, size = node[3][key]
+                audit_kernel_args(data[start:start + size].decode("utf-8"))
     for forbidden in (
         "opd2404-nt36532-fw", "opd2404-nt36532-probe-fw", "opd2404-a750-gmu-fw",
         "opd2404-a750-sqe-fw", "opd2404-a750-zap-fw", "opd2404-bt-rampatch",
@@ -434,6 +581,8 @@ def pack_release(stage_dirs, output_dir, *, version=None, components=None, insta
             sums[name] = pack_archive(stage, folder / name, kind=kind)
             manifest["archives"][kind] = dict(filename=name, size=(folder / name).stat().st_size,
                                               sha256=sums[name])
+            if kind == "kernel":
+                manifest["archives"][kind]["wireless"] = measure_kernel(stage)
         if installer_img is not None:
             path = folder / INSTALLER_NAME
             shutil.copyfile(installer_img, path)
@@ -468,6 +617,9 @@ def _checked_manifest(path, sums):
     if path.is_symlink() or file_sha256(path) != sums[MANIFEST_NAME]:
         raise ValueError("发布清单 SHA-256 不匹配")
     manifest = json.loads(path.read_bytes())
+    version = manifest.get("version")
+    if not isinstance(version, str) or not version or _version(version) != version:
+        raise ValueError("发布清单版本为空或格式不符")
     if (manifest.get("format") != MANIFEST_FORMAT or not manifest.get("archives")
             or not isinstance(manifest["archives"], dict)):
         raise ValueError("发布清单格式无效")
@@ -499,7 +651,11 @@ def verify_release_dir(release_dir, *, audit=True):
         if (path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]
                 or file_sha256(path) != sums[name]):
             raise ValueError(f"{name} SHA-256 校验失败")
+    headers = []
     if audit:
+        if INSTALLER_NAME in assets:
+            from tools.build_installer_img import inspect_installer_img
+            inspect_installer_img(root / INSTALLER_NAME)
         for kind, entry in manifest["archives"].items():
             archive_file = root / entry["filename"]
             if kind == "boot":
@@ -510,8 +666,66 @@ def verify_release_dir(release_dir, *, audit=True):
                     adt_bytes = archive.extractfile(by_name["kernel.macho.adt"]).read()
                     offsets = json.loads(archive.extractfile(by_name["identity-offsets.json"]).read())
                     audit_adt_template(adt_bytes, offsets)
-            else:
+                    if "unixnu.toml" not in by_name:
+                        raise ComplianceError("启动包缺少 unixnu.toml")
+                    audit_boot_config(archive.extractfile(by_name["unixnu.toml"]).read().decode())
+                    policy = by_name.get("root-policies.bin")
+                    if not policy or not 32 <= policy.size <= root_policy.MAX_POLICY:
+                        raise ComplianceError("启动包缺少有效根策略")
+                    try:
+                        objects = root_policy.inspect_bundle(archive.extractfile(policy).read(), signed_headers=headers)
+                    except ValueError as exc:
+                        raise ComplianceError(str(exc)) from exc
+                    for name in root_policy.NAMES:
+                        filename = name + ".vroot"
+                        table, expected = by_name.get(filename), objects.get(filename)
+                        if not table and not expected:
+                            continue
+                        if not table or not expected or table.size != expected[0]:
+                            raise ComplianceError(f"{name} 根哈希表缺失、冗余或长度错误")
+                        with archive.extractfile(table) as stream:
+                            if hashlib.file_digest(stream, "sha256").digest() != expected[1]:
+                                raise ComplianceError(f"{name} 根哈希表摘要错误")
+            elif kind == "userland":
+                with _audited(archive_file, kind) as (archive, members), tempfile.TemporaryDirectory() as tmp:
+                    # Verify the archived modes and bytes, even on a host whose
+                    # native filesystem does not preserve Unix execute bits.
+                    from scripts import build_pad_wifi_service as service
+                    needed = {"cdhashes.json", *("addon/" + rel for rel in WIFI_SUPPLICANT),
+                              *(pkg + "/report.json" for pkg in BOARD_PACKAGES),
+                              *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
+                    selected = {m.name: m for m in members if m.isfile() and m.name in needed}
+                    if selected.keys() != needed:
+                        raise ComplianceError("正式用户态归档缺少必需文件 " + ", ".join(sorted(needed - selected.keys())))
+                    if not selected["addon/" + WIFI_SUPPLICANT[0]].mode & 0o111:
+                        raise ComplianceError("归档中的无线认证程序缺少可执行权限")
+                    for name, member in selected.items():
+                        dest = Path(tmp) / name
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with archive.extractfile(member) as source, dest.open("wb") as out:
+                            shutil.copyfileobj(source, out)
+                        if os.name != "nt":
+                            dest.chmod(member.mode & 0o755)
+                    require_board_userland(tmp)
+            elif kind != "kernel":
                 audit_prebuilt_archive(archive_file, kind=kind)
+        if "kernel" in manifest["archives"]:
+            # Audit wireless identity and the policy anchors in one opened archive.
+            kernel = manifest["archives"]["kernel"]
+            kernel_file = root / kernel["filename"]
+            with _audited(kernel_file, "kernel") as (archive, members):
+                native = [m for m in members if m.isfile() and PurePosixPath(m.name).name.startswith("mach.")]
+                if len(native) != 1:
+                    raise ComplianceError("归档需要唯一的 mach.* 目标内核")
+                with archive.extractfile(native[0]) as stream:
+                    if wifi_kernel_identity(stream) != kernel.get("wireless"):
+                        raise ComplianceError("无线内核能力或原生内核摘要与清单不匹配")
+                if headers:
+                    try:
+                        with archive.extractfile(native[0]) as stream:
+                            root_policy.verify_kernel(headers, stream)
+                    except ValueError as exc:
+                        raise ComplianceError(str(exc)) from exc
     return manifest
 
 

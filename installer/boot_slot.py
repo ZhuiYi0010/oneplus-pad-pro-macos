@@ -5,11 +5,11 @@
 若用户长期默认直进 macOS 而不启动 Android，计数归零后 ABL 会将该槽标记为不可启动并停在 Fastboot。
 本模块同时支持 A 槽（boot_a）与 B 槽（boot_b）自适应跟随：仅在主备两份 GPT 完好一致、内核观测范围匹配且
 目标槽为唯一活动槽时，先备份原扇区，再按“备份表 -> 回读校验 -> 主表 -> 回读校验”顺序只改写目标槽的
-1 个 A/B 属性字节与 2 个 CRC32（共 4 个物理扇区），任何异常立即逆序回滚。
+1 个 A/B 属性字节与 2 个 CRC32（共 4 个物理扇区），异常时先恢复并校验当前副本，失败则立即停止。
 """
 
 from collections import namedtuple
-from contextlib import closing
+from contextlib import contextmanager
 from dataclasses import dataclass
 import mmap
 import os
@@ -21,6 +21,7 @@ import tempfile
 import zlib
 
 from .baseline import normalize_slot
+from .state import atomic_write
 
 HOLD_PATH = Path("/run/installer-hold")
 ESP_BACKUP_DIR = "::/EFI/CAIHONG/backup/boot-lun-gpt"
@@ -47,6 +48,8 @@ ABL_ACTIVE_BYTE_BIT = 0x04
 ABL_RETRIES_FULL = 0x38
 ABL_SUCCESSFUL_BYTE_BIT = 0x40
 ABL_ACTIVE_ATTR_BIT = 1 << 50
+ABL_UNBOOTABLE = 0x80
+MAX_TABLE_BYTES = 16 << 20
 
 
 class BootSlotDamagedError(RuntimeError):
@@ -65,32 +68,37 @@ def _header_crc(header_sector: bytes | bytearray, header_size: int) -> int:
 
 
 def compute_marked_slot_byte(current_byte: int) -> int:
-    """保留当前活动槽非零优先级（1..3，若为 0 则置 3），置 active=1、retries=7、successful=1、unbootable=0。"""
-    prio = (current_byte & ABL_PRIORITY_MASK) or ABL_PRIORITY_MASK
-    return prio | ABL_ACTIVE_BYTE_BIT | ABL_RETRIES_FULL | ABL_SUCCESSFUL_BYTE_BIT
+    """仅确认已被 ABL 选中的可启动槽，绝不提升优先级或重新启用禁用槽。"""
+    _need(0 <= current_byte <= 255 and current_byte & ABL_ACTIVE_BYTE_BIT
+          and current_byte & ABL_PRIORITY_MASK and not current_byte & ABL_UNBOOTABLE,
+          "槽位非活动、优先级为零或不可启动，拒绝修改")
+    if current_byte & ABL_SUCCESSFUL_BYTE_BIT:
+        return current_byte
+    return current_byte | ABL_RETRIES_FULL | ABL_SUCCESSFUL_BYTE_BIT
 
 
 class DirectSectorDisk:
-    """按整扇区访问块设备或镜像文件；Linux 块设备优先启用 O_DIRECT 绕过页缓存并配合 fsync 落盘。"""
+    """按整扇区访问块设备或镜像文件；Linux 块设备强制启用 O_DIRECT 绕过页缓存并配合 fsync 落盘。"""
 
-    def __init__(self, path: str | os.PathLike, sector_size: int, *, use_direct: bool | None = None):
+    def __init__(self, path: str | os.PathLike, sector_size: int, *, use_direct: bool | None = None, read_only=False):
         _need(sector_size >= 512 and (sector_size & (sector_size - 1)) == 0, f"无效扇区大小 {sector_size}")
         self.path = Path(path)
         self.sector = sector_size
         o_direct = getattr(os, "O_DIRECT", 0)
         o_binary = getattr(os, "O_BINARY", 0)
-        if use_direct is None:
-            use_direct = bool(o_direct and self.path.exists() and self.path.is_block_device())
-        flags = os.O_RDWR | o_binary | (o_direct if use_direct else 0)
+        self.physical = self.path.is_block_device()
+        self._direct = self.physical if use_direct is None else use_direct
+        _need(not self.physical or self._direct, "引导盘不允许缓冲 I/O")
+        _need(not self._direct or (o_direct and hasattr(os, "preadv") and hasattr(os, "pwrite")),
+              "无法直接读写引导盘")
+        flags = (os.O_RDONLY if read_only else os.O_RDWR) | o_binary | (o_direct if self._direct else 0)
+        self.fd = os.open(self.path, flags)
         try:
-            self.fd = os.open(self.path, flags)
-            self._direct = bool(use_direct and o_direct)
-        except OSError:
-            if use_direct:
-                self.fd = os.open(self.path, os.O_RDWR | o_binary)
-                self._direct = False
-            else:
-                raise
+            self.total_sectors, remainder = divmod(os.lseek(self.fd, 0, os.SEEK_END), self.sector)
+            _need(not remainder and self.total_sectors >= 6, "引导盘容量异常")
+        except BaseException:
+            os.close(self.fd)
+            raise
 
     def close(self) -> None:
         os.close(self.fd)
@@ -98,7 +106,7 @@ class DirectSectorDisk:
     def read(self, lba: int, count: int) -> bytes:
         length = count * self.sector
         _need(lba >= 0 and count > 0, "无效的扇区读取范围")
-        if self._direct and hasattr(os, "preadv"):
+        if self._direct:
             with mmap.mmap(-1, length) as buf:
                 _need(os.preadv(self.fd, [buf], lba * self.sector) == length, f"扇区 {lba} 读取不完整")
                 return buf[:]
@@ -159,29 +167,33 @@ class GptCopy:
         struct.pack_into("<I", header, 16, _header_crc(header, self.fields.size))
         return GptCopy(bytes(header), bytes(entries))
 
-    def invariant_bytes(self, part_number: int) -> tuple[bytes, bytes]:
-        """返回除 2 个 CRC32 与目标分区 A/B 属性字节外的全部字节，用于严格回读比对。"""
-        header = bytearray(self.header)
-        header[16:20] = b"\x00\x00\x00\x00"
-        header[88:92] = b"\x00\x00\x00\x00"
-        entries = bytearray(self.entries)
-        entries[self.slot_byte_offset(part_number)] = 0
-        return bytes(header), bytes(entries)
-
 
 def read_gpt_copy(disk, header_lba: int) -> GptCopy:
+    last = disk.total_sectors - 1
+    _need(last >= 5 and header_lba in (1, last), "GPT 头位置与实际容量不一致")
     header = disk.read(header_lba, 1)
+    _need(len(header) == disk.sector, "GPT 头读取不完整")
     fields = GptHeader._make(GPT_HEADER.unpack_from(header))
     _need(fields.signature == b"EFI PART", f"扇区 {header_lba} 缺少 GPT 签名")
-    _need(GPT_HEADER.size <= fields.size <= disk.sector, f"GPT 头大小异常: {fields.size}")
+    _need(fields.revision == 0x10000 and fields.reserved == 0 and fields.size == GPT_HEADER.size, f"GPT 头大小异常: {fields.size}")
     _need(_header_crc(header, fields.size) == fields.crc, f"扇区 {header_lba} 的 GPT 头 CRC 校验失败")
     _need(fields.my_lba == header_lba, f"扇区 {header_lba} 的 GPT 头自指 LBA ({fields.my_lba}) 不一致")
-    _need(fields.entry_size >= GPT_ENTRY.size and fields.entry_size % 8 == 0,
+    _need(fields.alternate_lba == (last if header_lba == 1 else 1), "主备 GPT 头未按实际盘容量互指")
+    _need(any(fields.disk_guid) and 2 < fields.first_usable <= fields.last_usable < last - 1,
+          "GPT 磁盘 GUID 或可用范围无效")
+    _need(GPT_ENTRY.size <= fields.entry_size <= 4096 and not fields.entry_size & (fields.entry_size - 1),
           f"GPT 分区条目大小异常: {fields.entry_size}")
     _need(fields.entry_count > 0, "GPT 分区条目数量为空")
     total_entry_bytes = fields.entry_count * fields.entry_size
     entry_sectors = (total_entry_bytes + disk.sector - 1) // disk.sector
+    _need(total_entry_bytes <= MAX_TABLE_BYTES, "GPT 条目区过大")
+    end = fields.entries_lba + entry_sectors
+    if header_lba == 1:
+        _need(2 <= fields.entries_lba and end <= fields.first_usable, "主 GPT 条目区越界")
+    else:
+        _need(fields.last_usable < fields.entries_lba and end <= last, "备 GPT 条目区越界")
     entries = disk.read(fields.entries_lba, entry_sectors)
+    _need(len(entries) == entry_sectors * disk.sector, "GPT 条目区读取不完整")
     actual_entries_crc = zlib.crc32(entries[:total_entry_bytes]) & 0xFFFFFFFF
     _need(actual_entries_crc == fields.entries_crc, f"扇区 {header_lba} 的 GPT 条目表 CRC 校验失败")
     return GptCopy(header=header, entries=entries)
@@ -198,89 +210,96 @@ def _write_narrow_copy(disk, copy: GptCopy, part_number: int) -> None:
 
 
 def _rollback_copies(disk, undo_list: list[GptCopy], part_number: int) -> None:
-    damaged_lbas = []
-    for original_copy in undo_list:
-        ok = False
+    for original in undo_list:
+        lba = original.fields.my_lba
         try:
-            _write_narrow_copy(disk, original_copy, part_number)
-            ok = read_gpt_copy(disk, original_copy.fields.my_lba) == original_copy
-        except Exception:
-            ok = False
-        if not ok:
-            damaged_lbas.append(original_copy.fields.my_lba)
-    if damaged_lbas:
-        lba_str = ", ".join(str(x) for x in damaged_lbas)
-        raise BootSlotDamagedError(
-            f"位于扇区 {lba_str} 的 GPT 分区表副本未能自动恢复原状；另一份副本仍保持完整，请勿重启或关机以保留恢复现场"
-        )
+            _write_narrow_copy(disk, original, part_number)
+            _need(read_gpt_copy(disk, lba) == original, "回滚内容不一致")
+        except BaseException as exc:
+            # Never touch the other copy until this one is known to be intact.
+            raise BootSlotDamagedError(
+                f"无法确认扇区 {lba} 的 GPT 副本已恢复，已停止写入。请勿重启或关机，先导出备份。{exc}"
+            ) from exc
+
+
+def read_boot_pair(disk, slot, expected_part, other_part=None):
+    active_name = "boot_" + normalize_slot(slot)
+    inactive_name = "boot_b" if active_name == "boot_a" else "boot_a"
+    primary = read_gpt_copy(disk, 1)
+    backup = read_gpt_copy(disk, disk.total_sectors - 1)
+    h, b = primary.fields, backup.fields
+    for key in ("disk_guid", "first_usable", "last_usable", "entry_count", "entry_size"):
+        _need(getattr(h, key) == getattr(b, key), f"主备 GPT {key} 不一致")
+    _need(primary.entries == backup.entries, "主备两份 GPT 分区条目不一致")
+
+    ranges, guids = [], set()
+    for index in range(h.entry_count):
+        entry = GptEntry._make(GPT_ENTRY.unpack_from(primary.entries, index * h.entry_size))
+        if not any(entry.type_guid):
+            continue
+        _need(any(entry.part_guid) and entry.part_guid not in guids, "GPT 分区 GUID 无效或重复")
+        guids.add(entry.part_guid)
+        _need(h.first_usable <= entry.first_lba <= entry.last_lba <= h.last_usable, "GPT 分区越界")
+        ranges.append((entry.first_lba, entry.last_lba))
+    ranges.sort()
+    _need(all(x[1] < y[0] for x, y in zip(ranges, ranges[1:])), "GPT 分区范围重叠")
+
+    part_num, active_entry = primary.find_unique(active_name)
+    other_num, inactive_entry = primary.find_unique(inactive_name)
+    for name, number, entry, expected in ((active_name, part_num, active_entry, expected_part),
+                                           (inactive_name, other_num, inactive_entry, other_part)):
+        _need(any(entry.type_guid), f"{name} 是未使用的 GPT 条目")
+        _need(expected is None or (number, entry.first_lba, entry.last_lba) == expected,
+              f"{name} 与内核当前映射 {expected} 不一致")
+    _need(expected_part is not None, "缺少活动分区映射")
+    _need(active_entry.attributes & ABL_ACTIVE_ATTR_BIT and not inactive_entry.attributes & ABL_ACTIVE_ATTR_BIT,
+          f"GPT 活动槽标志与当前槽位 {slot} 不一致")
+    compute_marked_slot_byte(primary.entries[primary.slot_byte_offset(part_num)])
+    return backup, primary
 
 
 def mark_boot_slot(disk, *, slot: str, expected_part: tuple[int, int, int],
-                   backup_cb=None) -> bool:
-    """在 disk 上将活动槽 boot_<slot> 标记为启动成功。
-
-    expected_part: 内核 sysfs 观测到的 (part_number, first_lba, last_lba)。
-    返回 True 表示已完成双表写入与回读核实；返回 False 表示此前已具备成功标记而无需写入。
-    """
-    norm_slot = normalize_slot(slot)
-    active_name = f"boot_{norm_slot}"
-    inactive_name = "boot_b" if norm_slot == "a" else "boot_a"
-
-    primary = read_gpt_copy(disk, 1)
-    backup = read_gpt_copy(disk, primary.fields.alternate_lba)
-    _need(backup.fields.alternate_lba == 1, "主备两份 GPT 头未互指")
-    _need(primary.entries == backup.entries, "主备两份 GPT 分区条目不一致")
-
-    touched_sectors = [
-        lba + idx
-        for copy in (backup, primary)
-        for lba, blob in copy.runs()
-        for idx in range(len(blob) // disk.sector)
-    ]
-    _need(len(set(touched_sectors)) == len(touched_sectors), "主备两份 GPT 扇区范围存在重叠")
-
-    part_num, active_entry = primary.find_unique(active_name)
-    _, inactive_entry = primary.find_unique(inactive_name)
-    _need((part_num, active_entry.first_lba, active_entry.last_lba) == expected_part,
-          f"{active_name} 在 GPT 中的范围 {(part_num, active_entry.first_lba, active_entry.last_lba)} "
-          f"与内核当前映射 {expected_part} 不一致")
-    _need(bool(active_entry.attributes & ABL_ACTIVE_ATTR_BIT)
-          and not bool(inactive_entry.attributes & ABL_ACTIVE_ATTR_BIT),
-          f"GPT 活动槽标志与当前槽位 {norm_slot.upper()} 不一致")
-
-    slot_off = primary.slot_byte_offset(part_num)
-    orig_byte = primary.entries[slot_off]
-    target_byte = compute_marked_slot_byte(orig_byte)
-    if orig_byte == target_byte:
+                   other_part=None, backup_cb=None) -> bool:
+    """True 表示已写入并验证，False 仅表示两表已验证成功且无需修改。"""
+    originals = read_boot_pair(disk, slot, expected_part, other_part)
+    part_num = expected_part[0]
+    orig_byte = originals[0].entries[originals[0].slot_byte_offset(part_num)]
+    target = compute_marked_slot_byte(orig_byte)
+    if orig_byte == target:
         return False
-
+    _need(backup_cb is not None or not getattr(disk, "physical", True), "缺少引导盘备份方式")
     if backup_cb is not None:
-        backup_cb((backup, primary))
+        backup_cb(originals)
+    _need(read_boot_pair(disk, slot, expected_part, other_part) == originals, "备份期间引导盘发生变化")
 
-    undo: list[GptCopy] = []
+    updated = [copy.with_slot_byte(part_num, target) for copy in originals]
+    undo = []
     try:
-        for copy, do_write in ((backup, True), (primary, True), (backup, False)):
-            undo = [copy] + [item for item in undo if item is not copy]
-            if do_write:
-                _write_narrow_copy(disk, copy.with_slot_byte(part_num, target_byte), part_num)
-            verified = read_gpt_copy(disk, copy.fields.my_lba)
-            _need(
-                verified.entries[verified.slot_byte_offset(part_num)] == target_byte
-                and verified.invariant_bytes(part_num) == copy.invariant_bytes(part_num),
-                f"扇区 {copy.fields.my_lba} 的 GPT 副本回读校验不一致",
-            )
-    except BootSlotDamagedError:
-        raise
-    except Exception as exc:
+        for original, wanted in zip(originals, updated):
+            undo.insert(0, original)
+            _write_narrow_copy(disk, wanted, part_num)
+            _need(read_gpt_copy(disk, wanted.fields.my_lba) == wanted, "引导盘 GPT 写后回读不一致")
+        # Primary was just verified. If backup changed, restore it FIRST.
+        undo = list(originals)
+        _need(read_gpt_copy(disk, updated[0].fields.my_lba) == updated[0], "备 GPT 最终回读不一致")
+    except BaseException as exc:
         _rollback_copies(disk, undo, part_num)
+        try:
+            _need(read_boot_pair(disk, slot, expected_part, other_part) == originals, "双表与备份不一致")
+        except BaseException as verify:
+            raise BootSlotDamagedError(f"回滚后无法核实双表，请勿重启或关机。{verify}") from verify
+        if not isinstance(exc, Exception):
+            raise
         raise ValueError(f"{exc}（已自动回滚并验证原 GPT 分区表完好）") from exc
     return True
 
 
-def save_copies_to_esp_image(esp_device: Path, copies: tuple[GptCopy, GptCopy], *, runner=subprocess.run) -> None:
+def save_copies_to_esp_image(esp_device: Path, copies: tuple[GptCopy, GptCopy], *, runner=subprocess.run,
+                             verify_only=False) -> None:
     """使用 mtools 将原始 GPT 扇区写入未挂载的 ESP 分区并逐一读回比对，避免触发挂载锁。"""
     for folder in ("::/EFI", "::/EFI/CAIHONG", "::/EFI/CAIHONG/backup", ESP_BACKUP_DIR):
         if runner(["mdir", "-i", str(esp_device), folder], capture_output=True).returncode != 0:
+            _need(not verify_only, "ESP 缺少引导盘备份目录")
             runner(["mmd", "-i", str(esp_device), folder], check=True, capture_output=True)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -290,8 +309,9 @@ def save_copies_to_esp_image(esp_device: Path, copies: tuple[GptCopy, GptCopy], 
             chk = tmp_dir / f"verify-{name}"
             src.write_bytes(blob)
             dest_spec = f"{ESP_BACKUP_DIR}/{name}"
-            runner(["mcopy", "-o", "-i", str(esp_device), str(src), dest_spec],
-                   check=True, capture_output=True)
+            if not verify_only:
+                runner(["mcopy", "-o", "-i", str(esp_device), str(src), dest_spec],
+                       check=True, capture_output=True)
             runner(["mcopy", "-o", "-i", str(esp_device), dest_spec, str(chk)],
                    check=True, capture_output=True)
             _need(chk.read_bytes() == blob, f"ESP 上的 GPT 备份文件 {name} 读回校验不一致")
@@ -332,9 +352,36 @@ def resolve_sysfs_boot_partition(part_node: Path, *, sys_block_root: Path = Path
     return parent_dev, sector, (part_num, first_lba, first_lba + count_lba - 1)
 
 
-def record_hold_on_damage(exc: BootSlotDamagedError, *, hold_path: Path = HOLD_PATH) -> None:
+def check_hold(hold_path=None):
+    path = HOLD_PATH if hold_path is None else Path(hold_path)
     try:
-        hold_path.parent.mkdir(parents=True, exist_ok=True)
-        hold_path.write_text(str(exc) + "\n", encoding="utf-8")
-    except OSError:
-        pass
+        path.stat()
+    except FileNotFoundError:
+        return
+    raise BootSlotDamagedError(f"引导盘事务已挂起 {path}，禁止写入，请勿重启或关机")
+
+
+def record_hold_on_damage(exc: BootSlotDamagedError, *, hold_path=None) -> None:
+    path = HOLD_PATH if hold_path is None else Path(hold_path)
+    try:
+        atomic_write(path, (str(exc) + "\n").encode())
+    except OSError as error:
+        raise BootSlotDamagedError(f"{exc}，无法更新挂起记录 {path} {error}") from exc
+
+
+@contextmanager
+def hold_during_write(path):
+    """先持久化保护标记。进程意外中止或恢复不确定时保留它。"""
+    check_hold(path)
+    atomic_write(path, "正在处理引导盘 GPT，请勿重启或关机\n".encode(), exclusive=True)
+    release = True
+    try:
+        yield
+    except BootSlotDamagedError as exc:
+        release = False
+        record_hold_on_damage(exc, hold_path=path)
+        raise
+    finally:
+        # A full tmpfs must not turn a failed diagnostic write into permission to reboot.
+        if release:
+            path.unlink()

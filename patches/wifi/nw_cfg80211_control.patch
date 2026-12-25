@@ -1,0 +1,58 @@
+--- a/nw_cfg80211_control.c
++++ b/nw_cfg80211_control.c
+@@ -12,6 +12,13 @@
+ static struct net_device *primary;
+ static struct nw_cfg80211_observer observer;
+ static uint64_t owner, generation = 1;
++/* A transport attachment is not a usable supplicant until INFO succeeds. */
++static u64 informed_owner;
++static const char opd2404_control_abi[] __attribute__((used)) = "opd2404-wifi-v2-control";
++u64 opd2404_wifi_control_ready(void) {
++  return __atomic_load_n(&informed_owner, __ATOMIC_ACQUIRE);
++}
++extern void opd2404_wifi_drop_control(void);
+ static struct work_struct ready_work;
+ static bool sa_query_registered;
+ static bool radio_enabled = true;
+@@ -103,7 +110,14 @@
+   rdev->scan_req = request;
+   int result = cfg80211_scan(rdev);
+   if (result) { rdev->scan_req = NULL; kfree(request); return result; }
+-  dev_hold(primary); nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
++  dev_hold(primary);
++  u32 cookie;
++  if (!nw_control_get_u32(view, NW_CONTROL_ATTR_COOKIE, &cookie) && cookie) {
++    u8 data[96]; struct nw_control_builder started;
++    if (!nw_cfg80211_event_begin(&started, data, sizeof(data), NW_CONTROL_SCAN_STARTED, 0) &&
++        !nw_control_put_u32(&started, NW_CONTROL_ATTR_COOKIE, cookie))
++      nw_cfg80211_event_send(&started);
++  } else nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
+   return 0;
+ }
+ static int snapshot_build(struct cfg80211_registered_device *rdev) {
+@@ -381,6 +395,8 @@
+   if (!result) {
+     wiphy_lock(&rdev->wiphy);
+     result = request_locked(rdev, request, reply);
++    if (!result && request->header.operation == NW_CONTROL_INFO)
++      __atomic_store_n(&informed_owner, owner, __ATOMIC_RELEASE);
+     wiphy_unlock(&rdev->wiphy);
+   } else result = common_error(result);
+   rtnl_unlock();
+@@ -390,6 +406,8 @@
+ static void closed(void *unused, uint64_t session) {
+   (void)unused;
+   if (owner != session) return;
++  __atomic_store_n(&informed_owner, 0, __ATOMIC_RELEASE);
++  opd2404_wifi_drop_control();
+   owner = 0; generation++; snapshot_free();
+   if (primary) {
+     rtnl_lock();
+@@ -422,6 +440,7 @@
+ }
+ int nl80211_init(void) {
+   radio_enabled = true; sa_query_registered = false;
++  __atomic_store_n(&informed_owner, 0, __ATOMIC_RELEASE);
+   INIT_WORK(&ready_work, ready);
+   const struct nw_control_dispatch dispatch = { .opened = opened, .closed = closed, .request = native_request };
+   int result = nw_wifi_control_bind(&dispatch);
