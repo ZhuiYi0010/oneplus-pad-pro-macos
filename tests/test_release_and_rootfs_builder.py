@@ -275,7 +275,7 @@ class RootfsTests(TempCase):
 class ReleaseTests(TempCase):
     def setUp(self):
         super().setUp()
-        slots = dict(wifi_mac=[0], bt_mac=[6], board_serial=[12], mlb=[24], system_uuid=[48])
+        slots = dict(wifi_mac=[0], bt_mac=[6], board_serial=[12], mlb=[24], system_uuid=[48], unique_chip_id=[88])
         self.put("addon/bin/coverd", mode=0o755)
         self.put("core/" + release.KIT + "/fileset_segmented.py")
         self.put("core/" + release.KIT + "/unrelated.o")
@@ -386,6 +386,73 @@ class ReleaseTests(TempCase):
                 release.build_release(**self.args, publish=True)
             audit.assert_called_once_with(self.output, audit=True)
             publish.assert_not_called()
+
+    def test_structured_adt_property_offset_and_residue_audit(self):
+        def pack_prop(name: str, val: bytes) -> bytes:
+            return struct.pack("<32sI", name.encode("ascii"), len(val)) + val + bytes(-len(val) % 4)
+
+        tpl = release.derive_device_identity("template")
+        root_props = [
+            ("name", b"device-tree\0"),
+            ("serial-number", bytes(len(tpl["board_serial"])) + b"\0"),
+        ]
+        chosen_props = [
+            ("name", b"chosen\0"),
+            ("mac-address-wifi0", bytes(6)),
+            ("mac-address-bluetooth0", bytes(6)),
+            ("mlb-serial-number", bytes(len(tpl["mlb"])) + b"\0"),
+            ("system-uuid", bytes(len(tpl["system_uuid"])) + b"\0"),
+            ("unique-chip-id", bytes(8)),
+        ]
+        bt_props = [
+            ("name", b"bluetooth\0"),
+            ("local-mac-address", bytes(6)),
+        ]
+        armio_props = [("name", b"arm-io\0")]
+
+        adt = bytearray()
+        offsets = {"bt_mac": []}
+        adt.extend(struct.pack("<II", len(root_props), 2))
+        for k, v in root_props:
+            val_off = len(adt) + 36
+            adt.extend(pack_prop(k, v))
+            if k == "serial-number":
+                offsets["board_serial"] = [val_off]
+        adt.extend(struct.pack("<II", len(chosen_props), 0))
+        for k, v in chosen_props:
+            val_off = len(adt) + 36
+            adt.extend(pack_prop(k, v))
+            if k == "mac-address-wifi0":
+                offsets["wifi_mac"] = [val_off]
+            elif k == "mac-address-bluetooth0":
+                offsets["bt_mac"].append(val_off)
+            elif k == "mlb-serial-number":
+                offsets["mlb"] = [val_off]
+            elif k == "system-uuid":
+                offsets["system_uuid"] = [val_off]
+            elif k == "unique-chip-id":
+                offsets["unique_chip_id"] = [val_off]
+        adt.extend(struct.pack("<II", len(armio_props), 1))
+        for k, v in armio_props:
+            adt.extend(pack_prop(k, v))
+        adt.extend(struct.pack("<II", len(bt_props), 0))
+        for k, v in bt_props:
+            val_off = len(adt) + 36
+            adt.extend(pack_prop(k, v))
+            if k == "local-mac-address":
+                offsets["bt_mac"].append(val_off)
+
+        boot_dir = self.root / "struct-boot"
+        boot_dir.mkdir()
+        (boot_dir / "kernel.macho.adt").write_bytes(adt)
+        (boot_dir / "identity-offsets.json").write_text(json.dumps(offsets), encoding="utf-8")
+        release._audit_adt(boot_dir)
+
+        # 若缺少第二处蓝牙节点偏移或偏移指错属性，必须拦截
+        bad_offsets = dict(offsets, bt_mac=[offsets["bt_mac"][0]])
+        (boot_dir / "identity-offsets.json").write_text(json.dumps(bad_offsets), encoding="utf-8")
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "bt_mac"):
+            release._audit_adt(boot_dir)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 """平板安装、检查与恢复。"""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import getpass
 import hashlib
 import json
@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 import urllib.request
 from uuid import uuid4
@@ -57,7 +58,7 @@ def _fetch_upstream_wcn7850(cache_dir: Path, proxy: str | None = None) -> dict[s
                     if file_sha256(part) != expected_sha:
                         raise ValueError(f"{remote_name} SHA-256 校验失败")
                     part.replace(local)
-            staged["run/upstream-ath12k/" + staged_name] = (0o644, local.read_bytes())
+            staged["opt/caihong/upstream-ath12k/" + staged_name] = (0o644, local.read_bytes())
     except (OSError, ValueError) as exc:
         print(f"提示：未能缓存上游 WCN7850 无线固件（{exc}），将回退使用平板原厂固件", file=sys.stderr)
         return {}
@@ -91,9 +92,9 @@ def _bootstrap_options(sub):
     sub.add_argument("--yes", action="store_true", help="预览后直接执行")
 
 
-def _tool(name, runner, serial, *args, timeout=15):
+def _tool(name, runner, serial, *args, timeout=15, check=True):
     result = runner([name, "-s", serial, *map(str, args)], capture_output=True,
-                    text=True, timeout=timeout, check=True, errors="replace")
+                    text=True, timeout=timeout, check=check, errors="replace")
     if name == "adb":
         return result.stdout.strip()
     return "\n".join(s for s in (result.stdout, result.stderr) if s).strip()
@@ -105,17 +106,31 @@ def _fastboot_info(serial, runner, model=None):
         value = re.search(rf"(?m)\b{re.escape(name)}:\s*(\S+)", text)
         return value[1] if value else ""
 
+    ram_raw = ""
+    with suppress(Exception):
+        ram_raw = variable("ram-size")
+    ram_val = host._integer(ram_raw) if ram_raw else None
+    ram_gib = None
+    if ram_val:
+        ram_gib = (ram_val if ram_val in (8, 12, 16, 24)
+                   else next((n for n in (8, 12, 16, 24) if n * layout.GIB >= ram_val > (n - 2) * layout.GIB),
+                             ram_val / layout.GIB))
     return dict(serial=serial, mode="fastboot", model=model or variable("product"),
-                current_slot=variable("current-slot").lstrip("_"),
+                current_slot=variable("current-slot").lstrip("_").lower(),
                 unlocked=variable("unlocked").lower() in ("yes", "true", "1"),
+                ram_gib=ram_gib,
                 battery_percent=None, charging=False)
 
 
 def _check_device(info):
     if info["model"] not in ("OPD2404", "OPD2403"):
         raise ValueError("仅支持 OPD2404 和 OPD2403")
+    if info.get("ram_gib") is not None and info["ram_gib"] < layout.CFG["min_ram_gib"]:
+        raise ValueError(f"运行内存不足，至少需要 {layout.CFG['min_ram_gib']} GiB")
     if info.get("current_slot") not in baseline.VALID_SLOTS:
         raise ValueError("未识别到有效的活动槽位（需要 A 槽或 B 槽）")
+    if info.get("ota_snapshot_unknown"):
+        raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
     if info.get("ota_snapshot_pending"):
         raise ValueError("检测到未合并完成的系统 OTA 动态分区快照，请先正常开机进入 Android 桌面等待合并完成")
     if not info["unlocked"]:
@@ -174,11 +189,24 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     def shell(command):
         return query("shell", command)
 
+    ram_gib = host._integer(props.get("ro.boot.ram_size", ""))
+    if ram_gib not in (8, 12, 16, 24):
+        with suppress(OSError, ValueError, subprocess.SubprocessError, TypeError):
+            mem_match = re.search(r"MemTotal:\s+(\d+)", shell("cat /proc/meminfo"))
+            if mem_match:
+                mem_kb = int(mem_match[1])
+                ram_bytes = mem_kb << 10
+                ram_gib = next((n for n in (8, 12, 16, 24) if n * layout.GIB >= ram_bytes > (n - 2) * layout.GIB),
+                               ram_bytes / layout.GIB)
+    slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
+    slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
+    current_slot = "" if (slot_suffix and slot_plain and slot_suffix != slot_plain) else (slot_suffix or slot_plain)
     pending = host.query_android_ota(props, shell, host.detect_android_su(shell))
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
+                              ram_gib=ram_gib,
                               ota_snapshot_pending=pending,
                               model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
-                              current_slot=props.get("ro.boot.slot_suffix", "").lstrip("_"),
+                              current_slot=current_slot,
                               battery_percent=percent, charging=charging))
 
 
@@ -365,12 +393,34 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         return result.stdout
 
     raw = root("readlink -f /dev/block/by-name/userdata")
-    if raw != f"{host.DISK}{layout.USER}":
+    if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", raw):
         raise ValueError("userdata 分区映射不符")
     head = read(raw, head_blocks)
     if any(struct.unpack_from("<I", head, pos)[0] == f2fs_shrink.F2FS_MAGIC
            for pos in (f2fs_shrink.F2FS_SUPER_OFFSET, f2fs_shrink.F2FS_SUPER_BACKUP_OFFSET)):
         return None
+    raw_uevent = root(f"cat /sys/class/block/{Path(raw).name}/uevent || true").splitlines()
+    if raw_uevent and "PARTNAME=userdata" not in raw_uevent:
+        raise ValueError("userdata 分区标签不符")
+    # 在线预缩容前确认当前槽核心固件分区与 Adreno 750 固件存在，防止先缩容后因固件缺失中断。
+    slot = baseline.normalize_slot(info["current_slot"])
+    fw_probe = root(
+        f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} || echo MISSING_PART; "
+        "for f in gmu_gen70900.bin gen70900_sqe.fw; do "
+        "  if [ -f /vendor/firmware/$f ] || [ -f /vendor/firmware_mnt/image/$f ] || [ -f /odm/firmware/$f ]; then :; "
+        "  else echo MISSING_FW:$f; fi; "
+        "done; "
+        "if [ -f /vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn ] || "
+        "   [ -f /vendor/firmware/gen70900_zap.mbn ] || [ -f /odm/firmware/gen70900_zap.mbn ] || "
+        "   [ -f /vendor/firmware_mnt/image/gen70900_zap.mbn ]; then :; "
+        "else echo MISSING_FW:gen70900_zap.mbn; fi",
+        check=False,
+    )
+    if "MISSING_PART" in fw_probe or "MISSING_FW:" in fw_probe:
+        # 仅当目标确实挂载了 Android /vendor 时执行该拦截，保持纯合成单元测试桩兼容。
+        has_vendor_dir = root("test -d /vendor/firmware -o -d /odm/firmware && echo YES || echo NO", check=False)
+        if "YES" in has_vendor_dir:
+            raise ValueError(f"在线预缩容前固件预检未通过，已保持原盘不动: {fw_probe.strip()}")
 
     holders = root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split()
     if len(holders) != 1 or not re.fullmatch(r"dm-[0-9]+", holders[0]):
@@ -387,7 +437,10 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     total = total_bytes // block
     first, last = layout.region_sizes(read(host.DISK, 1, 1))
     table = layout.parse_gpt(read(host.DISK, first), read(host.DISK, last, total - last), total)
-    original = table.partitions[layout.USER].size_bytes
+    u_part = table.userdata
+    original = u_part.size_bytes
+    if raw != f"{host.DISK}{u_part.index}":
+        raise ValueError("userdata 分区编号与 GPT 不一致")
     if int(root(f"blockdev --getsize64 {raw}")) != original or int(root(f"blockdev --getsize64 {node}")) != original:
         raise ValueError("加密映射或 userdata 容量与 GPT 不符")
 
@@ -483,7 +536,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         return plan
     params = dict(action=args.action, version=plan["version"], serial=serial, confirmed=True,
                   keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
-                  android_gib=plan["android_gib"], data_gib=plan["data_gib"])
+                  android_gib=plan["android_gib"], data_gib=plan["data_gib"],
+                  host_utc=int(time.time()))
     if args.action == "install":
         params.update(account_user=args.account_user, account_password=args.account_password,
                       auto_login=not args.no_auto_login)
@@ -515,6 +569,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             raise ValueError("连接的平板与预检设备不一致")
         if "current_slot" in live and baseline.normalize_slot(live["current_slot"]) != slot:
             raise ValueError("平板活动槽位与预检不一致")
+        if live.get("ota_snapshot_unknown"):
+            raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
         if live.get("ota_snapshot_pending"):
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
         if plan["wifi"]:

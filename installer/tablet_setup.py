@@ -117,58 +117,82 @@ def _active_cow(entry, sys_block):
     return True
 
 
-def detect_tablet_ota_snapshot(*, metadata_node=None, mapper_dir=Path("/dev/mapper"), runner=_run,
-                               sys_block=Path("/sys/class/block")) -> bool:
+def inspect_tablet_ota_snapshot(*, metadata_node=None, mapper_dir=Path("/dev/mapper"), runner=_run,
+                                sys_block=Path("/sys/class/block")) -> tuple[bool, bool]:
+    """返回 (ota_snapshot_pending, ota_snapshot_unknown)；metadata 存在但无法挂载读取时按未知处理以保持只读。"""
     with suppress(OSError):
         if any(_active_cow(entry, sys_block) for entry in mapper_dir.iterdir()):
-            return True
+            return True, False
     if metadata_node is None:
-        return False
+        return False, False
     try:
         node = Path(metadata_node)
         if not node.exists() or not node.is_block_device():
-            return False
+            return False, False
         dev = _read(Path("/sys/class/block") / node.resolve().name / "dev")
         for row in _read(Path("/proc/self/mountinfo")).splitlines():
             fields = row.split()
             if len(fields) >= 5 and fields[2] == dev and fields[3] == "/":
-                return _metadata_ota_pending(Path(fields[4]))
-        # 卸载失败时绝不递归清理仍挂载的文件系统。
-        mountpoint = Path(tempfile.mkdtemp())
-        try:
-            runner("mount", "-t", "ext4", "-o", "ro,noload", node, mountpoint)
+                return _metadata_ota_pending(Path(fields[4])), False
+    except OSError:
+        return False, True
+
+    mountpoint = Path(tempfile.mkdtemp())
+    try:
+        for fs_type, opts in (("ext4", "ro,noload"), ("f2fs", "ro,norecovery")):
             try:
-                return _metadata_ota_pending(mountpoint)
+                runner("mount", "-t", fs_type, "-o", opts, node, mountpoint)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            try:
+                return _metadata_ota_pending(mountpoint), False
+            except OSError:
+                return False, True
             finally:
                 with suppress(OSError, subprocess.SubprocessError):
                     runner("umount", mountpoint)
-        finally:
-            with suppress(OSError):
-                mountpoint.rmdir()
-    except (OSError, subprocess.SubprocessError):
-        return False
+        return False, True
+    finally:
+        with suppress(OSError):
+            mountpoint.rmdir()
+
+
+def detect_tablet_ota_snapshot(*, metadata_node=None, mapper_dir=Path("/dev/mapper"), runner=_run,
+                               sys_block=Path("/sys/class/block")) -> bool:
+    pending, unknown = inspect_tablet_ota_snapshot(
+        metadata_node=metadata_node, mapper_dir=mapper_dir, runner=runner, sys_block=sys_block
+    )
+    return pending or unknown
 
 
 def device_info():
-    args = dict(item.split("=", 1) for item in _read(RUN / "abl-cmdline").split() if "=" in item)
+    cmdline_text = _read(RUN / "abl-cmdline")
+    args = dict(item.split("=", 1) for item in cmdline_text.split() if "=" in item)
     serial = args.get("androidboot.serialno") or args.get("oplusboot.serialno")
-    slot = args.get("androidboot.slot_suffix", args.get("androidboot.slot", "")).lstrip("_")
+    try:
+        slot = baseline.parse_active_slot_from_cmdline(cmdline_text, strict=False, default="")
+    except ValueError:
+        slot = ""
     project = args.get("oplusboot.prjname", args.get("androidboot.project_name"))
     model = args.get("androidboot.model", "")
     if not model:
         dt = _read(Path("/proc/device-tree/model")).strip("\0")
-        if project in layout.CFG["supported_project_ids"] or "OnePlus Pad Pro" in dt:
-            model = "OPD2404"
-        elif "OPD2403" in dt:
+        compat = _read(Path("/proc/device-tree/compatible")).replace("\0", " ").lower()
+        if "opd2403" in dt.lower() or "opd2403" in compat:
             model = "OPD2403"
+        elif (project in layout.CFG["supported_project_ids"] or "OnePlus Pad Pro" in dt
+              or "opd2404" in compat or "oneplus,caihong" in compat):
+            model = "OPD2404"
     battery = Path("/sys/class/power_supply/battery")
     capacity = _read(battery / "capacity")
     disk = Path("/sys/class/block/sda")
     ram = re.search(r"MemTotal:\s+(\d+)", _read(Path("/proc/meminfo")))
     locked = args.get("androidboot.flash.locked")
     metadata = LABELS / "metadata"
+    ota_pending, ota_unknown = inspect_tablet_ota_snapshot(metadata_node=metadata)
     return dict(serial=serial, model=model, current_slot=slot, soc="SM8650",
-                ota_snapshot_pending=detect_tablet_ota_snapshot(metadata_node=metadata),
+                ota_snapshot_pending=ota_pending,
+                ota_snapshot_unknown=ota_unknown,
                 unlocked=(locked == "0" if locked is not None else
                           args.get("androidboot.vbmeta.device_state") == "unlocked"),
                 battery_percent=int(capacity) if capacity.isdecimal() else None,
@@ -217,7 +241,14 @@ class LocalDisk:
             raise RuntimeError("需要平板内存安装环境")
         for entry in Path("/sys/class/block").glob("sd*"):
             holders = list((entry / "holders").iterdir())
-            if mapped_dm and entry.name == f"sda{layout.USER}":
+            uevent_lines = _read(entry / "uevent").splitlines()
+            if any(line.startswith("PARTNAME=") for line in uevent_lines):
+                is_userdata = "PARTNAME=userdata" in uevent_lines
+            elif (LABELS / "userdata").exists():
+                is_userdata = (LABELS / "userdata").resolve().name == entry.name
+            else:
+                is_userdata = entry.name == "sda14"
+            if mapped_dm and is_userdata:
                 # 只允许本次探测到的单层、等长且空闲的 userdata 映射。
                 dm = Path(mapped_dm).resolve()
                 size = _read(entry / "size")
@@ -254,8 +285,9 @@ class LocalDisk:
 
     def refresh(self, table):
         _run("blockdev", "--rereadpt", DISK)
+        u_idx = table.userdata_index
         for index, part in table.partitions.items():
-            if index < layout.USER:
+            if index < u_idx:
                 continue
             node = Path(f"/dev/sda{index}")
             for _ in range(50):
@@ -277,7 +309,6 @@ class LocalDisk:
         node = (LABELS / name).resolve(strict=True)
         entry = Path("/sys/class/block") / node.name / "uevent"
         if (not node.is_block_device() or not re.fullmatch("sd[a-z][0-9]+", node.name)
-                or (name == "userdata" and node.name != f"sda{layout.USER}")
                 or "PARTNAME=" + name not in _read(entry).splitlines()):
             raise ValueError(f"分区标签不符 {name}")
         return node
@@ -327,7 +358,8 @@ class LocalDisk:
 def _loop(part, *, offset=0, size=None, read_only=False):
     """只暴露目标 GPT 中的单一窗口，即使分区表尚未提交。"""
     size = part.size_bytes if size is None else size
-    if (part.index not in range(15, 19) or part.name != layout.TAIL[part.index - 15][0]
+    tail_names = {spec[0] for spec in layout.TAIL}
+    if (part.name not in tail_names or part.index < 2
             or offset < 0 or size <= 0 or offset + size > part.size_bytes or (offset | size) % 512):
         raise ValueError("分区窗口范围无效")
     options = ["--read-only"] if read_only else []
@@ -500,14 +532,18 @@ class TabletRuntime:
         if self.session is not None or params.get("confirmed") is not True:
             raise ValueError("需要明确确认安装事务")
         action = params["action"]
+        self.reference_utc = params.get("host_utc")
         self.seed_settings = {}
         if action == "install":
-            self.seed_settings = macos_seed.normalize_settings({
+            seed_raw = {
                 "user": params.get("account_user", macos_seed.DEFAULT_USER),
                 "password": params.get("account_password", macos_seed.DEFAULT_PASSWORD),
                 "auto_login": params.get("auto_login", True),
                 "language": params.get("language", macos_seed.DEFAULT_LANGUAGE),
-            })
+            }
+            if "time_zone" in params and params["time_zone"]:
+                seed_raw["time_zone"] = params["time_zone"]
+            self.seed_settings = macos_seed.normalize_settings(seed_raw)
         erase = params.get("erase_userdata", False)
         keep = params.get("keep_android_data", erase is not True)
         if type(erase) is not bool or type(keep) is not bool or keep == erase:
@@ -540,11 +576,15 @@ class TabletRuntime:
             volume = f2fs_shrink.probe_f2fs_volume(self.userdata_node)
             self.pre_shrunk_volume = volume if volume.pre_shrunk_encrypted else None
             self.mapped_dm = volume.mapped_dm
-            bounds = f2fs_shrink.compute_safe_android_bounds(self.before.total_sectors, volume)
+            bounds = f2fs_shrink.compute_safe_android_bounds(
+                self.before.total_sectors, volume,
+                userdata_first_lba=self.before.userdata.first_lba,
+                last_usable_lba=self.before.last_usable_lba,
+            )
             if android_gib is None and data_gib is None:
                 default = (bounds.default_android_bytes + layout.GIB - 1) // layout.GIB
                 self.after = checked_layout(self.device, self.before, action, android_gib=default)
-            target = self.after.partitions[layout.USER].size_bytes
+            target = self.after.userdata.size_bytes
             if volume.pre_shrunk_encrypted:
                 if not max(bounds.min_android_bytes, volume.total_bytes) <= target <= bounds.max_android_bytes:
                     raise f2fs_shrink.F2fsShrinkError("目标容量超出预缩容后的安全分配范围")
@@ -553,11 +593,14 @@ class TabletRuntime:
         self._require_recovery()
         if action == "install":
             self.slot = baseline.normalize_slot(self.device.get("current_slot"))
+            # 在打开磁盘写权限或调整任何分区之前，强制核验本机当前活动槽的必需硬件固件齐全可用。
+            if isinstance(self.disk, LocalDisk) or any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}")):
+                device_firmware.verify_required_firmware(slot=self.slot, labels_dir=LABELS)
             executor._backup(self.disk, self.backup, self.device, self.before, None)
             executor._verify_backup(self.disk, self.backup, self.device, self.before)
             if erase:
                 self.disk.node("metadata")
-            with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            if any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}", f"modem_{self.slot}")):
                 device_firmware.stage_macos_vendor_addon(self.backup / "addon", slot=self.slot, labels_dir=LABELS)
         else:
             esp = self.work / "boot.fat"
@@ -570,7 +613,9 @@ class TabletRuntime:
                 _run("mcopy", "-i", esp, prefix + name, self.backup)
             executor._verify_backup(self.disk, self.backup, self.device, self.before)
             if action == "upgrade":
-                with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                if isinstance(self.disk, LocalDisk) or any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}")):
+                    device_firmware.verify_required_firmware(slot=self.slot, labels_dir=LABELS)
+                if any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}", f"modem_{self.slot}")):
                     device_firmware.stage_macos_vendor_addon(self.backup / "addon", slot=self.slot, labels_dir=LABELS)
         self.release = self.work / "release"
         self.cache = self.work / "apple"
@@ -630,8 +675,8 @@ class TabletRuntime:
         self._require_recovery()
         if self.keep_android_data and self.pre_shrunk_volume is not None:
             volume = self.pre_shrunk_volume
-            original = self.before.partitions[layout.USER].size_bytes
-            target = self.after.partitions[layout.USER].size_bytes
+            original = self.before.userdata.size_bytes
+            target = self.after.userdata.size_bytes
             f2fs_shrink.verify_pre_shrunk_volume(
                 self.userdata_node, (volume.total_bytes, volume.used_bytes, volume.raw_head_sha256),
                 partition_bytes=original)
@@ -639,7 +684,7 @@ class TabletRuntime:
                 raise f2fs_shrink.F2fsShrinkError("预缩容容量与目标分区不符")
         self._unlock()
         if self.keep_android_data and self.pre_shrunk_volume is None:
-            target = self.after.partitions[layout.USER].size_bytes
+            target = self.after.userdata.size_bytes
             volume = f2fs_shrink.shrink_f2fs_volume(self.userdata_node, target)
             if volume.mapped_dm != self.mapped_dm or volume.total_bytes > target:
                 raise f2fs_shrink.F2fsShrinkError("缩容回读与计划不符")
@@ -650,7 +695,7 @@ class TabletRuntime:
                 self.disk.require_recovery()
         # 只借用未来的 Data，根窗口回读完成后单独关闭暂存挂载及其 loop。
         self.scratch = self.windows.enter_context(ExitStack())
-        self.scratch_device = self.scratch.enter_context(_loop(self.after.partitions[18]))
+        self.scratch_device = self.scratch.enter_context(_loop(self.after.by_name("unixnu-data")))
         _run("mkfs.ext4", "-F", "-q", "-m", "0", self.scratch_device)
         INPUT.mkdir(parents=True, exist_ok=True)
         _run("mount", "-t", "ext4", "-o", "nodev,nosuid", self.scratch_device, INPUT)
@@ -692,11 +737,14 @@ class TabletRuntime:
             if not self.writable or self.cache.parent != INPUT:
                 raise ValueError("尚未接收根镜像")
             _prepare_roots(self.cache)
-            devices["root_device"] = self.windows.enter_context(_loop(self.after.partitions[17]))
+            devices["root_device"] = self.windows.enter_context(_loop(self.after.by_name("unixnu-root")))
             devices["data_device"] = self.scratch_device
+        require_dev = any((LABELS / p).exists() for p in ("super", f"dtbo_{self.slot}"))
         plan = assemble.plan_assembly(self.release, self.cache, self.work, mode=self.action,
                                       serial=self.device["serial"], firmware_dir=self.backup,
-                                      seed_settings=self.seed_settings, slot=self.slot, **devices)
+                                      seed_settings=self.seed_settings, slot=self.slot,
+                                      require_device_inputs=require_dev,
+                                      reference_utc=self.reference_utc, **devices)
         if plan.manifest["version"] != self.params["version"]:
             raise ValueError("发布版本不匹配")
         with ExitStack() as stack:
@@ -707,8 +755,8 @@ class TabletRuntime:
                     _verify_roots(current)
                     self.scratch.close()
                     os_window = current.windows[0]
-                    with (_loop(self.after.partitions[18]) as data,
-                          _loop(self.after.partitions[17], offset=os_window.offset,
+                    with (_loop(self.after.by_name("unixnu-data")) as data,
+                          _loop(self.after.by_name("unixnu-root"), offset=os_window.offset,
                                 size=os_window.size, read_only=True) as system):
                         _seed(system, data, settings=current.seed_settings)
                 else:
@@ -754,11 +802,13 @@ class TabletRuntime:
         tx.start(self.after, self.backup, self.hashes)
         _, original = executor._verify_backup(self.disk, self.backup, self.device, self.before)
         guard = self.work / "guard.img"
-        atomic_write(guard, bytes(self.after.partitions[16].size_bytes))
+        nvram_part = self.after.by_name("macos_nvram")
+        boot_esp_part = self.after.by_name("unixnu-boot")
+        atomic_write(guard, bytes(nvram_part.size_bytes))
         # 先把含完整原厂备份的启动卷落到目标范围，再发布指向该范围的 GPT。
-        tx.step("write_boot_esp", lambda: _stage_partition(self.after.partitions[15], esp,
+        tx.step("write_boot_esp", lambda: _stage_partition(boot_esp_part, esp,
                                                           self.hashes[esp.name]))
-        tx.step("init_nvram", lambda: _stage_partition(self.after.partitions[16], guard,
+        tx.step("init_nvram", lambda: _stage_partition(nvram_part, guard,
                                                        file_sha256(guard)))
         tx.partition(self.after)
         if not self.keep_android_data:

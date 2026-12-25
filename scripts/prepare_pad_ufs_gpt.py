@@ -22,33 +22,37 @@ from pad_device_identity import load_identity, resolve_serial, supported_models
 
 RECOVERY_PROPERTIES = {
     'ro.bootmode': 'recovery',
-    'ro.boot.slot_suffix': '_a',
     'init.svc.recovery': 'running',
 }
 
 
-def recovery_guard(strict_sha256=None):
+def recovery_guard(strict_sha256=None, expected_slot=None):
     checks = [f'[ "$(getprop {name})" = {shlex.quote(value)} ]'
               for name, value in RECOVERY_PROPERTIES.items()]
+    if expected_slot in ('a', 'b', '_a', '_b'):
+        suffix = expected_slot if expected_slot.startswith('_') else f'_{expected_slot}'
+        checks.append(f'[ "$(getprop ro.boot.slot_suffix)" = {shlex.quote(suffix)} ]')
+    else:
+        checks.append('case "$(getprop ro.boot.slot_suffix)" in _a|_b) true ;; *) false ;; esac')
     if strict_sha256:
         checks.append(f'[ "$(sha256sum /system/bin/recovery | cut -d " " -f 1)" = {shlex.quote(strict_sha256)} ]')
     return ' && '.join(checks)
 
 
-def recovery_version(adb, strict_sha256=None):
+def recovery_version(adb, strict_sha256=None, expected_slot=None):
     require(adb.run('get-state', capture_output=True, text=True).stdout.strip() == 'recovery',
             'selected tablet is not in ADB recovery')
-    require(adb.shell(recovery_guard(strict_sha256) + ' && printf ready') == 'ready',
-            'recovery environment check failed (unlocked slot A recovery required)')
+    require(adb.shell(recovery_guard(strict_sha256, expected_slot=expected_slot) + ' && printf ready') == 'ready',
+            'recovery environment check failed (valid A/B recovery required)')
     require(adb.shell('grep -w f2fs_ioc_resize_fs /proc/kallsyms'), 'recovery kernel does not expose the F2FS resize handler')
     return adb.shell('getprop ro.orangefox.release.version || getprop ro.twrp.version || echo recovery').strip() or 'recovery'
 
 
-def board_recovery_script(strict_sha256=None):
+def board_recovery_script(strict_sha256=None, expected_slot=None):
     text = (DUAL_SYS / 'twrp.sh').read_text()
     guard = '[ -n "$(getprop ro.twrp.version)" ] || stop \'TWRP required\''
     require(text.count(guard) == 1, 'review the changed project recovery identity guard')
-    return text.replace(guard, recovery_guard(strict_sha256) + " || stop 'decrypted OPD2404 recovery required'")
+    return text.replace(guard, recovery_guard(strict_sha256, expected_slot=expected_slot) + " || stop 'decrypted OPD2404 recovery required'")
 
 
 class PadRecoveryADB(ADB):
@@ -58,14 +62,19 @@ class PadRecoveryADB(ADB):
 
 
 class PadSplitPlan(GPT):
-    def __init__(self, live, primary, backup, layout):
+    def __init__(self, live, primary, backup, layout, expected_bytes=None, expected_userdata_index=None):
         super().__init__(live.primary, live.backup, live.sector, live.total)
         self.new_primary = primary
         self.new_backup = backup
         self.layout = layout
+        self.expected_bytes = expected_bytes
+        self.expected_userdata_index = expected_userdata_index
 
     def split(self, requested, userdata_index):
-        require(requested == 100 << 30 and userdata_index == 14, 'unexpected size or userdata index')
+        if self.expected_bytes is not None:
+            require(requested == self.expected_bytes, 'unexpected requested macOS size')
+        if self.expected_userdata_index is not None:
+            require(userdata_index == self.expected_userdata_index, 'unexpected userdata index')
         return self.new_primary, self.new_backup, self.layout
 
 
@@ -121,29 +130,39 @@ def stage_recovery(output):
     adb = PadRecoveryADB()
     info = identity(adb, recovery_version)
     require(info['hardware_serial'] == reviewed['serial'] == adb.serial
-            and info['raw'] == '/dev/block/sda14' and info['disk'] == reviewed['disk']
+            and info['disk'] == reviewed['disk']
             and info['sector'] == reviewed['sector_bytes'] and info['total_bytes'] == reviewed['disk_bytes'],
             'wrong recovery device or UFS geometry')
     live = snapshot(adb, info)
     require(live.primary == regions['gpt-primary.before'] and live.backup == regions['gpt-backup.before'],
             'the live GPT no longer matches the reviewed plan')
     updated = GPT(regions['gpt-primary.after'], regions['gpt-backup.after'], live.sector, live.total)
-    old_user = next(entry for entry in live.entries if entry['index'] == 14)
-    user = next(entry for entry in updated.entries if entry['index'] == 14)
-    partitions = [entry for entry in updated.entries if entry['index'] in (15, 16, 17)]
-    require([entry['name'] for entry in partitions] == ['unixnu-boot', 'unixnu-root', 'unixnu-data']
-            and sum(entry['end'] - entry['start'] + 1 for entry in partitions) * live.sector == 100 << 30,
-            'reviewed GPT lacks the three 100 GiB installation entries')
+    old_user = next(entry for entry in live.entries if entry['name'] == 'userdata')
+    u_idx = old_user['index']
+    require(info['raw'] == f"{reviewed['disk']}{u_idx}", 'userdata block node mismatch')
+    user = next(entry for entry in updated.entries if entry['index'] == u_idx)
+    partitions = [entry for entry in updated.entries if entry['index'] > u_idx]
+    valid_names = (
+        ['unixnu-boot', 'unixnu-root', 'unixnu-data'],
+        ['unixnu-boot', 'macos_nvram', 'unixnu-root', 'unixnu-data'],
+    )
+    require([entry['name'] for entry in partitions] in valid_names,
+            'reviewed GPT lacks valid UniXNU installation entries')
+    unixnu_bytes = sum(entry['end'] - entry['start'] + 1 for entry in partitions) * live.sector
+    size_gib = unixnu_bytes >> 30
+    require(size_gib >= 49 and (unixnu_bytes & ((1 << 20) - 1)) == 0,
+            'reviewed GPT macOS allocation size is invalid')
     start, end = user['start'], user['end']
-    layout = dict(userdata_index=14, userdata_start=start, userdata_end=end,
+    layout = dict(userdata_index=u_idx, userdata_start=start, userdata_end=end,
                   old_userdata_bytes=(old_user['end'] - old_user['start'] + 1) * live.sector,
                   new_userdata_bytes=(end - start + 1) * live.sector,
                   unixnu_start=partitions[0]['start'], unixnu_end=partitions[-1]['end'],
-                  unixnu_bytes=100 << 30,
+                  unixnu_bytes=unixnu_bytes,
                   tail_gap_bytes=(live.h['last'] - partitions[-1]['end']) * live.sector,
                   partitions=partitions)
-    gpt = PadSplitPlan(live, regions['gpt-primary.after'], regions['gpt-backup.after'], layout)
-    args = SimpleNamespace(command='plan', size_gib=100, output=output,
+    gpt = PadSplitPlan(live, regions['gpt-primary.after'], regions['gpt-backup.after'], layout,
+                       expected_bytes=unixnu_bytes, expected_userdata_index=u_idx)
+    args = SimpleNamespace(command='plan', size_gib=size_gib, output=output,
                            helper=ROOT / 'out/ufs-100g/recovery/f2fs-shrink')
     prepare(adb, args, info, gpt, recovery_script=board_recovery_script())
 
@@ -172,10 +191,11 @@ def main():
     if expected_ser:
         require(plan['serial'] == expected_ser, 'partition plan serial differs from configured tablet')
     require(plan['device'] in supported_models(binding), 'wrong tablet model in partition plan')
-    require(plan['device_node'] == '/dev/block/sda' and plan['logical_block_bytes'] == 4096
+    require(plan['device_node'].startswith('/dev/block/') and plan['logical_block_bytes'] == 4096
             and plan['lun'] == 0, 'wrong UFS geometry')
     sector = plan['logical_block_bytes']
-    total = int(plan.get('total_sectors', 123786240))
+    require('total_sectors' in plan and int(plan['total_sectors']) > 0, 'partition plan missing total_sectors')
+    total = int(plan['total_sectors'])
     folder = ROOT / 'out/ufs-100g/split'
     primary = (folder / 'gpt-primary-full.live').read_bytes()
     backup = (folder / 'gpt-backup.live').read_bytes()
@@ -196,16 +216,18 @@ def main():
     require(primary[:sector] == new_primary[:sector] and old.h['guid'] == new.h['guid'],
             'planned GPT changes the disk identity')
     user = plan['android_userdata']
-    require(next(item for item in old.entries if item['index'] == 14)['name'] == 'userdata',
-            'partition 14 is not userdata')
+    old_userdata = next((item for item in old.entries if item['name'] == 'userdata'), None)
+    require(old_userdata is not None, 'GPT lacks userdata partition')
+    u_idx = old_userdata['index']
     wanted = {part['gpt_partition_number']: part for part in plan['partitions']}
-    require(set(wanted) == {15, 16, 17}, 'unexpected installation slots')
-    require(sum(part['gib'] for part in wanted.values()) == 100, 'installation must use 100 GiB')
+    expected_slots = set(range(u_idx + 1, u_idx + 1 + len(plan['partitions'])))
+    require(len(plan['partitions']) in (3, 4) and set(wanted) == expected_slots, 'unexpected installation slots')
+    require(sum(part['gib'] for part in wanted.values()) >= 49, 'installation size too small')
     for index in range(1, old.h['count'] + 1):
         start = (index - 1) * 128
         before = old.table[start:start + 128]
         after = new.table[start:start + 128]
-        if index == 14:
+        if index == u_idx:
             first, last = struct.unpack_from('<QQ', before, 32)
             require((first, last) == (user['first_lba'], user['current_last_lba']), 'userdata geometry changed')
             require(after == before[:40] + struct.pack('<Q', user['planned_last_lba']) + before[48:],

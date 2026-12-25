@@ -17,14 +17,30 @@ const char *padBatterySerial() {
     static char cached[32] = {};
     if (cached[0]) return cached;
     if (auto *root = IORegistryEntry::fromPath("/", gIODTPlane)) {
-        if (auto *prop = OSDynamicCast(OSData, root->getProperty("serial-number"))) {
-            const unsigned len = prop->getLength();
-            if (len > 0 && len < sizeof(cached)) {
-                memcpy(cached, prop->getBytesNoCopy(), len);
-                cached[sizeof(cached) - 1] = '\0';
+        for (const char *key : { "serial-number", "board-serial-number" }) {
+            if (auto *prop = OSDynamicCast(OSData, root->getProperty(key))) {
+                const unsigned len = prop->getLength();
+                const char *raw = static_cast<const char *>(prop->getBytesNoCopy());
+                if (raw && raw[0] && len > 0 && len < sizeof(cached)) {
+                    memcpy(cached, raw, len);
+                    cached[len] = '\0';
+                    break;
+                }
             }
         }
         root->release();
+    }
+    if (!cached[0]) {
+        if (auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
+            if (auto *ecid = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"))) {
+                if (ecid->getLength() == 8) {
+                    uint64_t id = 0;
+                    memcpy(&id, ecid->getBytesNoCopy(), sizeof(id));
+                    if (id) snprintf(cached, sizeof(cached), "OPDB%012llX", static_cast<unsigned long long>(id & 0xffffffffffffULL));
+                }
+            }
+            chosen->release();
+        }
     }
     if (!cached[0]) {
         strlcpy(cached, "OPD2404BATT", sizeof(cached));

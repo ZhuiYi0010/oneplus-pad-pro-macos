@@ -849,8 +849,9 @@ def main():
             provider_objects.append(boot_control)
             shared_power = reference.parent.parent / "package"
             clock_file = DEVICE / "evidence/opd2404-clock-calibration.json"
-            counter, offset = 1, 1767225600
-            if clock_file.is_file():
+            # 通用发布构建默认使用零参考计数与中性纪元基准，实际每机校准由安装器采集写入 ADT 并在运行时持久化至 macos_nvram。
+            counter, offset = 0, 1767225600
+            if os.environ.get("OPD2404_EMBED_HOST_RTC") == "1" and clock_file.is_file():
                 sys.path.insert(0, str(DEVICE / "scripts"))
                 from pad_device_identity import load_identity, resolve_serial, supported_models
                 binding = load_identity()

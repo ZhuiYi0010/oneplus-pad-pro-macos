@@ -181,8 +181,10 @@ def _verify_backup_with_slot(t, folder, info, current):
         path = folder / name
         _need(path.is_file() and file_sha256(path) == manifest["sha256"].get(name), f"{name} 备份摘要不符")
     table = _parse(info, tuple((folder / name).read_bytes() for name in GPT_FILES))
+    u_idx = table.userdata_index
     _need(table.disk_guid == current.disk_guid and detect_layout(table) == "stock"
-          and all(table.partitions[i].raw == current.partitions[i].raw for i in range(1, 14)),
+          and current.userdata_index == u_idx
+          and all(table.partitions[i].raw == current.partitions[i].raw for i in range(1, u_idx)),
           "原厂 GPT 不匹配")
     for name in slot_triplet(slot):
         path = folder / (name + ".img")
@@ -385,8 +387,8 @@ def _install(tx):
         paths.update(stage0=_input(opts, "stage0"), uefi=_input(opts, "uefi"))
     if _opt(opts, "stock_boot_backup"):
         paths["stock_boot_backup"] = _input(opts, "stock_boot_backup")
-    for key, idx in (("root_image", 17), ("data_image", 18)):
-        _need(paths[key].stat().st_size <= plan.gpt.partitions[idx].size_bytes, f"{key} 超出分区")
+    for key, part_name in (("root_image", "unixnu-root"), ("data_image", "unixnu-data")):
+        _need(paths[key].stat().st_size <= plan.gpt.by_name(part_name).size_bytes, f"{key} 超出分区")
     hashes = {key: file_sha256(path) for key, path in paths.items()}
     folder = work / "backup"
     tx.start(plan.gpt, folder, dict(hashes, erase=erase, boot_mode=mode))
@@ -408,8 +410,8 @@ def _install(tx):
     _need(t.read_gpt() == tx.live, "准备期间 GPT 已变化")
     _preflight(t.query(), expected_slot=slot)
     if keep:
-        tx.step("shrink", lambda: t.shrink(tx.before.partitions[14].size_bytes,
-                                           plan.gpt.partitions[14].size_bytes))
+        tx.step("shrink", lambda: t.shrink(tx.before.userdata.size_bytes,
+                                           plan.gpt.userdata.size_bytes))
     else:
         for name in ("userdata", "metadata"):
             tx.step("erase_" + name, lambda: t.erase(name))
@@ -421,7 +423,7 @@ def _install(tx):
 
     def init_guard():
         path = work / "guard.img"
-        data = bytes(plan.gpt.partitions[16].size_bytes)
+        data = bytes(plan.gpt.by_name("macos_nvram").size_bytes)
         atomic_write(path, data)
         _write(t, "macos_nvram", path, sha256(data))
 

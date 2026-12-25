@@ -6,9 +6,11 @@
 // so ADSP sensor_pd initializes tcs3701 (ALS), icm4x607 (IMU), mmc56x3x (Mag), and bu52053nvx (Hall).
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -128,6 +130,12 @@ struct OpenDir {
     uint32_t index;
 };
 
+struct DynSensorRegEntry {
+    char name[128];
+    const uint8_t *data;
+    uint32_t size;
+};
+
 struct Region {
     OSSharedPtr<IOMemoryMap> map;
     uintptr_t va = 0;
@@ -223,6 +231,13 @@ struct FastRpcState {
     uint8_t *rwPool = nullptr;
     OpenFile files[kMaxOpenFiles]{};
     OpenDir dirs[kMaxOpenDirs]{};
+
+    uint8_t *dynRegBlob = nullptr;
+    uint32_t dynRegBlobBytes = 0;
+    DynSensorRegEntry *dynRegEntries = nullptr;
+    uint32_t dynRegCount = 0;
+    uint32_t *dynExtraIndices = nullptr;
+    uint32_t dynExtraCount = 0;
 
     uint8_t *inBuf = nullptr;
     uint8_t *outBuf = nullptr;
@@ -576,6 +591,111 @@ bool lookupTable(const PadSensorRegEntry *tbl, uint32_t count, const char *base,
     return false;
 }
 
+bool lookupDynTable(const char *base, const uint8_t *&roData, uint32_t &roSize, int64_t &mtime)
+{
+    if (!gRpc.dynRegEntries || !gRpc.dynRegCount) return false;
+    uint32_t lo = 0, hi = gRpc.dynRegCount;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        const int cmp = strcmp(gRpc.dynRegEntries[mid].name, base);
+        if (cmp == 0) {
+            roData = gRpc.dynRegEntries[mid].data;
+            roSize = gRpc.dynRegEntries[mid].size;
+            mtime = 1785921179LL;
+            return true;
+        }
+        if (cmp < 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
+
+void loadDeviceSensorRegistry()
+{
+    OSSharedPtr<IORegistryEntry> chosen(IORegistryEntry::fromPath("/chosen", gIODTPlane), OSNoRetain);
+    auto *prop = chosen ? OSDynamicCast(OSData, chosen->getProperty("opd2404-sensor-registry")) : nullptr;
+    if (!prop) return;
+    const uint32_t totalLen = prop->getLength();
+    if (totalLen < 12u || totalLen > (2u << 20)) return;
+    const auto *src = static_cast<const uint8_t *>(prop->getBytesNoCopy());
+    if (!src || memcmp(src, "PSNSREG1", 8) != 0) return;
+    uint32_t count = 0;
+    memcpy(&count, src + 8, 4);
+    if (!count || count > 2048u) return;
+
+    uint8_t *blob = IONew(uint8_t, totalLen);
+    auto *entries = IONewZero(DynSensorRegEntry, count);
+    if (!blob || !entries) {
+        if (blob) IODelete(blob, uint8_t, totalLen);
+        if (entries) IODelete(entries, DynSensorRegEntry, count);
+        return;
+    }
+    memcpy(blob, src, totalLen);
+
+    uint32_t off = 12u;
+    bool valid = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (off + 6u > totalLen) { valid = false; break; }
+        uint16_t nlen = 0;
+        uint32_t dlen = 0;
+        memcpy(&nlen, blob + off, 2);
+        memcpy(&dlen, blob + off + 2, 4);
+        off += 6u;
+        if (!nlen || nlen >= sizeof(entries[i].name) || off + nlen > totalLen ||
+            dlen > totalLen - (off + nlen)) {
+            valid = false;
+            break;
+        }
+        memcpy(entries[i].name, blob + off, nlen);
+        entries[i].name[nlen] = '\0';
+        off += nlen;
+        entries[i].data = blob + off;
+        entries[i].size = dlen;
+        off += dlen;
+    }
+    if (!valid || off != totalLen) {
+        IODelete(entries, DynSensorRegEntry, count);
+        IODelete(blob, uint8_t, totalLen);
+        return;
+    }
+
+    for (uint32_t i = 1; i < count; ++i) {
+        DynSensorRegEntry key = entries[i];
+        uint32_t j = i;
+        while (j > 0 && strcmp(entries[j - 1].name, key.name) > 0) {
+            entries[j] = entries[j - 1];
+            --j;
+        }
+        entries[j] = key;
+    }
+
+    uint32_t extraCount = 0;
+    const uint8_t *dummyData = nullptr;
+    uint32_t dummySize = 0;
+    int64_t dummyMtime = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!lookupTable(kPadSensorRegEntries, kPadSensorRegCount, entries[i].name, dummyData, dummySize, dummyMtime))
+            ++extraCount;
+    }
+    uint32_t *extraIdx = extraCount ? IONewZero(uint32_t, extraCount) : nullptr;
+    if (extraIdx) {
+        uint32_t at = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!lookupTable(kPadSensorRegEntries, kPadSensorRegCount, entries[i].name, dummyData, dummySize, dummyMtime))
+                extraIdx[at++] = i;
+        }
+    } else {
+        extraCount = 0;
+    }
+
+    gRpc.dynRegBlob = blob;
+    gRpc.dynRegBlobBytes = totalLen;
+    gRpc.dynRegEntries = entries;
+    gRpc.dynRegCount = count;
+    gRpc.dynExtraIndices = extraIdx;
+    gRpc.dynExtraCount = extraCount;
+}
+
 bool lookupVirtualFile(const char *path, const uint8_t *&roData, uint32_t &roSize, int32_t &rwIdx, int64_t &mtime)
 {
     roData = nullptr;
@@ -650,7 +770,10 @@ bool lookupVirtualFile(const char *path, const uint8_t *&roData, uint32_t &roSiz
         return true;
     }
 
-    // Binary search sorted OPD2404 persist sensor registry table (410 files)
+    // 优先查询安装器从本机只读 persist 分区提取的真实传感器注册表与逐机校准，缺失项再回退已净化的型号级中性表。
+    if (lookupDynTable(base, roData, roSize, mtime)) return true;
+
+    // Binary search sorted OPD2404 model-level neutral sensor registry table (410 files)
     return lookupTable(kPadSensorRegEntries, kPadSensorRegCount, base, roData, roSize, mtime);
 }
 
@@ -997,6 +1120,16 @@ int32_t dispatchAppsStd(uint32_t sc, RevArg *a)
             d.index++;
             eof = 0;
             gRpc.dirReads++;
+        } else if (d.kind == 1u && gRpc.dynExtraIndices &&
+                   (d.index - kPadSensorRegCount) < gRpc.dynExtraCount) {
+            const uint32_t extraPos = d.index - kPadSensorRegCount;
+            const uint32_t dynIdx = gRpc.dynExtraIndices[extraPos];
+            int32_t ino = static_cast<int32_t>(d.index + 10u);
+            memcpy(a[1].pv, &ino, 4);
+            strlcpy(reinterpret_cast<char *>(a[1].pv + 4), gRpc.dynRegEntries[dynIdx].name, 255u);
+            d.index++;
+            eof = 0;
+            gRpc.dirReads++;
         } else if (d.kind == 2u) {
             while (d.index < kPadSensorExtraCount) {
                 const char *nm = kPadSensorExtraEntries[d.index++].name;
@@ -1127,6 +1260,7 @@ void fastrpcThread(void *, wait_result_t)
         return;
     }
     gRpc.stage = 1;
+    loadDeviceSensorRegistry();
     // Let Wi-Fi, UFS, Audio, USB, Display, and Camera complete early SMMU/boot setup first.
     IOSleep(8000);
     if (!setupSmmu()) { gRpc.stage = -1; return; }
@@ -1341,10 +1475,10 @@ extern "C" unsigned opd2404_fastrpc_report(char *out, size_t room)
     if (!st) return 0;
     const int n = snprintf(
         out, room,
-        "  fastrpc(sensorspd): stage=%d smmu=0x%x tx=%u/%u rx=%u(pd=%u,unm=%u) rc=(att=%d,i2=%d,dop=%d,dreg=%d,n2=%d) h=(l=%u,d=0x%x) "
+        "  fastrpc(sensorspd): stage=%d smmu=0x%x dyn_reg=%u(+%u) tx=%u/%u rx=%u(pd=%u,unm=%u) rc=(att=%d,i2=%d,dop=%d,dreg=%d,n2=%d) h=(l=%u,d=0x%x) "
         "rev=%u(h=%u,m=%u) mod=%u('%s') files=(op=%u,hit=%u,miss=%u,rd=%u,wr=%u) dirs=(%u/%u) stat=%u last='%s' miss='%s'\n"
         "  fastrpc_log: ops=[%s] errs=[%s]\n",
-        st, gRpc.smmuInfo, gRpc.txMsgs, gRpc.txFails, gRpc.rxMsgs, gRpc.rxPdNotify, gRpc.rxUnmatched,
+        st, gRpc.smmuInfo, gRpc.dynRegCount, gRpc.dynExtraCount, gRpc.txMsgs, gRpc.txFails, gRpc.rxMsgs, gRpc.rxPdNotify, gRpc.rxUnmatched,
         gRpc.attachRc, gRpc.init2Rc, gRpc.defOpenRc, gRpc.defRegRc, gRpc.next2Rc, gRpc.listenerHandle, gRpc.defHandle,
         gRpc.revCalls, gRpc.lastRevHandle, gRpc.lastRevMethod,
         gRpc.modOpens, gRpc.lastMod,

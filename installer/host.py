@@ -176,9 +176,13 @@ class HostTransport:
         elif sizes.get("userdata") and not any(k.startswith("unixnu-") for k in sizes):
             layout = "stock"
         self.mode = "fastboot"
-        self.active_slot = fields.get("current-slot")
+        raw_slot = fields.get("current-slot", "")
+        self.active_slot = raw_slot.strip().lower().removeprefix("_") if raw_slot else None
+        ram_bytes = _integer(fields.get("ram-size", ""))
+        ram_gib = (next((n for n in (8, 12, 16, 24) if n * GIB >= ram_bytes > (n - 2) * GIB), ram_bytes / GIB)
+                   if ram_bytes else None)
         return dict(serial=self.serial, mode=self.mode, model=fields.get("model") or fields.get("product"),
-                    ram_bytes=_integer(fields.get("ram-size", "")), layout=layout,
+                    ram_bytes=ram_bytes, ram_gib=ram_gib, layout=layout,
                     storage_bytes=_integer(fields.get("storage-size", "")),
                     current_slot=self.active_slot, unlocked=fields.get("unlocked") == "yes",
                     rollback_index=_integer(fields.get("rollback-index", "")),
@@ -214,7 +218,12 @@ class HostTransport:
         self.su = detect_android_su(shell)
         self.root = self.su == ""
         model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
-        slot = props.get("ro.boot.slot_suffix", "").lstrip("_")
+        slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
+        slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
+        if slot_suffix and slot_plain and slot_suffix != slot_plain:
+            slot = ""
+        else:
+            slot = slot_suffix or slot_plain
         pending = query_android_ota(props, shell, self.su)
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
         # MemTotal 已扣除保留内存，优先读取标称值。
@@ -270,12 +279,13 @@ class HostTransport:
                 raise RuntimeError("GPT 回读失败，请保留 Recovery")
 
     def refresh(self, gpt):
+        u_idx = gpt.userdata_index
         if self._text("blockdev --getsize64 " + BY_NAME + "userdata", check=False) != str(
-                gpt.partitions[14].size_bytes):
+                gpt.userdata.size_bytes):
             self._adb("reboot", "recovery")
             self._wait_recovery()
         for index, p in gpt.partitions.items():
-            if index < 14:
+            if index < u_idx:
                 continue
             node = BY_NAME + p.name
             if (self._text("readlink -f " + node) != DISK + str(index)
@@ -307,7 +317,8 @@ class HostTransport:
         if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", path):
             raise RuntimeError("分区节点无效")
         labels = self._text(f"cat /sys/class/block/{Path(path).name}/uevent").splitlines()
-        if f"PARTNAME={name}" not in labels or (name == "userdata" and path != DISK + "14"):
+        lun0_only = name in {"userdata", "unixnu-boot", "macos_nvram", "unixnu-root", "unixnu-data"}
+        if f"PARTNAME={name}" not in labels or (lun0_only and not path.startswith(DISK)):
             raise RuntimeError(f"{name} 分区映射不符")
         return path
 
@@ -337,10 +348,11 @@ class HostTransport:
 
     def shrink(self, old_size, new_size):
         self.require_recovery()
-        raw = DISK + "14"
-        if (self._text("readlink -f " + BY_NAME + "userdata") != raw
-                or int(self._text("cat /sys/class/block/sda14/start")) != START * 8):
-            raise RuntimeError("userdata 映射不匹配")
+        raw = self._check_target("userdata")
+        raw_name = Path(raw).name
+        start_sectors = int(self._text(f"cat /sys/class/block/{raw_name}/start"))
+        if start_sectors <= 0 or start_sectors % 8:
+            raise RuntimeError("userdata 起始扇区对齐异常")
         tool = "f2fs-shrink"
         if self.helper:
             tool = "/tmp/f2fs-shrink-" + uuid4().hex

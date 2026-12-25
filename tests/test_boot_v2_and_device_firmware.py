@@ -71,8 +71,8 @@ def _make_dtbo(entries: list[bytes]) -> bytes:
     return header + bytes(table) + bytes(blobs)
 
 
-def _make_super_image(path: Path, partitions: list[tuple[str, list[tuple[int, int]]]]) -> Path:
-    """构造最小合规 Android super LpMetadata 镜像。"""
+def _encode_lp_metadata(partitions: list[tuple[str, list[tuple[int, int]]]],
+                        *, first_logical_sector: int = 536, super_bytes: int = 4 << 20) -> bytes:
     part_table = bytearray()
     ext_table = bytearray()
     ext_index = 0
@@ -82,19 +82,55 @@ def _make_super_image(path: Path, partitions: list[tuple[str, list[tuple[int, in
         for num_sectors, phys_start in extents:
             ext_table.extend(df.LP_EXTENT_STRUCT.pack(num_sectors, df.LP_TARGET_TYPE_LINEAR, phys_start, 0))
         ext_index += len(extents)
-    tables = bytes(part_table) + bytes(ext_table)
-    geom = struct.pack("<II32sII", df.LP_METADATA_GEOMETRY_MAGIC, 52, bytes(32), 65536, 2)
+    bdev_table = df.LP_BLOCK_DEVICE_STRUCT.pack(
+        first_logical_sector, 1024 * 1024, 0, super_bytes, b"super".ljust(36, b"\0"), 0
+    )
+    tables = bytes(part_table) + bytes(ext_table) + bdev_table
+    t_checksum = hashlib.sha256(tables).digest()
     header = bytearray(128)
     struct.pack_into("<IHHI32sI32s", header, 0, df.LP_METADATA_HEADER_MAGIC, 10, 0, 128,
-                     bytes(32), len(tables), bytes(32))
+                     bytes(32), len(tables), t_checksum)
     struct.pack_into("<III", header, 80, 0, len(partitions), df.LP_PARTITION_STRUCT.size)
     struct.pack_into("<III", header, 92, len(part_table), ext_index, df.LP_EXTENT_STRUCT.size)
-    blob = bytearray(df.LP_METADATA_GEOMETRY_SIZE * 2 + len(header) + len(tables))
-    blob[df.LP_METADATA_GEOMETRY_SIZE:df.LP_METADATA_GEOMETRY_SIZE + len(geom)] = geom
-    start = df.LP_METADATA_GEOMETRY_SIZE * 2
-    blob[start:start + len(header)] = header
-    blob[start + len(header):start + len(header) + len(tables)] = tables
+    struct.pack_into("<III", header, 116, len(part_table) + len(ext_table), 1, df.LP_BLOCK_DEVICE_STRUCT.size)
+    header[12:44] = hashlib.sha256(bytes(header[:12]) + bytes(32) + bytes(header[44:])).digest()
+    return bytes(header) + tables
+
+
+def _make_super_image(
+    path: Path,
+    slot_a_partitions: list[tuple[str, list[tuple[int, int]]]],
+    slot_b_partitions: list[tuple[str, list[tuple[int, int]]]] | None = None,
+    *,
+    metadata_max_size: int = 65536,
+) -> Path:
+    """按 AOSP liblp 官方偏移规范构造含主备几何头（4096/8192）与 A/B 双槽主备元数据的 super 镜像。"""
+    if slot_b_partitions is None:
+        slot_b_partitions = slot_a_partitions
+    slot_count = 2
+    geom_zero = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, bytes(32),
+                            metadata_max_size, slot_count, 4096)
+    geom_hash = hashlib.sha256(geom_zero).digest()
+    geom = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, geom_hash,
+                       metadata_max_size, slot_count, 4096)
+
+    meta_a = _encode_lp_metadata(slot_a_partitions)
+    meta_b = _encode_lp_metadata(slot_b_partitions)
+    base = df.LP_METADATA_GEOMETRY_SIZE * 3  # 12,288
+    total_meta = base + metadata_max_size * slot_count * 2
+    blob = bytearray(total_meta)
+    # 主几何头 @ 4096，备几何头 @ 8192
+    blob[4096:4096 + len(geom)] = geom
+    blob[8192:8192 + len(geom)] = geom
+    # A 槽主 @ 12288, B 槽主 @ 77824, A 槽备 @ 143360, B 槽备 @ 208896
+    for copy_idx in (0, 1):
+        off_a = base + metadata_max_size * (0 + copy_idx * slot_count)
+        off_b = base + metadata_max_size * (1 + copy_idx * slot_count)
+        blob[off_a:off_a + len(meta_a)] = meta_a
+        blob[off_b:off_b + len(meta_b)] = meta_b
     path.write_bytes(blob)
+    with path.open("r+b") as stream:
+        stream.truncate(4 << 20)
     return path
 
 
@@ -243,16 +279,35 @@ class DeviceFirmwareTests(unittest.TestCase):
     def test_parse_lp_linear_extents(self):
         super_img = _make_super_image(
             self.root / "super.img",
-            [
-                ("vendor_b", [(1560784, 3680256), (1304, 18888320)]),
-                ("odm_b", [(2965008, 6858752)]),
+            slot_a_partitions=[
+                ("vendor_a", [(1000, 600)]),
+                ("odm_a", [(800, 1600)]),
+            ],
+            slot_b_partitions=[
+                ("vendor_b", [(1200, 2400), (300, 3800)]),
+                ("odm_b", [(900, 4200)]),
             ],
         )
-        self.assertEqual(df.parse_lp_linear_extents(super_img, "vendor_b"),
-                         [(1560784, 3680256), (1304, 18888320)])
-        self.assertEqual(df.parse_lp_linear_extents(super_img, "odm_b"), [(2965008, 6858752)])
+        self.assertEqual(df.parse_lp_linear_extents(super_img, "vendor_a", slot="a"),
+                         [(1000, 600)])
+        self.assertEqual(df.parse_lp_linear_extents(super_img, "vendor_b", slot="b"),
+                         [(1200, 2400), (300, 3800)])
+        self.assertEqual(df.parse_lp_linear_extents(super_img, "odm_b"), [(900, 4200)])
+        # 破坏 4096 处主几何头与 77824 处 B 槽主元数据，验证自动回退 8192 备几何头与 208896 B 槽备元数据
+        damaged = bytearray(super_img.read_bytes())
+        damaged[4096:4112] = b"CORRUPT_GEOM_PRI"
+        damaged[77824:77840] = b"CORRUPT_SLOTB_PR"
+        damaged_path = self.root / "super-damaged.img"
+        damaged_path.write_bytes(damaged)
+        self.assertEqual(df.parse_lp_linear_extents(damaged_path, "vendor_b", slot="b"),
+                         [(1200, 2400), (300, 3800)])
+        # 区段越出 super 物理大小时必须拒绝
+        truncated = self.root / "super-truncated.img"
+        truncated.write_bytes(super_img.read_bytes()[:1 << 20])
+        with self.assertRaisesRegex(ValueError, "超出 super"):
+            df.parse_lp_linear_extents(truncated, "vendor_b", slot="b")
         with self.assertRaises(ValueError):
-            df.parse_lp_linear_extents(super_img, "missing_a")
+            df.parse_lp_linear_extents(super_img, "missing_a", slot="a")
 
     def test_stage_linux_and_macos_addon_firmware(self):
         labels = self.root / "by-partlabel"
@@ -329,9 +384,10 @@ class DeviceFirmwareTests(unittest.TestCase):
         (labels / "super").write_bytes(b"placeholder")
         (labels / "bluetooth_b").write_bytes(b"placeholder")
 
+        gmu_valid = b"GMU_HDR_" * 2048 + struct.pack("<I", df.SUPPORTED_GMU_HFI_VERSION) + b"TAIL" * 256
         vendor_mnt = self.root / "vendor_mnt_adt"
         (vendor_mnt / "firmware").mkdir(parents=True)
-        (vendor_mnt / "firmware/gmu_gen70900.bin").write_bytes(b"GMU_BIN")
+        (vendor_mnt / "firmware/gmu_gen70900.bin").write_bytes(gmu_valid)
         (vendor_mnt / "firmware/gen70900_sqe.fw").write_bytes(b"SQE_BIN")
         (vendor_mnt / "firmware/gen70900_zap.mbn").write_bytes(b"ZAP_BIN")
 
@@ -343,6 +399,17 @@ class DeviceFirmwareTests(unittest.TestCase):
         (bt_mnt / "image").mkdir(parents=True)
         (bt_mnt / "image/hmtbtfw20.tlv").write_bytes(b"BT_TLV")
         (bt_mnt / "image/hmtnv20.b0a").write_bytes(b"BT_NVM_B0A")
+        (bt_mnt / "image/hmtnv20.bin").write_bytes(b"BT_NVM_GENERIC")
+
+        persist_mnt = self.root / "persist_mnt_adt"
+        (persist_mnt / "sensors/registry/registry").mkdir(parents=True)
+        (persist_mnt / "sensors/registry/registry/icm4x607_0_platform.accel.fac_cal.bias").write_bytes(
+            b'{"icm4x607_0_platform.accel.fac_cal.bias":{"x":{"data":"0.05"}}}\n'
+        )
+        (labels / "persist").write_bytes(b"placeholder")
+
+        rtc_file = self.root / "since_epoch"
+        rtc_file.write_text("12345\n", encoding="utf-8")
 
         @contextmanager
         def fake_super(_dev, name, **_kwargs):
@@ -355,18 +422,42 @@ class DeviceFirmwareTests(unittest.TestCase):
             else:
                 raise AssertionError(f"unexpected vfat {dev}")
 
-        dest = self.root / "fw_adt"
-        with patch.object(df, "mount_super_partition_ro", side_effect=fake_super), \
-             patch.object(df, "mount_vfat_ro", side_effect=fake_vfat):
-            adt_fw = df.collect_macos_adt_firmware(slot="b", labels_dir=labels, linux_fw_dir=dest)
+        @contextmanager
+        def fake_ext4(_dev, **_kwargs):
+            yield persist_mnt
 
+        dest = self.root / "fw_adt"
+        # 先预置一个旧 A 槽脏文件，验证切换到 B 槽时自动清空绝不混用
+        dest.mkdir(parents=True)
+        (dest / "stale_slot_a.bin").write_bytes(b"STALE_A")
+        (dest / df.STAGED_SLOT_MARKER).write_text('{"slot": "a"}', encoding="utf-8")
+        with patch.object(df, "mount_super_partition_ro", side_effect=fake_super), \
+             patch.object(df, "mount_vfat_ro", side_effect=fake_vfat), \
+             patch.object(df, "mount_ext4_ro", side_effect=fake_ext4):
+            adt_fw = df.collect_macos_adt_firmware(
+                slot="b", labels_dir=labels, linux_fw_dir=dest,
+                rtc_counter_path=rtc_file, reference_utc=1770012345,
+            )
+
+        self.assertFalse((dest / "stale_slot_a.bin").exists())
         self.assertEqual(adt_fw["opd2404-nt36532-probe-fw"], dtbo_touch)
         self.assertEqual(adt_fw["opd2404-nt36532-fw"], payload)
-        self.assertEqual(adt_fw["opd2404-a750-gmu-fw"], b"GMU_BIN")
+        self.assertEqual(adt_fw["opd2404-a750-gmu-fw"], gmu_valid)
         self.assertEqual(adt_fw["opd2404-a750-sqe-fw"], b"SQE_BIN")
         self.assertEqual(adt_fw["opd2404-a750-zap-fw"], b"ZAP_BIN")
         self.assertEqual(adt_fw["opd2404-bt-rampatch"], b"BT_TLV")
-        self.assertEqual(adt_fw["opd2404-bt-nvm"], b"BT_NVM_B0A")
+        self.assertEqual(adt_fw["opd2404-bt-nvm"], b"BT_NVM_GENERIC")
+        self.assertTrue(adt_fw["opd2404-sensor-registry"].startswith(b"PSNSREG1"))
+        self.assertEqual(adt_fw["opd2404-rtc-calibration"], struct.pack("<II", 12345, 1770000000))
+
+        # 仅单份触控固件时不重复注入 probe 属性；不兼容的 GMU HFI 版本在写盘前校验时被拦截
+        (dest / "novatek/odm-nt36532.bin").unlink()
+        single_tp = df.collect_macos_adt_firmware(slot="b", labels_dir=labels, linux_fw_dir=dest)
+        self.assertEqual(single_tp["opd2404-nt36532-fw"], dtbo_touch)
+        self.assertNotIn("opd2404-nt36532-probe-fw", single_tp)
+        (dest / "qcom/gmu_gen70900.bin").write_bytes(b"BAD_HFI_" * 4096)
+        with self.assertRaisesRegex(ValueError, "HFI"):
+            df.verify_required_firmware(slot="b", labels_dir=labels, linux_fw_dir=dest)
 
     def test_fetch_upstream_wcn7850_cache_and_offline_fallback(self):
         cache = self.root / "cache"
@@ -380,7 +471,7 @@ class DeviceFirmwareTests(unittest.TestCase):
             (folder / staged).write_bytes(data)
             digest = hashlib.sha256(data).hexdigest()
             patched_specs.append((remote, staged, digest))
-            samples["run/upstream-ath12k/" + staged] = (0o644, data)
+            samples["opt/caihong/upstream-ath12k/" + staged] = (0o644, data)
         with patch.object(cli, "UPSTREAM_WCN7850_FILES", tuple(patched_specs)):
             got = cli._fetch_upstream_wcn7850(cache)
         self.assertEqual(got, samples)

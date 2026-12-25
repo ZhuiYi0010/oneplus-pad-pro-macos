@@ -17,8 +17,10 @@ BASELINE_MIN_ANDROID_API = 35
 RECOMMENDED_ANDROID_MAJOR = 16
 VALID_SLOTS = ("a", "b")
 OTA_SNAPSHOT_MESSAGE = "检测到未合并完成的系统 OTA 动态分区快照，请先正常开机进入 Android 桌面等待后台合并完成后再执行安装。"
+OTA_UNKNOWN_MESSAGE = "无法读取 metadata 分区以确认系统 OTA 快照状态，已保持只读以保护数据；请先正常开机进入 Android 桌面确认系统状态。"
 _MAX_MANIFEST = 64 << 20
 _NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+_SLOT_ARG_RE = re.compile(r"\b(?:androidboot|oplusboot)\.(?:slot_suffix|slot)=([^\s\"']+)")
 
 
 def normalize_slot(value):
@@ -27,6 +29,29 @@ def normalize_slot(value):
         if slot in VALID_SLOTS:
             return slot
     raise ValueError("无效的活动槽位")
+
+
+def parse_active_slot_from_cmdline(text, *, strict=False, default="a"):
+    """统一从启动参数提取 A/B 活动槽位，兼容 slot_suffix 与 slot，并在参数冲突时显式报错。"""
+    found = set()
+    invalid = []
+    for raw in _SLOT_ARG_RE.findall(text or ""):
+        try:
+            found.add(normalize_slot(raw))
+        except ValueError:
+            invalid.append(raw)
+    if len(found) > 1:
+        raise ValueError("启动参数中的活动槽位互相冲突")
+    if len(found) == 1:
+        if strict and invalid:
+            raise ValueError("启动参数包含无效的活动槽位值")
+        return next(iter(found))
+    if invalid:
+        if strict or default is None:
+            raise ValueError("启动参数中的活动槽位无效")
+    if strict or default is None:
+        raise ValueError("未识别到有效的活动槽位参数")
+    return normalize_slot(default)
 
 
 def detect_ota_snapshot_state(*, mapper_entries=(), dm_statuses=(), ota_state_text="",
@@ -292,6 +317,8 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
         normalize_slot(get("current_slot"))
     except ValueError:
         return BaselineResult("BLOCKED_SLOT", "未识别到有效的活动槽位（需要 A 槽或 B 槽）")
+    if get("ota_snapshot_unknown"):
+        return BaselineResult("BLOCKED_OTA_UNKNOWN", OTA_UNKNOWN_MESSAGE)
     if get("ota_snapshot_pending"):
         return BaselineResult("BLOCKED_OTA_SNAPSHOT", OTA_SNAPSHOT_MESSAGE)
     if get("unlocked") is not True:

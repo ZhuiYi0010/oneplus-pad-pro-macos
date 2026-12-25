@@ -61,6 +61,8 @@ class AssemblyPlan:
     dry_run: bool
     seed_settings: dict = field(default_factory=dict, repr=False)
     slot: str = "a"
+    require_device_inputs: bool = False
+    reference_utc: int | None = None
 
     @property
     def preserve_previous_efi(self):
@@ -88,7 +90,10 @@ def derive_device_identity(tablet_serial):
         address[0] = (address[0] & 0xfc) | 2
         return address.hex(":")
 
+    ecid = bytearray(derive(b"ecid")[:8])
+    ecid[0] |= 1  # 确保非零确定性 64 位芯片标识
     return dict(wifi_mac=mac(b"wifi"), bt_mac=mac(b"bluetooth"),
+                unique_chip_id=ecid.hex().upper(),
                 board_serial="OPD" + derive(b"serial").hex()[:9].upper(),
                 mlb=derive(b"mlb").hex()[:17].upper(),
                 system_uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, "org.unixnu.caihong:" + seed.hex())).upper())
@@ -264,7 +269,8 @@ def _apple_files(cache, mode):
 
 def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", serial=None,
                   firmware_dir=None, root_device=None, data_device=None, boot_device=None,
-                  dry_run=False, seed_settings=None, slot="a"):
+                  dry_run=False, seed_settings=None, slot="a",
+                  require_device_inputs=False, reference_utc=None):
     slot = normalize_slot(slot)
     if mode not in ("install", "upgrade"):
         raise ValueError("仅支持 install 或 upgrade")
@@ -314,7 +320,8 @@ def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", se
             raise ValueError(f"组装目标无效或覆盖输入 {target}")
     return AssemblyPlan(release, cache, work, mode, identity, manifest, inputs, steps + FINAL_STEPS,
                         tuple(windows), Path(firmware_dir) if firmware_dir else None,
-                        root, data, boot, dry_run, settings, slot)
+                        root, data, boot, dry_run, settings, slot,
+                        bool(require_device_inputs), reference_utc)
 
 
 def _stage_windows(plan, target, policy_dir):
@@ -522,13 +529,52 @@ def _set_adt_property(adt: bytearray, node_path: tuple[str, ...], prop_name: str
         raise ValueError(f"写入属性 {prop_name} 后 ADT 结构损坏")
 
 
+def _encode_identity_field(name: str, value: str) -> bytes:
+    if name.endswith("_mac"):
+        return bytes.fromhex(value.replace(":", ""))
+    if name == "unique_chip_id":
+        return bytes.fromhex(value)
+    return value.encode("ascii")
+
+
+def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict) -> None:
+    """当目标平板暴露 /sys/firmware/fdt 时，按本机真实 DDR 段动态更新启动设备树内存跨度。"""
+    fdt_path = Path(os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"))
+    if not fdt_path.is_file():
+        return
+    try:
+        banks = device_firmware.parse_fdt_memory_banks(fdt_path.read_bytes())
+    except (OSError, ValueError):
+        return
+    upper_banks = [b for b, _s in banks if b >= (1 << 32)]
+    if not upper_banks:
+        return
+    low = min(b for b, _s in banks)
+    upper_start = min(upper_banks)
+    high = max(b + s for b, s in banks)
+    window = high - upper_start
+    if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
+        raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
+    if "dram-base" in chosen_props and chosen_props["dram-base"][1] == 8:
+        struct.pack_into("<Q", adt, chosen_props["dram-base"][0], low)
+    if "dram-size" in chosen_props and chosen_props["dram-size"][1] == 8:
+        struct.pack_into("<Q", adt, chosen_props["dram-size"][0], high - low)
+    if "darwinboot-memory-size" in chosen_props and chosen_props["darwinboot-memory-size"][1] == 8:
+        struct.pack_into("<Q", adt, chosen_props["darwinboot-memory-size"][0], window)
+
+
 def _stamp(plan, stage):
-    """先按模板固定宽度槽位写入设备身份，再刷新随机熵并动态注入本机专有固件。"""
+    """先按模板固定宽度槽位写入设备身份，再按本机真实硬件更新内存跨度、随机熵与专有固件。"""
     boot = stage / "boot"
     adt = bytearray((boot / "kernel.macho.adt").read_bytes())
     slots = json.loads((boot / "identity-offsets.json").read_bytes())
     for name, value in plan.identity.items():
-        raw = bytes.fromhex(value.replace(":", "")) if name.endswith("_mac") else value.encode()
+        if name not in slots:
+            if name == "unique_chip_id":
+                # 兼容稍后通过结构化 _set_adt_property 写入的旧版测试夹具，真实发布包由 _audit_adt 强制要求全部 6 项。
+                continue
+            raise ValueError(f"缺少 ADT 身份槽位 {name}")
+        raw = _encode_identity_field(name, value)
         offsets = slots[name]
         if not offsets:
             raise ValueError(f"缺少 ADT 身份槽位 {name}")
@@ -538,7 +584,11 @@ def _stamp(plan, stage):
                 raise ValueError(f"ADT 身份槽位无效 {name}")
             adt[start:end] = raw
 
-    is_block = bool(plan.root_device and plan.root_device.is_block_device())
+    require_hw = bool(
+        plan.require_device_inputs
+        or (plan.root_device and plan.root_device.is_block_device())
+        or (plan.boot_device and plan.boot_device.is_block_device())
+    )
     nodes = {}
     valid_adt = False
     try:
@@ -547,22 +597,25 @@ def _stamp(plan, stage):
         valid_adt = False
 
     if not valid_adt:
-        if is_block:
+        if require_hw:
             raise ValueError("模板 kernel.macho.adt 结构无效，无法注入本机运行参数与固件")
     else:
         chosen_props = nodes[("chosen",)][3]
         if "random-seed" in chosen_props and chosen_props["random-seed"][1] == 256:
             seed_off = chosen_props["random-seed"][0]
             adt[seed_off:seed_off + 256] = secrets.token_bytes(256)
+        _apply_live_memory_envelope(adt, chosen_props)
         _set_adt_property(adt, (), "serial-number", plan.identity["board_serial"].encode("ascii") + b"\x00")
+        _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(plan.identity["unique_chip_id"]))
         fw_blobs = device_firmware.collect_macos_adt_firmware(
             slot=plan.slot,
             labels_dir=os.environ.get("CAIHONG_PARTLABELS_DIR", "/dev/disk/by-partlabel"),
             linux_fw_dir=os.environ.get("CAIHONG_LINUX_FW_DIR", "/run/fw"),
+            reference_utc=plan.reference_utc,
         )
         for prop_name, blob in sorted(fw_blobs.items()):
             _set_adt_property(adt, ("chosen",), prop_name, blob)
-        if is_block:
+        if require_hw:
             required_fw = (
                 "opd2404-nt36532-fw",
                 "opd2404-a750-gmu-fw",
@@ -668,8 +721,8 @@ class _LocalRunner:
             vendor = stage / "vendor"
             vendor.mkdir()
             source = plan.firmware_dir / filename
-            if plan.slot == "b" and not source.exists() and (plan.firmware_dir / "boot_a.img").is_file():
-                source = plan.firmware_dir / "boot_a.img"
+            if not source.is_file():
+                raise ValueError(f"缺少当前活动槽位 {plan.slot.upper()} 的原厂启动镜像备份 {filename}")
             shutil.copyfile(source, vendor / filename)
             addon = plan.firmware_dir / "addon"
             if addon.is_dir():

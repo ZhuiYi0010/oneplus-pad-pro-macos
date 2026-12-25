@@ -767,16 +767,18 @@ static void activate_button(const char *id)
         return;
     }
     if (strcmp(id, "btn_confirm") == 0) {
+        const char *lang_code = (g_st.lang == UI_LANG_ZH) ? "zh-Hans" : "en";
         g_st.active_field = FIELD_NONE;
         if (strcmp(g_st.action, "install") == 0) {
             json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
             json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
             snprintf(buf, sizeof(buf),
-                     "{\"event\":\"confirm\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d}",
-                     e1, e2, g_st.auto_login);
+                     "{\"event\":\"confirm\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d,\"language\":\"%s\"}",
+                     e1, e2, g_st.auto_login, lang_code);
             emit_json(buf);
         } else {
-            emit_json("{\"event\":\"confirm\"}");
+            snprintf(buf, sizeof(buf), "{\"event\":\"confirm\",\"language\":\"%s\"}", lang_code);
+            emit_json(buf);
         }
         return;
     }

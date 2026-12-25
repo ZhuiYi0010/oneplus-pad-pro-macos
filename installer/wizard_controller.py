@@ -67,10 +67,12 @@ def probe_device():
     info = tablet_setup.device_info()
     disk = tablet_setup.LocalDisk()
     table = tablet_setup.executor._parse(info, disk.read_gpt())
-    info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba)
+    u_part = table.userdata
+    info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba,
+                userdata_first_lba=u_part.first_lba, userdata_index=u_part.index)
     if info["layout"] == "installed_v2":
-        info.update(android_gib=table.partitions[layout.USER].size_bytes // GIB,
-                    macos_gib=table.partitions[18].size_bytes // GIB)
+        info.update(android_gib=u_part.size_bytes // GIB,
+                    macos_gib=table.by_name("unixnu-data").size_bytes // GIB)
     return info
 
 
@@ -91,6 +93,8 @@ class WizardController:
         self.account_user = macos_seed.DEFAULT_USER
         self.account_password = macos_seed.DEFAULT_PASSWORD
         self.auto_login = True
+        self.language = macos_seed.DEFAULT_LANGUAGE
+        self.time_zone = macos_seed.DEFAULT_TIMEZONE
         self.lock = threading.RLock()
 
     def show(self, screen, **fields):
@@ -122,10 +126,14 @@ class WizardController:
                   disk_gb=round(info["total_sectors"] * layout.SECTOR / 10**9),
                   battery=info.get("battery_percent") or 0, charging=int(info["charging"]),
                   unlocked=int(info["unlocked"]), layout=self.kind,
-                  slot=info.get("current_slot") or "", ota_snapshot=int(bool(info.get("ota_snapshot_pending"))),
+                  slot=info.get("current_slot") or "",
+                  ota_snapshot=int(bool(info.get("ota_snapshot_pending") or info.get("ota_snapshot_unknown"))),
                   can_upgrade=int(installed), can_restore=int(installed))
 
     def _ota_blocked(self):
+        if self.info.get("ota_snapshot_unknown"):
+            self.show("error", code="ota_snapshot", detail=baseline.OTA_UNKNOWN_MESSAGE)
+            return True
         if not self.info.get("ota_snapshot_pending"):
             return False
         self.show("error", code="ota_snapshot", detail=baseline.OTA_SNAPSHOT_MESSAGE)
@@ -136,18 +144,22 @@ class WizardController:
             return
         sectors = self.info["total_sectors"]
         end = self.info.get("last_usable_lba", sectors - 6) + 1
-        start = layout.START + (-layout.START % layout.ALIGN)
+        u_first = self.info.get("userdata_first_lba", layout.START)
+        start = u_first + (-u_first % layout.ALIGN)
         self.capacity = ((end - start) * layout.SECTOR - sum(t[2] for t in layout.TAIL[:-1])) // GIB
         self.erase_limits = (layout.CFG["min_android_gib"], self.capacity - layout.CFG["min_data_gib"])
         self.locked = self.erase_selected = False
         self.used = 0
         try:
             volume = self.probe(tablet_setup.LABELS / "userdata")
-            safe = self.bounds(sectors, volume)
+            try:
+                safe = self.bounds(sectors, volume, userdata_first_lba=u_first, last_usable_lba=end - 1)
+            except TypeError:
+                safe = self.bounds(sectors, volume)
             self.used = math.ceil(safe.used_bytes / GIB)
             maximum = min(self.erase_limits[1], safe.max_android_bytes // GIB)
             if not getattr(volume, "pre_shrunk_encrypted", False):
-                padding = (start - layout.START) * layout.SECTOR
+                padding = (start - u_first) * layout.SECTOR
                 maximum = min(maximum, (volume.total_bytes - padding) // GIB)
             self.keep_limits = (max(self.erase_limits[0], math.ceil(safe.min_android_bytes / GIB)), maximum)
             self.android = math.ceil(safe.default_android_bytes / GIB)
@@ -231,14 +243,20 @@ class WizardController:
                   auto_login=int(self.auto_login))
 
     def set_account(self, event):
+        lang = event.get("language") or event.get("lang") or self.language
+        tz = event.get("time_zone", "UTC" if lang == "en" else macos_seed.DEFAULT_TIMEZONE)
         settings = macos_seed.normalize_settings({
             "user": event.get("account_user", self.account_user),
             "password": event.get("account_password", self.account_password),
             "auto_login": event.get("auto_login", self.auto_login),
+            "language": lang,
+            "time_zone": tz,
         })
         self.account_user = settings["user"]
         self.account_password = settings["password"]
         self.auto_login = settings["auto_login"]
+        self.language = settings["language"]
+        self.time_zone = settings["time_zone"]
 
     def progress(self, step, done=0, total=0):
         # 预编译包和 IPSW 各按清单内的字节数加权，保留最后一段给写入和回读。
@@ -265,7 +283,8 @@ class WizardController:
                       keep_android_data=self.keep, erase_userdata=not self.keep, proxy=self.proxy)
         if self.action == "install":
             params.update(android_gib=self.android, account_user=self.account_user,
-                          account_password=self.account_password, auto_login=self.auto_login)
+                          account_password=self.account_password, auto_login=self.auto_login,
+                          language=self.language, time_zone=self.time_zone)
         with self.lock:
             if self.check_host():
                 return
@@ -337,8 +356,14 @@ class WizardController:
         except f2fs_shrink.F2fsMetadataLockedError as exc:
             self.show("error", code="f2fs_locked", detail=str(exc)[:240])
         except Exception as exc:
-            code = "ota_snapshot" if "BLOCKED_OTA_SNAPSHOT" in str(exc) else "runtime_error"
-            self.show("error", code=code, detail=str(exc)[:240])
+            msg = str(exc)
+            if "BLOCKED_OTA_UNKNOWN" in msg:
+                code = "ota_snapshot_unknown"
+            elif "BLOCKED_OTA_SNAPSHOT" in msg:
+                code = "ota_snapshot"
+            else:
+                code = "runtime_error"
+            self.show("error", code=code, detail=msg[:240])
         self.check_host()
 
     def run(self, stream):

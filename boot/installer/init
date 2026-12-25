@@ -65,7 +65,15 @@ blockdev --setro "$DISK" || restart
 i=0
 while [ "$i" -lt 60 ]; do
     set -- /sys/class/udc/*
-    [ -e "$1" ] && [ -b /dev/sda14 ] && break
+    has_userdata=0
+    for uev in /sys/class/block/*/uevent; do
+        [ -r "$uev" ] || continue
+        if grep -qx 'PARTNAME=userdata' "$uev" 2>/dev/null; then
+            has_userdata=1
+            break
+        fi
+    done
+    [ -e "$1" ] && [ "$has_userdata" -eq 1 ] && break
     i=$((i+1))
     sleep 1
 done
@@ -77,7 +85,7 @@ for entry in /sys/class/block/*/uevent; do
 done
 # 从本机只读分区动态提取触控、显卡与无线固件至内存 /run/fw，再按拓扑多轮加载内核模块。
 mkdir -p /run/fw
-PYTHONPATH=/opt/caihong python3 -m installer.device_firmware --stage-linux /run/fw >/run/caihong/firmware.log 2>&1 || :
+PYTHONPATH=/opt/caihong python3 -m installer.device_firmware --stage-linux /run/fw --upstream-dir /opt/caihong/upstream-ath12k >/run/caihong/firmware.log 2>&1 || :
 printf '%s' /run/fw >/sys/module/firmware_class/parameters/path 2>/dev/null || :
 pass=0
 while [ "$pass" -lt 5 ]; do

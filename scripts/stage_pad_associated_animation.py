@@ -16,9 +16,30 @@ CONTROL = 'associated-guarded'
 TILES = 'associated-sheng-tiles'
 PROFILE = BASE/'public-wifi-gpu-control/ap-settings.json'
 
-# Both the guest and the independent AP observe the tablet's actual IPv4 traffic.
-reach = '''[ "$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null)" = 10.247.91.24 ] &&
-    /sbin/ping -n -q -c 1 -W 1000 -S 10.247.91.24 10.247.91.1 >/dev/null 2>&1'''
+# Probe active en0 IPv4 connectivity using either explicit benchmark endpoints or the live DHCP gateway.
+DEFAULT_REACH_PROBE = '''local_addr=$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null) || return 1
+    case "$local_addr" in ""|169.254.*|0.0.0.0) return 1 ;; esac
+    peer=$(/usr/sbin/ipconfig getoption en0 router 2>/dev/null) || return 1
+    case "$peer" in ""|*[!0-9.]*) return 1 ;; esac
+    /sbin/ping -n -q -c 1 -W 1000 -S "$local_addr" "$peer" >/dev/null 2>&1'''
+
+
+def make_reach_probe(bench_local_ip: str = "", bench_peer_ip: str = "", configured_network: bool = False) -> str:
+    if bench_local_ip and bench_peer_ip and not configured_network:
+        return (
+            f'[ "$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null)" = {bench_local_ip} ] &&\n'
+            f'    /sbin/ping -n -q -c 1 -W 1000 -S {bench_local_ip} {bench_peer_ip} >/dev/null 2>&1'
+        )
+    if bench_local_ip and bench_peer_ip:
+        return (
+            'local_addr=$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null) || return 1\n'
+            '    case "$local_addr" in ""|169.254.*|0.0.0.0) return 1 ;; esac\n'
+            f'    if [ "$local_addr" = {bench_local_ip} ]; then peer={bench_peer_ip}\n'
+            '    else peer=$(/usr/sbin/ipconfig getoption en0 router 2>/dev/null) || return 1; fi\n'
+            '    case "$peer" in ""|*[!0-9.]*) return 1 ;; esac\n'
+            '    /sbin/ping -n -q -c 1 -W 1000 -S "$local_addr" "$peer" >/dev/null 2>&1'
+        )
+    return DEFAULT_REACH_PROBE
 wait = '''        connected=0
         for_second=0
         while [ "$for_second" -lt 165 ]; do
@@ -43,7 +64,8 @@ console.log('corewlan-ready-uptime ' + $.NSProcessInfo.processInfo.systemUptime)
 $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(18));
 """
 
-def build(parent_name, name, configured_network=False, kernel_build=None, hold_display=False, wait_unlocked=False):
+def build(parent_name, name, configured_network=False, kernel_build=None, hold_display=False, wait_unlocked=False,
+          bench_local_ip="", bench_peer_ip=""):
     parent, out = BASE/parent_name, BASE/name
     manifest, kernel, verified = [read(parent/p) for p in ('payload-build.json','kernel-build.json','host-verification.json')]
     fields = manifest['payload']
@@ -68,18 +90,13 @@ def build(parent_name, name, configured_network=False, kernel_build=None, hold_d
     assert sha(old_addon) == fields['gpu_addon_sha256']
     addon = entries(old_addon)
     mode, content = addon[JOB]
-    probe = reach
+    probe = make_reach_probe(bench_local_ip, bench_peer_ip, configured_network=False)
     if configured_network:
         template = read(BASE/'public-wifi-gpu-control/runtime.json')['addon']
         template_path = ROOT/template['path']
         assert sha(template_path) == template['sha256']
         mode, content = entries(template_path)[JOB]
-        probe = '''local_addr=$(/usr/sbin/ipconfig getifaddr en0 2>/dev/null) || return 1
-    case "$local_addr" in ""|169.254.*|0.0.0.0) return 1 ;; esac
-    if [ "$local_addr" = 10.247.91.24 ]; then peer=10.247.91.1
-    else peer=$(/usr/sbin/ipconfig getoption en0 router 2>/dev/null) || return 1; fi
-    case "$peer" in ""|*[!0-9.]*) return 1 ;; esac
-    /sbin/ping -n -q -c 1 -W 1000 -S "$local_addr" "$peer" >/dev/null 2>&1'''
+        probe = make_reach_probe(bench_local_ip, bench_peer_ip, configured_network=True)
     plist = plistlib.loads(content)
     args = plist['ProgramArguments']
     assert args[:2] == ['/bin/sh','-c'] and args[2].count('        /bin/sleep 9') == 1
@@ -190,6 +207,10 @@ if __name__=='__main__':
     parser.add_argument('--output-name', help='Write a fresh comparison under this name')
     parser.add_argument('--hold-display', action='store_true', help='Hold an idle-sleep assertion for the temporary animation')
     parser.add_argument('--wait-unlocked', action='store_true', help='Wait for the signed-in console to be unlocked before measuring')
+    parser.add_argument('--bench-local-ip', default=os.environ.get('OPD2404_BENCH_LOCAL_IP', ''),
+                        help='Optional fixed local IPv4 address for isolated AP runs')
+    parser.add_argument('--bench-peer-ip', default=os.environ.get('OPD2404_BENCH_PEER_IP', ''),
+                        help='Optional fixed peer IPv4 address for isolated AP runs')
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument('--encode-arguments', action='store_true', help='Measure the repaired Metal driver on the connected Wi-Fi network')
     for name in ('read-import-snoop', 'submit-read-class', 'scanout-clean', 'submit-read-worker',
@@ -203,9 +224,13 @@ if __name__=='__main__':
     if options.gpu_profile:
         build(options.gpu_profile, options.output_name or 'connected-' + options.gpu_profile,
               configured_network=True, kernel_build=options.kernel_build, hold_display=options.hold_display,
-              wait_unlocked=options.wait_unlocked)
+              wait_unlocked=options.wait_unlocked,
+              bench_local_ip=options.bench_local_ip, bench_peer_ip=options.bench_peer_ip)
     elif options.encode_arguments:
-        build('sheng-encode-arguments', 'connected-encode-arguments', configured_network=True)
+        build('sheng-encode-arguments', 'connected-encode-arguments', configured_network=True,
+              bench_local_ip=options.bench_local_ip, bench_peer_ip=options.bench_peer_ip)
     else:
-        build('public-wifi-gpu-control', CONTROL)
-        build('sheng-turnip-tiles', TILES)
+        build('public-wifi-gpu-control', CONTROL,
+              bench_local_ip=options.bench_local_ip, bench_peer_ip=options.bench_peer_ip)
+        build('sheng-turnip-tiles', TILES,
+              bench_local_ip=options.bench_local_ip, bench_peer_ip=options.bench_peer_ip)

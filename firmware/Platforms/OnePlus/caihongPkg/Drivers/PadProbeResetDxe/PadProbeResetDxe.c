@@ -13,9 +13,7 @@
 #include <Protocol/Cpu.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/DiskIo.h>
-#if PAD_CHARGER_ADSP
 #include <Protocol/PartitionInfo.h>
-#endif
 #if PAD_DISPLAY_CLOCK_VOTE
 #include <Protocol/EFIClock.h>
 #endif
@@ -1434,8 +1432,8 @@ ReadStorageState (VOID)
 #endif
 
 #if PAD_PROBE_UFS_READ
-#define PAD_UFS_BLOCK_BYTES  4096
-#define PAD_UFS_LAST_BLOCK   123786239ULL
+#define PAD_UFS_BLOCK_BYTES      4096
+#define PAD_UFS_MIN_LAST_BLOCK   16777215ULL
 
 typedef enum {
   PadGptNoBlockBeforeEndOfDxe,
@@ -1458,12 +1456,14 @@ ReadUfsGpt (VOID)
   EFI_HANDLE                 *Handles;
   UINTN                      Count;
   EFI_PHYSICAL_ADDRESS       Page = 0;
+  UINTN                      ScratchPages = 5;
   EFI_BLOCK_IO_PROTOCOL      *Block;
   EFI_PARTITION_TABLE_HEADER *Header;
   UINT32                     SavedCrc;
   UINT32                     CalculatedCrc;
   UINT32                     EntryCrc;
   UINTN                      EntryBytes;
+  UINTN                      EntryBlocks;
   UINTN                      State = PadGptNoWholeDisk;
 
   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) {
@@ -1472,7 +1472,7 @@ ReadUfsGpt (VOID)
     }
     return mEndOfDxe ? PadGptNoBlockAfterEndOfDxe : PadGptNoBlockBeforeEndOfDxe;
   }
-  if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, 1, &Page))) {
+  if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, ScratchPages, &Page))) {
     gBS->FreePool (Handles);
     return PadGptScratchUnavailable;
   }
@@ -1487,7 +1487,8 @@ ReadUfsGpt (VOID)
       continue;
     }
     State = MAX (State, PadGptOtherCapacity);
-    if (Block->Media->LastBlock != PAD_UFS_LAST_BLOCK) {
+    // 兼容 128 GB / 256 GB / 512 GB / 1 TB 等任意合规 UFS LUN0 总容量，不再绑定单一 512 GB 样机末块号。
+    if (Block->Media->LastBlock < PAD_UFS_MIN_LAST_BLOCK) {
       continue;
     }
     State = MAX (State, PadGptUnsupportedAlignment);
@@ -1500,10 +1501,11 @@ ReadUfsGpt (VOID)
     }
     State = MAX (State, PadGptHeaderInvalid);
     if ((Header->Header.Signature != EFI_PTAB_HEADER_ID) || (Header->Header.HeaderSize != 92) ||
-        (Header->MyLBA != 1) || (Header->AlternateLBA != PAD_UFS_LAST_BLOCK) ||
-        (Header->FirstUsableLBA != 6) || (Header->LastUsableLBA < Header->FirstUsableLBA) ||
+        (Header->MyLBA != 1) || (Header->AlternateLBA != Block->Media->LastBlock) ||
+        (Header->FirstUsableLBA < 6) || (Header->LastUsableLBA < Header->FirstUsableLBA) ||
         (Header->LastUsableLBA >= Header->AlternateLBA) ||
-        (Header->PartitionEntryLBA != 2) || (Header->NumberOfPartitionEntries != 32) ||
+        (Header->PartitionEntryLBA != 2) ||
+        (Header->NumberOfPartitionEntries < 16) || (Header->NumberOfPartitionEntries > 128) ||
         (Header->SizeOfPartitionEntry != 128)) {
       continue;
     }
@@ -1515,14 +1517,16 @@ ReadUfsGpt (VOID)
     }
     EntryCrc = Header->PartitionEntryArrayCRC32;
     EntryBytes = Header->NumberOfPartitionEntries * Header->SizeOfPartitionEntry;
+    EntryBlocks = (EntryBytes + PAD_UFS_BLOCK_BYTES - 1) / PAD_UFS_BLOCK_BYTES;
     State = MAX (State, PadGptEntriesUnverified);
-    if (!EFI_ERROR (Block->ReadBlocks (Block, Block->Media->MediaId, 2, PAD_UFS_BLOCK_BYTES, Header)) &&
+    if (EntryBlocks * PAD_UFS_BLOCK_BYTES <= ScratchPages * EFI_PAGE_SIZE &&
+        !EFI_ERROR (Block->ReadBlocks (Block, Block->Media->MediaId, 2, EntryBlocks * PAD_UFS_BLOCK_BYTES, Header)) &&
         !EFI_ERROR (gBS->CalculateCrc32 (Header, EntryBytes, &CalculatedCrc)) && (EntryCrc == CalculatedCrc)) {
       State = PadGptVerified;
       break;
     }
   }
-  gBS->FreePages (Page, 1);
+  gBS->FreePages (Page, ScratchPages);
   gBS->FreePool (Handles);
   return State;
 }
@@ -1534,7 +1538,14 @@ STATIC CONST EFI_GUID mPadHandoff = { 0x8b8b01e2, 0xd703, 0x4884, { 0xa4, 0x34, 
 STATIC BOOLEAN
 IsPadBootPartition (EFI_HANDLE Handle)
 {
-  STATIC CONST EFI_GUID Id = { 0xe77be55d, 0xbea4, 0x5089, { 0x8d, 0xe2, 0x00, 0x25, 0x33, 0x38, 0x70, 0xd4 } };
+  EFI_PARTITION_INFO_PROTOCOL *PartInfo = NULL;
+  if (!EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiPartitionInfoProtocolGuid, (VOID **)&PartInfo)) &&
+      PartInfo != NULL && PartInfo->Type == PARTITION_TYPE_GPT) {
+    UINT64 Blocks = PartInfo->Info.Gpt.EndingLBA >= PartInfo->Info.Gpt.StartingLBA
+                      ? (PartInfo->Info.Gpt.EndingLBA - PartInfo->Info.Gpt.StartingLBA + 1ULL)
+                      : 0ULL;
+    return StrCmp (PartInfo->Info.Gpt.PartitionName, L"unixnu-boot") == 0 && Blocks == 262144ULL;
+  }
   EFI_DEVICE_PATH_PROTOCOL *Path = DevicePathFromHandle (Handle);
   if (Path == NULL) {
     return FALSE;
@@ -1546,10 +1557,7 @@ IsPadBootPartition (EFI_HANDLE Handle)
     }
     HARDDRIVE_DEVICE_PATH Part;
     CopyMem (&Part, Node, sizeof (Part));
-    return Part.PartitionNumber == 15 &&
-           (Part.PartitionStart == 97571584ULL || Part.PartitionStart == 45142784ULL || Part.PartitionStart == 26792704ULL) &&
-           Part.PartitionSize == 262144ULL &&
-           Part.SignatureType == SIGNATURE_TYPE_GUID && CompareMem (Part.Signature, &Id, sizeof (Id)) == 0;
+    return Part.PartitionSize == 262144ULL && Part.SignatureType == SIGNATURE_TYPE_GUID;
   }
   return FALSE;
 }
@@ -1743,6 +1751,33 @@ typedef struct {
   EFI_STATUS (EFIAPI *ProcessPilImageExt)(CONST CHAR16 *ImageName);
 } PAD_PIL_PROTOCOL;
 
+STATIC BOOLEAN
+DetectEntrySlotB (VOID)
+{
+  CONST EFI_HOB_GUID_TYPE *Hob = GetFirstGuidHob (&gSiliciumEntryArgHobGuid);
+  if (Hob == NULL || GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (UINT64)) {
+    return FALSE;
+  }
+  UINT64 Base = ReadUnaligned64 (GET_GUID_HOB_DATA (Hob));
+  CONST VOID *Fdt = (CONST VOID *)(UINTN)Base;
+  if (Base == 0 || (Base & 3) != 0 || FdtCheckHeader (Fdt) != 0) {
+    return FALSE;
+  }
+  INT32 Chosen = FdtPathOffset (Fdt, "/chosen");
+  if (Chosen < 0) {
+    return FALSE;
+  }
+  INT32 PropLen = 0;
+  CONST FDT_PROPERTY *Prop = FdtGetProperty (Fdt, Chosen, "bootargs", &PropLen);
+  if (Prop == NULL || PropLen <= 0) {
+    return FALSE;
+  }
+  CONST CHAR8 *Args = (CONST CHAR8 *)Prop->Data;
+  return AsciiStrStr (Args, "slot_suffix=_b") != NULL ||
+         AsciiStrStr (Args, "androidboot.slot=b") != NULL ||
+         AsciiStrStr (Args, "oplusboot.slot=b") != NULL;
+}
+
 STATIC VOID
 StartChargerAdsp (VOID)
 {
@@ -1750,6 +1785,12 @@ StartChargerAdsp (VOID)
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
   BOOLEAN Found = FALSE;
+  CONST BOOLEAN SlotB = DetectEntrySlotB ();
+  CONST CHAR16 *Candidates[2] = {
+    SlotB ? L"modem_b" : L"modem_a",
+    SlotB ? L"modem_a" : L"modem_b"
+  };
+  CONST CHAR16 *MatchedLabel = Candidates[0];
   PAD_PIL_PROTOCOL *Pil = NULL;
   EFI_STATUS Status = gBS->LocateProtocol (&PilGuid, NULL, (VOID **)&Pil);
   if (EFI_ERROR (Status) || Pil == NULL || Pil->ProcessPilImageExt == NULL) {
@@ -1759,21 +1800,26 @@ StartChargerAdsp (VOID)
   // This is called at TPL_APPLICATION, after BDS connected the UFS filesystems.
   Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
   if (EFI_ERROR (Status)) { return; }
-  for (UINTN Index = 0; Index < Count && !Found; ++Index) {
-    EFI_PARTITION_INFO_PROTOCOL *Part;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-    EFI_FILE_PROTOCOL *Root;
-    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Part)) ||
-        Part->Type != PARTITION_TYPE_GPT || StrnCmp (Part->Info.Gpt.PartitionName, L"modem_a", 36) ||
-        EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
-        EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
-    UINT32 Dtb, Image;
-    Found = ReadFilePrefix (Root, L"\\image\\adsp_dtb.mdt", &Dtb, sizeof (Dtb)) && Dtb == 0x464c457f &&
-            ReadFilePrefix (Root, L"\\image\\adsp.mdt", &Image, sizeof (Image)) && Image == 0x464c457f;
-    Root->Close (Root);
+  for (UINTN Pass = 0; Pass < 2 && !Found; ++Pass) {
+    for (UINTN Index = 0; Index < Count && !Found; ++Index) {
+      EFI_PARTITION_INFO_PROTOCOL *Part;
+      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
+      EFI_FILE_PROTOCOL *Root;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Part)) ||
+          Part->Type != PARTITION_TYPE_GPT || StrnCmp (Part->Info.Gpt.PartitionName, Candidates[Pass], 36) ||
+          EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
+          EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
+      UINT32 Dtb, Image;
+      Found = ReadFilePrefix (Root, L"\\image\\adsp_dtb.mdt", &Dtb, sizeof (Dtb)) && Dtb == 0x464c457f &&
+              ReadFilePrefix (Root, L"\\image\\adsp.mdt", &Image, sizeof (Image)) && Image == 0x464c457f;
+      if (Found) {
+        MatchedLabel = Candidates[Pass];
+      }
+      Root->Close (Root);
+    }
   }
   gBS->FreePool (Handles);
-  DEBUG ((DEBUG_WARN, "OPD2404 charger PIL: modem_a firmware=%u rev=%lx\n", Found, Pil->Revision));
+  DEBUG ((DEBUG_WARN, "OPD2404 charger PIL: %s firmware=%u rev=%lx\n", MatchedLabel, Found, Pil->Revision));
   ReadPadUfsBoot ();
   if (Found) {
     RefreshWatchdog ();

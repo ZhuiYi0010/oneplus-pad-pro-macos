@@ -339,13 +339,18 @@ def _check_device_sector_size(device, sb):
 
 
 def compute_safe_android_bounds(total_disk_sectors: int, f2fs_info: F2fsVolumeInfo, *,
-                                sector_size: int = 4096) -> AndroidSpaceBounds:
+                                sector_size: int = 4096,
+                                userdata_first_lba: int | None = None,
+                                last_usable_lba: int | None = None) -> AndroidSpaceBounds:
     if sector_size != layout.SECTOR:
         raise F2fsShrinkError("板级 GPT 需要 4096 字节扇区")
     total = total_disk_sectors * sector_size
-    # 与板级标准 GPT 一致，尾部保留备份分区数组和表头。
-    last_usable_lba = total_disk_sectors - 6
-    usable = (last_usable_lba - layout.START + 1) * sector_size
+    u_start = layout.START if userdata_first_lba is None else userdata_first_lba
+    # 优先使用本机真实 GPT 头的 last_usable_lba，仅在纯离线无 GPT 估算时回退标准尾部保留值。
+    last_lba = (total_disk_sectors - 6) if last_usable_lba is None else last_usable_lba
+    if not 0 < u_start < last_lba < total_disk_sectors:
+        raise F2fsShrinkError("GPT 可用扇区范围无效")
+    usable = (last_lba - u_start + 1) * sector_size
     fixed = sum(item[2] for item in layout.TAIL[:-1])
     minimum = (_minimum(f2fs_info.used_bytes) + ALIGN_8M - 1) // ALIGN_8M * ALIGN_8M
     if f2fs_info.pre_shrunk_encrypted:

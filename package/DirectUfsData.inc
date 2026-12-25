@@ -1259,6 +1259,36 @@ extern "C" int opd2404_nvram_guard_io (int write, unsigned slot, uint8_t record6
   return status == kIOReturnSuccess && !scsi ? 0 : EIO;
 }
 
+// 持久化本机 RTC 日历时钟校准参数（独立使用 macos_nvram 扇区 2，与扇区 0..1 的启动哨兵隔离）。
+extern "C" int opd2404_nvram_rtc_io (int write, uint8_t record64[64])
+{
+  if (!record64 || (write != 0 && write != 1)) return EINVAL;
+  if (!gHost.ready || gHost.poisoned || gHostPanic) return EIO;
+  if (!gPadNvramFirst && !gPadNvramLast) return ENOTSUP;
+  if (!padNvramLayoutValid ()) return EINVAL;
+  constexpr unsigned kRtcNvramSlot = 2U;
+  if (!write) {
+    auto *page = static_cast<uint8_t *> (IOMalloc (4096));
+    if (!page) return EIO;
+    const IOReturn status = hostRead4k (0, gPadNvramFirst + kRtcNvramSlot, 1, page);
+    if (status == kIOReturnSuccess) memcpy (record64, page, 64);
+    IOFree (page, 4096);
+    return status == kIOReturnSuccess ? 0 : EIO;
+  }
+  bool pooled = false;
+  const UfsSlot command = hostSlotTake (&pooled);
+  gPadSlotCrypto[command.index].enabled = false;
+  memset (command.data, 0, 4096);
+  memcpy (command.data, record64, 64);
+  uint8_t cdb[10] = { 0x2a, 0x08, 0, 0, 0, 0, 0, 0, 1, 0 };
+  putBe32 (cdb + 2, static_cast<uint32_t> (gPadNvramFirst + kRtcNvramSlot));
+  uint32_t scsi = 0;
+  __atomic_store_n (&gPadUfsLastIoTick, mach_absolute_time (), __ATOMIC_RELAXED);
+  const IOReturn status = hostScsiDir (command, 0, cdb, 10, 1U, 4096U, kPadWriteTimeoutUs, &scsi);
+  hostSlotGive (command, pooled);
+  return status == kIOReturnSuccess && !scsi ? 0 : EIO;
+}
+
 extern "C" bool native_ufs_pad_start_data (IOService *provider)
 {
   const bool legacy = !gPadNvramFirst && !gPadNvramLast && gStoreGeometry.first == gPadBootLast + 1;

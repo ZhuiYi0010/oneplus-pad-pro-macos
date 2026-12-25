@@ -203,6 +203,7 @@ class BootstrapTests(TemporaryCase):
         self.serial = "TEST-PAD"
         self.props = {"ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_a",
                       "ro.boot.flash.locked": "0"}
+        self.mem_kb = 16 * 1024 * 1024
         self.battery = "level: 60\nstatus: 3"
         self.calls = []
         self.channel = MagicMock()
@@ -221,6 +222,8 @@ class BootstrapTests(TemporaryCase):
             out = "device"
         elif tail == ["shell", "getprop"]:
             out = "\n".join(f"[{k}]: [{v}]" for k, v in self.props.items())
+        elif tail == ["shell", "cat /proc/meminfo"]:
+            out = f"MemTotal:       {self.mem_kb} kB\n"
         elif tail == ["shell", "id -u"]:
             out = "0"
         elif tail[0] == "shell" and "/metadata/ota/state" in tail[-1]:
@@ -252,6 +255,12 @@ class BootstrapTests(TemporaryCase):
                             ("ro.boot.flash.locked", "1")):
             with self.subTest(prop=prop), patch.dict(self.props, {prop: value}), self.assertRaises(ValueError):
                 self.execute("--yes")
+        with patch.dict(self.props, {"ro.boot.slot": "b"}), self.assertRaises(ValueError):
+            self.execute("--yes")
+        self.mem_kb = 8 * 1024 * 1024
+        with self.assertRaisesRegex(ValueError, "12 GiB"):
+            self.execute("--yes")
+        self.mem_kb = 16 * 1024 * 1024
         self.battery = "level: 15\nstatus: 3"
         with self.assertRaisesRegex(ValueError, "电量"):
             self.execute("--yes")

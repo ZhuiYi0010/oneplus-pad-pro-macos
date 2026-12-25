@@ -428,7 +428,12 @@ class OnlineBootstrapTests(TemporaryCase):
         if cmd.startswith(("chmod ", "rm ")):
             self.assertEqual(cmd.split()[-1], self.remote)
             return ""
+        if "MISSING_PART" in cmd and "gmu_gen70900.bin" in cmd:
+            return getattr(self, "fw_probe_out", "")
+        if cmd == "test -d /vendor/firmware -o -d /odm/firmware && echo YES || echo NO":
+            return getattr(self, "has_vendor_out", "YES")
         return {"id -u": "0", "readlink -f /dev/block/by-name/userdata": "/dev/block/sda14",
+                "cat /sys/class/block/sda14/uevent || true": "MAJOR=8\nMINOR=14\nPARTNAME=userdata",
                 "ls -1 /sys/class/block/sda14/holders": "dm-8", "ls -1 /sys/class/block/dm-8/slaves": "sda14",
                 "blockdev --getsize64 /dev/block/sda": str(self.total * BLOCK),
                 "blockdev --getss /dev/block/sda": "4096", "blockdev --getsize64 /dev/block/sda14": str(self.size),
@@ -487,6 +492,12 @@ class OnlineBootstrapTests(TemporaryCase):
         self.assertLess(limit - target, fs.ALIGN_8M)
 
     def test_ota_and_resize_failure(self):
+        self.fw_probe_out = "MISSING_FW:gmu_gen70900.bin"
+        self.has_vendor_out = "YES"
+        with self.assertRaisesRegex(ValueError, "固件预检未通过"):
+            self.prepare()
+        self.assertNotIn("push", self.events)
+        self.fw_probe_out = ""
         self.ota = "file:vendor_b\nstate:"
         with self.assertRaisesRegex(ValueError, "OTA"):
             self.prepare()

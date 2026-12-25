@@ -9,7 +9,7 @@ supersedes the earlier read-only-only authorization boundary below. Keep the
 board/project scope, serial binding, direct access and no-test-suite constraints.
 
 This workspace owns the tablet identified in `device.json`. It is separate from
-the xigua phone: OnePlus OPD2404 / SM8650, ADB serial `e04f9d16`.
+the xigua phone: OnePlus OPD2404 / SM8650, ADB serial `<bound-serial>`.
 The user has explicitly superseded the lease workflow for the current work:
 "别用设备锁了，直接操作设备". Access the bound tablet directly without submitting
 new lease requests. Every ADB or fastboot operation still selects its bound

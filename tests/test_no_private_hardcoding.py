@@ -12,15 +12,17 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import gen_pad_sensor_registry as sensor_gen
 import pad_device_identity as identity
 
 
-UPSTREAM_HISTORY_ALLOWLIST = {"porting.toml", "AGENTS.md"}
+UPSTREAM_HISTORY_ALLOWLIST = set()
 FORBIDDEN_PATTERNS = {
-    "personal_tablet_serial": re.compile(r"e04f9d16", re.IGNORECASE),
+    "personal_tablet_serial": re.compile(r"e04f9d16|5e07380e", re.IGNORECASE),
     "personal_phone_serial": re.compile(r"ea5d37f8|XIGUADBG001", re.IGNORECASE),
     "personal_host_path": re.compile(r"/root/unixnuPad|/root/UniXNU"),
-    "personal_lan_ip": re.compile(r"\b192\.168\.2\.(7|9|10|12|73)\b"),
+    "personal_lan_ip": re.compile(r"\b192\.168\.2\.(7|9|10|12|73)\b|\b10\.247\.91\.\d+\b"),
+    "personal_bt_mac": re.compile(r"AC:7A:94:29:2D:42|7c:6c:f0:c9:1c:5a|68:7A:64:9B:A3:7E", re.IGNORECASE),
 }
 FORBIDDEN_DOC_PROMISES = ("开发路线图", "正在开发中", "开发中", "规划中", "第一阶段优先推进")
 
@@ -105,6 +107,32 @@ class GenericRepositoryTest(unittest.TestCase):
                 self.assertEqual(loaded["adb_serial"], "my_pad_01")
                 raw_tracked = json.loads(cfg.read_text(encoding="utf-8"))
                 self.assertIsNone(raw_tracked["adb_serial"])
+
+    def test_builtin_sensor_registry_has_zero_per_device_calibration(self):
+        header_text = (ROOT / "package/PadSensorsRegistryData.h").read_text(encoding="utf-8")
+        blob = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", header_text))
+        entries = re.findall(r'\{\s*"([^"]+)",\s*(\d+)u,\s*(\d+)u,\s*(\d+)LL\s*\}', header_text)
+        self.assertGreaterEqual(len(entries), 421)
+        checked_cal = 0
+        for name, off_s, sz_s, _mt in entries:
+            if not sensor_gen.is_per_device_calibration_entry(name):
+                continue
+            checked_cal += 1
+            raw = blob[int(off_s):int(off_s) + int(sz_s)]
+            self.assertEqual(raw, sensor_gen.sanitize_registry_entry(name, raw),
+                             f"Sensor registry entry {name} still contains unsanitized per-device calibration")
+            obj = json.loads(raw.decode("utf-8"))
+            for grp_name, grp in obj.items():
+                if not isinstance(grp, dict):
+                    continue
+                for key, item in grp.items():
+                    if not isinstance(item, dict):
+                        continue
+                    self.assertEqual(item.get("ver"), "0", f"{name}.{key} version not neutralized")
+                    if key in ("x", "y", "z", "bias", "bias_0", "bias_1", "bias_2") and not grp_name.endswith(".scale"):
+                        if item.get("type") != "grp":
+                            self.assertEqual(item.get("data"), "0", f"{name}.{key} bias is non-zero")
+        self.assertGreaterEqual(checked_cal, 45)
 
 
 if __name__ == "__main__":

@@ -358,7 +358,7 @@ class EntryPoints(unittest.TestCase):
                 host.prepare_esp(image, self.base / "new.img", **options)
                 self.assertEqual(copied, ["manifest.json", *e.GPT_FILES, *e.slot_boot_files("b")])
 
-    def test_assembly_slot_b_and_legacy_source(self):
+    def test_assembly_slot_b_refuses_boot_a_fallback(self):
         vendor = self.base / "vendor"
         vendor.mkdir()
         (vendor / "boot_a.img").write_bytes(b"legacy")
@@ -372,20 +372,22 @@ class EntryPoints(unittest.TestCase):
               patch.object(assemble, "_apple_files", return_value={}),
               patch.object(assemble, "extract_archive"),
               patch.object(boot_hook, "hook_boot_image", side_effect=lambda **kw: kw["android_path"].read_bytes())):
-            for data in (b"legacy", b"native"):
-                if data == b"native":
-                    (vendor / "boot_b.img").write_bytes(data)
-                plan = assemble.plan_assembly(self.base, self.base, work, mode="upgrade", serial="mock-pad",
-                                              firmware_dir=vendor, slot="_B")
-                self.assertEqual(plan.slot, "b")
-                with ExitStack() as stack:
-                    local = assemble._LocalRunner(plan, stack)
+            plan = assemble.plan_assembly(self.base, self.base, work, mode="upgrade", serial="mock-pad",
+                                          firmware_dir=vendor, slot="_B")
+            self.assertEqual(plan.slot, "b")
+            with ExitStack() as stack:
+                local = assemble._LocalRunner(plan, stack)
+                with self.assertRaisesRegex(ValueError, "boot_b.img"):
                     local("extract_vendor_firmware", plan)
-                    local("hook_boot_a", plan)
-                    local.publish()
-                self.assertEqual(local.outputs, {"boot_image": work / "boot_b.img", "boot_b": work / "boot_b.img"})
-                self.assertEqual((work / "boot_b.img").read_bytes(), data)
-                self.assertFalse((work / "boot_a.img").exists())
+            (vendor / "boot_b.img").write_bytes(b"native")
+            with ExitStack() as stack:
+                local = assemble._LocalRunner(plan, stack)
+                local("extract_vendor_firmware", plan)
+                local("hook_boot_a", plan)
+                local.publish()
+            self.assertEqual(local.outputs, {"boot_image": work / "boot_b.img", "boot_b": work / "boot_b.img"})
+            self.assertEqual((work / "boot_b.img").read_bytes(), b"native")
+            self.assertFalse((work / "boot_a.img").exists())
             with self.assertRaisesRegex(ValueError, "重叠"):
                 assemble.plan_assembly(self.base, self.base, work, mode="upgrade", serial="mock-pad",
                                        slot="b", boot_device=work / "boot_b.img")
@@ -433,9 +435,13 @@ class EntryPoints(unittest.TestCase):
                     metadata_node=node, mapper_dir=mapper, runner=runner), expected)
                 self.assertEqual([c.args[0] for c in runner.call_args_list], ["mount", "umount"])
                 self.assertFalse(runner.call_args.args[-1].exists())
+            # ext4 与 f2fs 挂载均失败时必须按 Fail-Closed 返回未知状态以保持只读
             runner = Mock(side_effect=subprocess.CalledProcessError(1, "mount"))
-            self.assertFalse(tablet.detect_tablet_ota_snapshot(metadata_node=node, mapper_dir=mapper, runner=runner))
-            runner.assert_called_once()
+            self.assertEqual(tablet.inspect_tablet_ota_snapshot(
+                metadata_node=node, mapper_dir=mapper, runner=runner), (False, True))
+            self.assertTrue(tablet.detect_tablet_ota_snapshot(
+                metadata_node=node, mapper_dir=mapper, runner=runner))
+            self.assertEqual(runner.call_count, 4)  # 两次调用各尝试 ext4 + f2fs
 
         (self.base / "ota/snapshots").mkdir(parents=True)
         (self.base / "ota/snapshots/system_b").touch()

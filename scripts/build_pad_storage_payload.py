@@ -1016,8 +1016,9 @@ def build_direct(ctx, base, checkpoint, panic_bounds=None, graphics_console=Fals
     low = min(start for start, size in banks)
     upper_start = min(start for start, size in banks if start >= 1 << 32)
     high = max(start + size for start, size in banks)
-    if high - upper_start != 0x380000000:
-        raise SystemExit("The captured high-bank span differs from the reviewed OPD2404 loader bound")
+    upper_span = high - upper_start
+    if not (0x10000000 <= upper_span <= 0x600000000) or (upper_span & 0x1fffff):
+        raise SystemExit("The captured high-bank span is outside the supported OPD2404 loader window bound")
     old_generate = devicetree.generate
     selected = inventory["initial_handoff_bank"]
     initial_base, initial_size = int(selected["base"], 0), int(selected["size"], 0)

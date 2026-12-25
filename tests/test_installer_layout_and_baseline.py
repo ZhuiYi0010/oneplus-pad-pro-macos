@@ -113,10 +113,29 @@ class LayoutTest(unittest.TestCase):
             l.parse_gpt(primary, bad, total)
         with self.assertRaises(ValueError):
             l.parse_gpt(primary, backup, total, 512)
+        # userdata 与前置保护分区重叠时必须拒绝
         with self.assertRaises(ValueError):
-            l.parse_gpt(*l.build_synthetic_gpt(total, userdata_first_lba=l.START+1), total)
+            l.parse_gpt(*l.build_synthetic_gpt(total, userdata_first_lba=13 * 128), total)
         with self.assertRaises(ValueError):
             l.parse_gpt(*l.build_synthetic_gpt(l.MIN_SECTORS-1), l.MIN_SECTORS-1)
+
+    def test_non_default_userdata_index_and_start_lba(self):
+        total = 60_817_408
+        shifted_start = l.START + 4096
+        gpt = l.parse_gpt(
+            *l.build_synthetic_gpt(total, userdata_first_lba=shifted_start, userdata_index=16),
+            total,
+        )
+        self.assertEqual(l.detect_layout(gpt), "stock")
+        self.assertEqual((gpt.userdata_index, gpt.userdata.first_lba), (16, shifted_start))
+        plan = l.plan_layout(gpt, android_gib=40)
+        after = l.parse_gpt(plan.new_primary, plan.new_backup, total)
+        self.assertEqual(l.detect_layout(after), "installed_v2")
+        self.assertEqual(after.userdata_index, 16)
+        self.assertEqual([after.partitions[i].name for i in range(17, 21)],
+                         ["unixnu-boot", "macos_nvram", "unixnu-root", "unixnu-data"])
+        for i in range(1, 16):
+            self.assertEqual(after.partitions[i].raw, gpt.partitions[i].raw)
 
 
 DEVICE = dict(model="OPD2403", ram_gib=12, storage_gib=232, current_slot="a", unlocked=True,
@@ -172,10 +191,17 @@ class BaselineTest(unittest.TestCase):
                                   (dict(model="other"), "BLOCKED_UNSUPPORTED_HW"),
                                   (dict(current_slot="b"), "READY"),
                                   (dict(current_slot="unknown"), "BLOCKED_SLOT"),
+                                  (dict(ota_snapshot_unknown=True), "BLOCKED_OTA_UNKNOWN"),
                                   (dict(unlocked=False), "BLOCKED_LOCKED"),
                                   (dict(android_api=34), "BLOCKED_BASELINE")):
             result = b.evaluate_baseline_and_downgrade(dict(DEVICE, **overrides))
             self.assertEqual(result.status, status)
+        self.assertEqual(b.parse_active_slot_from_cmdline("androidboot.slot=b", strict=True), "b")
+        self.assertEqual(b.parse_active_slot_from_cmdline("oplusboot.slot_suffix=_a", strict=True), "a")
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            b.parse_active_slot_from_cmdline("androidboot.slot_suffix=_a androidboot.slot=b", strict=True)
+        with self.assertRaisesRegex(ValueError, "未识别到"):
+            b.parse_active_slot_from_cmdline("console=tty0", strict=True)
         for info in (dict(rollback_index=42), dict(security_patch="2026-03-05"),
                      dict(os_version="15", rollback_index=44), dict(os_version="15")):
             result = b.evaluate_baseline_and_downgrade(DEVICE, info)

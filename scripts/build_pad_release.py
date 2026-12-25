@@ -43,15 +43,17 @@ def _copy(source, target):
 
 
 def _audit_adt(boot):
+    from installer.assemble import _encode_identity_field, _walk_adt
+
     data = (boot / "kernel.macho.adt").read_bytes()
     offsets = json.loads((boot / "identity-offsets.json").read_bytes())
-    # 和安装时 _stamp 使用同一套字段及二进制宽度，额外拒绝重叠的槽位。
+    # 和安装时 _stamp 使用同一套全部 6 项字段及二进制宽度，额外拒绝重叠或偏离真实属性的槽位。
     fields = derive_device_identity("template")
     if not isinstance(offsets, dict) or offsets.keys() != fields.keys():
         raise ComplianceError("ADT 身份字段与板级定义不符")
     used = set()
     for name, sample in fields.items():
-        width = 6 if name.endswith("_mac") else len(sample.encode())
+        width = len(_encode_identity_field(name, sample))
         if not isinstance(offsets[name], list) or not offsets[name]:
             raise ComplianceError(f"缺少 ADT 身份槽位 {name}")
         for start in offsets[name]:
@@ -61,6 +63,52 @@ def _audit_adt(boot):
             if any(data[start:start + width]) or not used.isdisjoint(slot):
                 raise ComplianceError(f"ADT 身份槽位未清零或重叠 {name}")
             used.update(slot)
+
+    # 若模板是真实结构化 Apple Device Tree，进一步核验每个偏移精确命中对应属性且零专有固件残留。
+    nodes = {}
+    is_structured = False
+    try:
+        is_structured = _walk_adt(data, 0, (), nodes)[0] == len(data) and ("chosen",) in nodes
+    except (ValueError, UnicodeDecodeError):
+        is_structured = False
+    if is_structured:
+        chosen_props = nodes[("chosen",)][3]
+        for forbidden in (
+            "opd2404-nt36532-fw", "opd2404-nt36532-probe-fw", "opd2404-a750-gmu-fw",
+            "opd2404-a750-sqe-fw", "opd2404-a750-zap-fw", "opd2404-bt-rampatch",
+            "opd2404-bt-nvm", "opd2404-sensor-registry", "opd2404-rtc-calibration",
+        ):
+            if forbidden in chosen_props:
+                raise ComplianceError(f"模板 ADT 禁止内嵌本机固件或单机校准属性 {forbidden}")
+
+        expected_targets = {
+            "board_serial": [((), ("serial-number",))],
+            "mlb": [(("chosen",), ("mlb-serial-number", "mlb"))],
+            "system_uuid": [(("chosen",), ("system-uuid", "system-id"))],
+            "unique_chip_id": [(("chosen",), ("unique-chip-id",))],
+            "wifi_mac": [(("chosen",), ("mac-address-wifi0",))],
+            "bt_mac": [(("chosen",), ("mac-address-bluetooth0",))],
+        }
+        if ("arm-io", "bluetooth") in nodes:
+            expected_targets["bt_mac"].append((("arm-io", "bluetooth"), ("local-mac-address",)))
+
+        for field_name, required_locations in expected_targets.items():
+            width = len(_encode_identity_field(field_name, fields[field_name]))
+            actual_offsets = set(offsets[field_name])
+            expected_offsets = set()
+            for node_path, prop_candidates in required_locations:
+                node_props = nodes.get(node_path, (0, 0, 0, {}))[3]
+                matched_prop = next((p for p in prop_candidates if p in node_props), None)
+                if matched_prop is None:
+                    raise ComplianceError(f"模板 ADT 节点 {node_path or '/'} 缺少身份属性 {prop_candidates[0]}")
+                p_off, p_len = node_props[matched_prop]
+                if p_len < width or any(data[p_off:p_off + p_len]):
+                    raise ComplianceError(f"模板 ADT 属性 {matched_prop} 未完整清零或宽度不足")
+                expected_offsets.add(p_off)
+            if actual_offsets != expected_offsets:
+                raise ComplianceError(
+                    f"identity-offsets.json 字段 {field_name} 与真实 ADT 属性偏移不一致"
+                )
 
 
 def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies):

@@ -208,10 +208,10 @@ extern "C" bool opd2404_digitizer_wake_gesture(void);
 extern "C" unsigned opd2404_digitizer_report(char *, size_t);
 extern "C" bool opd2404_gop_asleep();
 
-static bool padTouchValidFirmware(const uint8_t *info, uint8_t version = 0x1e)
+static bool padTouchValidFirmware(const uint8_t *info)
 {
-    // PID and protocol come from the stock driver's boot log for this board.
-    return uint8_t(info[0] + info[1]) == 255 && info[0] == version &&
+    // 校验 Novatek 固件信息头自反字节以及本板 CSOT/NT36532 协议与 PID，不限定特定 ColorOS 底包的固件版本号。
+    return uint8_t(info[0] + info[1]) == 255 && info[0] != 0 &&
         info[12] == 0xf1 && info[34] == 0x91 && info[35] == 0x5f;
 }
 
@@ -222,7 +222,8 @@ static bool padTouchLoadFirmware(nvt_chip &chip, uint8_t *info, bool probe = fal
     auto *data = chosen ? OSDynamicCast(OSData, chosen->getProperty(key)) : nullptr;
     if (!data && !probe && chosen)
         data = OSDynamicCast(OSData, chosen->getProperty("opd2404-nt36532-probe-fw"));
-    if (!data || data->getLength() != 249856) { padTouchDownloadResult = NVT_ERR_FW; return false; }
+    const unsigned fwBytes = data ? data->getLength() : 0;
+    if (!data || fwBytes < 65536u || fwBytes > 524288u) { padTouchDownloadResult = NVT_ERR_FW; return false; }
     const auto *img = static_cast<const uint8_t *>(data->getBytesNoCopy());
     // 兼容不同 ColorOS 底包版本的 NT36532 触控固件，依靠下方 nvt_fw_parse 分区结构与硬件 CRC 校验合法性。
     // The stock driver identifies the chip once at probe. A watchdog recovery
@@ -242,11 +243,11 @@ static bool padTouchLoadFirmware(nvt_chip &chip, uint8_t *info, bool probe = fal
     if (tx && rx && fw) {
         chip.scratch = tx;
         chip.rxbuf = rx;
-        rc = nvt_fw_parse(fw, img, data->getLength());
-        if (!rc && fw->count == 16) {
+        rc = nvt_fw_parse(fw, img, fwBytes);
+        if (!rc && fw->count >= 2 && fw->count <= NVT_MAX_PARTITIONS) {
             for (unsigned i = 0; i < fw->count; ++i) {
                 const auto &part = fw->part[i];
-                if (part.size && uint64_t(part.bin_addr) + part.size >= fw->size) rc = NVT_ERR_FW;
+                if (part.size && uint64_t(part.bin_addr) + part.size > fw->size) rc = NVT_ERR_FW;
             }
             // The stock no-flash package carries both hardware CRC words in its header.
             for (unsigned i = 0; i < 2; ++i) {
@@ -271,7 +272,7 @@ static bool padTouchLoadFirmware(nvt_chip &chip, uint8_t *info, bool probe = fal
     if (rx) IOFree(rx, NVT_READ_MAX + 2);
     if (tx) IOFree(tx, NVT_TRANSFER_LEN + 8);
     padTouchDownloadResult = rc;
-    return !rc && padTouchValidFirmware(info, probe ? 0x01 : 0x1e);
+    return !rc && padTouchValidFirmware(info);
 }
 
 static bool padTouchCommand(nvt_chip &chip, const uint8_t *bytes, unsigned length)

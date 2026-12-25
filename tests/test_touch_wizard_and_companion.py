@@ -84,7 +84,12 @@ class TouchWizardTests(unittest.TestCase):
     def test_install(self):
         storage = self.start()
         self.assertEqual(storage["screen"], "storage")
-        self.controller.bounds.assert_called_once_with(self.info["total_sectors"], self.volume)
+        self.controller.bounds.assert_called_once_with(
+            self.info["total_sectors"],
+            self.volume,
+            userdata_first_lba=layout.START,
+            last_usable_lba=self.info["total_sectors"] - 6,
+        )
         self.assertEqual((storage["android_gib"], storage["used_android_gib"]), (64, 36))
         low = self.send("set_storage", keep_android=1, android_gib=1)
         self.assertEqual(low["android_gib"], storage["min_android_gib"])
@@ -103,10 +108,11 @@ class TouchWizardTests(unittest.TestCase):
         self.connect.assert_called_once_with("Pad 测试", "testonly")
         self.assertNotIn("testonly", self.output.getvalue())
         self.execute.assert_not_called()
-        self.assertEqual(self.send("confirm"), dict(screen="done", action="install"))
+        self.assertEqual(self.send("confirm", lang="en"), dict(screen="done", action="install"))
         params = self.execute.call_args.args[0]
         self.assertEqual((params["keep_android_data"], params["erase_userdata"], params["android_gib"]),
                          (True, False, 80))
+        self.assertEqual((params["language"], params["time_zone"]), ("en", "UTC"))
         frames = [json.loads(line) for line in self.output.getvalue().splitlines()]
         self.assertEqual([v["percent"] for v in frames if v["screen"] == "progress"], [0, 12, 33, 80, 94, 100])
         self.send("confirm")
