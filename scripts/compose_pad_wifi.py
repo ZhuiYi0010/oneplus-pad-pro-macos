@@ -72,7 +72,7 @@ def compose(device: Path, output: Path):
                       '  if (bl >= 240 && b[1] == 1 && b[2] == 6 && !memcmp(b + 28, gMac, 6)\n'
                       '      && b[236] == 99 && b[237] == 130 && b[238] == 83 && b[239] == 99\n'
                       '      && ((out && sp == 68 && dp == 67 && b[0] == 1) || (!out && sp == 67 && dp == 68 && b[0] == 2)))\n'
-                      '    opd2404_wifi_dhcp(out, msg, (b[12] | b[13] | b[14] | b[15]) != 0,\n'
+                      '    observe_dhcp(out, msg, (b[12] | b[13] | b[14] | b[15]) != 0,\n'
                       '        uint32_t(b[4]) << 24 | uint32_t(b[5]) << 16 | uint32_t(b[6]) << 8 | b[7]);\n' + dhcp_log)
     sample = '  lastIn = stats.packets_in; lastFrames = gRxFrames;'
     if net.count(sample) != 1:

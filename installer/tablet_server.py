@@ -163,53 +163,84 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
             raise PermissionError("接收路径越界")
         return path
 
-    undo = None
-    sent = set()
-
     def dispatch(verb, rest):
-        nonlocal undo
         if verb == "ping" and not rest:
             return "pong"
         if verb == "info" and not rest:
             info = runtime.info() if runtime else {"model": "OPD2404", "soc": "SM8650"}
             return json.dumps(info, separators=(",", ":"))
-        if verb == "undo-index" and runtime and not rest:
-            undo = runtime.undo_index()
-            sent.clear()
-            return json.dumps(undo, separators=(",", ":"))
-        if verb == "undo-saved" and runtime and undo:
-            from installer.tablet_setup import RUN, work_lock
-            expected = {name: entry["sha256"] for name, entry in undo["files"].items()}
-            if sent != set(expected) or json.loads(rest) != expected or undo != runtime.undo_index():
-                raise ValueError("备份尚未完整导出或内容改变")
-            with work_lock(RUN):
-                (RUN / boot_slot.UNDO_DIR).rename(RUN / ("exported-" + os.urandom(8).hex()))
-            undo = None
-            return "saved"
+        if runtime and verb in ("undo-index", "undo-file", "undo-confirm"):
+            with runtime.undo_access() as (folder, index):
+                if verb == "undo-file":
+                    if rest not in index["files"]:
+                        raise ValueError("文件不在升级前镜像清单中")
+                    transferred = hashlib.sha256()
+                    with (folder / rest).open("rb") as source, sending:
+                        receiving.set()
+                        _write(writer, f"DATA {index['files'][rest]['size']}\n".encode())
+                        while block := source.read(CHUNK):
+                            _write(writer, block)
+                            transferred.update(block)
+                            heartbeat()
+                    # Retain evidence across USB reconnects. Listing a digest
+                    # alone must never be sufficient to release reboot holds.
+                    sent = folder / (rest + ".sent")
+                    try:
+                        with sent.open("r+b" if sent.exists() else "xb") as receipt:
+                            receipt.write(transferred.hexdigest().encode("ascii"))
+                    except OSError:
+                        # Do not cause the PC to discard an otherwise complete
+                        # backup. Confirmation below will retain the hold.
+                        return "sent-unconfirmed"
+                    return "sent"
+                for name, entry in index["files"].items():
+                    digest = hashlib.sha256()
+                    with (folder / name).open("rb") as stream:
+                        while block := stream.read(CHUNK):
+                            digest.update(block)
+                            heartbeat()
+                    entry["sha256"] = digest.hexdigest()
+                if verb == "undo-index" and not rest:
+                    return json.dumps(index, separators=(",", ":"))
+                if verb != "undo-confirm" or json.loads(rest) != index:
+                    raise ValueError("未确认全部升级前镜像已导出")
+                for name, entry in index["files"].items():
+                    sent = folder / (name + ".sent")
+                    if not sent.is_file() or sent.read_text(encoding="ascii") != entry["sha256"]:
+                        raise ValueError("平板未能确认全部文件已传输，请保留电脑端备份并换空目录重试")
+                state = json.loads((folder / "install-state.json").read_bytes())
+                sources = state["details"].get("rollback_sources", {})
+                for name, part in (("previous-esp.fat", "unixnu-boot"), ("previous-guard.img", "macos_nvram"),
+                                   ("previous-boot.img", "boot_" + index["slot"])):
+                    if sources.get(part) != index["files"][name]["sha256"]:
+                        raise ValueError(f"升级前记录与保留镜像不匹配 {name}")
+                heartbeat()
+                pending = folder / "pending"
+                if pending.exists():
+                    pending.replace(folder / "exported")
+                else:
+                    (folder / "exported").touch()
+                try:
+                    runtime.check_reboot()
+                except (RuntimeError, OSError):
+                    return "verified-hold"
+                return "verified"
         if verb == "recovery-index" and runtime and not rest:
             index = runtime.recovery_index()
             runtime.stage_sink = stages.append
             runtime.progress_barrier = drain_progress
             return json.dumps(index, separators=(",", ":"))
-        if verb in ("recovery-file", "undo-file") and runtime:
-            if verb == "undo-file":
-                from installer.tablet_setup import RUN
-                if not undo or rest not in undo["files"] or rest not in boot_slot.UNDO_FILES:
-                    raise ValueError("仅允许导出本次挂起的升级备份")
-                path = RUN / boot_slot.UNDO_DIR / rest
-            else:
-                if (not runtime.session or runtime.writable or runtime.assembled
-                        or rest not in runtime.recovery_index()["files"]):
-                    raise ValueError("备份文件不在本次只读事务中")
-                path = runtime.backup / rest
+        if verb == "recovery-file" and runtime:
+            if (not runtime.session or runtime.writable or runtime.assembled
+                    or rest not in runtime.recovery_index()["files"]):
+                raise ValueError("备份文件不在本次只读事务中")
+            path = runtime.backup / rest
             with path.open("rb") as source, sending:
                 receiving.set()
                 _write(writer, f"DATA {path.stat().st_size}\n".encode())
                 while block := source.read(CHUNK):
                     _write(writer, block)
                     heartbeat()
-            if verb == "undo-file":
-                sent.add(rest)
             return "sent"
         if verb in ("recv-file", "recv-window"):
             args = shlex.split(rest)
@@ -266,6 +297,8 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     if verb == "reboot" and runtime and rest in ("", "normal", "fastboot"):
                         runtime.close()
                         boot_slot.check_restart()
+                        if hasattr(runtime, "check_reboot"):
+                            runtime.check_reboot()
                         reboot = rest or "normal"
                     else:
                         receiving.clear()

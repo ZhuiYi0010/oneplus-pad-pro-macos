@@ -41,6 +41,10 @@ class MemoryDevice:
             raise ValueError("模拟设备槽位已改变")
         return False  # Synthetic LUN starts in a verified successful state.
 
+    def verify_boot_success(self, slot):
+        if slot != self.info["current_slot"]:
+            raise ValueError("模拟设备槽位已改变")
+
     def require_recovery(self):
         if self.info["mode"] != "recovery":
             raise ValueError("需要 Recovery")
@@ -346,6 +350,90 @@ class Transactions(unittest.TestCase):
         self.assertEqual(calls, ["a", "a"])
         self.assertEqual(self.t.parts, committed)
         self.assertEqual(self.t.events, [])
+
+    def test_matching_tables_do_not_prove_boot_commit(self):
+        self.install()
+        table = e._parse(self.t.info, self.t.raw)
+        hooked = self.t.parts["boot_a"]
+        manifest = (self.backup / "manifest.json").read_bytes()
+        record = dict(format="opd2404-install-gpt-v2", action="install", serial=self.t.info["serial"],
+                      disk_guid=table.disk_guid, slot="a", planned_gpt=e._gpt_hash(table),
+                      keep_android_data=False, commit_boot_sha256=sha256(hooked),
+                      files={"manifest.json": {"sha256": sha256(manifest)},
+                             "boot_a.img": {"sha256": sha256(self.original)}})
+
+        def copy(args, **kwargs):
+            dest = args[-1]
+            dest.write_bytes(manifest if dest.name == "manifest.json" else json.dumps(record).encode())
+
+        def size(name):
+            return len(hooked) if name == "boot_a" else table.by_name(name).size_bytes
+
+        with patch.object(subprocess, "check_output", return_value=b"manifest.json\ninstall.json\n"), \
+             patch.object(subprocess, "run", side_effect=copy), patch.object(self.t, "partition_size", size):
+            for keep in (True, False):
+                record["keep_android_data"] = keep
+                self.t.parts["boot_a"] = self.original
+                with self.assertRaises(ValueError):
+                    e.require_install_commit(self.base, self.t, table, self.t.info)
+                self.t.parts["boot_a"] = hooked
+                e.require_install_commit(self.base, self.t, table, self.t.info)
+
+    def test_reconnected_partial_update_requires_exact_provenance(self):
+        part = "macos_nvram"
+        sector = layout.SECTOR
+        before, after = self.base / "old", self.base / "new"
+        before.write_bytes(b"A" * (4 * sector))
+        after.write_bytes(b"B" * (4 * sector))
+
+        def verify(raw, writing=True, restoring=False):
+            self.t.update_blocks = lambda name, size: (raw[:sector], raw[sector:])
+            e._verify_interrupted_write(self.t, part, before, after, sha256(raw),
+                                        writing=writing, restoring=restoring)
+
+        verify(b"B" * (sector + 23) + b"A" * (3 * sector - 23))
+        verify((b"A" * sector + b"B" * (2 * sector) + b"A" * sector), restoring=True)
+        verify(b"A" * sector + b"B" * (3 * sector), writing=False, restoring=True)
+        with self.assertRaises(ValueError):
+            verify(b"B" * sector + b"A" * sector + b"B" * (2 * sector))
+        with self.assertRaises(ValueError):
+            verify(b"B" * sector + b"?" + b"A" * (3 * sector - 1))
+
+    def test_reconnect_after_interruption_inside_active_boot(self):
+        self.install()
+        self.opts["esp_image"].write_bytes(b"new!")
+        opts = dict(self.opts, update_boot=True)
+        # A partial hook has no valid Android header of its own.
+        self.t.parts["boot_a"] = self.original
+        original = self.t.parts.copy()
+        write = self.t.write_partition
+        query = self.t.query
+        self.t.update_blocks = lambda name, size: [self.t.parts[name]]
+
+        def disconnected():
+            raise ConnectionError("USB disconnected")
+
+        def partial(name, path):
+            if name != "boot_a":
+                return write(name, path)
+            cut = layout.SECTOR + 17
+            self.t.parts[name] = path.read_bytes()[:cut] + original[name][cut:]
+            self.t.query = disconnected
+            raise OSError("short boot write")
+
+        with patch.object(self.t, "write_partition", partial), self.assertRaises(e.UpdateRollbackError):
+            e.cmd_update(self.t, opts)
+        self.t.query = query
+        self.t.events.clear()
+        live = self.t.parts["boot_a"]
+        self.t.parts["boot_a"] = live[:-1] + b"?"
+        with self.assertRaisesRegex(ValueError, "事务外数据"):
+            e.cmd_update(self.t, opts)
+        self.assertEqual(self.t.events, [])
+        self.t.parts["boot_a"] = live
+        with self.assertRaisesRegex(RuntimeError, "已回滚"):
+            e.cmd_update(self.t, opts)
+        self.assertEqual(self.t.parts, original)
 
     def test_update_rollback(self):
         self.install()

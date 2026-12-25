@@ -411,6 +411,12 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
             "opd2404_wifi_net_will_sleep",
             "opd2404_wifi_net_did_wake",
             "opd2404_wifi_net_wake_reconnect_step",
+            "opd2404_wifi_stall_result",
+            "opd2404_wifi_radio_state",
+            "opd2404_wifi_ipv4_observed",
+            "complete_carrier(false)",
+            "gUserOpSeq",
+            "gPageOwner",
             "if (!sl) { memset(psk, 0, sizeof psk); thread_terminate(current_thread()); return; }",
         ):
             self.assertIn(marker, wifi_patch)
@@ -419,6 +425,7 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
         self.assertIn("static int done; if (done) return; done = 1;", ath12k_py)
         self.assertIn("_opd2404_wifi_phy_gi", ath12k_py)
         self.assertIn("_opd2404_wifi_disconnect_settled", ath12k_py)
+        self.assertIn("_opd2404_wifi_radio_state", ath12k_py)
 
         # P1-5 & P1-8: No duplicate sizeof(pid_t) division and one-shot profile shred
         self.assertIn("opd2404_wifi_clamp_pid_count", wifi_svc_m)

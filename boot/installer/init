@@ -23,7 +23,8 @@ mkdir -p /run/caihong
 DISK=/dev/sda
 restart() {
     sync
-    while [ -e /run/installer-hold ] || [ -d /run/caihong/upgrade-undo ] ||
+    while [ -e /run/installer-hold ] ||
+          { [ -d /run/caihong/upgrade-undo ] && [ ! -f /run/caihong/upgrade-undo/exported ]; } ||
           [ -e /run/caihong/disk-writable ]; do sleep 60; done
     if [ -b "$DISK" ]; then
         until blockdev --setro "$DISK" && [ "$(blockdev --getro "$DISK")" = 1 ]; do sleep 60; done
@@ -45,6 +46,14 @@ echo "${up%.*}" >/run/installer-active
 (
     while sleep 10; do
         read -r up rest </proc/uptime
+        # A failed rollback may have the only remaining copy in tmpfs.
+        pending=0
+        for undo in /run/caihong/upgrade-undo /run/caihong/upgrade-undo-*; do
+            if [ -d "$undo" ]; then
+                [ -f "$undo/exported" ] && [ "$(blockdev --getro "$DISK")" = 1 ] || pending=1
+            fi
+        done
+        [ "$pending" -eq 0 ] || continue
         read -r last </run/installer-active || continue
         [ "$(( ${up%.*} - last ))" -lt "${SESSION_SECONDS:-1800}" ] || break
     done

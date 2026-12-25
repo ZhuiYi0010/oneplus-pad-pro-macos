@@ -499,7 +499,7 @@ def verify_tablet_install(disk, info, table):
     if not callable(getattr(disk, "check_esp_mapping", None)):
         raise ValueError("无法核实已安装启动卷映射")
     node = disk.check_esp_mapping(table)
-    executor.verify_installed_boot(disk, info, table, node, require_hook=True)
+    executor.require_install_commit(node, disk, table, info, require_hook=True)
 
 
 def read_interrupted_install(disk, info, raw):
@@ -513,7 +513,7 @@ def read_interrupted_install(disk, info, raw):
             if not 0 < receipt.stat().st_size <= 16384:
                 raise ValueError("安装检查点长度无效")
             record = json.loads(receipt.read_bytes())
-            if (not isinstance(record, dict) or record.get("format") != INSTALL_RECEIPT_FORMAT
+            if (not isinstance(record, dict) or record.get("format") not in ("opd2404-install-gpt-v1", INSTALL_RECEIPT_FORMAT)
                     or record.get("action") != "install" or record.get("serial") != info["serial"]
                     or record.get("slot") != baseline.normalize_slot(info["current_slot"])
                     or type(record.get("keep_android_data")) is not bool
@@ -1069,6 +1069,28 @@ def unpack_install_assets(release, manifest, stage):
     return cdhashes
 
 
+UNDO_LIMITS = {"previous-esp.fat": 2 << 30, "previous-guard.img": 256 << 20,
+               "previous-boot.img": 256 << 20, "install-state.json": 4 << 20}
+
+
+def undo_directory():
+    found = [d for d in RUN.glob("upgrade-undo-*") if d.is_dir() and not d.is_symlink()
+             and re.fullmatch(r"upgrade-undo-[a-z0-9_]{8}", d.name)]
+    retained = RUN / boot_slot.UNDO_DIR
+    if retained.is_dir() and not retained.is_symlink():
+        found.append(retained)
+    if len(found) > 1:
+        raise ValueError("存在多份升级回滚记录，请保持供电")
+    return found[0] if found else None
+
+
+def disk_lock_status():
+    try:
+        return {"1": "readonly", "0": "writable"}.get(_run("blockdev", "--getro", DISK), "unknown")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return "unknown"
+
+
 class TabletRuntime:
     stage_sink = None
     progress_barrier = None
@@ -1124,21 +1146,6 @@ class TabletRuntime:
                 self.stage_sink = None
                 self.progress_lost = True
 
-    def undo_index(self):
-        if self.session:
-            raise ValueError("事务仍在进行")
-        folder = RUN / boot_slot.UNDO_DIR
-        with work_lock(RUN):
-            record = json.loads((folder / "install-state.json").read_bytes())
-            files = {}
-            for name in boot_slot.UNDO_FILES:
-                path = folder / name
-                if path.is_symlink() or not path.is_file():
-                    raise ValueError(f"升级恢复材料缺失 {name}")
-                files[name] = dict(size=path.stat().st_size, sha256=file_sha256(path))
-            return dict(serial=record["serial"], slot=record["details"]["slot"],
-                        files=files, disk_guid=record["disk_guid"])
-
     def _prepare_undo(self, work):
         # Reserve all four links *before* the first destructive write.
         dest = RUN / boot_slot.UNDO_DIR
@@ -1147,6 +1154,10 @@ class TabletRuntime:
             for name in boot_slot.UNDO_FILES:
                 path = self.previous_esp if name == "previous-esp.fat" else work / name
                 os.link(path, dest / name)
+                # Reserve the transfer receipts before writing a partition.
+                # A full tmpfs must still allow exporting the retained backup.
+                (dest / (name + ".sent")).write_bytes(bytes(64))
+            (dest / "pending").touch()
         except BaseException:
             self._drop_undo()
             raise
@@ -1156,7 +1167,32 @@ class TabletRuntime:
         dest = RUN / boot_slot.UNDO_DIR
         for name in boot_slot.UNDO_FILES:
             (dest / name).unlink(missing_ok=True)
+            (dest / (name + ".sent")).unlink(missing_ok=True)
+        (dest / "pending").unlink(missing_ok=True)
         dest.rmdir()
+
+    @contextmanager
+    def undo_access(self):
+        if self.session is not None:
+            raise ValueError("请先关闭写盘事务")
+        with work_lock(RUN):
+            folder = undo_directory()
+            if not folder:
+                raise ValueError("当前安装器没有保留升级前镜像")
+            # A disk relock error must not make the only RAM copy inaccessible.
+            # This endpoint reads only the retained files, never a device node.
+            files = {}
+            for name, limit in UNDO_LIMITS.items():
+                path = folder / name
+                if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= limit:
+                    raise ValueError(f"保留的升级前镜像不完整 {name}")
+                files[name] = {"size": path.stat().st_size}
+            state = json.loads((folder / "install-state.json").read_bytes())
+            if (state.get("operation") != "update" or not state.get("serial")
+                    or state.get("details", {}).get("slot") not in ("a", "b")):
+                raise ValueError("升级前镜像缺少有效的设备或槽位标识")
+            yield folder, dict(directory=folder.name, serial=state["serial"], disk_guid=state["disk_guid"],
+                               slot=state["details"]["slot"], files=files)
 
     def recovery_index(self):
         if not self.session or self.writable or self.assembled:
@@ -1359,9 +1395,17 @@ class TabletRuntime:
                 self.assembled = False
                 self.metadata_erased = False
 
+    def check_reboot(self):
+        boot_slot.check_restart(RUN)
+        undo = undo_directory()
+        if undo and not (undo / "exported").is_file():
+            raise RuntimeError("请先使用 export-undo 取回升级前镜像")
+        if undo and disk_lock_status() != "readonly":
+            raise RuntimeError("升级前镜像已导出，但内置闪存只读状态仍未确认，请保持供电")
+
     def reboot(self, mode):
         with work_lock(RUN):
-            boot_slot.check_restart(RUN)
+            self.check_reboot()
             os.sync()
             if mode == "fastboot":
                 _run("reboot-bootloader")
@@ -1422,6 +1466,8 @@ class TabletRuntime:
         self.windows = ExitStack()
         self.session.enter_context(work_lock(RUN))
         boot_slot.check_restart(RUN)
+        if undo_directory():
+            raise RuntimeError("存在未结束的升级事务，请先用 export-undo 导出备份并核实磁盘")
         self.work = Path(self.session.enter_context(tempfile.TemporaryDirectory(dir=RUN)))
         self.backup = self.work / "backup"
         self.backup.mkdir()
@@ -1438,8 +1484,6 @@ class TabletRuntime:
             self.before = executor._parse(self.device, self.initial_gpt)
         data_gib, android_gib = params.get("data_gib"), params.get("android_gib")
         self.after = checked_layout(self.device, self.before, action, data_gib, android_gib)
-        if action == "upgrade" and isinstance(self.disk, LocalDisk):
-            verify_tablet_install(self.disk, self.device, self.before)
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("安装前磁盘必须只读")
         self.read_only = True
@@ -1483,6 +1527,8 @@ class TabletRuntime:
             if isinstance(self.disk, LocalDisk):
                 self.disk.check_esp_mapping(self.before)
             self.disk.dump_esp(esp)
+            if action == "upgrade" and isinstance(self.disk, LocalDisk):
+                executor.require_install_commit(esp, self.disk, self.before, self.device, require_hook=True)
             prefix = "::/EFI/CAIHONG/backup/"
             _run("mcopy", "-i", esp, prefix + "manifest.json", self.backup)
             manifest = json.loads((self.backup / "manifest.json").read_bytes())
@@ -1860,8 +1906,8 @@ class TabletRuntime:
                 _run("mcopy", "-o", "-i", esp, item, "::/EFI/CAIHONG/backup/")
         if self.action == "install" and isinstance(self.disk, LocalDisk):
             receipt = dict(self._backup_index(), format=INSTALL_RECEIPT_FORMAT,
-                           boot_sha256=file_sha256(boot),
-                           stages=["backup_verified"], keep_android_data=self.keep_android_data)
+                           stages=["backup_verified"], keep_android_data=self.keep_android_data,
+                           commit_boot_sha256=file_sha256(boot))
             marker = self.work / "install.json"
             atomic_write(marker, json.dumps(receipt, sort_keys=True).encode())
             _run("mcopy", "-o", "-i", esp, marker, INSTALL_RECEIPT)

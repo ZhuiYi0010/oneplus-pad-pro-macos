@@ -201,6 +201,12 @@ new_join_pick = """  int best_score = -400;
 if mainline_source.count(old_join_pick) != 1:
     raise SystemExit("Review nw_mainline.c 5 GHz join preference block")
 mainline_disconnect_helper = """
+int opd2404_wifi_radio_state(void) {
+  lx_shared_spin_lock(&boundary_lock);
+  int result = radio.pending ? -1 : (!stopping && radio.enabled ? 1 : 0);
+  lx_shared_spin_unlock(&boundary_lock);
+  return result;
+}
 int opd2404_wifi_disconnect_settled(void) {
   bool settled;
   struct net_device *dev = nw_cfg80211_primary();
@@ -366,7 +372,7 @@ overrides = (
 source = source.replace(job, overrides + job)
 source = source.replace(
     "keep.add('_nw_wifi_set_platform')",
-    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled', '_opd2404_wifi_join', '_opd2404_wifi_scan', '_opd2404_wifi_abort_scan', '_opd2404_wifi_observe_requests', '_opd2404_wifi_control_ready', '_opd2404_wifi_adopt_control', '_opd2404_wifi_observe_output', '_opd2404_wifi_clear_cache', '_opd2404_wifi_bss_page', '_opd2404_wifi_phy_reset', '_opd2404_wifi_country'})",
+    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled', '_opd2404_wifi_radio_state', '_opd2404_wifi_join', '_opd2404_wifi_scan', '_opd2404_wifi_abort_scan', '_opd2404_wifi_observe_requests', '_opd2404_wifi_control_ready', '_opd2404_wifi_adopt_control', '_opd2404_wifi_observe_output', '_opd2404_wifi_clear_cache', '_opd2404_wifi_bss_page', '_opd2404_wifi_phy_reset', '_opd2404_wifi_country'})",
 )
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))
 sys.path.insert(0, str(root / "sources/UniXNU/scripts"))

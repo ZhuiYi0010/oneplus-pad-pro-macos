@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """触控向导、启动切换及固件接线的主机端验证。"""
 
+import hashlib
 import io
 import json
 import os
@@ -172,7 +173,43 @@ class TouchWizardTests(unittest.TestCase):
         self.send("join_wifi", ssid="Guest")
         self.assertEqual(self.connect.call_count, 2)
         self.execute.side_effect = RuntimeError("stop")
-        self.assertEqual(self.send("confirm"), dict(screen="error", code="runtime_error", detail="stop"))
+        with patch.object(tablet_setup, "disk_lock_status", return_value="writable"):
+            self.assertEqual(self.send("confirm"),
+                             dict(screen="error", code="runtime_error", detail="stop",
+                                  disk_lock="writable", undo_dir="", rollback_pending=0))
+
+    def test_export_after_session_cleanup(self):
+        retained = self.folder / tablet_setup.boot_slot.UNDO_DIR
+        retained.mkdir()
+        for name in tablet_setup.UNDO_LIMITS:
+            (retained / name).write_bytes(name.encode())
+        sources = {part: hashlib.sha256((retained / name).read_bytes()).hexdigest() for name, part in (
+            ("previous-esp.fat", "unixnu-boot"), ("previous-guard.img", "macos_nvram"),
+            ("previous-boot.img", "boot_b"))}
+        (retained / "install-state.json").write_text(json.dumps(dict(
+            operation="update", serial="tablet", disk_guid="guid",
+            details={"slot": "b", "rollback_sources": sources})))
+        runtime = tablet_setup.TabletRuntime()
+
+        def exchange(command):
+            output = io.BytesIO()
+            tablet_server.serve(io.BytesIO(("I1 " + command + "\n").encode()), output, runtime=runtime)
+            return output.getvalue()
+
+        with patch.object(tablet_setup, "RUN", self.folder), patch.object(tablet_server, "heartbeat"), \
+             patch.object(tablet_setup, "disk_lock_status", return_value="readonly"):
+            index = json.loads(exchange("undo-index").splitlines()[1])
+            self.assertEqual(set(index["files"]), set(tablet_setup.UNDO_LIMITS))
+            self.assertIn(b"END I1 1", exchange("undo-file ../other"))
+            self.assertIn(b"previous-esp.fat", exchange("undo-file previous-esp.fat"))
+            self.assertIn(b"END I1 1", exchange("undo-confirm {}"))
+            with self.assertRaises(RuntimeError):
+                runtime.check_reboot()
+            self.assertIn(b"END I1 1", exchange("undo-confirm " + json.dumps(index)))
+            for name in index["files"]:
+                self.assertIn(b"END I1 0", exchange("undo-file " + name))
+            self.assertIn(b"verified", exchange("undo-confirm " + json.dumps(index)))
+            runtime.check_reboot()
 
     def test_wifi_scan_beyond_five_and_manual_hidden_ssid_join(self):
         # 二次审查第 13 节：扫描结果超过 5 项不再只截断为 5 个，且支持直接连接未列在扫描快照中的隐藏 SSID
@@ -189,6 +226,7 @@ class TouchWizardTests(unittest.TestCase):
         confirm = self.send("join_wifi", ssid="HiddenLab_5G", psk="hiddenpass")
         self.assertEqual(confirm["screen"], "confirm")
         self.assertEqual(confirm["ssid"], "HiddenLab_5G")
+        self.assertEqual(confirm["selected_ssid"], "HiddenLab_5G")
         self.connect.assert_called_with("HiddenLab_5G", "hiddenpass")
         from scripts import build_pad_bluetooth
         import inspect

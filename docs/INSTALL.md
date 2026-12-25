@@ -25,7 +25,7 @@
 
 ### 主机条件
 
-- **Windows 免 Linux 装机（推荐）**：Windows 10 / 11 + Python 3.11+ + Google Platform-Tools（`adb.exe`、`fastboot.exe`，可加入系统 `PATH` 或直接解压到仓库 `.cache\platform-tools\`）。无需安装 Linux、WSL2 或第三方串口驱动（Windows 10 / 11 内置 `usbser.sys` 原生识别平板内存安装器 USB 串口）。
+- **Windows 免 Linux 装机（推荐）**：Windows 10 / 11 + Python 3.11+（电脑审查完整发布包需要 cryptography）+ Google Platform-Tools（`adb.exe`、`fastboot.exe`，可加入系统 `PATH` 或直接解压到仓库 `.cache\platform-tools\`）。无需安装 Linux、WSL2 或第三方串口驱动（Windows 10 / 11 内置 `usbser.sys` 原生识别平板内存安装器 USB 串口）。
 - **macOS / Linux 主机**：Python 3.11+ 与 `adb` / `fastboot`（仅从源码自行交叉编译内核或本地修改 FAT32 镜像时需要 Linux 与 `mtools`）。
 - 一根稳定的 USB-C 数据线，直接连接主机原生 USB 口，避免经由不稳定扩展坞刷写。
 
@@ -209,22 +209,24 @@ python3 scripts/pad_install.py install \
 - 0.6.17 的新装凭据包含计划写入的 boot 摘要。即使两份 GPT 已一致，向导也会核实启动卷、当前槽的启动镜像和两份引导盘 GPT。清空是否完成、引导是否挂接或槽位状态无法确认时，普通升级不可用。请先核对电脑日志和原厂备份。恢复原厂仍需另行确认清空范围。
 - 改写引导前，升级会根据根策略校验全部既有根窗口和外置表的正文。读取约 17 GiB 大小的根分区可能需要几分钟，请保持供电和连接。手动 Recovery 的 `dd` 还需支持按字节跳过和限量读取。
 - 升级先保存整卷 ESP、启动计数区和需要改写的活动槽 boot。标记槽位前记录引导盘双表的原值与目标摘要，普通写入故障按相反顺序回滚并回读。双表已经提交而最后写日志失败时，保留新版本和恢复材料。电脑端请保留原工作目录和相同的输入。核对设备与磁盘后重试原事务，安装器只接受能与已知记录匹配的内容。
-- 0.6.17 必须配套使用同一提交的安装器、内核、无线认证程序及首连服务。构建内核使用已适配的 ArmSmmu4K PR6 源码（`.cache/pad-metal-linux/opd2404-smmu4k-pr6`）。预链接采用锁定的 UniXNU `10eccf9` 原始配置和本机型的 `fileset-26C5035r-symbols.json`，不要改写或转义配置。
+- 0.6.17 起请配套重建 UEFI、内核、无线插件、首连服务、触控界面和安装镜像。发布工具检查 `opd2404-wifi-v3` 和 `opd2404-wifi-v3-service-r2` 标记、原生内核摘要、签名和启动任务，并核对安装镜像内实际运行的脚本与模块。请用同一提交构建这些组件，版本号相同也可能触发不匹配。
+- 构建内核使用已适配的 ArmSmmu4K PR6 源码（`.cache/pad-metal-linux/opd2404-smmu4k-pr6`）。预链接采用锁定的 UniXNU `10eccf9` 原始配置和本机型的 `fileset-26C5035r-symbols.json`，不要改写或转义配置。
 - 主机通过已核验的机型交接记录或引导参数识别 OPD2404 和 OPD2403。通用设备树模板无法证明实际机型。项目号、SM8650、CSOT NT36532 或 DDR/UBWC 参数存在冲突时应停下核对，禁止用其他机型的参数覆盖。
 - 两个引导槽必须在同一 UFS LUN 上，且与 userdata 主盘分离。在线缩容前两次核实两槽的内核映射和主备 GPT。引导槽标记只接受相互匹配的双表，主机 Recovery 需要支持 `dd` 直接读写、完整输入块和同步落盘。平板在生成 ESP 摘要前把原始区域写入 `EFI/CAIHONG/backup/boot-lun-gpt`，提交后只读核对。主机备份在事务的 `backup/boot-lun-gpt` 下。
 - 如果出现“引导盘事务挂起”，请保持供电、停止操作，导出日志和原始扇区备份。不要重启、切槽或删除挂起文件。平板保护文件为 `/run/installer-hold`，Recovery 会话使用 `/tmp/opd2404-boot-lun-hold`，主机备份目录另有 `installer-hold`。这些保护只能拦截本安装器发起的操作，不能阻止断电或外部强制重启。
 - 通用内核默认只公布 8 位 SDR。`UNIXNU_PAD_QDCM_PROJECT=23926` 仅用于已确认同项目、同面板和本机工厂校色数据的专用开发构建，请勿随通用包分发。USB-C DP 当前固定 24 bpp，未开放外接 HDR。
-- 0.6.15 起请配套重建内核、无线插件、首连服务、触控界面和安装镜像。发布工具检查 `opd2404-wifi-v2` 标记、原生内核摘要、签名和启动任务，并核对安装镜像内实际运行的脚本与模块。请用同一提交构建这些组件，版本号相同也可能触发不匹配。
 
 #### 升级中断后导出内存备份
 
-若屏幕或电脑提示升级回滚未完成，请保持供电、保留当前内存安装环境并接上 USB。保持挂起期间，安装器会阻止空闲超时和手动重启。不要断电或者长按电源键强制重启。将命令中的序列号替换为本机序列号，目标目录必须尚不存在。
+若屏幕或电脑提示升级回滚未完成，请保持供电、保留当前内存安装环境并接上 USB。保持挂起期间，安装器会阻止空闲超时和手动重启。不要断电或者长按电源键强制重启。将命令中的序列号替换为本机序列号，首次导出请指定空目录或新目录。
 
 ~~~sh
 python3 scripts/pad_install.py export-undo --serial SERIAL out/upgrade-recovery
 ~~~
 
-电脑逐一保存并回读核对 `previous-esp.fat`、`previous-guard.img`、`previous-boot.img` 和 `install-state.json`，另存 `undo.json` 清单。这些文件可能包含设备专属数据，请妥善保管。传输中断时，平板会保留 `/run/caihong/upgrade-undo`，可以换一个新目录重新导出。完成四份文件的校验并收到电脑确认后，平板才会解除这项备份保护。导出不会修复分区。若仍提示引导盘挂起或磁盘只读状态未核实，请继续保持供电并检查日志。不要删除 `/run/installer-hold`、`/run/caihong/disk-writable` 或 Recovery 的 `/tmp/opd2404-partition-writing`。
+电脑逐一保存并回读核对 `previous-esp.fat`、`previous-guard.img`、`previous-boot.img` 和 `install-state.json`，另存 `undo-index.json` 清单。这些文件可能包含设备专属数据，请妥善保管。传输中断时，平板会保留 `/run/caihong/upgrade-undo`，可以用相同目录继续并复核已完成的文件，或换空目录重新导出。也可以通过 `--output` 指定目录，通过 `--port COM5` 指定安装器串口。完成四份文件的校验并收到电脑确认后，平板才会解除这项备份保护。导出不会修复分区。若仍提示引导盘挂起或磁盘只读状态未核实，请继续保持供电并检查日志。不要删除 `/run/installer-hold`、`/run/caihong/disk-writable` 或 Recovery 的 `/tmp/opd2404-partition-writing`。
+
+在电脑直接执行 `update` 时若写入中途失去 USB，请保留原工作目录、镜像和日志，重新连接同一台设备的同一槽位，在 Recovery 中用原参数重试。工具会核实 GPT、备份、目标和中断分区的分段内容。确认属于原事务后先逆序回滚并停止。发现无法解释的字节时拒绝覆盖。
 
 #### 0.6.17 的安装前检查
 
@@ -238,6 +240,7 @@ python3 scripts/pad_install.py export-undo --serial SERIAL out/upgrade-recovery
 
 - 保留加密 Android 数据时，电脑可能在重启到安装器之前在线缩小 F2FS。平板安装阶段还会在原 userdata 范围内写入暂存卷、根卷和 ESP。即使两份 GPT 仍为原厂布局，也不能据此判断旧数据卷完整或直接重启。事先另存个人文件。
 - 触控向导和 Wi-Fi 交接仅在能从 Android 读取原厂分区时导出电脑备份。以打印的目录和其中的完整文件为准。无 Root、仅 fastboot 或未出现备份目录时，请预先另存原厂镜像。记录中标为 `android-backup` 或 `online-shrink` 的目录没有平板最终确定的目标表。
+- 新装时 ESP 上的检查点包含目标 GPT、原厂备份和最终活动槽引导镜像的摘要。两份 GPT 一致后仍需核实最后写入的引导镜像。仅修复了 GPT 或最终引导不匹配时，普通升级停用。请先进行只读核对，必要时明确选择恢复原厂。不会根据旧记录自动清空 Android 数据。
 - 电脑检查可读的固件和归档、启动参数上限、引导可还原性以及策略结构。完整发布包和实际组装时还会用目标内核中的公钥验证三份根策略的签名。该检查依赖 Python 的 `cryptography` 包，只验证策略与内核配套，仍应从可信来源获取发行包。主机缺少 LZFSE 解码器时，压缩内核的完整解码和核对留在平板端。设备预链接、最终插件组装、根卷内容回读及内核签名认证仍有各自的失败时点。重新生成安装镜像和配套发布包后再使用这些检查。
 
 #### 从 USB 导出的记录核对主备表
@@ -304,7 +307,6 @@ sh pad-boot-switch.sh next macos
 python3 scripts/pad_install.py switch macos
 ```
 
----
 
 ## 六、保留数据无损升级
 

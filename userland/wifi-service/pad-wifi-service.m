@@ -38,7 +38,7 @@
 #include <time.h>
 #include <unistd.h>
 
-__attribute__((used)) static const char kWifiServiceABI[] = "opd2404-wifi-v2-service-r2";
+__attribute__((used)) static const char kWifiServiceABI[] = "opd2404-wifi-v3-service-r2";
 
 extern char **environ;
 

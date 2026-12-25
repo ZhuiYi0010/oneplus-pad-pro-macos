@@ -380,7 +380,7 @@ RELOCK = "disk-writable"
 
 def check_restart(root=Path("/run/caihong")):
     check_hold()
-    if (root / UNDO_DIR).exists():
+    if (root / UNDO_DIR).exists() and not (root / UNDO_DIR / "exported").is_file():
         raise BootSlotDamagedError(f"请勿重启，先通过 USB 导出 {root / UNDO_DIR}")
     if (root / RELOCK).exists():
         raise BootSlotDamagedError("磁盘只读状态尚未核实，请勿重启或继续写入")

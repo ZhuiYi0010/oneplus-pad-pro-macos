@@ -111,7 +111,7 @@
 +  lx_shared_spin_unlock(&boundary_lock);
 +}
 +void opd2404_wifi_drop_control(void) { change_control(false); }
-+static const char opd2404_mainline_abi[] __attribute__((used)) = "opd2404-wifi-v2-mainline";
++static const char opd2404_mainline_abi[] __attribute__((used)) = "opd2404-wifi-v3-mainline";
 +void opd2404_wifi_adopt_control(void) { change_control(true); }
 +void opd2404_wifi_clear_cache(void) {
 +  lx_shared_spin_lock(&boundary_lock);

@@ -328,7 +328,7 @@
 -    if (controller && controller->enabled) controller->link(up);
 +    if (controller) controller->link(up);
 +}
-+static const char opd2404_ethernet_abi[] __attribute__((used)) = "opd2404-wifi-v2-ethernet";
++static const char opd2404_ethernet_abi[] __attribute__((used)) = "opd2404-wifi-v3-ethernet";
 +extern "C" bool opd2404_wifi_output_ready(void)
 +{
 +  ShengEthernet *controller = __atomic_load_n(&gController, __ATOMIC_ACQUIRE);

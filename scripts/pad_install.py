@@ -521,37 +521,56 @@ def _new_recovery_dir(plan):
     return folder
 
 
-def export_undo(channel, directory, serial):
+def export_undo(channel, folder, serial):
+    if not serial:
+        raise ValueError("导出升级前镜像必须指定 --serial")
     record = json.loads(channel.command("undo-index"))
-    if not serial or record.get("serial") != serial or set(record["files"]) != set(boot_slot.UNDO_FILES):
-        raise ValueError("升级备份与所选平板不匹配")
-    baseline.normalize_slot(record["slot"])
-    directory.mkdir(parents=True, exist_ok=False)
-    confirmed = {}
-    for name, entry in record["files"].items():
+    if (record.get("serial") != serial or record.get("slot") not in ("a", "b")
+            or not record.get("disk_guid") or set(record["files"]) != set(tablet_setup.UNDO_LIMITS)):
+        raise ValueError("升级前镜像清单与指定设备不符")
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = folder / "undo-index.json"
+    if manifest.exists():
+        if manifest.is_symlink() or json.loads(manifest.read_bytes()) != record:
+            raise ValueError("输出目录属于另一回滚事务")
+    elif any(folder.iterdir()):
+        raise ValueError("请指定空输出目录或同一事务的导出目录")
+    else:
+        save_json(manifest, record, exclusive=True)
+    for name, limit in tablet_setup.UNDO_LIMITS.items():
+        entry = record["files"][name]
         size = entry["size"]
-        if type(size) is not int or not 0 < size <= layout.GIB:
-            raise ValueError(f"升级备份大小异常 {name}")
-        path = directory / name
-        with path.open("xb") as stream:
-            channel.command("undo-file " + name, download=stream, size=size)
-            stream.flush()
-            os.fsync(stream.fileno())
-        confirmed[name] = file_sha256(path)
-        if path.stat().st_size != size or confirmed[name] != entry["sha256"]:
-            raise ValueError(f"升级备份回读失败 {name}")
-    save_json(directory / "undo.json", record, exclusive=True)
-    state = json.loads((directory / "install-state.json").read_bytes())
-    sources = state["details"]["rollback_sources"]
-    expected = {"previous-esp.fat": "unixnu-boot", "previous-guard.img": "macos_nvram",
-                "previous-boot.img": executor.slot_boot_partition(record["slot"])}
-    if (state["serial"] != serial or state["disk_guid"] != record["disk_guid"]
-            or state["details"]["slot"] != record["slot"]
-            or any(confirmed[name] != sources.get(part) for name, part in expected.items())):
-        raise ValueError("已导出文件，但与升级前记录的原始摘要不一致，保留平板挂起状态")
-    if channel.command("undo-saved " + json.dumps(confirmed, separators=(",", ":"))) != "saved":
-        raise ValueError("升级备份已导出，平板未确认")
-    print(f"已回读并核对升级备份 {directory}。备份保留限制已解除，仍须核实引导盘和磁盘只读状态。")
+        if type(size) is not int or not 0 < size <= limit or not re.fullmatch("[0-9a-f]{64}", entry["sha256"]):
+            raise ValueError(f"无效的升级前镜像清单 {name}")
+        dest = folder / name
+        if not dest.exists():
+            with dest.open("xb") as out:
+                try:
+                    channel.command("undo-file " + name, download=out, size=size)
+                    out.flush()
+                    os.fsync(out.fileno())
+                except BaseException:
+                    out.close()
+                    dest.unlink(missing_ok=True)
+                    raise
+        if (dest.is_symlink() or not dest.is_file() or dest.stat().st_size != size
+                or file_sha256(dest) != entry["sha256"]):
+            raise ValueError(f"电脑端文件与升级前镜像不符 {name}，请换空目录重试")
+    state = json.loads((folder / "install-state.json").read_bytes())
+    if (state["operation"] != "update" or state["serial"] != serial
+            or state["disk_guid"] != record["disk_guid"] or state["details"]["slot"] != record["slot"]):
+        raise ValueError("升级事务身份不一致")
+    sources = state["details"].get("rollback_sources", {})
+    for name, part in (("previous-esp.fat", "unixnu-boot"), ("previous-guard.img", "macos_nvram"),
+                       ("previous-boot.img", executor.slot_boot_partition(record["slot"]))):
+        if record["files"][name]["sha256"] != sources.get(part):
+            raise ValueError(f"已取回备份，但 {name} 与写入前的原始摘要不符，请保持供电")
+    result = channel.command("undo-confirm " + json.dumps(record, separators=(",", ":")))
+    if result not in ("verified", "verified-hold"):
+        raise RuntimeError("平板未确认完整导出，可重新运行同一命令")
+    print(f"已导出并逐项核实升级前镜像和事务记录 {folder}。请继续核实分区和回滚状态。")
+    if result == "verified-hold":
+        print("引导盘挂起或内置闪存只读状态尚未确认，请继续供电，切勿重启。")
 
 
 def _export_recovery(channel, plan, action, serial, slot):
@@ -1122,9 +1141,11 @@ def parser():
 
     _bootstrap_options(command("bootstrap", "临时启动平板安装器"))
     undo = command("export-undo", "通过 USB 导出挂起事务的升级备份，核实后解除备份保留限制")
-    undo.add_argument("directory", type=Path, help="新的备份目录")
-    undo.add_argument("--transport", choices=("auto", "serial", "adb"), default="auto")
-    undo.add_argument("--port")
+    dest = undo.add_mutually_exclusive_group(required=True)
+    dest.add_argument("directory", type=Path, nargs="?", help="备份目录，可继续相同事务")
+    dest.add_argument("--output", type=Path, help="指定备份目录")
+    undo.add_argument("--transport", choices=("auto", "serial", "adb"), default="serial")
+    undo.add_argument("--port", help="安装器串口")
     command("inspect", "只读检查设备", ["status"])
     baseline = command("baseline-check", "检查原厂系统基线与降级风险")
     baseline.add_argument("package_path", nargs="?", type=Path, help="官方全量包 payload.bin 或解包镜像目录")
@@ -1182,7 +1203,7 @@ def main(argv=None):
             if not args.serial:
                 raise ValueError("请用 --serial 指定待导出平板的序列号")
             with usb_transport.open_tablet_transport(args.transport, args.port, args.serial) as channel:
-                export_undo(channel, args.directory, args.serial)
+                export_undo(channel, args.directory or args.output, args.serial)
             return 0
         t = executor.HostTransport(args.serial, getattr(args, "f2fs_shrink", None))
         if args.command == "inspect":

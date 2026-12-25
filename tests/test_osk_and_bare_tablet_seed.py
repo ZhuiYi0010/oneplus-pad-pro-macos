@@ -88,7 +88,7 @@ int main(void) {
 def signed_package(module, folder):
     """用真实 CodeDirectory 和分页摘要构造可由生产校验器验证的最小签名包。"""
     with patch.object(switch, "IDENT", module.IDENT):
-        marker = b"opd2404-wifi-v2-service-r2" if module.IDENT == "org.opd2404.wifi-service" else b""
+        marker = b"opd2404-wifi-v3-service-r2" if module.IDENT == "org.opd2404.wifi-service" else b""
         binary, cdhash = signed_fixture(marker)
     files = {module.BINARY: binary}
     if hasattr(module, "RESOURCES"):

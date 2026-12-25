@@ -128,6 +128,15 @@ class WizardController:
         with self.lock:
             if self.screen == "host_usb" and screen != "host_usb":
                 return
+            if screen == "error":
+                undo = tablet_setup.undo_directory()
+                try:
+                    tablet_setup.boot_slot.check_hold()
+                    lock = tablet_setup.disk_lock_status()
+                except (tablet_setup.boot_slot.BootSlotDamagedError, OSError):
+                    lock = "boot_hold"
+                fields.update(disk_lock=lock,
+                              undo_dir=str(undo or ""), rollback_pending=int(undo is not None))
             self.screen = screen
             try:
                 self.output.write(json_line(dict(screen=screen, **fields)))
@@ -310,7 +319,8 @@ class WizardController:
         local = self.action in ("restore", "recover-gpt")
         self.show("confirm", action=self.action, keep_android=int(self.keep),
                   android_gib=self.android, macos_gib=self.macos, network_mode="local" if local else "wifi",
-                  ssid="" if local else self.ssid, proxy="" if local else self.proxy,
+                  ssid="" if local else self.ssid, selected_ssid="" if local else self.ssid,
+                  proxy="" if local else self.proxy,
                   account_user=self.account_user, account_password_set=int(bool(self.account_password)),
                   auto_login=int(self.auto_login))
 
@@ -394,6 +404,8 @@ class WizardController:
 
     def handle(self, event):
         if self.check_host():
+            return
+        if self.screen == "error" and tablet_setup.undo_directory():
             return
         self.beat()
         name = event.get("event")

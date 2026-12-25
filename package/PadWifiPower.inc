@@ -354,9 +354,12 @@ extern "C" bool opd2404_wifi_suspend_pci(void)
     const bool ok = opd2404_wifi_pci_suspend_sequence(&ops, &ctx, endpointLive);
     padWifiPower.core = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
     padWifiPower.domain = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PHY_GDSC_OFF);
-    padWifiPower.clocks = 0;
+    // Once reset has been asserted, a retry must not access endpoint config.
     padWifiPower.ltssm = 0;
-    padWifiPower.step = 0;
+    if (ok) {
+        padWifiPower.clocks = 0;
+        padWifiPower.step = 0;
+    }
     ++padWifiPower.suspends;
     IOLog("OPD2404 WiFi suspend: ok=%d suspends=%u gdsc=%08x,%08x\n",
           ok ? 1 : 0, padWifiPower.suspends, padWifiPower.core, padWifiPower.domain);

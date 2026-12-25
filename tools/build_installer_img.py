@@ -215,7 +215,8 @@ def _members(data, *, extract=None, links=False):
 
 
 # Check the actual files used by init, not just the overlay manifest.
-UI_CAPABILITIES = (b"recover-gpt", b"install_unverified", b"recovery_hold", b"act_reboot_android")
+UI_CAPABILITIES = (b"recover-gpt", b"install_unverified", b"recovery_hold", b"act_reboot_android",
+                   b"rollback_pending", b"selected_ssid")
 COMMON_TOOLS = ("bin/busybox", "usr/bin/python3.12", "bin/mcopy", "bin/mmd", "bin/mdir",
                 "bin/losetup", "bin/blkdiscard", "bin/pad-installer-ui", "bin/reboot-bootloader",
                 "bin/boot-switch", "bin/sgdisk", "bin/blkid", "bin/fsck.fat")
@@ -263,33 +264,37 @@ def _resolve_command(files, links, path):
     return None
 
 
-def _check_commands(files, links, action):
-    commands = SHELL_COMMANDS + ([] if action == "restore" else INSTALL_COMMANDS)
+def _command_target(files, links, path):
+    target = _resolve_command(files, links, path)
     aliases = {"python3": "usr/bin/python3.12", "mdel": "bin/mcopy", "mdeltree": "bin/mcopy",
                "mkfs.ext4": "bin/mke2fs", "fsck.ext4": "bin/e2fsck"}
+    if target and target != path and target != aliases.get(path.rsplit("/", 1)[-1], "bin/busybox"):
+        raise ValueError(f"安装命令 /{path} 指向不兼容的程序 /{target}")
+    return target
+
+
+def _check_commands(files, links, action):
+    commands = SHELL_COMMANDS + ([] if action == "restore" else INSTALL_COMMANDS)
     for command in commands:
         for folder in (("bin",) if command == "sh" else ("sbin", "bin", "usr/sbin", "usr/bin")):
             path = folder + "/" + command
-            target = _resolve_command(files, links, path)
-            if target:
-                if target != path and target != aliases.get(command, "bin/busybox"):
-                    raise ValueError(f"安装命令 /{path} 指向不兼容的程序 /{target}")
+            if _command_target(files, links, path):
                 break
         else:
             raise ValueError(f"安装镜像中无法执行命令 {command}")
 
 
-def _inspect_members(data, *, action=None):
+def _inspect_members(data, *, action=None, expected_version=None):
     modules = {f"opt/caihong/{folder}/{name}.py" for folder, names in RUNTIME.items() for name in names}
     scripts = {"init": "init", "etc/udhcpc.script": "udhcpc.script",
                "usr/share/udhcpc/default.script": "udhcpc.script"}
     files, contents, links = {}, {}, {}
     configs = {"opt/caihong/board.toml": (ROOT / "board.toml").read_bytes(), "etc/installer-board": BOARD_ENV}
     ui = "bin/pad-installer-ui"
-    for name, (mode, value) in _members(data, extract=modules | scripts.keys() | configs.keys() | {ui}, links=True):
+    for name, (mode, value) in _members(data, extract=modules | scripts.keys() | configs.keys() | {ui, "opt/caihong/VERSION"}, links=True):
         if stat.S_ISLNK(mode):
             links[name] = value
-        if name in configs:
+        if name in configs or name == "opt/caihong/VERSION":
             contents[name] = value
             value = len(value)
         if name == ui:
@@ -311,6 +316,11 @@ def _inspect_members(data, *, action=None):
             contents[name] = value
             value = len(value)
         files[name] = mode, value
+    if expected_version is not None and contents.get("opt/caihong/VERSION", b"").decode().strip() != expected_version:
+        raise ValueError("安装镜像内置版本与发布版本不一致")
+    board = tomllib.loads(contents.get("opt/caihong/board.toml", b"").decode()).get("board", {})
+    if not isinstance(board, dict) or (board.get("name"), board.get("soc")) != ("opd2404", "SM8650"):
+        raise ValueError("安装镜像板型与 OPD2404 不一致")
     if ui in contents and not contents[ui]:
         raise ValueError("平板安装界面缺少新装断电恢复、备份保护或原厂重启入口，请重建静态程序")
     # The public version alone does not identify the installer/driver ABI.
@@ -335,7 +345,7 @@ def _inspect_members(data, *, action=None):
     return files
 
 
-def inspect_installer_img(path, *, action=None):
+def inspect_installer_img(path, *, action=None, expected_version=None):
     path = Path(path)
     total_size = path.stat().st_size
     with path.open("rb") as stream:
@@ -352,7 +362,7 @@ def inspect_installer_img(path, *, action=None):
             if total_size != offset + _align(ramdisk) + _align(signature):
                 raise ValueError("镜像长度或页对齐错误")
             stream.seek(offset)
-            files = _inspect_members(stream.read(ramdisk), action=action)
+            files = _inspect_members(stream.read(ramdisk), action=action, expected_version=expected_version)
             result = dict(header_version=version, header_size=length, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, files=sorted(files))
         elif version == 2:
@@ -370,7 +380,7 @@ def inspect_installer_img(path, *, action=None):
             if stream.read(4) != b"\xd0\x0d\xfe\xed":
                 raise ValueError("v2 镜像缺少有效的 FDT 魔数")
             stream.seek(ramdisk_offset)
-            files = _inspect_members(stream.read(ramdisk), action=action)
+            files = _inspect_members(stream.read(ramdisk), action=action, expected_version=expected_version)
             result = dict(header_version=2, header_size=header_size, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, dtb_size=dtb_size,
                           files=sorted(files))
@@ -396,7 +406,7 @@ def inspect_installer_img(path, *, action=None):
         required = COMMON_TOOLS + (() if action == "restore" else INSTALL_TOOLS)
         for name in required:
             mode, size = files.get(name, (0, 0))
-            if not stat.S_ISREG(mode) or not size or not mode & 0o111:
+            if not stat.S_ISREG(mode) or not (size and mode & 0o111):
                 raise ValueError(f"安装镜像缺少有效的可执行工具 /{name}")
     return result
 

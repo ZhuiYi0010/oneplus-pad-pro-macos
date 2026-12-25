@@ -592,31 +592,39 @@ static void render_done(void)
 static void render_error(void)
 {
     draw_header(L("操作已中止", "Operation Stopped"));
-    if (strcmp(g_st.error_code, "recovery_hold") == 0) {
-        draw_text_px(sx(260), sy(480), sx(2720),
-                     L("保护已生效，请勿重启或关机", "Recovery hold active. Do not restart or power off"),
-                     1, COL_DANGER, COL_BG);
-        draw_text_px(sx(260), sy(680), sx(2720), g_st.error_detail, 0, COL_FG, COL_BG);
-        if (strstr(g_st.error_detail, "export-undo"))
-            draw_text_px(sx(260), sy(880), sx(2720),
-                         L("连接电脑通过 USB 导出升级前备份", "Export the upgrade backup over USB"),
-                         1, COL_AMBER, COL_BG);
-        return;
-    }
+    const int recovery_hold = !strcmp(g_st.error_code, "recovery_hold");
     draw_round_box_px(sx(240), sy(400), sx(2520), sy(880), COL_SURFACE, COL_DANGER, COL_BG, 1);
     draw_text_px(sx(320), sy(500), sx(2680),
-                 strcmp(g_st.error_code, "f2fs_locked") == 0
+                 recovery_hold
+                     ? L("保护已生效，请勿重启或关机", "Recovery hold active. Do not restart or power off")
+                     : strcmp(g_st.error_code, "f2fs_locked") == 0
                      ? L("Android 元数据加密已锁定，已中止写入以保护原有数据",
                          "Android metadata encryption is locked; write aborted to protect data")
                      : (strcmp(g_st.error_code, "ota_snapshot") == 0
                             ? L("检测到未合并完成的系统 OTA 动态快照，请先开机进入原厂桌面等待合并完成",
                                 "Pending Android OTA snapshot merge detected; boot Android desktop to finish merging")
-                            : L("操作中止，请先检查错误详情和磁盘状态",
-                                "Operation stopped. Check the error and disk status")),
+                            : L("执行已中止，请核对下方磁盘状态", "Operation stopped. Check storage status below.")),
                  1, COL_AMBER, COL_SURFACE);
-    if (g_st.error_detail[0]) {
-        draw_text_px(sx(320), sy(660), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
+    const int locked = !strcmp(g_st.disk_lock, "readonly");
+    const int hold = !strcmp(g_st.disk_lock, "boot_hold");
+    const char *status = hold ? L("引导盘事务已挂起，请保持供电并核对双表，切勿重启",
+                                "Boot disk hold. Keep power connected and verify both GPTs.")
+        : locked ? L("已回读确认内置闪存只读", "Internal storage verified read-only")
+        : !strcmp(g_st.disk_lock, "writable")
+            ? L("警告，内置闪存仍可写，请保持供电", "Warning, storage is writable. Keep power connected.")
+            : L("未能确认内置闪存只读，请保持供电", "Read-only state unknown. Keep power connected.");
+    draw_text_px(sx(320), sy(650), sx(2680), status, 1, locked ? COL_FG : COL_AMBER, COL_SURFACE);
+    if (g_st.error_detail[0])
+        draw_text_px(sx(320), sy(800), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
+    if (g_st.rollback_pending) {
+        draw_text_px(sx(320), sy(930), sx(2680),
+                     L("回滚未完成，已暂停超时重启。请连接电脑运行 export-undo",
+                       "Rollback incomplete. Auto-reboot paused. Connect USB and run export-undo."),
+                     1, COL_AMBER, COL_SURFACE);
+        draw_text_px(sx(320), sy(1080), sx(2680), g_st.undo_dir, 0, COL_FG, COL_SURFACE);
+        return;
     }
+    if (hold || recovery_hold) return;
     draw_pill_btn("btn_back", 240, 1880, 440, 108, L("返回主界面", "Back to Home"), 0, 1);
     draw_pill_btn("btn_reboot_fb", 2240, 1880, 520, 108, L("重启至 Fastboot", "Reboot Fastboot"), 1, 1);
 }
@@ -724,7 +732,7 @@ static void parse_wifi_array(const char *line)
         json_get_str(p, "security", mode, sizeof(mode));
         item->security = !strcmp(mode, "wpa3-sae") ? 2u : item->secure ? 1u : 3u;
         if (item->ssid[0]) {
-            if (!g_st.selected_ssid[0]) {
+            if (!g_st.wifi_edited && !g_st.selected_ssid[0]) {
                 wifi_security = item->security;
                 snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", item->ssid);
             }
@@ -799,6 +807,8 @@ static void activate_button(const char *id)
     }
     if (strcmp(id, "btn_scan") == 0) { emit_json("{\"event\":\"scan_wifi\"}"); return; }
     if (strcmp(id, "btn_security") == 0) {
+        memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
+        g_st.wifi_edited = 1;
         wifi_security = (wifi_security + 1) % 4;
         render_all();
         return;
@@ -809,6 +819,7 @@ static void activate_button(const char *id)
             if (strcmp(g_st.selected_ssid, g_st.wifi_list[idx].ssid) != 0 ||
                 wifi_security != g_st.wifi_list[idx].security)
                 memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
+            g_st.wifi_edited = 1;
             wifi_security = g_st.wifi_list[idx].security;
             snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", g_st.wifi_list[idx].ssid);
             render_all();
@@ -868,6 +879,7 @@ static void activate_button(const char *id)
         char *dst = g_st.psk_buf;
         size_t cap = sizeof(g_st.psk_buf);
         if (g_st.active_field == FIELD_SSID) {
+            g_st.wifi_edited = 1;
             dst = g_st.selected_ssid; cap = 33U;
         } else if (g_st.active_field == FIELD_PROXY) {
             dst = g_st.proxy_buf; cap = sizeof(g_st.proxy_buf);
@@ -919,6 +931,8 @@ static void activate_button(const char *id)
                 dst[len + 1] = '\0';
             }
         }
+        if (dst == g_st.selected_ssid && strlen(dst) != len)
+            memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
         render_all();
     }
 }
@@ -1008,7 +1022,15 @@ static int apply_stdin_line(const char *line)
     json_get_str(line, "code", g_st.error_code, sizeof(g_st.error_code));
     json_get_str(line, "detail", g_st.error_detail, sizeof(g_st.error_detail));
     json_get_str(line, "status", g_st.host_status, sizeof(g_st.host_status));
-    if (json_get_str(line, "ssid", tmp, sizeof(tmp)) && tmp[0]) {
+    if (g_st.screen == SCREEN_ERROR) {
+        g_st.disk_lock[0] = g_st.undo_dir[0] = 0;
+        g_st.rollback_pending = 0;
+        json_get_str(line, "disk_lock", g_st.disk_lock, sizeof(g_st.disk_lock));
+        json_get_str(line, "undo_dir", g_st.undo_dir, sizeof(g_st.undo_dir));
+        if (json_get_int(line, "rollback_pending", &v)) g_st.rollback_pending = v;
+    }
+    if (g_st.screen == SCREEN_CONFIRM && json_get_str(line, "selected_ssid", tmp, sizeof(tmp)) && tmp[0]) {
+        if (strcmp(g_st.selected_ssid, tmp)) memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
         snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%.63s", tmp);
     }
     if (json_get_str(line, "account_user", tmp, sizeof(tmp)) && tmp[0]) {

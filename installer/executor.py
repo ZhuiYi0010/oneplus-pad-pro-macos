@@ -2,9 +2,11 @@
 """默认只读的安装、更新和恢复事务。"""
 
 from contextlib import suppress
+import hashlib
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import Protocol
 
 from tools import boot_hook
@@ -707,32 +709,62 @@ def _install(tx):
     return tx.finish()
 
 
-INSTALL_RECEIPT_FORMAT = "opd2404-install-gpt-v1"
+INSTALL_RECEIPT_FORMAT = "opd2404-install-gpt-v2"
 INSTALL_RECEIPT = "::/EFI/CAIHONG/backup/install.json"
 
 
-def verify_installed_boot(t, info, table, esp, *, require_hook=False):
-    """Only a verified hook follows the optional erases in a tablet install."""
+def require_install_commit(esp, t, table, info, *, require_hook=False):
+    """GPT publication is not an install commit.
+
+    The RAM installer stages its receipt in the ESP before publishing either
+    GPT. The full, final active boot image is the commit marker. It is written
+    only after both volumes, the backup, the guard and any requested erases.
+    Never edit the live FAT just to advance a checkpoint.
+    """
     slot = normalize_slot(info["current_slot"])
-    listing = subprocess.check_output(["mdir", "-b", "-i", esp, "::/EFI/CAIHONG/backup/"])
-    has_receipt = any(line.strip().rsplit(b"/", 1)[-1].lower() == b"install.json"
-                      for line in listing.splitlines())
-    if not (has_receipt or require_hook):
-        return  # A manual tethered installation can have an unmodified boot.
-    if has_receipt:
-        raw = subprocess.check_output(["mcopy", "-i", esp, INSTALL_RECEIPT, "-"])
-        _need(0 < len(raw) <= 16384, "新装凭据大小异常")
-        record = json.loads(raw)
-        _need(isinstance(record, dict) and record.get("format") == INSTALL_RECEIPT_FORMAT
+    part = slot_boot_partition(slot)
+    folder = "::/EFI/CAIHONG/backup/"
+    listing = subprocess.check_output(["mdir", "-b", "-i", esp, folder], stderr=subprocess.PIPE)
+    names = {line.strip().rsplit(b"/", 1)[-1].lower() for line in listing.splitlines()}
+    _need(b"manifest.json" in names, "无法核实安装卷原厂备份清单")
+    if b"install.json" not in names:
+        # Manual tethered installs can have unmodified boot. On the tablet,
+        # even a completed upgrade without its original receipt must boot.
+        if require_hook:
+            _need(boot_hook.inspect_boot(_full_read(t, part))["hooked"],
+                  "分区表已提交，清理结果和启动挂接尚未确认")
+            t.verify_boot_success(slot)
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "install.json"
+        subprocess.run(["mcopy", "-i", esp, folder + path.name, path], check=True, capture_output=True)
+        _need(0 < path.stat().st_size <= 16384, "安装检查点长度无效")
+        record = json.loads(path.read_bytes())
+        _need(isinstance(record, dict) and record.get("format") in
+              ("opd2404-install-gpt-v1", INSTALL_RECEIPT_FORMAT)
               and record.get("action") == "install" and record.get("serial") == info["serial"]
-              and record.get("slot") == slot and record.get("disk_guid") == table.disk_guid
+              and record.get("disk_guid") == table.disk_guid and record.get("slot") == slot
               and record.get("planned_gpt") == _gpt_hash(table)
-              and type(record.get("keep_android_data")) is bool, "新装凭据与设备或分区表不符")
-    live = _full_read(t, slot_boot_partition(slot))
-    _need(boot_hook.inspect_boot(live)["hooked"], "分区表已提交，清理结果和启动挂接尚未确认")
-    if has_receipt and "boot_sha256" in record:
-        _need(sha256(live) == record["boot_sha256"], "启动镜像与安装凭据不一致")
-    t.verify_boot_success(slot)
+              and type(record.get("keep_android_data")) is bool,
+              "新装检查点与设备、槽位或 GPT 不一致")
+        manifest = Path(tmp) / "manifest.json"
+        subprocess.run(["mcopy", "-i", esp, folder + manifest.name, manifest], check=True, capture_output=True)
+        files = record.get("files", {})
+        _need(file_sha256(manifest) == files["manifest.json"]["sha256"], "安装备份清单已变化")
+        live = _full_read(t, part)
+        # v1 lacks a final image digest. Verify the hook and its embedded stock
+        # image against the on-volume factory backup as a compatibility check.
+        _need(boot_hook.inspect_boot(live)["hooked"] and
+              sha256(_stock(live)) == files[part + ".img"]["sha256"],
+              "新装引导未提交，禁止普通升级，请先核实或恢复原厂")
+        if record["format"] == INSTALL_RECEIPT_FORMAT:
+            _need(record.get("commit_boot_sha256") == sha256(live),
+                  "新装最终引导未提交或已变化，禁止普通升级")
+        elif "boot_sha256" in record:
+            _need(record["boot_sha256"] == sha256(live), "启动镜像与安装凭据不一致")
+        t.verify_boot_success(slot)
+        for name in ("unixnu-root", "unixnu-data", "macos_nvram"):
+            _need(t.partition_size(name) == table.by_name(name).size_bytes, f"新装分区容量已变化 {name}")
 
 
 def _update(tx):
@@ -768,7 +800,18 @@ def _update(tx):
         if update_boot:
             tx.mark_slot(slot, work / "backup")
         return tx.confirmed()
-    verify_install_boot(tx.info, _stock(_full_read(t, boot_part)))
+    # After a disconnected boot write the live image may be a partial
+    # prefix. Validate the journaled source first. _commit_update verifies
+    # every byte of the live image before allowing an undo.
+    journal = tx.state.details
+    if update_boot and (journal.get("writing_update") == f"commit_{boot_part}" or
+                        f"commit_{boot_part}" in journal.get("undo_started", [])):
+        original_boot = work / "previous-boot.img"
+        _need("backup_boot" in tx.state.completed_steps and
+              file_sha256(original_boot) == journal.get("backup_boot"), "原引导备份已改变")
+        verify_install_boot(tx.info, _stock(original_boot.read_bytes()))
+    else:
+        verify_install_boot(tx.info, _stock(_full_read(t, boot_part)))
     t.refresh(tx.before)
     _need(t.read_gpt() == _raw(tx.before), "更新前 GPT 不匹配")
     if bool(_opt(opts, "esp_preassembled", False)):
@@ -784,8 +827,9 @@ def _update(tx):
         esp = work / "prepared-esp.img"
         digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
         if hasattr(t, "esp_root_policy"):
-            if "write_boot_esp" not in tx.state.completed_steps and not tx.state.details.get("writing_update"):
-                verify_installed_boot(t, tx.info, tx.before, previous)
+            if ("write_boot_esp" not in tx.state.completed_steps and not journal.get("writing_update")
+                    and not journal.get("rolling_back")):
+                require_install_commit(previous, t, tx.before, tx.info)
             policy = t.esp_root_policy(esp)
             _need(policy == t.esp_root_policy(previous),
                   "升级镜像的根窗口与现有系统不一致")
@@ -837,6 +881,40 @@ class UpdateRollbackError(RuntimeError):
 
 
 
+def _verify_interrupted_write(t, part, old, new, actual, *, writing, restoring):
+    """Verify the full image against a sequential write and/or a partial undo.
+
+    Only sectors that changed constrain the cut points. A forward copy can
+    leave new/old, a reverse transaction old/new, both together old/new/old.
+    Unknown bytes and out-of-order runs must never authorize a rollback.
+    """
+    _need((writing or restoring) and hasattr(t, "update_blocks"),
+          f"{part} 缺少可核实的分段写入记录")
+    stages = ([False] if restoring else []) + [True] + ([False] if writing else [])
+    digest, stage, offset = hashlib.sha256(), 0, 0
+    size = old.stat().st_size
+    with old.open("rb") as before, new.open("rb") as after:
+        for data in t.update_blocks(part, size):
+            _need(data and len(data) % SECTOR == 0, f"{part} 分段未按扇区对齐")
+            digest.update(data)
+            a, b = before.read(len(data)), after.read(len(data))
+            _need(len(data) == len(a) == len(b), f"{part} 分段长度不符")
+            for pos in range(0, len(data), SECTOR):
+                x, y, z = (block[pos:pos + SECTOR] for block in (a, b, data))
+                if x == y == z:
+                    continue
+                # A short ADB pipe write can end within the last sector.
+                # Permit only an exact splice, including across block boundaries.
+                chunks = ((x, y, z),) if z in (x, y) else zip(x, y, z)
+                for left, right, seen in chunks:
+                    _need(seen in (left, right), f"{part} 在偏移 {offset + pos} 存在事务外数据")
+                    if left != right and stages[stage] != (seen == right):
+                        stage += 1
+                        _need(stage < len(stages), f"{part} 残留不符合顺序写入或回滚记录")
+            offset += len(data)
+    _need(offset == size and digest.hexdigest() == actual, f"{part} 分段校验期间内容改变")
+
+
 def _commit_update(tx, changes):
     """One undo set for both RAM and host upgrades, including partial writes."""
     t, state = tx.t, tx.state
@@ -874,10 +952,23 @@ def _commit_update(tx, changes):
                 _need(details.get("rolling_back"), f"{part} 已提交内容发生变化")
                 done.remove(step)
         else:
-            _need((step in done or details.get("writing_update") == step)
-                  and (actual == wanted or (details.get("rolling_back") and residue.get(part) == actual)),
-                  f"{part} 当前内容与升级事务不匹配")
-            undo.append((step, part, old, saved, wanted))
+            writing_step = details.get("writing_update") == step
+            restoring_step = step in details.get("undo_started", [])
+            _need(step in done or writing_step, f"{part} 当前内容与升级事务不匹配")
+            known = details.get("rolling_back") and residue.get(part) == actual
+            if actual != wanted and (not known or hasattr(t, "update_blocks")):
+                # A lost transport can prevent even a residue hash from being
+                # recorded. Reconnect only to undo, never continue the update.
+                _verify_interrupted_write(t, part, old, new, actual,
+                                          writing=writing_step and step not in done,
+                                          restoring=bool(details.get("rolling_back") and restoring_step))
+                check_target()
+                _need(file_sha256(old) == saved and file_sha256(new) == wanted,
+                      f"{part} 核对期间恢复来源改变")
+                details["rolling_back"] = True
+                residue[part] = actual
+                state.save(tx.work)
+            undo.append((step, part, old, saved, new, wanted))
             if step not in done and actual == wanted:
                 done.append(step)
 
@@ -886,8 +977,9 @@ def _commit_update(tx, changes):
         state.save(tx.work)
         preserve(tx.work)
     writing = None
+    resuming_undo = bool(details.get("rolling_back"))
     try:
-        if details.get("rolling_back"):
+        if resuming_undo:
             raise RuntimeError("上次升级回滚未完成，先恢复原版本")
         for step, part, old, saved, new, wanted in changes:
             if step in done or saved == wanted:
@@ -897,7 +989,7 @@ def _commit_update(tx, changes):
             _need(t.digest(part, old.stat().st_size) == saved, f"写入前 {part} 已改变")
             details["writing_update"] = step
             state.save(tx.work)
-            undo.append((step, part, old, saved, wanted))
+            undo.append((step, part, old, saved, new, wanted))
             writing = step
             tx.step(step, lambda: _write(t, part, new, wanted))
             writing = None
@@ -928,7 +1020,7 @@ def _commit_update(tx, changes):
         # Even if the RAM journal is full, do not skip the actual recovery.
         with suppress(OSError):
             state.save(tx.work)
-        for step, part, old, saved, wanted in reversed(undo):
+        for step, part, old, saved, new, wanted in reversed(undo):
             restoring = False
             try:
                 check_target()
@@ -939,6 +1031,17 @@ def _commit_update(tx, changes):
                 if actual != saved:
                     _need(actual == wanted or step == writing or residue.get(part) == actual,
                           f"{part} 已被其他操作修改")
+                    if step == writing and actual != wanted and hasattr(t, "update_blocks"):
+                        _need(file_sha256(new) == wanted, f"{part} 原升级镜像已改变")
+                        _verify_interrupted_write(t, part, old, new, actual, writing=True, restoring=False)
+                        check_target()
+                    if hasattr(t, "update_blocks"):
+                        _need(t.digest(part, size) == actual, f"{part} 回滚前内容已改变")
+                    started = details.setdefault("undo_started", [])
+                    if step not in started:
+                        started.append(step)
+                    with suppress(OSError):
+                        state.save(tx.work)
                     restoring = True
                     _write(t, part, old, saved)
                 residue.pop(part, None)
@@ -946,7 +1049,7 @@ def _commit_update(tx, changes):
                     done.remove(step)
             except BaseException as rollback_error:
                 failures.append(f"{part} {rollback_error}")
-                if restoring or step == writing:
+                if not hasattr(t, "update_blocks") and (restoring or step == writing):
                     with suppress(Exception):
                         residue[part] = t.digest(part, old.stat().st_size)
             with suppress(OSError):
@@ -954,6 +1057,8 @@ def _commit_update(tx, changes):
         if not failures:
             details.pop("writing_update", None)
             details.pop("rolling_back", None)
+            details.pop("undo_started", None)
+            details.pop("rollback_residue", None)
             details.pop("slot_intent", None)
             release = _opt(tx.opts, "finish_undo")
             if release:
@@ -966,6 +1071,8 @@ def _commit_update(tx, changes):
             failures.append(f"写入事务记录失败 {save_error}")
         if failures:
             raise UpdateRollbackError(f"升级失败 {error}，回滚未完成 " + "，".join(failures)) from error
+        if resuming_undo:
+            raise RuntimeError("原升级已中断，现已回滚并回读全部旧分区，本次未继续升级") from error
         raise
 
 

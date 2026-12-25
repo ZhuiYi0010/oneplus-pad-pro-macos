@@ -334,10 +334,10 @@ def audit_prebuilt_archive(archive_path, *, kind=None):
         pass
 
 
-WIFI_ABI = "opd2404-wifi-v2"
+WIFI_ABI = "opd2404-wifi-v3"
 WIFI_KERNEL_MARKERS = tuple(f"{WIFI_ABI}-{unit}".encode() + b"\0" for unit in
                             ("mainline", "control", "ethernet", "net", "runtime", "sleep")) + (
-                                b"opd2404_first_darwin\0",)
+                                b"opd2404_first_darwin\0", b"pad-attempt\0")
 
 
 def wifi_kernel_identity(stream):
@@ -429,8 +429,8 @@ def require_board_userland(directory):
 def audit_kernel_args(value):
     if isinstance(value, dict):
         for key, entry in value.items():
-            if key == "wifi-aj":
-                raise ComplianceError("正式启动配置禁止 wifi-aj")
+            if key in ("wifi-aj", "pad-attempt"):
+                raise ComplianceError(f"正式启动配置禁止 {key}")
             if key == "kern.maxvnodes" or (key == "sleep-disabled" and entry != 1):
                 raise ComplianceError(f"正式启动配置冲突 {key}")
             audit_kernel_args(entry)
@@ -440,12 +440,12 @@ def audit_kernel_args(value):
     elif isinstance(value, str):
         for word in re.split(r"[\s\x00]+", value):
             key, _, option = word.partition("=")
-            if key == "wifi-aj":
-                raise ComplianceError("正式启动参数禁止 wifi-aj")
+            if key in ("wifi-aj", "pad-attempt"):
+                raise ComplianceError(f"正式启动参数禁止 {key}")
             if key == "kern.maxvnodes":
                 raise ComplianceError("正式启动参数禁止覆盖动态 vnode 缓存大小")
             expected = {"sleep-disabled": "1", "ethernet": "1", "opd2404-wifi-pcie": "4",
-                        "opd2404-a750-clock-observe": "1", "gpu-addon": "1"}
+                        "opd2404-a750-clock-observe": "1", "gpu-addon": "1", "wifi-fw": "1"}
             if key in expected and option != expected[key]:
                 raise ComplianceError(f"正式启动参数冲突 {key}")
 
@@ -470,6 +470,13 @@ def audit_boot_config(text):
         if (not isinstance(args, str) or "\0" in args or
                 args.split().count("opd2404-a750-clock-observe=1") != 1):
             raise ComplianceError("正式引导入口必须启用 opd2404-a750-clock-observe=1")
+        if args.split().count("gpu-addon=1") != 1:
+            raise ComplianceError("每个 XNU 入口必须且只能启用一次 gpu-addon=1")
+        if args.split().count("wifi-fw=1") > 1:
+            raise ComplianceError("无线固件选择参数重复")
+        if not args.isascii() or len(args) + len(" pad-attempt=1") >= 1024 or any(
+                ord(c) < 32 for c in args):
+            raise ComplianceError("Darwin 启动参数无效或没有为固件交接标志预留空间")
     return text
 
 
@@ -693,7 +700,7 @@ def verify_release_dir(release_dir, *, audit=True):
     if audit:
         if INSTALLER_NAME in assets:
             from tools.build_installer_img import inspect_installer_img
-            inspect_installer_img(root / INSTALLER_NAME)
+            inspect_installer_img(root / INSTALLER_NAME, action="install", expected_version=manifest["version"])
         for kind, entry in manifest["archives"].items():
             archive_file = root / entry["filename"]
             if kind == "boot":
@@ -729,6 +736,9 @@ def verify_release_dir(release_dir, *, audit=True):
                     # Verify the archived modes and bytes, even on a host whose
                     # native filesystem does not preserve Unix execute bits.
                     from scripts import build_pad_wifi_service as service
+                    addon = [m.name[6:] for m in members if m.isfile() and m.name.startswith("addon/")]
+                    if len(addon) > 4096 or any(".." in name or len(name.encode()) >= 160 for name in addon):
+                        raise ComplianceError("用户态归档中的插件不符合内核数量或路径限制")
                     needed = {"cdhashes.json", *("addon/" + rel for rel in WIFI_SUPPLICANT),
                               *(pkg + "/report.json" for pkg in BOARD_PACKAGES),
                               *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
