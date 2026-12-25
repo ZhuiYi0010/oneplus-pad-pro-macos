@@ -106,12 +106,20 @@ def _iter_fdt_nodes(data: bytes):
     names_end = off_strings + size_strings
     stack = []
     props_stack = []
+    paths = set()
     while at + 4 <= end:
         token, = struct.unpack_from(">I", data, at)
         at += 4
         if token == 1:
             stop = data.index(b"\0", at, end)
-            stack.append(data[at:stop].decode("utf-8", "replace"))
+            name = data[at:stop].decode("utf-8")
+            if "/" in name or (not stack and (paths or name)) or (stack and not name):
+                raise ValueError("FDT 节点名称或根节点无效")
+            stack.append(name)
+            path = "/".join(stack) or "/"
+            if path in paths:
+                raise ValueError(f"FDT 重复节点 {path}")
+            paths.add(path)
             props_stack.append({})
             at = (stop + 4) & ~3
         elif token == 2:
@@ -120,17 +128,23 @@ def _iter_fdt_nodes(data: bytes):
             yield "/".join(stack) or "/", props_stack.pop()
             stack.pop()
         elif token == 3:
+            if at + 8 > end:
+                raise ValueError("FDT 属性头截断")
             length, nameoff = struct.unpack_from(">II", data, at)
             at += 8
             if at + length > end or nameoff >= size_strings or not stack:
                 raise ValueError("FDT 属性越界")
             stop = data.index(b"\0", off_strings + nameoff, names_end)
             name = data[off_strings + nameoff:stop].decode("utf-8", "replace")
+            if name in props_stack[-1]:
+                raise ValueError(f"FDT 重复属性 {name}")
             props_stack[-1][name] = data[at:at + length]
             at = (at + length + 3) & ~3
         elif token == 4:
             continue
         elif token == 9:
+            if stack or "/" not in paths:
+                raise ValueError("FDT 根节点不完整")
             return
         else:
             raise ValueError("未知的 FDT 令牌")
@@ -144,11 +158,15 @@ def parse_fdt_memory_banks(fdt_bytes: bytes) -> list[tuple[int, int]]:
     mem_regs: list[bytes] = []
     for node_path, props in _iter_fdt_nodes(fdt_bytes):
         if node_path == "/":
+            if any(key in props and len(props[key]) != 4 for key in ("#address-cells", "#size-cells")):
+                raise ValueError("FDT 根节点地址单元长度无效")
             if "#address-cells" in props and len(props["#address-cells"]) == 4:
                 addr_cells = struct.unpack(">I", props["#address-cells"])[0]
             if "#size-cells" in props and len(props["#size-cells"]) == 4:
                 size_cells = struct.unpack(">I", props["#size-cells"])[0]
-        leaf = node_path.strip("/").split("/")[-1]
+        if node_path.count("/") != 1 or node_path == "/":
+            continue
+        leaf = node_path[1:]
         dev_type = props.get("device_type", b"").rstrip(b"\0")
         if (leaf == "memory" or leaf.startswith("memory@") or dev_type == b"memory") and "reg" in props:
             status = props.get("status")
@@ -355,38 +373,40 @@ def validate_a750_zap_firmware(payload: bytes, *,
 def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int] | None:
     """若本机设备树含有 GPU zap-shader 节点及关联 reserved-memory，提取其 (physical_base, physical_bytes)。"""
     nodes = dict(_iter_fdt_nodes(fdt_bytes))
-    root_props = nodes.get("/", {})
-    addr_cells = struct.unpack(">I", root_props["#address-cells"])[0] if len(root_props.get("#address-cells", b"")) == 4 else 2
-    size_cells = struct.unpack(">I", root_props["#size-cells"])[0] if len(root_props.get("#size-cells", b"")) == 4 else 2
-    rmem_props = nodes.get("reserved-memory", {})
-    if len(rmem_props.get("#address-cells", b"")) == 4:
-        addr_cells = struct.unpack(">I", rmem_props["#address-cells"])[0]
-    if len(rmem_props.get("#size-cells", b"")) == 4:
-        size_cells = struct.unpack(">I", rmem_props["#size-cells"])[0]
-    if addr_cells not in (1, 2) or size_cells not in (1, 2):
+    refs = [props.get("memory-region") for path, props in nodes.items()
+            if path.rsplit("/", 1)[-1].split("@")[0] == "zap-shader"
+            and props.get("status", b"okay").rstrip(b"\0") in (b"ok", b"okay")]
+    if not refs:
         return None
-    phandles = {
-        struct.unpack(">I", props["phandle"])[0]: path
-        for path, props in nodes.items()
-        if len(props.get("phandle", b"")) == 4
-    }
-    zap_node = next(
-        (props for path, props in nodes.items()
-         if path.rsplit("/", 1)[-1].startswith("zap-shader") and len(props.get("memory-region", b"")) >= 4),
-        None,
-    )
-    if zap_node is None:
-        return None
-    region_phandle = struct.unpack_from(">I", zap_node["memory-region"], 0)[0]
-    region_path = phandles.get(region_phandle)
-    if not region_path or not region_path.startswith("reserved-memory/"):
-        return None
-    reg = nodes.get(region_path, {}).get("reg")
-    stride = (addr_cells + size_cells) * 4
-    if not reg or len(reg) != stride:
+    if len(refs) != 1 or not refs[0] or len(refs[0]) != 4 or int.from_bytes(refs[0], "big") in (0, 0xffffffff):
+        raise ValueError("无法唯一确定 zap-shader 的 memory-region")
+    matches = [(path, props) for path, props in nodes.items()
+               if refs[0] in (props.get("phandle"), props.get("linux,phandle"))]
+    if len(matches) != 1 or matches[0][0].rpartition("/")[0] != "/reserved-memory":
+        raise ValueError("ZAP 引用没有唯一的 /reserved-memory 子节点")
+    _, region = matches[0]
+    if (region.get("status", b"okay").rstrip(b"\0") not in (b"ok", b"okay")
+            or any(region.get(k, refs[0]) != refs[0] for k in ("phandle", "linux,phandle"))):
+        raise ValueError("ZAP 预留区被禁用或引用冲突")
+    parent = nodes["/reserved-memory"]
+    if parent.get("status", b"okay").rstrip(b"\0") not in (b"ok", b"okay"):
+        raise ValueError("ZAP 预留区父节点被禁用")
+    if parent.get("ranges"):
+        raise ValueError("不支持需要地址转换的 ZAP 预留区")
+    def cells(key):
+        raw = parent.get(key, nodes["/"].get(key, struct.pack(">I", 2)))
+        if len(raw) != 4 or int.from_bytes(raw, "big") not in (1, 2):
+            raise ValueError(f"ZAP 地址单元无效 {key}")
+        return int.from_bytes(raw, "big")
+
+    addr_cells, size_cells = cells("#address-cells"), cells("#size-cells")
+    reg = region.get("reg")
+    if not reg or len(reg) != (addr_cells + size_cells) * 4:
         raise ValueError("本机设备树 zap-shader reserved-memory reg 属性无效")
     base = struct.unpack_from(">Q" if addr_cells == 2 else ">I", reg, 0)[0]
     size = struct.unpack_from(">Q" if size_cells == 2 else ">I", reg, addr_cells * 4)[0]
+    if not size or base + size > 1 << 64:
+        raise ValueError("ZAP 预留区范围无效")
     return base, size
 
 
@@ -405,13 +425,17 @@ def memory_envelope(banks, *, require_hw=True):
     upper_start = min(seg[0] for seg in upper_segments)
     high = max(seg[1] for seg in upper_segments)
     window = high - upper_start
-    if window < upper_ram or (window - upper_ram) > (2 << 30):
+    # The low bank may be remapped far below the upper bank on SM8650.
+    # Only the high run is allocated contiguously by DarwinBoot.
+    if window != upper_ram:
         raise ValueError(
             f"本机高地址物理内存窗口跨度 ({window / (1 << 30):.2f} GiB) 与实际物理容量 "
             f"({upper_ram / (1 << 30):.2f} GiB) 存在异常空洞，无法安全生成连续 DarwinBoot 窗口"
         )
     if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
         raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
+    if require_hw and (upper_start & 0x1FFFFF or high - low >= 1 << 64):
+        raise ValueError("DarwinBoot 高地址内存起点未对齐或地址跨度溢出")
     return low, high, window
 
 
@@ -852,10 +876,10 @@ def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
     prj = (project_id or "").strip()
     dir_parts = parts[:-1]
     explicit_other_prj = any(re.fullmatch(r"\d{5}", seg) and seg != prj for seg in dir_parts)
-    if prj and prj in dir_parts:
-        prj_rank = 0
-    elif project_explicit and explicit_other_prj:
+    if explicit_other_prj:
         prj_rank = 2
+    elif prj and prj in dir_parts:
+        prj_rank = 0
     else:
         prj_rank = 1
     panel_rank = 0 if ("HUAXING" in filename_upper or "CSOT" in filename_upper) else 1
@@ -948,6 +972,10 @@ def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
             score = score_nt36532_candidate_path(
                 rel, project_id, project_explicit=project_explicit, source_rank=src_rank
             )
+            if score[0] >= 2:
+                if warnings is not None:
+                    warnings.append(f"跳过异项目触控固件 {rel}，目标项目 {project_id}")
+                continue
             try:
                 payload = extract_nt36532_from_fwup(item.read_bytes())
             except (OSError, ValueError) as exc:
@@ -1061,17 +1089,73 @@ def _visible_source_labels(labels: Path, slot: str) -> list[str]:
 WIFI_FIRMWARE = ("amss.bin", "m3.bin", "board.bin", "regdb.bin")
 
 
+WIFI_SOURCES = {
+    "amss.bin": ("fw_amss", ("amss.bin", "amss20.bin")),
+    "m3.bin": ("fw_m3", ("phy_ucode.elf",)),
+    "board.bin": (None, ("bdwlan.elf",)),
+    "regdb.bin": (None, ("regdb.bin",)),
+}
+WIFI_MAX_BYTES = 32 << 20
+
+
+def validate_wifi_blob(name: str, data: bytes) -> None:
+    # Some releases supply raw MHI/board data, others use a Qualcomm ELF.
+    # Check the ELF file ranges when present, without imposing one build size.
+    if not 64 <= len(data) <= WIFI_MAX_BYTES or not data[:4096].strip(b"\0\xff"):
+        raise ValueError(f"WCN7850 {name} 长度或内容无效")
+    if not data.startswith(b"\x7fELF"):
+        if len(set(data[:4096])) < 4 or data.lstrip().startswith(b"<"):
+            raise ValueError(f"WCN7850 {name} 数据异常")
+        return
+    if data[4] not in (1, 2) or data[5:7] != b"\x01\x01":
+        raise ValueError(f"WCN7850 {name} ELF 标识无效")
+    wide = data[4] == 2
+    off, = struct.unpack_from("<Q" if wide else "<I", data, 32 if wide else 28)
+    stride, count = struct.unpack_from("<HH", data, 54 if wide else 42)
+    if not count or stride < (56 if wide else 32) or off + count * stride > len(data):
+        raise ValueError(f"WCN7850 {name} ELF 段表截断")
+    for i in range(count):
+        at = off + i * stride
+        start, size = struct.unpack_from("<Q16xQ" if wide else "<I8xI", data, at + (8 if wide else 4))
+        if size and start + size > len(data):
+            raise ValueError(f"WCN7850 {name} ELF 数据段截断")
+
+
+def select_wifi_firmware(read_stock, read_upstream):
+    """Android 预缩容与平板安装共享候选顺序和格式校验。"""
+    selected = {}
+    for name, (upstream, stock) in WIFI_SOURCES.items():
+        for key in ([upstream] if upstream else []) + list(stock):
+            blob = read_upstream(key) if key == upstream else read_stock(key)
+            if not blob:
+                continue
+            try:
+                validate_wifi_blob(name, blob)
+            except ValueError:
+                continue
+            selected[name] = blob
+            break
+    return selected
+
+
 def _missing_wifi_files(fw):
     root = Path(fw) / "ath12k/WCN7850/hw2.0"
-    return [name for name in WIFI_FIRMWARE
-            if not (root / name).is_file() or not (root / name).stat().st_size]
+    bad = []
+    for name in WIFI_FIRMWARE:
+        p = root / name
+        try:
+            if not p.is_file() or p.is_symlink() or p.stat().st_size > WIFI_MAX_BYTES:
+                raise ValueError
+            validate_wifi_blob(name, p.read_bytes())
+        except (OSError, ValueError):
+            bad.append(name)
+    return bad
 
 
 def require_wifi_firmware(addon):
     missing = _missing_wifi_files(Path(addon) / "firmware")
     if missing:
-        raise ValueError("WCN7850 固件缺失或为空，已中止安装 " + ", ".join(missing))
-
+        raise ValueError("WCN7850 固件缺失或无效，已中止安装 " + ", ".join(missing))
 
 
 def _has_complete_core_files(fw_dir: Path) -> bool:
@@ -1101,54 +1185,31 @@ def _has_complete_core_files(fw_dir: Path) -> bool:
     return not _missing_wifi_files(fw_dir)
 
 
-def _staged_slot_matches(fw_dir: Path, slot: str, labels: Path | None = None) -> tuple[bool, bool]:
-    """返回 (same_slot, reusable_without_restage)。核心文件缺失或校验不通过时强制全量重提。"""
-    marker = fw_dir / STAGED_SLOT_MARKER
-    if not marker.is_file():
-        return False, False
-    try:
-        meta = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False, False
-    if not isinstance(meta, dict) or meta.get("slot") != slot:
-        return False, False
-    if labels is None:
-        return True, True
-    visible = _visible_source_labels(labels, slot)
-    if not visible:
-        return True, True
-    if "complete" not in meta and "sources" not in meta:
-        # 兼容手工预置的单测标记，但若已有核心文件损坏仍触发重提
-        for rel, validator in (
-            ("novatek/odm-nt36532.bin", validate_nt36532_firmware),
-            ("novatek/DT-novatek-nt36532.bin", validate_nt36532_firmware),
-            ("qcom/gmu_gen70900.bin", validate_a750_gmu_firmware),
-            ("qcom/gen70900_sqe.fw", validate_a750_sqe_firmware),
-            ("qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn", validate_a750_zap_firmware),
-        ):
-            p = fw_dir / rel
-            if p.is_file():
-                try:
-                    validator(p.read_bytes())
-                except (OSError, ValueError):
-                    return True, False
-        return True, True
-    prev_sources = set(meta.get("sources") or ())
-    complete = bool(meta.get("complete")) and _has_complete_core_files(fw_dir)
-    same_sources = set(visible) == prev_sources
-    return True, (complete and same_sources)
-
-
 def _replace_directory_contents(staging: Path, dest: Path) -> None:
-    """将完整提取并校验完毕的临时固件树原子替换至目标目录，防止残留旧槽或上次重试失败的过期文件。"""
-    dest.mkdir(parents=True, exist_ok=True)
-    for child in list(dest.iterdir()):
-        if child.is_dir() and not child.is_symlink():
-            shutil.rmtree(child)
-        else:
-            child.unlink(missing_ok=True)
-    for child in list(staging.iterdir()):
-        shutil.move(str(child), str(dest / child.name))
+    """Publish a whole generation. Linux can atomically swap two directory names."""
+    if dest.is_symlink():
+        raise ValueError("固件目录不能是符号链接")
+    if not dest.exists() or (os.name == "posix" and not any(dest.iterdir())):
+        staging.replace(dest)
+        return
+    if any(dest.iterdir()) and not (dest / STAGED_SLOT_MARKER).is_file():
+        raise ValueError("拒绝替换未由安装器管理的非空固件目录")
+    if sys.platform == "linux":
+        import ctypes
+        # RENAME_EXCHANGE leaves the old tree under TemporaryDirectory for cleanup.
+        exchange = ctypes.CDLL(None, use_errno=True).renameat2
+        if exchange(-100, os.fsencode(staging), -100, os.fsencode(dest), 2):
+            raise OSError(ctypes.get_errno(), "无法原子切换固件目录")
+        return
+    # Non-device developer hosts need not support renameat2.
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        old = Path(tmp) / "previous"
+        dest.rename(old)
+        try:
+            staging.rename(dest)
+        except BaseException:
+            old.rename(dest)
+            raise
 
 
 def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk/by-partlabel",
@@ -1228,16 +1289,9 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
 
         selected_tp_source: str | None = None
         if tp_pool:
-            best_score, best_tp_payload, best_tp_rel = min(tp_pool, key=lambda row: row[0])
-            # 若文件树中没有任何匹配本机项目号的固件（仅命中其他项目的回退固件），且本机生效 FDT 已携带有效触控固件，禁止用异项目文件降级覆盖
-            if best_score[0] >= 2 and live_fdt_touch is not None:
-                warnings.append(
-                    f"tp: 忽略与本机项目号 {effective_prj} 冲突的触控固件 {best_tp_rel}，保留本机生效 FDT 固件"
-                )
-                selected_tp_source = "live_fdt"
-            else:
-                _write_bytes(dest / "novatek/odm-nt36532.bin", best_tp_payload, copied, dest)
-                selected_tp_source = best_tp_rel
+            _, best_tp_payload, best_tp_rel = min(tp_pool, key=lambda row: row[0])
+            _write_bytes(dest / "novatek/odm-nt36532.bin", best_tp_payload, copied, dest)
+            selected_tp_source = best_tp_rel
         elif live_fdt_touch is not None:
             selected_tp_source = "live_fdt"
         elif (dest / "novatek/DT-novatek-nt36532.bin").is_file():
@@ -1247,17 +1301,17 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
         modem_dev = labels / f"modem_{slot}"
         ath_root = dest / "ath12k/WCN7850/hw2.0"
         ath_board = ath_root / "caihong"
+        stock_wifi = {}
         if modem_dev.exists():
             try:
                 with mount_vfat_ro(modem_dev, runner=runner) as mnt:
                     image_dir = mnt / "image"
                     kiwi = image_dir / "kiwi"
-                    _copy_if_exists(kiwi / "bdwlan.elf", ath_root / "board.bin", copied, dest)
-                    _copy_if_exists(kiwi / "regdb.bin", ath_root / "regdb.bin", copied, dest)
-                    _copy_if_exists(kiwi / "regdb.bin", ath_board / "regdb.bin", copied, dest)
-                    _copy_if_exists(kiwi / "amss20.bin", dest / ".stock/amss20.bin", copied, dest)
-                    _copy_if_exists(kiwi / "amss.bin", dest / ".stock/amss.bin", copied, dest)
-                    _copy_if_exists(kiwi / "phy_ucode.elf", dest / ".stock/phy_ucode.elf", copied, dest)
+                    for _, names in WIFI_SOURCES.values():
+                        for name in names:
+                            path = kiwi / name
+                            if path.is_file() and path.stat().st_size <= WIFI_MAX_BYTES:
+                                stock_wifi[name] = path.read_bytes()
                     if image_dir.is_dir():
                         for name, validator in (
                             ("gen70900_sqe.fw", validate_a750_sqe_firmware),
@@ -1336,25 +1390,15 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
             warnings.append(f"persist: {exc}")
 
         # 4. 合并主机端按需注入的 kernel.org 上游 WCN7850 固件（缺失时统一回退 amss.bin / amss20.bin）
-        up_amss = upstream / "fw_amss"
-        up_m3 = upstream / "fw_m3"
-        up_b2 = upstream / "fw_b2"
-        if up_amss.is_file():
-            _copy_if_exists(up_amss, ath_root / "amss.bin", copied, dest)
-            _copy_if_exists(up_amss, ath_board / "amss.bin", copied, dest)
-        else:
-            for stock_amss in (dest / ".stock/amss.bin", dest / ".stock/amss20.bin"):
-                if stock_amss.is_file():
-                    _copy_if_exists(stock_amss, ath_root / "amss.bin", copied, dest)
-                    _copy_if_exists(stock_amss, ath_board / "amss.bin", copied, dest)
-                    break
-        if up_m3.is_file():
-            _copy_if_exists(up_m3, ath_root / "m3.bin", copied, dest)
-            _copy_if_exists(up_m3, ath_board / "m3.bin", copied, dest)
-        else:
-            _copy_if_exists(dest / ".stock/phy_ucode.elf", ath_root / "m3.bin", copied, dest)
-            _copy_if_exists(dest / ".stock/phy_ucode.elf", ath_board / "m3.bin", copied, dest)
-        _copy_if_exists(up_b2, ath_root / "board-2.bin", copied, dest)
+        def load(path):
+            return path.read_bytes() if path.is_file() and path.stat().st_size <= WIFI_MAX_BYTES else None
+
+        wifi = select_wifi_firmware(stock_wifi.get, lambda name: load(upstream / name))
+        for name, data in wifi.items():
+            _write_bytes(ath_root / name, data, copied, dest)
+            if name != "board.bin":
+                _write_bytes(ath_board / name, data, copied, dest)
+        _copy_if_exists(upstream / "fw_b2", ath_root / "board-2.bin", copied, dest)
 
         report = {
             "slot": slot,
@@ -1368,6 +1412,9 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
             "warnings": warnings,
         }
         (dest / STAGED_SLOT_MARKER).write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        if (not report["complete"] and (final_dest / STAGED_SLOT_MARKER).is_file()
+                and _has_complete_core_files(final_dest)):
+            raise ValueError("新固件提取不完整，已保留旧目录并停止本次使用 " + " ".join(warnings))
         _replace_directory_contents(dest, final_dest)
     return report
 
@@ -1375,9 +1422,20 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
 def _ensure_slot_staged(fw: Path, slot: str, labels: Path, *,
                         upstream_dir=DEFAULT_UPSTREAM_ATH12K_DIR, runner=subprocess.run) -> None:
     visible = _visible_source_labels(labels, slot)
-    _same, reusable = _staged_slot_matches(fw, slot, labels)
-    if visible and not reusable:
+    if visible:
+        # A slot and its labels do not identify an OTA build. Re-read once for
+        # each transaction, then consume the immutable per-transaction copy.
         stage_linux_firmware(fw, slot=slot, labels_dir=labels, upstream_dir=upstream_dir, runner=runner)
+        return
+    marker = fw / STAGED_SLOT_MARKER
+    if not marker.is_file():
+        raise ValueError("当前固件缺少可核验的槽位来源")
+    meta = json.loads(marker.read_bytes())
+    if not isinstance(meta, dict) or meta.get("slot") != slot:
+        raise ValueError("本机固件缓存与活动槽位不符")
+    project, explicit, _ = _read_runtime_board_hints_ex()
+    if explicit and meta.get("project_id") != project:
+        raise ValueError("缓存固件项目号与本机不符")
 
 
 def _select_bluetooth_nvm(qca_dir: Path, board_ext: str | None = None, *,
@@ -1573,25 +1631,20 @@ def stage_macos_vendor_addon(addon_dir: Path, *, slot=None, labels_dir="/dev/dis
     labels = Path(labels_dir)
     _ensure_slot_staged(fw, slot, labels, upstream_dir=upstream_dir, runner=runner)
 
-    copied: list[str] = []
-    mapping = (
-        (fw / "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn", "firmware/qcom/sm8650/caihong/vpu33_4v.mbn"),
-        (fw / "ath12k/WCN7850/hw2.0/board.bin", "firmware/ath12k/WCN7850/hw2.0/board.bin"),
-        (fw / "ath12k/WCN7850/hw2.0/regdb.bin", "firmware/ath12k/WCN7850/hw2.0/regdb.bin"),
-        (fw / "ath12k/WCN7850/hw2.0/m3.bin", "firmware/ath12k/WCN7850/hw2.0/m3.bin"),
-    )
-    for src, rel in mapping:
-        if src.is_file():
-            addon.mkdir(parents=True, exist_ok=True)
-            _copy_if_exists(src, addon / rel, copied, addon)
+    return copy_verified_addon(addon, fw, slot)
 
-    for amss_candidate in (fw / "ath12k/WCN7850/hw2.0/caihong/amss.bin",
-                           fw / "ath12k/WCN7850/hw2.0/amss.bin",
-                           fw / ".stock/amss20.bin", fw / ".stock/amss.bin"):
-        if amss_candidate.is_file():
-            addon.mkdir(parents=True, exist_ok=True)
-            _copy_if_exists(amss_candidate, addon / "firmware/ath12k/WCN7850/hw2.0/amss.bin", copied, addon)
-            break
+
+def copy_verified_addon(addon: Path, fw: Path, slot: str) -> dict:
+    """仅从当前事务验证过的固件目录复制，不重新探测或混用缓存。"""
+    invalid = _missing_wifi_files(fw)
+    if invalid:
+        raise ValueError("WCN7850 固件缺失或无效 " + ", ".join(invalid))
+    copied: list[str] = []
+    vpu = "firmware/qcom/sm8650/caihong/vpu33_4v.mbn"
+    _copy_if_exists(fw / "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn", addon / vpu, copied, addon)
+    for name in WIFI_FIRMWARE:
+        rel = "ath12k/WCN7850/hw2.0/" + name
+        _copy_if_exists(fw / rel, addon / "firmware" / rel, copied, addon)
 
     if any(item.startswith("firmware/ath12k/") for item in copied):
         _write_bytes(addon / "firmware/ath12k/WCN7850/hw2.0/join.txt", b"\n\n", copied, addon)

@@ -32,6 +32,22 @@ _PROTO_OTA_SAFE_STATES = frozenset({0, 5, 7})       # None=0, MergeCompleted=5, 
 _PROTO_OTA_ACTIVE_STATES = frozenset({1, 2, 3, 4, 6})  # Initiated=1, Unverified=2, Merging=3, MergeNeedsReboot=4, MergeFailed=6
 
 
+def ram_class(ram_bytes: int) -> int | float:
+    """MemTotal may exclude reserved memory. Keep measured GiB outside known bins."""
+    return next((n for n in (8, 12, 16, 24) if (n - 2) * GIB < ram_bytes <= n * GIB),
+                ram_bytes / GIB)
+
+
+def flash_unlocked(items) -> bool:
+    # Do not collapse duplicate command-line keys before comparing all sources.
+    expected = {"flash.locked": "0", "vbmeta.device_state": "unlocked"}
+    flags = [value == expected[key.removeprefix(prefix)]
+             for key, value in items
+             for prefix in ("ro.boot.", "androidboot.", "oplusboot.")
+             if key.startswith(prefix) and key.removeprefix(prefix) in expected]
+    return bool(flags) and all(flags)
+
+
 def normalize_slot(value):
     if isinstance(value, str):
         slot = value.strip().lower().removeprefix("_")
@@ -124,7 +140,7 @@ def parse_ota_state_bytes(raw: bytes | str | None) -> tuple[bool, bool]:
     if not data:
         return False, False
     if b"\x00" not in data and not data.strip():
-        return False, False
+        return False, True
     # 先尝试无二进制控制字符的纯文本格式（兼容旧版文本状态与带尾随 NUL 的键值行；拒绝全零二进制伪装为空文本）
     trimmed = data.rstrip(b"\x00")
     if trimmed:
@@ -140,6 +156,8 @@ def parse_ota_state_bytes(raw: bytes | str | None) -> tuple[bool, bool]:
                     if lowered.startswith(prefix):
                         lowered = lowered[len(prefix):].strip()
                         break
+                if not lowered:
+                    return False, True
                 if lowered in _SAFE_OTA_WORDS:
                     return False, False
                 if _ACTIVE_OTA_RE.search(cleaned):
@@ -466,6 +484,7 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
     storage = get("storage_gib", (get("storage_bytes") or
                                   (get("total_sectors") or 0) * 4096) / GIB)
     if (get("model") not in CFG["supported_models"] or (ram or 0) < CFG["min_ram_gib"]
+            or (get("project_id") and get("project_id") not in CFG["supported_project_ids"])
             or (storage or 0) < 200):
         return BaselineResult("BLOCKED_UNSUPPORTED_HW", "需要 OPD2404/OPD2403、12 GiB 内存和 200 GiB 存储")
     try:

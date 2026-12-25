@@ -336,13 +336,14 @@ class BootHandoffTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 stage_boot_switch_into_addon(files, hashes, folder, required=True)
             report = dict(built=True, cdhash=cdhash, sha256=hashlib.sha256(binary).hexdigest(), files={})
-            for name, data in ((build.BINARY, binary), (build.PLIST, plist)):
-                (folder / name).parent.mkdir(parents=True)
+            bootd = build.SRC.with_name(Path(build.BOOTD).name).read_bytes()
+            for name, data in ((build.BINARY, binary), (build.PLIST, plist), (build.BOOTD, bootd)):
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
                 (folder / name).write_bytes(data)
                 report["files"][name] = hashlib.sha256(data).hexdigest()
             path = folder / "report.json"
             path.write_text(json.dumps(report), encoding="utf-8")
-            for name in (build.PLIST, build.BINARY):
+            for name in (build.PLIST, build.BOOTD, build.BINARY):
                 file = folder / name
                 saved = file.read_bytes()
                 file.write_bytes(saved + b"!")
@@ -352,7 +353,8 @@ class BootHandoffTests(unittest.TestCase):
                 file.write_bytes(saved)
             for _ in range(2):
                 self.assertEqual(stage_boot_switch_into_addon(files, hashes, folder, True), report)
-            self.assertEqual(files, {build.BINARY: (0o755, binary), build.PLIST: (0o644, plist)})
+            self.assertEqual(files, {build.BINARY: (0o755, binary), build.PLIST: (0o644, plist),
+                                     build.BOOTD: (0o644, bootd)})
             self.assertEqual(hashes, [cdhash])
             for key, invalid in (("built", False), ("cdhash", "xyz"), ("sha256", "0" * 64)):
                 path.write_text(json.dumps({**report, key: invalid}), encoding="utf-8")

@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 import json
 import os
+import plistlib
+import tomllib
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
@@ -121,7 +123,9 @@ def _check_items(items, kind):
         elif stat.S_ISDIR(mode):
             info.type, info.mode = tarfile.DIRTYPE, 0o755
         elif stat.S_ISREG(mode):
-            info.mode = 0o755 if mode & 0o111 else 0o644
+            executable = mode & 0o111 or (os.name == "nt" and kind == "userland"
+                                            and name == "addon/" + WIFI_SUPPLICANT[0])
+            info.mode = 0o755 if executable else 0o644
             info.size = path.stat().st_size
             with path.open("rb") as stream:
                 _scan(stream, name, kind)
@@ -311,6 +315,30 @@ WIFI_SUPPLICANT = (
 BOARD_PACKAGES = ("boot-switch", "pad-companion", "pad-osk", "wifi-service")
 
 
+def supplicant_cdhash(addon):
+    from scripts.build_pad_boot_switch import verify_macho_cdhash
+
+    binary, config, job = (Path(addon) / name for name in WIFI_SUPPLICANT)
+    ident = "org.unixnu.wifi.supplicant"
+    try:
+        cdhash = verify_macho_cdhash(binary.read_bytes(), ident)["cdhash"]
+        daemon = plistlib.loads(job.read_bytes())
+        body = config.read_text(encoding="utf-8")
+    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+        raise ComplianceError(f"unixnu-wpa_supplicant 程序、配置或启动任务无效 {exc}") from exc
+    if os.name != "nt" and not binary.stat().st_mode & 0o111:
+        raise ComplianceError("无线认证程序缺少可执行权限")
+    program = "/private/var/ngpu/" + WIFI_SUPPLICANT[0]
+    args = daemon.get("ProgramArguments") if isinstance(daemon, dict) else None
+    expected = [program, "-Dsheng", "-ien0", "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"]
+    if (args != expected
+            or daemon.get("Program", program) != program or daemon.get("Label") != ident
+            or daemon.get("RunAtLoad") is not True or daemon.get("KeepAlive") is not True
+            or not re.search(r"(?m)^\s*ap_scan\s*=\s*1\s*$", body)):
+        raise ComplianceError("无线认证程序启动参数或配置与板级运行环境不符")
+    return cdhash
+
+
 def require_board_userland(directory):
     base = Path(directory)
     for rel in [*(f"addon/{p}" for p in WIFI_SUPPLICANT),
@@ -318,7 +346,25 @@ def require_board_userland(directory):
         path = base / rel
         if not path.is_file() or path.is_symlink() or not path.stat().st_size:
             raise ComplianceError(f"正式用户态归档缺少必需文件 {rel}")
+    digest = supplicant_cdhash(base / "addon")
+    hashes = json.loads((base / "cdhashes.json").read_bytes())
+    if (not isinstance(hashes, list) or not all(isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes)
+            or digest not in {h.lower() for h in hashes}):
+        raise ComplianceError("无线认证程序签名未收录在 cdhashes.json 中")
 
+
+
+def audit_kernel_args(value):
+    if isinstance(value, dict):
+        for key, entry in value.items():
+            if key == "wifi-aj":
+                raise ComplianceError("正式启动配置禁止 wifi-aj")
+            audit_kernel_args(entry)
+    elif isinstance(value, list):
+        for entry in value:
+            audit_kernel_args(entry)
+    elif isinstance(value, str) and re.search(r"(?:^|[\s\x00])wifi-aj(?:=|[\s\x00]|$)", value):
+        raise ComplianceError("正式启动参数禁止 wifi-aj")
 
 
 def audit_adt_template(data: bytes, offsets: dict) -> None:
@@ -356,6 +402,11 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
         raise ComplianceError("正式 ADT 需要 /defaults/opd2404-wifi-pcie=4")
     if any("wifi-aj" in node[3] for node in nodes.values()):
         raise ComplianceError("正式 ADT 禁止启用诊断自动加入 wifi-aj")
+    for node in nodes.values():
+        for key in ("boot-args", "bootargs", "kernel-args"):
+            if key in node[3]:
+                start, size = node[3][key]
+                audit_kernel_args(data[start:start + size].decode("utf-8"))
     for forbidden in (
         "opd2404-nt36532-fw", "opd2404-nt36532-probe-fw", "opd2404-a750-gmu-fw",
         "opd2404-a750-sqe-fw", "opd2404-a750-zap-fw", "opd2404-bt-rampatch",
@@ -533,6 +584,14 @@ def verify_release_dir(release_dir, *, audit=True):
                     adt_bytes = archive.extractfile(by_name["kernel.macho.adt"]).read()
                     offsets = json.loads(archive.extractfile(by_name["identity-offsets.json"]).read())
                     audit_adt_template(adt_bytes, offsets)
+                    if "unixnu.toml" in by_name:
+                        audit_kernel_args(tomllib.loads(archive.extractfile(by_name["unixnu.toml"]).read().decode()))
+            elif kind == "userland":
+                with _audited(archive_file, kind) as (archive, members):
+                    key = "addon/" + WIFI_SUPPLICANT[0]
+                    for member in members:
+                        if member.name == key and not member.mode & 0o111:
+                            raise ComplianceError("归档中的无线认证程序缺少可执行权限")
             else:
                 audit_prebuilt_archive(archive_file, kind=kind)
     return manifest

@@ -55,7 +55,7 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
 
 def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
     import build_pad_boot_switch as switch
-    return _stage_signed(files, extra_cdhashes, boot_switch_dir, required, switch, (switch.PLIST,))
+    return _stage_signed(files, extra_cdhashes, boot_switch_dir, required, switch, (switch.PLIST, switch.BOOTD))
 
 
 def stage_companion_into_addon(files, extra_cdhashes, companion_dir, required=False):

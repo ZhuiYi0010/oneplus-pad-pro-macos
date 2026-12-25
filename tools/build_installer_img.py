@@ -262,16 +262,15 @@ def inspect_installer_img(path):
         mode, size = files.get(name, (0, 0))
         if not stat.S_ISREG(mode) or not size or (name == "init" and not mode & 0o111):
             raise ValueError(f"缺少有效的 /{name}")
-    if "opt/caihong/installer/assemble.py" in files:
-        ver_mode, ver_size = files.get("opt/caihong/VERSION", (0, 0))
-        if not stat.S_ISREG(ver_mode) or not ver_size:
-            raise ValueError("安装器覆盖层缺少有效的 /opt/caihong/VERSION")
-        for folder, modules in RUNTIME.items():
-            for module in modules:
-                rel = f"opt/caihong/{folder}/{module}.py"
-                mode, size = files.get(rel, (0, 0))
-                if not stat.S_ISREG(mode) or not size:
-                    raise ValueError(f"安装器覆盖层缺少运行时模块 /{rel}")
+    ver_mode, ver_size = files.get("opt/caihong/VERSION", (0, 0))
+    if not stat.S_ISREG(ver_mode) or not ver_size:
+        raise ValueError("安装器覆盖层缺少有效的 /opt/caihong/VERSION")
+    for folder, modules in RUNTIME.items():
+        for module in modules:
+            rel = f"opt/caihong/{folder}/{module}.py"
+            mode, size = files.get(rel, (0, 0))
+            if not stat.S_ISREG(mode) or not size:
+                raise ValueError(f"安装器覆盖层缺少运行时模块 /{rel}")
     return result
 
 

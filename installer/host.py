@@ -15,9 +15,20 @@ from uuid import uuid4
 
 from scripts import pad_device_identity
 from . import boot_guard
-from .baseline import android_ota_snapshot_pending, inspect_android_ota_snapshot
+from .baseline import android_ota_snapshot_pending, flash_unlocked, inspect_android_ota_snapshot, ram_class
 from .layout import GIB, SECTOR, START, region_sizes
 from .state import file_sha256
+
+
+def _zero_digest(length):
+    digest = hashlib.sha256()
+    zero = bytes(1 << 20)
+    while length:
+        size = min(length, len(zero))
+        digest.update(zero[:size])
+        length -= size
+    return digest.hexdigest()
+
 
 DISK = "/dev/block/sda"
 BY_NAME = "/dev/block/by-name/"
@@ -144,6 +155,9 @@ if [ -n "$meta_root" ]; then
     if [ -L "$meta_root/ota" ] || { [ -e "$meta_root/ota" ] && [ ! -d "$meta_root/ota" ]; }; then
         printf 'meta_err:ota_not_dir\n'
     elif [ -d "$meta_root/ota" ]; then
+        if ! ls "$meta_root/ota" >/dev/null 2>&1 || [ ! -x "$meta_root/ota" ]; then
+            printf 'meta_err:ota_unreadable\n'
+        fi
         if [ -L "$meta_root/ota/snapshots" ] || { [ -e "$meta_root/ota/snapshots" ] && [ ! -d "$meta_root/ota/snapshots" ]; }; then
             printf 'meta_err:snapshots_not_dir\n'
         elif [ -d "$meta_root/ota/snapshots" ]; then
@@ -220,14 +234,7 @@ def inspect_android_ota_detailed(props, shell, su):
         if len(lines) == 3 and errors == ["metadata_unmounted"]:
             match = re.fullmatch(r"blank_check:([1-9][0-9]{0,8}):([0-9a-f]{64})", lines[0])
             if match and int(match[1]) <= 128 << 20:
-                remaining = int(match[1])
-                digest = hashlib.sha256()
-                zero = bytes(1 << 20)
-                while remaining:
-                    size = min(remaining, len(zero))
-                    digest.update(zero[:size])
-                    remaining -= size
-                if match[2] == digest.hexdigest():
+                if match[2] == _zero_digest(int(match[1])):
                     return False, True, "metadata_blank"
         return False, True, errors[0] or "metadata_unreadable"
     fields = {}
@@ -297,7 +304,7 @@ def parse_fastboot_ram_gib(raw_text: str | None) -> int | float | None:
             ram_bytes = val
     else:
         return None
-    return next((n for n in (8, 12, 16, 24) if n * GIB >= ram_bytes > (n - 2) * GIB), ram_bytes / GIB)
+    return ram_class(ram_bytes)
 
 
 def _fat32(path):
@@ -452,8 +459,9 @@ class HostTransport:
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
         # MemTotal 已扣除保留内存，优先读取标称值。
         nominal = _integer(props.get("ro.boot.ram_size", ""))
-        gib = nominal if nominal in (8, 12, 16, 24) else next(
-            (n for n in (8, 12, 16, 24) if n * GIB >= ram > (n-2)*GIB), ram / GIB)
+        gib = ram_class(ram)
+        if nominal in (8, 12, 16, 24):
+            gib = min(nominal, gib)
         battery = _integer(self._text("cat /sys/class/power_supply/battery/capacity", root=False, check=False))
         status = self._text("cat /sys/class/power_supply/battery/status", root=False, check=False)
         sector = _integer(self._text("cat /sys/class/block/sda/queue/logical_block_size", root=False, check=False))
@@ -467,8 +475,8 @@ class HostTransport:
                     storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
                     ota_snapshot_pending=pending,
                     ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
-                    current_slot=slot, unlocked=props.get("ro.boot.flash.locked") == "0"
-                    or (not props.get("ro.boot.flash.locked") and props.get("ro.boot.vbmeta.device_state") == "unlocked"),
+                    current_slot=slot, unlocked=flash_unlocked(props.items()),
+                    project_id=props.get("ro.boot.prjname") or props.get("ro.boot.project_name"),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
                     android_api=_integer(props.get("ro.build.version.sdk", "")),
                     os_version=props.get("ro.build.version.release"),
@@ -564,16 +572,33 @@ class HostTransport:
         return self._text(f"set -o pipefail; dd if={BY_NAME}{name} bs=4M iflag=count_bytes "
                           f"count={size} status=none | sha256sum", timeout=7200).split()[0]
 
+    def check_metadata_target(self):
+        self._check_target("metadata")
+        size = self.partition_size("metadata")
+        if not 0 < size <= 128 << 20 or size % SECTOR:
+            raise ValueError("metadata 容量不在可验证范围内")
+        return size
+
     def erase(self, name):
         self.require_recovery()
         if name not in ("userdata", "metadata"):
             raise ValueError("禁止清除该分区")
         mount = "/data" if name == "userdata" else "/metadata"
         node = self._check_target(name)
+        if name == "metadata":
+            size = self.check_metadata_target()
+            operation = (f'test "$(blockdev --getsize64 "$dev")" = {size}; '
+                         f'dd if=/dev/zero of="$dev" bs={SECTOR} count={size // SECTOR} '
+                         'conv=notrunc,fsync status=none')
+        else:
+            operation = 'blkdiscard "$dev"'
         self._text(f"set -e; if grep -q ' {mount} ' /proc/mounts; then umount {mount}; fi; "
-                   f"dev=$(readlink -f {node}); test -b \"$dev\"; "
+                   f"dev=$(readlink -f {BY_NAME}{name}); test \"$dev\" = {node}; test -b \"$dev\"; "
                    'test -z "$(ls /sys/class/block/$(basename "$dev")/holders)"; '
-                   'blkdiscard "$dev"; sync', timeout=900)
+                   + operation + "; sync", timeout=900)
+        if name == "metadata" and (self.partition_size(name) != size
+                                   or self.digest(name, size) != _zero_digest(size)):
+            raise RuntimeError("metadata 清空回读失败")
 
     def shrink(self, old_size, new_size):
         self.require_recovery()

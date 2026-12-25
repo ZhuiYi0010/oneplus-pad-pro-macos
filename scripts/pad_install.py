@@ -6,6 +6,7 @@ from contextlib import ExitStack, suppress
 import getpass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -23,7 +24,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from installer import baseline, device_firmware, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
-from installer.state import file_sha256
+from installer.state import file_sha256, save_json
 from scripts import pad_device_identity
 from tools.build_installer_img import clone_with_extra_cmdline, extract_ramdisk_file, inspect_installer_img
 
@@ -120,6 +121,8 @@ def _fastboot_info(serial, runner, model=None):
 
 
 def _check_device(info, *, action=None):
+    if info.get("project_id") and str(info["project_id"]).strip() not in layout.CFG["supported_project_ids"]:
+        raise ValueError("设备项目号与板级配置不匹配")
     if info["model"] not in ("OPD2404", "OPD2403"):
         raise ValueError("仅支持 OPD2404 和 OPD2403")
     if info.get("mode") in ("device", "recovery") and info.get("ram_gib") is None:
@@ -173,8 +176,7 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     if mode not in ("device", "recovery"):
         raise ValueError("请允许 USB 调试或进入引导加载程序")
     props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", query("shell", "getprop")))
-    locked = props.get("ro.boot.flash.locked")
-    unlocked = locked == "0" if locked else props.get("ro.boot.vbmeta.device_state") == "unlocked"
+    unlocked = baseline.flash_unlocked(props.items())
     try:
         battery = query("shell", "dumpsys", "battery")
     except subprocess.SubprocessError:
@@ -195,21 +197,20 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
 
     nominal_ram = host._integer(props.get("ro.boot.ram_size", ""))
     ram_gib = nominal_ram if nominal_ram in (8, 12, 16, 24) else None
-    if ram_gib is None:
-        with suppress(OSError, ValueError, subprocess.SubprocessError, TypeError):
-            mem_match = re.search(r"MemTotal:\s+(\d+)", shell("cat /proc/meminfo"))
-            if mem_match:
-                mem_kb = int(mem_match[1])
-                if mem_kb > 0:
-                    ram_bytes = mem_kb << 10
-                    ram_gib = next((n for n in (8, 12, 16, 24) if n * layout.GIB >= ram_bytes > (n - 2) * layout.GIB),
-                                   ram_bytes / layout.GIB)
+    with suppress(OSError, ValueError, subprocess.SubprocessError, TypeError):
+        mem_match = re.search(r"MemTotal:\s+(\d+)", shell("cat /proc/meminfo"))
+        if mem_match and int(mem_match[1]) > 0:
+            measured = baseline.ram_class(int(mem_match[1]) << 10)
+            ram_gib = min(ram_gib, measured) if ram_gib is not None else measured
     slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
     slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
     current_slot = "" if (slot_suffix and slot_plain and slot_suffix != slot_plain) else (slot_suffix or slot_plain)
     ota_pending, ota_unknown, ota_reason = host.inspect_android_ota_detailed(
         props, shell, host.detect_android_su(shell))
-    project_raw = props.get("ro.boot.prjname") or props.get("ro.separate.soft") or ""
+    projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name") if props.get(k)}
+    if len(projects) > 1:
+        raise ValueError("Android 的设备项目号相互冲突")
+    project_raw = next(iter(projects), props.get("ro.separate.soft") or "")
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
                               ram_gib=ram_gib,
                               ota_snapshot_pending=ota_pending,
@@ -232,7 +233,8 @@ def plan_bootstrap(args, info):
             password=args.account_password,
             auto_login=not args.no_auto_login,
         )
-        if args.wifi_ssid:
+        pending_psk = args.mode == "tablet-wifi" and args.wifi_psk is None and not args.yes
+        if args.wifi_ssid and not pending_psk:
             seed_check.update(
                 wifi_ssid=args.wifi_ssid,
                 wifi_psk=args.wifi_psk or "",
@@ -271,7 +273,7 @@ def plan_bootstrap(args, info):
     if not wizard and not wifi and args.action != "restore":
         steps.append("在电脑缓存并校验发布包和所需的 IPSW 组件")
     if info["mode"] == "device" and args.action == "install" and not erase:
-        steps.append("检测 Android 硬件元数据加密，按需在当前系统执行内核在线无损预缩容")
+        steps.append("检测 Android 加密与发布依赖，按需在当前系统在线预缩容。缩容会改写数据卷，请先备份")
     if info["mode"] != "fastboot":
         steps.append("重启到引导加载程序，复查解锁状态和活动槽位")
     if wizard:
@@ -292,6 +294,7 @@ def plan_bootstrap(args, info):
                 steps.append("清空 Android 数据，使用 unixnu-data 暂存安装文件")
             else:
                 steps.append("保留 Android 数据，复核预缩容结果或离线缩小 F2FS 后使用 unixnu-data 暂存安装文件")
+            steps.append("根镜像传输、解密或校验中断时暂存区可能已写入，需保留外部备份")
             steps.append("平板下载并校验根镜像" if wifi else "通过 USB 分块写入并校验根镜像")
             steps.append("组装根镜像和 Data 卷，提交分区表及双系统引导")
         else:
@@ -375,7 +378,7 @@ def _online_superblocks(raw):
     return primary
 
 
-def _run_online_resize(image, blocks, root, push):
+def _run_online_resize(image, blocks, root, push, node):
     binary = extract_ramdisk_file(image, "bin/pad-f2fs-online-shrink")
     remote = "/data/local/tmp/pad-f2fs-online-shrink-" + uuid4().hex
     with tempfile.TemporaryDirectory() as folder:
@@ -387,7 +390,7 @@ def _run_online_resize(image, blocks, root, push):
                 raise ValueError("在线缩容工具传输摘要不符")
             root(f"chmod 700 {remote}")
             try:
-                result = json.loads(root(f"{remote} /data {blocks}", timeout=7200))
+                result = json.loads(root(f"{remote} /data {blocks} {node}", timeout=7200))
             except subprocess.CalledProcessError as exc:
                 raise ValueError(f"内核在线缩容失败，{exc.stderr or exc.returncode}") from exc
             if not isinstance(result, dict) or result.get("ok") is not True or result.get("requested_blocks") != blocks:
@@ -396,8 +399,8 @@ def _run_online_resize(image, blocks, root, push):
             root(f"rm -f {remote}")
 
 
-def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -> None:
-    """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验本机设备树内存图与四件必需固件。"""
+def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, extra_files=None) -> None:
+    """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验本机设备树内存图与全部必需固件。"""
     try:
         part_state = root(f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} && echo OK")
     except subprocess.SubprocessError as exc:
@@ -442,6 +445,16 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
         "Adreno 750 ZAP 固件",
     )
 
+    injected = extra_files or {}
+    wifi = device_firmware.select_wifi_firmware(
+        lambda key: read_remote("/vendor/firmware_mnt/image/kiwi/" + key,
+                                max_bytes=device_firmware.WIFI_MAX_BYTES),
+        lambda key: injected.get("opt/caihong/upstream-ath12k/" + key, (None, None))[1],
+    )
+    missing = sorted(set(device_firmware.WIFI_FIRMWARE) - wifi.keys())
+    if missing or root(f"test -e /dev/block/by-name/modem_{slot} && echo OK").strip() != "OK":
+        raise ValueError("在线预缩容前无法验证当前槽 WCN7850 固件或 modem 分区 " + ", ".join(missing))
+
     tp_ok = False
     tp_listing = root(
         "find /odm/firmware/tp /vendor/firmware/tp -type f -name 'FW_NT36532*' 2>/dev/null || true"
@@ -459,6 +472,8 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
         ),
     )
     for tp_path in tp_candidates:
+        if device_firmware.score_nt36532_candidate_path(tp_path, prj, project_explicit=prj_explicit)[0] >= 2:
+            continue
         blob = read_remote(tp_path, max_bytes=1 << 20)
         if not blob:
             continue
@@ -479,6 +494,91 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
             raise ValueError(f"在线预缩容前固件预检未通过（NT36532 触控固件: {exc}），已保持原盘不动") from exc
     if not tp_ok:
         raise ValueError("在线预缩容前固件预检未通过（未找到可用的 NT36532 触控固件），已保持原盘不动")
+
+
+def _new_recovery_dir(plan):
+    # 每次创建独立目录，禁止将不同底包的备份拼在一起。
+    root = plan["cache"].parent / "recovery"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    folder = root / uuid4().hex
+    folder.mkdir(mode=0o700)
+    print(f"本次原厂恢复备份目录  {folder.resolve()}")
+    return folder
+
+
+def _export_recovery(channel, plan, action, serial, slot):
+    record = json.loads(channel.command("recovery-index"))
+    names = ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(slot))
+    if (record.get("serial") != serial or record.get("slot") != slot or record.get("action") != action
+            or set(record["files"]) != set(names)):
+        raise ValueError("独立恢复清单与本次事务不匹配")
+    folder = _new_recovery_dir(plan)
+    for name in names:
+        entry = record["files"][name]
+        size = entry["size"]
+        if type(size) is not int or not 0 < size <= 256 << 20:
+            raise ValueError("备份文件长度无效")
+        dest = folder / name
+        with dest.open("xb") as out:
+            channel.command("recovery-file " + name, download=out, size=size)
+            out.flush()
+            os.fsync(out.fileno())
+        if file_sha256(dest) != entry["sha256"]:
+            raise ValueError(f"电脑回读备份摘要不匹配 {name}")
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    if (manifest["serial"] != serial or manifest["disk_guid"] != record["disk_guid"]
+            or executor._check_manifest_slot(manifest, {"current_slot": slot}) != slot
+            or any(manifest["sha256"][n] != record["files"][n]["sha256"] for n in names[1:])):
+        raise ValueError("电脑原厂备份与事务清单不一致")
+    record["stages"] = []
+
+    def stage(name):
+        record["stages"].append(name)
+        record["updated_utc"] = int(time.time())
+        save_json(folder / "transaction.json", record)
+
+    stage("backup_verified")
+    channel.on_stage = stage
+    return stage
+
+
+def _backup_online(plan, info, table, root, read, target):
+    slot = baseline.normalize_slot(info["current_slot"])
+    block = layout.SECTOR
+    nodes = {}
+    for part in executor.slot_triplet(slot):
+        node = root(f"readlink -f /dev/block/by-name/{part}")
+        if (not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", node)
+                or "PARTNAME=" + part not in root(f"cat /sys/class/block/{Path(node).name}/uevent").splitlines()):
+            raise ValueError(f"原厂引导分区标签不匹配 {part}")
+        size = int(root(f"blockdev --getsize64 {node}"))
+        if not 0 < size <= 256 << 20 or size % block:
+            raise ValueError(f"原厂引导分区容量异常 {part}")
+        nodes[part] = (node, size)
+
+    class AndroidReader:
+        def partition_size(self, name):
+            return nodes[name][1]
+
+        def read_partition(self, name):
+            node, size = nodes[name]
+            return read(node, size // block)
+
+    folder = _new_recovery_dir(plan)
+    current = dict(info, total_sectors=table.total_sectors, sector_size=block)
+    executor._backup(AndroidReader(), folder, current, table, None)
+    executor._verify_backup(AndroidReader(), folder, current, table)
+    record = dict(action="online-shrink", serial=info["serial"], slot=slot, disk_guid=table.disk_guid,
+                  original_gpt=executor._gpt_hash(table), target_bytes=target,
+                  manifest_sha256=file_sha256(folder / "manifest.json"), stages=[])
+
+    def stage(name):
+        record["stages"].append(name)
+        record["updated_utc"] = int(time.time())
+        save_json(folder / "transaction.json", record)
+
+    stage("backup_verified")
+    return stage
 
 
 def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -> str | None:
@@ -533,7 +633,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     if raw_uevent and "PARTNAME=userdata" not in raw_uevent:
         raise ValueError("userdata 分区标签不符")
     slot = baseline.normalize_slot(info["current_slot"])
-    _verify_online_required_firmware(slot, info, root, read_remote_file)
+    _verify_online_required_firmware(slot, info, root, read_remote_file, plan.get("extra_files"))
 
     holders = root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split()
     if len(holders) != 1 or not re.fullmatch(r"dm-[0-9]+", holders[0]):
@@ -554,7 +654,16 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     original = u_part.size_bytes
     if raw != f"{host.DISK}{u_part.index}":
         raise ValueError("userdata 分区编号与 GPT 不一致")
-    if int(root(f"blockdev --getsize64 {raw}")) != original or int(root(f"blockdev --getsize64 {node}")) != original:
+    def mapping_matches():
+        sysfs = f"/sys/class/block/{Path(raw).name}"
+        return (int(root(f"cat {sysfs}/start")) * 512 == u_part.first_lba * block
+                and int(root(f"cat {sysfs}/size")) * 512 == original
+                and root(f"ls -1 /sys/class/block/{dm}/slaves").split() == [Path(raw).name]
+                and root('readlink -f "$(awk \'$2=="/data" && $3=="f2fs" {print $1}\' /proc/mounts)"') == node
+                and int(root(f"blockdev --getsize64 {raw}")) == original
+                and int(root(f"blockdev --getsize64 {node}")) == original)
+
+    if not mapping_matches():
         raise ValueError("加密映射或 userdata 容量与 GPT 不符")
 
     prefix = read(node, (64 << 10) // block)
@@ -579,12 +688,24 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     target = _online_target_bytes(table, args, minimum)
     blocks = f2fs_shrink.compute_online_resize_blocks(sb, target)
     if blocks is not None:
+        release = plan["release"]
+        if args.mode != "host-usb":
+            prebuilt.download_release(release, version=plan["version"],
+                                      release_base=args.release_base, proxy=args.proxy)
+        manifest = prebuilt.verify_release_dir(release, audit=True)
+        if manifest["version"] != plan["version"]:
+            raise ValueError("预缩容发布版本不一致")
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            tablet_setup.unpack_install_assets(release, manifest, stage)
+            tablet_setup._policies(stage, stage)
+        checkpoint_stage = _backup_online(plan, info, table, root, read, target)
         # 下载期间可能出现电量下降、槽位切换或新的 OTA 快照，执行首次在线缩容前实时全量复核。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
-        locks = [props[key] == expected for key, expected in (
-            ("ro.boot.flash.locked", "0"), ("ro.boot.vbmeta.device_state", "unlocked"))
-            if key in props]
-        if not locks or not all(locks):
+        if any(props.get(k) and props[k] not in layout.CFG["supported_project_ids"]
+               for k in ("ro.boot.prjname", "ro.boot.project_name")):
+            raise ValueError("缩容前设备项目号与板级配置不匹配")
+        if not baseline.flash_unlocked(props.items()):
             raise ValueError("引导加载程序未处于解锁状态，已中止在线缩容")
         s_suf = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
         s_pln = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
@@ -621,9 +742,11 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 or read(host.DISK, last, total - last) != table.backup
                 or root("readlink -f /dev/block/by-name/userdata") != raw
                 or root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split() != [dm]
-                or int(root(f"blockdev --getsize64 {node}")) != original):
+                or not mapping_matches()):
             raise ValueError("在线缩容前磁盘布局或数据映射已改变")
-        _run_online_resize(plan["image"], blocks, root, push)
+        checkpoint_stage("shrink_start")
+        _run_online_resize(plan["image"], blocks, root, push, node)
+        checkpoint_stage("resize_returned")
     root("sync", timeout=120)
     root(f"blockdev --flushbufs {raw}", timeout=120)
     new_sb = _online_superblocks(read(node, head_blocks))
@@ -635,6 +758,8 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         raise ValueError("在线缩容后的 F2FS 容量与目标不符")
     digest = hashlib.sha256(read(raw, head_blocks)).hexdigest()
     token = f2fs_shrink.format_pre_shrunk_token(shrunk, used, digest)
+    if blocks is not None:
+        checkpoint_stage("volume_verified")
     return f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token}"
 
 
@@ -708,15 +833,25 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         if psk is None and not args.yes:
             psk = getpass.getpass("Wi-Fi 密码（开放网络留空）  ")
         tablet_setup.wifi_config(ssid, psk, security=getattr(args, "wifi_security", None))
+        if args.action == "install":
+            macos_seed.format_wifi_profile(ssid, psk, getattr(args, "wifi_security", None))
         params.update(wifi_ssid=ssid, wifi_psk=psk, proxy=args.tablet_proxy,
                       ipsw=args.ipsw, release_base=args.release_base)
         if getattr(args, "wifi_security", None):
             params["wifi_security"] = args.wifi_security
     digest, uploads = _cache_inputs(args, plan)
-    extra = prepare_encrypted_userdata_online(info, args, plan, adb=adb)
+    if args.mode == "host-usb" and args.action == "install":
+        params["root_uploads"] = {
+            name: {"size": path.stat().st_size, "sha256": sha}
+            for path, name, sha in uploads if name.endswith((".aea", ".raw.dmg"))
+        }
     extra_files = None
     if args.mode in ("tablet-wizard", "tablet-wifi") and args.action != "restore":
         extra_files = _fetch_upstream_wcn7850(args.cache_dir, proxy=args.proxy) or None
+    if extra_files:
+        plan["extra_files"] = extra_files
+    extra = prepare_encrypted_userdata_online(info, args, plan, adb=adb)
+    plan.pop("extra_files", None)
     _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra, extra_files=extra_files)
     if args.mode == "tablet-wizard":
         print("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")
@@ -740,8 +875,10 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             channel.command("wifi-setup " + json.dumps(params, separators=(",", ":")))
             print("平板已接手下载与安装")
             return plan
+        stage = None
         try:
             channel.command("unlock-disk " + request)
+            stage = _export_recovery(channel, plan, args.action, serial, slot)
             for path, target, sha in uploads:
                 if target.endswith((".aea", ".raw.dmg")):
                     channel.send_window(path, target, 0, sha)
@@ -752,8 +889,17 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                 assemble_req = json.dumps(params, separators=(",", ":"))
                 channel.command("run-assemble " + assemble_req)
             channel.command("run-apply " + json.dumps(params, separators=(",", ":")))
-        finally:
+        except BaseException as primary:
+            try:
+                channel.command("lock-disk")
+                if stage:
+                    stage("session_closed_after_error")
+            except Exception as cleanup:
+                raise RuntimeError(f"{primary}，清理失败，须核实磁盘只读状态 {cleanup}") from primary
+            raise
+        else:
             channel.command("lock-disk")
+            stage("complete")
     print("操作完成")
     return plan
 

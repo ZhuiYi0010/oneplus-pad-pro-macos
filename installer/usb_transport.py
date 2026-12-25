@@ -35,6 +35,7 @@ class FramedTransport:
         self.reader = reader
         self.writer = reader if writer is None else writer
         self.seq = 0
+        self.on_stage = None
 
     def __enter__(self):
         return self
@@ -55,7 +56,7 @@ class FramedTransport:
             raise ConnectionError("安装器响应中断或过长")
         return raw.rstrip(b"\r\n").decode("utf-8")
 
-    def command(self, cmd, payload=None, *, size=None):
+    def command(self, cmd, payload=None, *, size=None, download=None):
         if not cmd or any(c in cmd for c in "\r\n\0") or len(cmd.encode()) > 64000:
             raise ValueError("命令格式无效")
         if isinstance(payload, (bytes, bytearray)):
@@ -76,10 +77,24 @@ class FramedTransport:
                     raise ConnectionError("安装器结束标记错误")
                 if int(line.split()[-1]):
                     raise RuntimeError("\n".join(lines) or "平板执行失败")
-                if payload is not None:
-                    raise ConnectionError("安装器未接收数据")
+                if payload is not None or download is not None:
+                    raise ConnectionError("安装器未完成文件传输")
                 return "\n".join(lines)
-            if line == "READY":
+            if line.startswith("DATA "):
+                if download is None or line != f"DATA {size}":
+                    self.close()
+                    raise ConnectionError("备份下载长度与清单不一致")
+                while size:
+                    data = self.reader.read(min(CHUNK, size))
+                    if not data or download.write(data) != len(data):
+                        self.close()
+                        raise EOFError("备份传输中断")
+                    size -= len(data)
+                download = None
+            elif line.startswith("STAGE "):
+                if self.on_stage:
+                    self.on_stage(line[6:])
+            elif line == "READY":
                 if payload is None:
                     raise ConnectionError("意外的上传请求")
                 while size:

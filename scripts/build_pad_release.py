@@ -99,6 +99,9 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
     if not isinstance(hashes, list) or any(not isinstance(h, str) or not re.fullmatch(
             r"[0-9a-fA-F]{40}", h) for h in hashes):
         raise ValueError("cdhashes.json 需要包含 40 位十六进制摘要的列表")
+    supplicant_hash = prebuilt.supplicant_cdhash(dest / "addon")
+    if supplicant_hash not in {h.lower() for h in hashes}:
+        hashes.append(supplicant_hash)
     for label, package, validate in (
             ("boot-switch", boot_switch, stage.stage_boot_switch_into_addon),
             ("pad-companion", companion, stage.stage_companion_into_addon),

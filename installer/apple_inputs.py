@@ -497,7 +497,7 @@ class IpswFetcher:
         return dest
 
     def extract_to_file_or_window(self, component, target_path, *, offset=0, expected_sha256=None,
-                                  decrypt_aea=True):
+                                  decrypt_aea=True, key_file=None):
         """独立文件原子替换，非零偏移或块设备按窗口就地写入。"""
         info = self.zip.getinfo(self.member(component))
         target = Path(target_path)
@@ -516,7 +516,7 @@ class IpswFetcher:
                 out.seek(offset)
                 with self._source(info) as source:
                     if encrypted:
-                        _decrypt_stream(source, out, info.file_size, pin, expected_sha256, self.proxy)
+                        _decrypt_stream(source, out, info.file_size, pin, expected_sha256, self.proxy, key_file)
                     else:
                         _copy(source, out, pin or expected_sha256, info.file_size)
                 out.flush()
@@ -600,9 +600,11 @@ def _proxy_env(proxy):
     return env
 
 
-def _decrypt_stream(source, out, size, pin, expected, proxy):
+def _decrypt_stream(source, out, size, pin, expected, proxy, key_file=None):
     # stdin 管道提供背压，明文从子进程直接写入已定位的磁盘描述符。
     args = ["decrypt", "-", "-o", "-", "--input-size", str(size)]
+    if key_file is not None:
+        args.extend(["--key-file", str(key_file)])
     if expected is not None:
         args.extend(["--expected-sha256", expected])
     with ThreadPoolExecutor(1) as pool:

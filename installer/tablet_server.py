@@ -102,8 +102,10 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
         receiving.set()
         emit("READY")
 
-    def target(name, offset, size):
+    def target(name, offset, size, digest=None):
         if runtime is not None:
+            if offset is not None:
+                return runtime.upload_path(name, offset, size, digest=digest)
             return runtime.upload_path(name, offset, size)
         if sandbox is None:
             raise PermissionError("未开放接收目录")
@@ -118,13 +120,30 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
         if verb == "info" and not rest:
             info = runtime.info() if runtime else {"model": "OPD2404", "soc": "SM8650"}
             return json.dumps(info, separators=(",", ":"))
+        if verb == "recovery-index" and runtime and not rest:
+            index = runtime.recovery_index()
+            runtime.stage_sink = lambda stage: emit("STAGE " + stage)
+            return json.dumps(index, separators=(",", ":"))
+        if verb == "recovery-file" and runtime:
+            # 导出限于本次已验证的清单和原厂 GPT/活动槽引导文件。
+            if (not runtime.session or runtime.writable or runtime.assembled
+                    or rest not in runtime.recovery_index()["files"]):
+                raise ValueError("备份文件不在本次只读事务中")
+            path = runtime.backup / rest
+            with path.open("rb") as source, sending:
+                receiving.set()
+                _write(writer, f"DATA {path.stat().st_size}\n".encode())
+                while block := source.read(CHUNK):
+                    _write(writer, block)
+                    heartbeat()
+            return "sent"
         if verb in ("recv-file", "recv-window"):
             args = shlex.split(rest)
             if len(args) != (4 if verb == "recv-window" else 3):
                 raise ValueError("接收参数无效")
             offset = int(args[1]) if verb == "recv-window" else None
             size = int(args[-2])
-            path = target(args[0], offset, size)
+            path = target(args[0], offset, size, args[-1])
             return receive(reader, path, size, args[-1], offset=offset, ready=ready)
         if verb == "accept-push" and runtime:
             tmp, dest, digest = shlex.split(rest)

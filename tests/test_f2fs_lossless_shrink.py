@@ -386,10 +386,19 @@ class OnlineBootstrapTests(TemporaryCase):
             "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn": make_valid_zap_fw(),
             "/odm/firmware/tp/23926/FW_NT36532_HUAXING.img": make_valid_nt36532_fw(seed=7),
         }
+        for name in ("amss.bin", "phy_ucode.elf", "regdb.bin", "bdwlan.elf"):
+            self.remote_files["/vendor/firmware_mnt/image/kiwi/" + name] = bytes(range(256))
         self.part_check_out = "OK"
         self.args = cli.parser().parse_args(["bootstrap", "--serial", "mock-pad", "--mode", "tablet-wizard",
                                              "--yes", "--ipsw", "not-local.ipsw", "--installer-img", str(self.img)])
         self.plan = cli.plan_bootstrap(self.args, self.info)
+        self.enterContext(patch.object(cli.prebuilt, "download_release"))
+        self.enterContext(patch.object(cli.prebuilt, "verify_release_dir", return_value={"version": self.plan["version"]}))
+        self.enterContext(patch.object(tablet, "unpack_install_assets"))
+        self.enterContext(patch.object(tablet, "_policies"))
+        self.enterContext(patch.object(cli, "_backup_online", return_value=Mock()))
+        self.enterContext(patch.object(cli, "_fetch_upstream_wcn7850", return_value={}))
+        self.start_512 = self.table.userdata.first_lba * BLOCK // 512
 
     def adb(self, argv, **kwargs):
         self.assertEqual(argv[:3], ["adb", "-s", "mock-pad"])
@@ -451,7 +460,8 @@ class OnlineBootstrapTests(TemporaryCase):
         if cmd.startswith("sha256sum "):
             return hashlib.sha256(self.tool.read_bytes()).hexdigest() + "  " + self.remote
         if cmd.startswith("/data/local/tmp/"):
-            program, anchor, count = cmd.split()
+            program, anchor, count, node = cmd.split()
+            self.assertEqual(node, "/dev/block/dm-8")
             self.assertEqual((program, anchor), (self.remote, "/data"))
             if self.fail:
                 raise subprocess.CalledProcessError(1, cmd)
@@ -462,11 +472,15 @@ class OnlineBootstrapTests(TemporaryCase):
         if cmd.startswith(("chmod ", "rm ")):
             self.assertEqual(cmd.split()[-1], self.remote)
             return ""
+        if cmd.startswith("test -e /dev/block/by-name/modem_"):
+            return "OK"
         if cmd.startswith("test -e /dev/block/by-name/super"):
             return self.part_check_out
         if cmd.startswith("find /odm/firmware/tp"):
             return "\n".join(p for p in self.remote_files if "/tp/" in p)
         return {"id -u": "0", "readlink -f /dev/block/by-name/userdata": "/dev/block/sda14",
+                "cat /sys/class/block/sda14/start": str(self.start_512),
+                "cat /sys/class/block/sda14/size": str(self.size // 512),
                 "cat /sys/class/block/sda14/uevent || true": "MAJOR=8\nMINOR=14\nPARTNAME=userdata",
                 "ls -1 /sys/class/block/sda14/holders": "dm-8", "ls -1 /sys/class/block/dm-8/slaves": "sda14",
                 "blockdev --getsize64 /dev/block/sda": str(self.total * BLOCK),
@@ -477,6 +491,20 @@ class OnlineBootstrapTests(TemporaryCase):
 
     def prepare(self):
         return cli.prepare_encrypted_userdata_online(self.info, self.args, self.plan, adb=self.adb)
+
+    def test_bad_wifi_or_shifted_mapping_blocks_even_the_first_push(self):
+        name = "/vendor/firmware_mnt/image/kiwi/regdb.bin"
+        saved = self.remote_files.pop(name)
+        with self.assertRaisesRegex(ValueError, "regdb.bin"):
+            self.prepare()
+        self.remote_files[name] = b"x"
+        with self.assertRaisesRegex(ValueError, "regdb.bin"):
+            self.prepare()
+        self.remote_files[name] = saved
+        self.start_512 += 8
+        with self.assertRaisesRegex(ValueError, "映射"):
+            self.prepare()
+        self.assertNotIn("push", self.events)
 
     def test_unknown_live_inputs_block_online_resize(self):
         props = self.live_props
@@ -516,7 +544,7 @@ class OnlineBootstrapTests(TemporaryCase):
         with patch.object(cli.prebuilt, "download_release") as download, patch.object(tablet, "fetch_apple") as apple:
             self.assertIs(cli.execute_bootstrap(self.args, self.plan, adb=self.adb, fastboot=fastboot,
                                                 transport_factory=factory), self.plan)
-            download.assert_not_called()
+            download.assert_called_once()
             apple.assert_not_called()
         factory.assert_not_called()
         self.assertIn("平板触控安装向导已启动", self.output.getvalue())
@@ -725,21 +753,27 @@ class RuntimeTests(TemporaryCase):
                 raise fs.F2fsShrinkError("模拟缩容失败")
             return replace(info, total_bytes=target, block_count=target // BLOCK)
 
-        def extract(source, directory, **kwargs):
+        def unpack(release, manifest, stage):
+            directory = stage / "boot"
             directory.mkdir()
             adt_bytes, adt_offsets = make_valid_adt_template()
-            for name in ("stage0.bin", "uefi.bin", "unixnu.toml"):
-                (directory / name).write_bytes(b"ok")
             (directory / "kernel.macho.adt").write_bytes(adt_bytes)
             (directory / "identity-offsets.json").write_text(json.dumps(adt_offsets), encoding="utf-8")
 
-        path = self.base / "sources/UniXNU/kits/XnuPrelink/fileset_segmented.py"
-        path.parent.mkdir(parents=True)
-        path.touch()
+        def compose(plan, stage):
+            (stage / "trustcache").write_bytes(b"trust")
+            (stage / "addon.bin").write_bytes(b"addon")
+
+        def prelink(plan, stage):
+            (stage / "kernel.macho").write_bytes(b"kernel")
+
         manifest = dict(version="0.4.0", archives={"boot": {"filename": "boot"}, "kernel": {}, "userland": {}})
         self.enterContext(patch.object(tablet.prebuilt, "verify_release_dir", return_value=manifest))
         self.enterContext(patch.object(assemble, "verify_release_dir", return_value=manifest))
-        self.enterContext(patch.object(tablet.prebuilt, "extract_archive", extract))
+        self.enterContext(patch.object(tablet, "unpack_install_assets", unpack))
+        self.enterContext(patch.object(assemble, "_compose", compose))
+        self.enterContext(patch.object(assemble, "_prelink", prelink))
+        self.enterContext(patch("tools.boot_hook.hook_boot_image", side_effect=lambda **kw: kw["android_path"].read_bytes()))
         self.enterContext(patch.object(tablet, "_policies"))
         def which(tool):
             if encrypted:
@@ -752,6 +786,8 @@ class RuntimeTests(TemporaryCase):
         self.enterContext(patch.object(fs, "shrink_f2fs_volume", shrink))
         probe = self.enterContext(patch.object(fs, "probe_f2fs_volume", return_value=info))
         self.runtime.execute("unlock-disk", self.params)
+        for name in assemble.BOOT_INPUTS:
+            (self.runtime.cache / name).write_bytes(b"input")
         self.assertEqual(probe.call_count, int(not erase))
         if tamper:
             self.node.write_bytes(b"e" * 8191 + b"!")
@@ -800,11 +836,11 @@ class RuntimeTests(TemporaryCase):
                         stream.write(b"X")
             if name == "build_boot_fat":
                 plan.boot_device.write_bytes(b"boot")
-            if name == "hook_boot_a":
-                (runtime.work / "boot_a.img").write_bytes(self.disk.parts["boot_a"])
 
         seed = tablet.macos_seed
-        with (patch.object(assemble, "_LocalRunner", return_value=Mock(side_effect=stage)),
+        runner = Mock(side_effect=stage, stage=self.base, outputs={})
+        runner.candidate.side_effect = lambda key, path: runner.outputs.setdefault(key, path)
+        with (patch.object(assemble, "_LocalRunner", return_value=runner),
               patch.object(seed, "copy_tree", wraps=seed.copy_tree) as copy_tree,
               patch.object(tablet.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(tablet, "_stage_partition")):

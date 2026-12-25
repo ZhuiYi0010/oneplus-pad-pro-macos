@@ -362,7 +362,12 @@ class _Transaction:
         self.step("preflight", lambda: None)
 
     def step(self, name, action):
+        progress = getattr(self.t, "step_progress", None)
+        if progress and name not in self.state.completed_steps and name not in ("preflight", "complete"):
+            progress("tx_start:" + name)
         self.state.step(self.work, name, action)
+        if progress and name not in ("preflight", "complete"):
+            progress("tx:" + name)
 
     def partition(self, target, *, on_gpt_written=None):
         def apply():
@@ -417,6 +422,8 @@ def _install(tx):
         print("当前为只读预览，未写入任何分区；确认无误后添加 --execute 执行。")
         return plan
     _need(erase != keep, "执行需要 --erase-userdata 或 --keep-android-data")
+    if erase and hasattr(t, "check_metadata_target"):
+        t.check_metadata_target()
     paths = {k: _input(opts, k) for k in ("root_image", "data_image", "esp_image")}
     if mode == "stage0":
         paths.update(stage0=_input(opts, "stage0"), uefi=_input(opts, "uefi"))
@@ -574,6 +581,8 @@ def _restore(tx):
         print("只读预览")
         return table
     _need(_opt(opts, "erase_userdata") is True, "恢复需要 --erase-userdata")
+    if hasattr(t, "check_metadata_target"):
+        t.check_metadata_target()
     tx.start(table, folder, dict(manifest=file_sha256(folder / "manifest.json")))
     if "complete" in tx.state.completed_steps:
         return tx.finish()
@@ -600,9 +609,18 @@ def _restore(tx):
             _need(t.digest(name, t.partition_size(name)) == hashes[filename], f"{name} 恢复后发生变化")
         else:
             tx.step("restore_" + name, lambda name=name, filename=filename: _write(t, name, folder / filename, hashes[filename]))
-    tx.partition(table)
-    for name in ("userdata", "metadata"):
-        tx.step("erase_" + name, lambda name=name: t.erase(name))
+    # 平板的恢复入口依赖当前 ESP。先清空并核实各数据区及 metadata，
+    # 将原厂 GPT 切换作为最后一步，恢复后无需再定位已消失的双系统标签。
+    discard = getattr(t, "discard_installed_volume", None)
+    if discard and tx.layout == "installed_v2":
+        for name in ("userdata", "unixnu-root", "unixnu-data"):
+            tx.step("erase_" + name, lambda name=name: discard(tx.before, name))
+        tx.step("erase_metadata", lambda: t.erase("metadata"))
+        tx.partition(table)
+    else:
+        tx.partition(table)
+        for name in ("userdata", "metadata"):
+            tx.step("erase_" + name, lambda name=name: t.erase(name))
     return tx.finish()
 
 

@@ -24,7 +24,7 @@ GIB = layout.GIB
 HOST = Path("/run/installer-host")
 
 
-def parse_scan(text, limit=12):
+def parse_scan(text, limit=8):
     """按信号取每个可显示 SSID 的最强接入点，保留名称中的空格。"""
     found = {}
     for block in re.split(r"(?m)^BSS\s+", text)[1:]:
@@ -42,16 +42,15 @@ def parse_scan(text, limit=12):
         strength = max(0, min(100, round(2 * (float(signal[1]) + 100))))
         secure = bool(re.search(r"(?m)^\s*(?:RSN:|WPA:|capability:.*\bPrivacy\b)", block))
         is_sae = bool(re.search(r"(?m)^\s*\*\s*Authentication suites:.*\bSAE\b", block))
+        suites = re.findall(r"(?m)^\s*\*\s*Authentication suites:\s*(.+)$", block)
+        if suites and not any(re.search(r"\b(?:PSK|SAE)\b", s) for s in suites):
+            continue  # 不将企业认证、OWE 等不支持的网络显示为个人密码网络
         entry = dict(ssid=ssid, signal=strength, secure=int(secure or is_sae))
         if is_sae:
             entry["security"] = "wpa3-sae"
         prev = found.get(ssid)
         if prev is None or strength > prev["signal"]:
-            if prev and prev.get("security") == "wpa3-sae":
-                entry.update(secure=1, security="wpa3-sae")
             found[ssid] = entry
-        elif is_sae:
-            prev.update(secure=1, security="wpa3-sae")
     return sorted(found.values(), key=lambda item: -item["signal"])[:limit]
 
 
@@ -250,6 +249,8 @@ class WizardController:
         try:
             # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
             tablet_setup.wifi_config(ssid, psk, security=sec)
+            if self.action == "install":
+                macos_seed.format_wifi_profile(ssid, psk, security=sec)
         except ValueError:
             self.network("join_failed")
             return
@@ -428,12 +429,12 @@ class WizardController:
         watcher = threading.Thread(target=monitor, daemon=True)
         watcher.start()
         try:
-            for line in stream:
+            for line in getattr(stream, "buffer", stream):
                 stripped = line.strip()
                 if not stripped:
                     continue
                 try:
-                    payload = json.loads(stripped)
+                    payload = json.loads(stripped.decode("utf-8") if isinstance(stripped, bytes) else stripped)
                 except (ValueError, UnicodeDecodeError):
                     continue
                 if not isinstance(payload, dict):

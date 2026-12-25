@@ -388,6 +388,33 @@ def _prelink_file(stage, relative):
     raise ValueError(f"缺少预链接文件 {relative}")
 
 
+def validate_prelink_inputs(stage):
+    kit = _prelink_file(stage, "kits/XnuPrelink/fileset_segmented.py").parent
+    profile = _prelink_file(stage, Path("profiles/os") / BOARD["board"]["os_profile"] / "profile.toml")
+    with profile.open("rb") as stream:
+        defaults = tomllib.load(stream)["kernel"]["prelink"]
+    natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
+    if len(natives) != 1:
+        raise ValueError("内核包需要唯一的 mach.* 原生内核")
+    roots = defaults.get("roots")
+    if not isinstance(roots, list) or not roots or not all(isinstance(r, str) and r.strip() for r in roots):
+        raise ValueError("预链接配置缺少有效的 roots")
+    record = stage / "kernel/startup.o.json"
+    data = json.loads(record.read_text(encoding="utf-8").rstrip().removesuffix(","))
+    args = data.get("arguments") if isinstance(data, dict) else None
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        raise ValueError("startup.o.json 缺少有效的编译参数")
+    required = {"-mkernel", "-fptrauth-function-pointer-type-discrimination", "-fptrauth-block-descriptor-pointers"}
+    defines = {arg[2:] for arg in args if arg.startswith("-D")}
+    defines.update(value for flag, value in zip(args, args[1:]) if flag == "-D")
+    if (not required <= set(args) or "XNU_BOARD_OPD2404=1" not in defines
+            or not any(arg.startswith("--target=arm64e-apple-") for arg in args)):
+        raise ValueError("startup.o.json 与本板 arm64e 内核编译参数不匹配")
+    if not natives[0].stat().st_size:
+        raise ValueError("原生内核为空")
+    return kit, roots, natives[0]
+
+
 def _prelink(plan, stage):
     cache = plan.inputs["KernelCache"]
     spec = BOARD["kernel"]["prelink"]
@@ -396,13 +423,7 @@ def _prelink(plan, stage):
         cache = decode_kernelcache(cache.read_bytes(), stage / "kernelcache.decompressed", expected_sha256=pin)
     elif file_sha256(cache) != pin:
         raise ValueError("KernelCache 与板级摘要不匹配")
-    kit = _prelink_file(stage, "kits/XnuPrelink/fileset_segmented.py").parent
-    profile = _prelink_file(stage, Path("profiles/os") / BOARD["board"]["os_profile"] / "profile.toml")
-    with profile.open("rb") as stream:
-        defaults = tomllib.load(stream)["kernel"]["prelink"]
-    natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
-    if len(natives) != 1:
-        raise ValueError("内核包需要唯一的 mach.* 原生内核")
+    kit, roots, native = validate_prelink_inputs(stage)
     # 板级脚本以自身位置定位工具与编译记录，隔离复制以免改写源码树。
     tree = stage / "prelink"
     script = tree / spec["tool"]
@@ -412,10 +433,10 @@ def _prelink(plan, stage):
     record = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
     record.parent.mkdir(parents=True)
     shutil.copyfile(stage / "kernel/startup.o.json", record)
-    cmd = [sys.executable, script, "--kernel", natives[0], "--prelinked", cache,
+    cmd = [sys.executable, script, "--kernel", native, "--prelinked", cache,
            "--slide=0", "--page-size", str(BOARD["arch"]["page_size"]),
            "--early-security-init", spec["early_security_init"]]
-    for name in defaults["roots"]:
+    for name in roots:
         cmd.extend(["--root", name])
     subprocess.run([*cmd, "--output", stage / "kernel.macho"], check=True, cwd=tree)
     if not (stage / "kernel.macho").is_file():
@@ -603,7 +624,7 @@ def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict, *, require_h
         if require_hw:
             raise ValueError(f"解析本机设备树物理内存布局失败: {exc}") from exc
         return
-    # 支持跨 4 GiB 边界的单个连续大内存段及非连续多高段，拒绝重叠段与巨型未映射空洞
+    # 低段可独立映射，高地址引导窗口必须连续。dram-size 描述地址跨度。
     envelope = device_firmware.memory_envelope(banks, require_hw=require_hw)
     if envelope is None:
         return
@@ -652,7 +673,7 @@ def _read_existing_adt_chip_id(previous_adt_path: Path) -> str | None:
     return ecid
 
 
-def _stamp(plan, stage):
+def _stamp(plan, stage, *, verified_fw=None):
     """先按模板写入设备身份并按本机真实硬件注入内存跨度与专有固件，升级时继承旧 ESP 既有芯片标识与根策略。"""
     boot = stage / "boot"
     adt = bytearray((boot / "kernel.macho.adt").read_bytes())
@@ -692,14 +713,22 @@ def _stamp(plan, stage):
         _apply_live_memory_envelope(adt, chosen_props, require_hw=require_hw)
         _set_adt_property(adt, (), "serial-number", plan.identity["board_serial"].encode("ascii") + b"\x00")
         _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(plan.identity["unique_chip_id"]))
-        fw_blobs = device_firmware.collect_macos_adt_firmware(
-            slot=plan.slot,
-            labels_dir=os.environ.get("CAIHONG_PARTLABELS_DIR", "/dev/disk/by-partlabel"),
-            linux_fw_dir=os.environ.get("CAIHONG_LINUX_FW_DIR", "/run/fw"),
-            reference_utc=plan.reference_utc,
-            reference_utc_anchor=plan.reference_utc_anchor,
-            live_fdt_path=os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"),
-        )
+        if verified_fw is not None:
+            fw_blobs = dict(verified_fw)
+            fw_blobs.pop("opd2404-rtc-calibration", None)
+            rtc = device_firmware.collect_rtc_calibration_blob(
+                reference_utc=plan.reference_utc, reference_utc_anchor=plan.reference_utc_anchor)
+            if rtc:
+                fw_blobs["opd2404-rtc-calibration"] = rtc
+        else:
+            fw_blobs = device_firmware.collect_macos_adt_firmware(
+                slot=plan.slot,
+                labels_dir=os.environ.get("CAIHONG_PARTLABELS_DIR", "/dev/disk/by-partlabel"),
+                linux_fw_dir=os.environ.get("CAIHONG_LINUX_FW_DIR", "/run/fw"),
+                reference_utc=plan.reference_utc,
+                reference_utc_anchor=plan.reference_utc_anchor,
+                live_fdt_path=os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"),
+            )
         for prop_name, blob in sorted(fw_blobs.items()):
             _set_adt_property(adt, ("chosen",), prop_name, blob)
         if require_hw:
@@ -724,6 +753,8 @@ def _stamp(plan, stage):
             _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(existing_ecid))
         elif ecid_status == "invalid":
             raise ValueError("已安装的旧版 EFI/UniXNU/Payloads/kernel.macho.adt 损坏或芯片标识全零，已中止升级以防止静默变更设备身份")
+        elif ecid_status == "absent_prop" and require_hw:
+            raise ValueError("旧版 ADT 缺少 unique-chip-id，无法安全继承设备身份")
         elif ecid_status == "absent_file" and require_hw:
             raise ValueError("已安装的旧版 EFI 缺少 UniXNU/Payloads/kernel.macho.adt，无法核实既有设备身份")
         # 升级不改根窗口，保留与当前窗口匹配的策略。

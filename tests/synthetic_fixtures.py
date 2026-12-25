@@ -12,22 +12,32 @@ def make_supplicant(addon, *, interval=1):
     binary, config, daemon = (addon / name for name in prebuilt.WIFI_SUPPLICANT)
     for path in (binary, config, daemon):
         path.parent.mkdir(parents=True, exist_ok=True)
-    binary.write_bytes(b"fixture-supplicant")
+    from unittest.mock import patch
+    from scripts import build_pad_boot_switch as switch
+    from tests.test_boot_handoff_policy import signed_fixture
+
+    ident = "org.unixnu.wifi.supplicant"
+    with patch.object(switch, "IDENT", ident):
+        content, digest = signed_fixture()
+    binary.write_bytes(content)
     binary.chmod(0o755)
-    config.write_bytes(b"update_config=0\n")
-    daemon.write_bytes(plistlib.dumps({"Label": "org.unixnu.wifi.supplicant",
-                                      "ThrottleInterval": interval}))
+    config.write_bytes(b"ap_scan=1\n")
+    daemon.write_bytes(plistlib.dumps(dict(
+        Label=ident, ThrottleInterval=interval, RunAtLoad=True, KeepAlive=True,
+        ProgramArguments=["/private/var/ngpu/bin/unixnu-wpa_supplicant", "-Dsheng", "-ien0",
+                          "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"])))
+    return digest
 
 
 def make_board_userland(root):
     from scripts import build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service
     from tests.test_osk_and_bare_tablet_seed import signed_package
 
-    make_supplicant(root / "addon")
+    supplicant = make_supplicant(root / "addon")
     modules = (build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service)
     hashes = [signed_package(module, root / name)
               for name, module in zip(prebuilt.BOARD_PACKAGES, modules, strict=True)]
-    (root / "cdhashes.json").write_text(json.dumps(hashes), encoding="utf-8")
+    (root / "cdhashes.json").write_text(json.dumps(hashes + [supplicant]), encoding="utf-8")
 
 
 def pack_adt_prop(name: str, val: bytes) -> bytes:
