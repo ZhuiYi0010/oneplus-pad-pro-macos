@@ -127,7 +127,7 @@ static int pad_boot_next SYSCTL_HANDLER_ARGS
         if (target > STAGE0_ID_FASTBOOT) return EINVAL;
     }
     if (__atomic_test_and_set(&sdamBusy, __ATOMIC_ACQUIRE)) return EBUSY;
-    int error = sdamRequest(req->newptr != nullptr, target);
+    int error = sdamRequest(req->newptr != 0, target);
     __atomic_clear(&sdamBusy, __ATOMIC_RELEASE);
     if (error || req->newptr) return error;
     return SYSCTL_OUT(req, targets[target], strlen(targets[target]) + 1);

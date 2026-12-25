@@ -101,6 +101,14 @@ def main():
     board_power = DEVICE / "package/PadLegacyFramebufferPower.inc"
     board_mode = DEVICE / "package/PadLegacyDigitalMode.inc"
     display_source = (driver_dir / "NativeLegacyDisplay.cpp").read_text()
+    # 兼容上游 GopFramebuffer e711666 将默认轮询间隔由 200us 收紧为 100us 的锚点变更（后续会被板级 fence 逻辑完整接管）。
+    if ("        fenceTimer->setTimeoutUS(200);" not in display_source
+            and display_source.count("        fenceTimer->setTimeoutUS(100);") == 1):
+        display_source = display_source.replace(
+            "        fenceTimer->setTimeoutUS(100);",
+            "        fenceTimer->setTimeoutUS(200);",
+            1,
+        )
     queue_start = display_source.index("    // swap_wait_gated gives up on a swap")
     queue_end = display_source.index("\n    }\n#endif", queue_start) + len("\n    }")
     if display_source[queue_start:queue_end].count("bool cancelSwapsAfterTimeout() override") != 1:

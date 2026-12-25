@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #if defined(XNU_PAD_A750_GMU_FIRMWARE)
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include "AdrenoFirmware.h"
 #include "PadA750HfiSource.h"
 #include "NativeAdrenoSha256.h"

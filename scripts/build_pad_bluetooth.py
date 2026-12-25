@@ -169,8 +169,8 @@ def firmware_properties():
 
 
 
-def add_bluetooth_properties(data, *, encoding, use_stock_address=False):
-    """Publish the boot-time radio identity and stock firmware before launchd."""
+def add_bluetooth_properties(data, *, encoding, use_stock_address=False, include_firmware=True):
+    """Publish the boot-time radio identity and (when requested) stock firmware before launchd."""
     if encoding not in (1, 3):
         raise ValueError("Unknown caihong Bluetooth transport encoding")
     nodes = {}
@@ -221,7 +221,10 @@ def add_bluetooth_properties(data, *, encoding, use_stock_address=False):
     legacy_address = bytes(address)
     if use_stock_address:
         address = stock_address()
-    additions = dict(firmware_properties().values())
+    elif "mac-address-bluetooth0" in chosen[3] and chosen[3]["mac-address-bluetooth0"][1] == 6:
+        mac_off, mac_len = chosen[3]["mac-address-bluetooth0"]
+        address = bytes(data[mac_off:mac_off + mac_len])
+    additions = dict(firmware_properties().values()) if include_firmware else {}
     additions["mac-address-bluetooth0"] = bytes(address)
     # The stock macOS 26C5035r transport selector returns 3 for UART.
     properties = {"name": b"bluetooth\0", "compatible": b"qcom,wcn7850-bt\0", "device_type": b"bluetooth\0",
