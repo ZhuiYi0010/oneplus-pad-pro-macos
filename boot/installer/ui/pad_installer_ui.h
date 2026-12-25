@@ -110,7 +110,12 @@ struct pad_ui_state {
 
     /* Error & USB host takeover */
     char error_code[32];
-    char error_detail[256];
+    char error_detail[768];
+    char disk_lock[16];
+    char undo_dir[128];
+    int rollback_pending;
+    int install_incomplete;
+    int wifi_edited;
     char host_status[64];
 };
 

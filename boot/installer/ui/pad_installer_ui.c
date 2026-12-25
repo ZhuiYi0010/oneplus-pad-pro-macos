@@ -277,6 +277,8 @@ static void render_welcome(void)
 
     draw_card_btn("act_upgrade", 1560, 320, 1280, 340,
                   L("无损升级现有 macOS", "Upgrade Existing macOS"),
+                  g_st.install_incomplete ?
+                  L("新装提交未确认，升级已停用，请先核对分区与引导", "Install not verified. Check partitions and boot.") :
                   L("保留所有个人数据，自动将旧版启动槽备份至回退目录",
                     "Keeps user data and backs up previous boot slot for rollback"),
                   0, g_st.can_upgrade, COL_ACCENT);
@@ -563,8 +565,8 @@ static void render_done(void)
     if (strcmp(g_st.action, "recover-gpt") == 0) {
         draw_header(L("分区表已恢复并核验", "GPT repair verified"));
         draw_text_centered_px(sx(160), sy(640), sx(2680), sy(100),
-            L("引导未改写。请先检查分区与引导，后续可选择升级或恢复原厂。",
-              "Boot image unchanged. Check partitions and boot before upgrading or restoring."), 1, COL_FG, COL_BG);
+            L("仅修复了分区表。新装尚未提交，请先核查，或明确选择恢复原厂。",
+              "Only GPT was repaired. Verify the unfinished install or choose factory restore."), 1, COL_FG, COL_BG);
         draw_pill_btn("btn_back", 240, 1880, 520, 108, L("返回菜单", "Back to Home"), 0, 1);
         return;
     }
@@ -590,11 +592,23 @@ static void render_error(void)
                      : (strcmp(g_st.error_code, "ota_snapshot") == 0
                             ? L("检测到未合并完成的系统 OTA 动态快照，请先开机进入原厂桌面等待合并完成",
                                 "Pending Android OTA snapshot merge detected; boot Android desktop to finish merging")
-                            : L("执行已中止，内置闪存写权限已重新锁定为只读",
-                                "Execution stopped; internal storage write access has been re-locked read-only")),
+                            : L("执行已中止，请核对下方磁盘状态", "Operation stopped. Check storage status below.")),
                  1, COL_AMBER, COL_SURFACE);
-    if (g_st.error_detail[0]) {
-        draw_text_px(sx(320), sy(660), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
+    const int locked = !strcmp(g_st.disk_lock, "readonly");
+    const char *status = locked ? L("已回读确认内置闪存只读", "Internal storage verified read-only")
+        : !strcmp(g_st.disk_lock, "writable")
+            ? L("警告，内置闪存仍可写，请保持供电", "Warning, storage is writable. Keep power connected.")
+            : L("未能确认内置闪存只读，请保持供电", "Read-only state unknown. Keep power connected.");
+    draw_text_px(sx(320), sy(650), sx(2680), status, 1, locked ? COL_FG : COL_AMBER, COL_SURFACE);
+    if (g_st.error_detail[0])
+        draw_text_px(sx(320), sy(800), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
+    if (g_st.rollback_pending) {
+        draw_text_px(sx(320), sy(930), sx(2680),
+                     L("回滚未完成，已暂停超时重启。请连接电脑运行 export-undo",
+                       "Rollback incomplete. Auto-reboot paused. Connect USB and run export-undo."),
+                     1, COL_AMBER, COL_SURFACE);
+        draw_text_px(sx(320), sy(1080), sx(2680), g_st.undo_dir, 0, COL_FG, COL_SURFACE);
+        return;
     }
     draw_pill_btn("btn_back", 240, 1880, 440, 108, L("返回主界面", "Back to Home"), 0, 1);
     draw_pill_btn("btn_reboot_fb", 2240, 1880, 520, 108, L("重启至 Fastboot", "Reboot Fastboot"), 1, 1);
@@ -703,7 +717,7 @@ static void parse_wifi_array(const char *line)
         json_get_str(p, "security", mode, sizeof(mode));
         item->security = !strcmp(mode, "wpa3-sae") ? 2u : item->secure ? 1u : 3u;
         if (item->ssid[0]) {
-            if (!g_st.selected_ssid[0]) {
+            if (!g_st.wifi_edited && !g_st.selected_ssid[0]) {
                 wifi_security = item->security;
                 snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", item->ssid);
             }
@@ -778,6 +792,8 @@ static void activate_button(const char *id)
     }
     if (strcmp(id, "btn_scan") == 0) { emit_json("{\"event\":\"scan_wifi\"}"); return; }
     if (strcmp(id, "btn_security") == 0) {
+        memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
+        g_st.wifi_edited = 1;
         wifi_security = (wifi_security + 1) % 4;
         render_all();
         return;
@@ -788,6 +804,7 @@ static void activate_button(const char *id)
             if (strcmp(g_st.selected_ssid, g_st.wifi_list[idx].ssid) != 0 ||
                 wifi_security != g_st.wifi_list[idx].security)
                 memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
+            g_st.wifi_edited = 1;
             wifi_security = g_st.wifi_list[idx].security;
             snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", g_st.wifi_list[idx].ssid);
             render_all();
@@ -847,6 +864,7 @@ static void activate_button(const char *id)
         char *dst = g_st.psk_buf;
         size_t cap = sizeof(g_st.psk_buf);
         if (g_st.active_field == FIELD_SSID) {
+            g_st.wifi_edited = 1;
             dst = g_st.selected_ssid; cap = 33U;
         } else if (g_st.active_field == FIELD_PROXY) {
             dst = g_st.proxy_buf; cap = sizeof(g_st.proxy_buf);
@@ -898,6 +916,8 @@ static void activate_button(const char *id)
                 dst[len + 1] = '\0';
             }
         }
+        if (dst == g_st.selected_ssid && strlen(dst) != len)
+            memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
         render_all();
     }
 }
@@ -987,7 +1007,15 @@ static int apply_stdin_line(const char *line)
     json_get_str(line, "code", g_st.error_code, sizeof(g_st.error_code));
     json_get_str(line, "detail", g_st.error_detail, sizeof(g_st.error_detail));
     json_get_str(line, "status", g_st.host_status, sizeof(g_st.host_status));
-    if (json_get_str(line, "ssid", tmp, sizeof(tmp)) && tmp[0]) {
+    if (g_st.screen == SCREEN_ERROR) {
+        g_st.disk_lock[0] = g_st.undo_dir[0] = 0;
+        g_st.rollback_pending = 0;
+        json_get_str(line, "disk_lock", g_st.disk_lock, sizeof(g_st.disk_lock));
+        json_get_str(line, "undo_dir", g_st.undo_dir, sizeof(g_st.undo_dir));
+        if (json_get_int(line, "rollback_pending", &v)) g_st.rollback_pending = v;
+    }
+    if (g_st.screen == SCREEN_CONFIRM && json_get_str(line, "selected_ssid", tmp, sizeof(tmp)) && tmp[0]) {
+        if (strcmp(g_st.selected_ssid, tmp)) memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
         snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%.63s", tmp);
     }
     if (json_get_str(line, "account_user", tmp, sizeof(tmp)) && tmp[0]) {
@@ -1001,6 +1029,7 @@ static int apply_stdin_line(const char *line)
     if (json_get_int(line, "charging", &v)) g_st.charging = v;
     if (json_get_int(line, "unlocked", &v)) g_st.unlocked = v;
     if (json_get_int(line, "ota_snapshot", &v)) g_st.ota_snapshot = v;
+    if (json_get_int(line, "install_incomplete", &v)) g_st.install_incomplete = v;
     if (json_get_int(line, "can_upgrade", &v)) g_st.can_upgrade = v;
     if (json_get_int(line, "can_restore", &v)) g_st.can_restore = v;
     if (json_get_int(line, "keep_android", &v)) g_st.keep_android = v;

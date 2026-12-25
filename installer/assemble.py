@@ -508,6 +508,9 @@ def _compose_components(inputs, stage, *, install_id=None):
         marker.write_bytes((install_id + "\n").encode("ascii"))
         entries[name] = marker
         modes[name] = 0o644
+    # The kernel consumer rejects the entire archive at the first bad entry.
+    if len(entries) > 4096 or any(".." in name or len(name.encode()) >= 160 for name in entries):
+        raise ValueError("插件数量或路径超出内核加载限制")
     with (stage / "addon.bin").open("wb") as out:
         out.write(bytes(24))
         for name, source in sorted(entries.items()):
