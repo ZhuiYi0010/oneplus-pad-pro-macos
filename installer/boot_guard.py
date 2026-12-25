@@ -41,6 +41,13 @@ def decode(record: bytes, slot: int = -1) -> BootGuard | None:
     return BootGuard(*counts, sequence, slot)
 
 
+def initial_image(size: int) -> bytes:
+    """Sequence 1 is the unbooted install. Only the first Darwin handoff can produce 2."""
+    if size < 2 * SLOT_BYTES:
+        raise ValueError("启动计数分区过小")
+    return encode(BootGuard(sequence=1)).ljust(size, b"\0")
+
+
 def load(data: bytes) -> BootGuard:
     """读取分区前两个槽，按有符号 32 位序号差处理回绕。"""
     current = BootGuard()

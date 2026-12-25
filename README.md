@@ -7,7 +7,7 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.6.14-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![version](https://img.shields.io/badge/version-0.6.16-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
@@ -15,13 +15,13 @@
 
 > **预览版**：涉及分区调整与底层引导操作存在数据丢失风险，操作前请务必全量备份平板数据，并阅读文末[免责声明](#免责声明)。
 
-当前已完整实机验证的机型为 **一加平板 Pro 国行版（`OPD2404`，16 GB + 512 GB，骁龙 8 Gen 3 / `SM8650`）**；同型号其他内存与存储配置及海外版 **OnePlus Pad 2（`OPD2403`）** 已在通用安装器与设备树层兼容，尚未经维护者逐台实机验证。
+当前已完整实机验证的机型为 **一加平板 Pro 国行版（`OPD2404`，16 GB + 512 GB，骁龙 8 Gen 3 / `SM8650`）**；同型号其他内存与存储配置及海外版 **OnePlus Pad 2（`OPD2403`）** 可按机型和项目号进入兼容性检查。0.6.16 的跨机型结果来自离线验证，仍需分别核对实机引导、面板和固件。
 
 ## 亮点
 
 - **原生 16 KiB 内存页裸机运行**：XNU 内核以原生 16 KiB CPU 页直接驱动硬件，不经过虚拟化层；八颗 CPU 核心（6 性能 + 2 能效）全部启用，保留 Apple 原装 System / Preboot / Cryptex 卷零用户态修改。
 - **零 Vulkan 原生 Metal 3 图形加速**：基于上游 `NativeMetal`（并行着色器编译与 Mesa `ir3` 优化）构建纯原生 Adreno 750 图形管线（系统识别为 `Metal 3`），支持全程零错误 `UBWC 4.0` 硬件压缩直扫、Apple Metal 性能浮层（`MTL_HUD_ENABLED=1`）与 3D 硬件渲染。
-- **144 Hz 广色域内屏与 USB-C 外接双屏**：12.1 英寸 3K（`3000×2120`）内屏支持 30 / 48 / 50 / 60 / 90 / 120 / 144 Hz 七档原生刷新率切换、Display P3 广色域与 HDR（PQ / HLG）动态色彩空间、非缩放硬件图层翻转及原生亮度调节；支持经 USB-C DisplayPort AltMode 输出外接显示器与外接音频。
+- **144 Hz 内屏与 USB-C 外接双屏**：12.1 英寸 3K（`3000×2120`）内屏支持 30 / 48 / 50 / 60 / 90 / 120 / 144 Hz 七档原生刷新率切换、默认 RGB 和 sRGB 两种 SDR 模式、非缩放硬件图层翻转及原生亮度调节；支持经 USB-C DisplayPort AltMode 输出外接显示器与外接音频。
 - **完整键鼠笔与免外设软键盘生态**：支持多点触控屏、压感与倾斜主动手写笔及磁吸无线充电；官方磁吸键盘支持有线 Pogo 触点与无线蓝牙约 1 秒双模自动切换及五指原生触控板；无实体键盘裸机自带自动屏幕软键盘（`pad-osk`）。
 - **影音、网络与系统生态齐备**：支持 6 扬声器外放、4K 视频硬件解码与 H.264/HEVC 硬件编码、前后双摄像头（后摄支持自动对焦）、原生 `en0` Wi-Fi 顶栏切网与休眠重连、SMB 网络文件共享，可登录 Apple 账户使用 App Store、iCloud 与 Apple Music。
 - **直连 UFS 4.0 双系统共存与一键装机**：启用 UFS 4.0 多队列并发读写与内联加密加速，与原厂 Android 双系统共存；支持保留原厂 Android 数据的 F2FS 在线无损缩容、A/B 活动槽自动跟随及引导成功持久化标记、Windows 免 Linux 一键引导与一键恢复原厂 Android。
@@ -46,8 +46,8 @@
 
 | 状态 | 功能 | 说明 |
 | :---: | --- | --- |
-| ✅ | 内屏与图形 | Adreno 750 零 Vulkan `NativeMetal`（`Metal 3`）硬件加速，3000×2120 支持 30~144 Hz 七档刷新率、Display P3 广色域、HDR（PQ / HLG）、非缩放硬件图层翻转与零错误 `UBWC 4.0` 压缩扫描 |
-| ✅ | 外接显示器 | 支持 USB-C DisplayPort AltMode 双屏画面输出、对等色彩与 HDR 模式、断链重训练、分辨率切换与 DP 外接音频 |
+| ✅ | 内屏与图形 | Adreno 750 零 Vulkan `NativeMetal`（`Metal 3`）硬件加速，3000×2120 支持 30~144 Hz 七档刷新率、8 位 SDR 输出、非缩放硬件图层翻转与 `UBWC 4.0` 压缩扫描 |
+| ✅ | 外接显示器 | 支持 USB-C DisplayPort AltMode 双屏画面输出、8 位 SDR 模式、断链重训练、分辨率切换与 DP 外接音频 |
 | ✅ | 亮度与合盖 | 原生控制中心与快捷键 11-bit 背光调节；支持霍尔磁吸皮套防抖合盖熄屏与开盖唤醒 |
 | ✅ | 触控屏与手写笔 | 多点触控与主动手写笔（压感、倾斜识别、侧键），支持手写笔磁吸无线充电 |
 | ✅ | 官方键盘与触控板 | 支持有线 Pogo 触点与无线蓝牙双模约 1 秒自动切换、唤醒重握手、五指原生触控板手势及配件电量上报 |
@@ -139,7 +139,7 @@ python3 tools/build_installer_rootfs.py --check-lock
 
 ```text
 一加平板 Pro（OPD2404 / OPD2403 · 骁龙 8 Gen 3）
-│  原厂引导程序 XBL → ABL（已解锁，活动槽 A 或 B 自动跟随并持久化标记启动成功）
+│  原厂引导程序 XBL → ABL（已解锁，跟随 A 或 B 槽，通过双表验证后标记启动成功）
 │
 └─▶ Stage 0 前置双系统引导（驻留活动槽 boot 分区，完整内嵌原厂 Android 内核镜像）
      ├─▶ 按住音量下 / 状态栏选择 Android ──▶ 零损耗直启原厂 Android

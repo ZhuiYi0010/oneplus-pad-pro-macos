@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """绑定单一 USB 序列号的 ADB、Recovery 与 Fastboot 传输。"""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -14,11 +15,25 @@ from uuid import uuid4
 
 from scripts import pad_device_identity
 from . import boot_guard, boot_slot
-from .baseline import android_ota_snapshot_pending, inspect_android_ota_snapshot, normalize_slot
+from .baseline import (android_hardware, android_version_fields, android_ota_snapshot_pending, flash_unlocked,
+                       inspect_android_ota_snapshot, normalize_slot, ram_class)
 from .layout import GIB, SECTOR, START, region_sizes
-from .state import file_sha256
+from .state import atomic_write, file_sha256
+
+
+def _zero_digest(length):
+    digest = hashlib.sha256()
+    zero = bytes(1 << 20)
+    while length:
+        size = min(length, len(zero))
+        digest.update(zero[:size])
+        length -= size
+    return digest.hexdigest()
+
 
 DISK = "/dev/block/sda"
+REMOTE_HOLD = "/tmp/opd2404-boot-lun-hold"
+HOLD_STATUS = f"if [ -e {REMOTE_HOLD} ]; then echo 1; else echo 0; fi"
 BY_NAME = "/dev/block/by-name/"
 SWITCH = Path(__file__).resolve().parents[1] / "userland/boot-switch/android/pad-boot-switch.sh"
 
@@ -42,11 +57,13 @@ def detect_android_su(shell):
 
 _OTA_PROBE = r"""set -e
 # inspect /metadata/ota/state and active Virtual A/B snapshot status
+[ -r /sys/block ] && [ -x /sys/block ] || exit 1
 for dm in /sys/block/dm-*; do
     [ -d "$dm" ] || continue
     name=$(cat "$dm/dm/name")
+    [ -n "$name" ] || exit 1
     case "$name" in
-        *cow*) holders=$(ls -1 "$dm/holders")
+        *[cC][oO][wW]*) holders=$(ls -1 "$dm/holders")
                if [ -n "$holders" ]; then printf 'cow:%s\n' "$name"; fi ;;
     esac
 done
@@ -82,6 +99,13 @@ else
                     printf 'meta_err:metadata_unreadable\n'
                 fi
             else
+                # An unmountable volume can only be exempted after a full,
+                # bounded, byte-for-byte zero check of the block device.
+                bytes=$(blockdev --getsize64 "$meta_dev" 2>/dev/null || true)
+                if [ -n "$bytes" ] && [ "$bytes" -gt 0 ] && [ "$bytes" -le 134217728 ]; then
+                    digest=$(sha256sum "$meta_dev" 2>/dev/null || true)
+                    printf 'blank_check:%s:%s\n' "$bytes" "${digest%% *}"
+                fi
                 printf 'meta_err:metadata_unmounted\n'
             fi
         fi
@@ -136,6 +160,9 @@ if [ -n "$meta_root" ]; then
     if [ -L "$meta_root/ota" ] || { [ -e "$meta_root/ota" ] && [ ! -d "$meta_root/ota" ]; }; then
         printf 'meta_err:ota_not_dir\n'
     elif [ -d "$meta_root/ota" ]; then
+        if ! ls "$meta_root/ota" >/dev/null 2>&1 || [ ! -x "$meta_root/ota" ]; then
+            printf 'meta_err:ota_unreadable\n'
+        fi
         if [ -L "$meta_root/ota/snapshots" ] || { [ -e "$meta_root/ota/snapshots" ] && [ ! -d "$meta_root/ota/snapshots" ]; }; then
             printf 'meta_err:snapshots_not_dir\n'
         elif [ -d "$meta_root/ota/snapshots" ]; then
@@ -189,59 +216,57 @@ def _decode_ota_field(raw_text: str) -> tuple[bytes, bool]:
     return raw_text.encode("utf-8", errors="surrogateescape"), False
 
 
-def inspect_android_ota(props, shell, su) -> tuple[bool, bool]:
-    """三态查询运行态 Android / Recovery 的 OTA 快照状态，返回 (pending, unknown)。"""
+def inspect_android_ota_detailed(props, shell, su):
+    """Keep the source of unknown status across transport and transaction boundaries."""
     prop_pending, _ = inspect_android_ota_snapshot(props, "")
-    if su is None or prop_pending:
-        return prop_pending, False
+    if prop_pending:
+        return True, False, ""
+    if su is None:
+        return False, True, "root_unavailable"
     try:
         report = shell(root_command(su, _OTA_PROBE))
     except (OSError, subprocess.SubprocessError):
-        return False, True
+        return False, True, "probe_failed"
     lines = [line.strip() for line in report.splitlines() if line.strip()]
-    has_done = "probe_done:1" in lines
-    has_legacy_marker = any(line.startswith("state:") for line in lines)
-    if not has_done and not has_legacy_marker:
-        return False, True
-    meta_err = any(line.startswith("meta_err:") for line in lines)
-    state_bytes = b""
-    saw_state = False
-    merge_bytes = b""
-    for line in lines:
-        if line.startswith("state:"):
-            saw_state = True
-            tail = line[6:].split("meta_err:", 1)[0]
-            if "meta_err:" in line[6:]:
-                meta_err = True
-            decoded, bad = _decode_ota_field(tail)
-            if bad:
-                meta_err = True
-            else:
-                state_bytes = decoded
-        elif line.startswith("merge_state:"):
-            decoded, bad = _decode_ota_field(line[12:])
-            if bad:
-                meta_err = True
-            else:
-                merge_bytes = decoded
-        elif line.startswith("merge_hex:"):
-            decoded, bad = _decode_ota_field("hex:" + line[10:])
-            if bad:
-                meta_err = True
-            else:
-                merge_bytes = decoded
-    if not saw_state and not meta_err:
-        meta_err = True
-    return inspect_android_ota_snapshot(
-        props,
-        "",
-        root_verified=True,
-        ota_state_bytes=state_bytes,
-        merge_state_bytes=merge_bytes,
-        active_cow_entries=[s[4:] for s in lines if s.startswith("cow:")],
-        snapshot_files=[s[5:] for s in lines if s.startswith("file:")],
-        metadata_unreadable=meta_err,
-    )
+    if not lines or lines[-1] != "probe_done:1" or lines.count("probe_done:1") != 1:
+        return False, True, "probe_incomplete"
+    cows = [s[4:] for s in lines if s.startswith("cow:")]
+    snapshots = [s[5:] for s in lines if s.startswith("file:")]
+    if cows or snapshots:
+        return True, False, ""
+    errors = [s[9:] for s in lines if s.startswith("meta_err:")]
+    if errors:
+        if len(lines) == 3 and errors == ["metadata_unmounted"]:
+            match = re.fullmatch(r"blank_check:([1-9][0-9]{0,8}):([0-9a-f]{64})", lines[0])
+            if match and int(match[1]) <= 128 << 20:
+                if match[2] == _zero_digest(int(match[1])):
+                    return False, True, "metadata_blank"
+        # Only the independently checked byte count and zero digest above
+        # may produce the special restore exception. Never echo it from text.
+        if errors[0] in ("metadata_blank", "root_unavailable"):
+            return False, True, "probe_malformed"
+        return False, True, errors[0] or "metadata_unreadable"
+    fields = {}
+    for line in lines[:-1]:
+        key, _, raw = line.partition(":")
+        if key not in ("state", "merge_state") or key in fields:
+            return False, True, "probe_malformed"
+        if raw not in ("empty", "absent") and not raw.startswith("ok:"):
+            return False, True, "probe_malformed"
+        value, bad = _decode_ota_field(raw)
+        if bad:
+            return False, True, "probe_malformed"
+        fields[key] = value
+    if set(fields) != {"state", "merge_state"}:
+        return False, True, "probe_incomplete"
+    pending, unknown = inspect_android_ota_snapshot(
+        props, "", root_verified=True, ota_state_bytes=fields["state"],
+        merge_state_bytes=fields["merge_state"])
+    return pending, unknown, "state_unknown" if unknown else ""
+
+
+def inspect_android_ota(props, shell, su) -> tuple[bool, bool]:
+    return inspect_android_ota_detailed(props, shell, su)[:2]
 
 
 def query_android_ota(props, shell, su):
@@ -288,7 +313,7 @@ def parse_fastboot_ram_gib(raw_text: str | None) -> int | float | None:
             ram_bytes = val
     else:
         return None
-    return next((n for n in (8, 12, 16, 24) if n * GIB >= ram_bytes > (n - 2) * GIB), ram_bytes / GIB)
+    return ram_class(ram_bytes)
 
 
 def _fat32(path):
@@ -432,19 +457,20 @@ class HostTransport:
 
         self.su = detect_android_su(shell)
         self.root = self.su == ""
-        model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
+        hardware = android_hardware(props)
         slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
         slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
         if slot_suffix and slot_plain and slot_suffix != slot_plain:
             slot = ""
         else:
             slot = slot_suffix or slot_plain
-        pending, ota_unknown = inspect_android_ota(props, shell, self.su)
+        pending, ota_unknown, ota_reason = inspect_android_ota_detailed(props, shell, self.su)
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
         # MemTotal 已扣除保留内存，优先读取标称值。
         nominal = _integer(props.get("ro.boot.ram_size", ""))
-        gib = nominal if nominal in (8, 12, 16, 24) else next(
-            (n for n in (8, 12, 16, 24) if n * GIB >= ram > (n-2)*GIB), ram / GIB)
+        gib = ram_class(ram)
+        if nominal in (8, 12, 16, 24):
+            gib = min(nominal, gib)
         battery = _integer(self._text("cat /sys/class/power_supply/battery/capacity", root=False, check=False))
         status = self._text("cat /sys/class/power_supply/battery/status", root=False, check=False)
         sector = _integer(self._text("cat /sys/class/block/sda/queue/logical_block_size", root=False, check=False))
@@ -454,30 +480,30 @@ class HostTransport:
             blocks = int(self._text(f"blockdev --getsz {DISK}"))
         self.total = blocks * 512 // sector
         self.active_slot = slot
-        return dict(mode=self.mode, serial=self.serial, model=model, ram_gib=gib, ram_bytes=ram,
+        return dict(mode=self.mode, serial=self.serial, **hardware, ram_gib=gib, ram_bytes=ram,
                     storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
                     ota_snapshot_pending=pending,
-                    ota_snapshot_unknown=ota_unknown,
-                    current_slot=slot, unlocked=props.get("ro.boot.flash.locked") == "0"
-                    or (not props.get("ro.boot.flash.locked") and props.get("ro.boot.vbmeta.device_state") == "unlocked"),
+                    ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
+                    current_slot=slot, unlocked=flash_unlocked(props.items()),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
-                    android_api=_integer(props.get("ro.build.version.sdk", "")),
-                    os_version=props.get("ro.build.version.release"),
+                    **android_version_fields(props),
                     security_patch=props.get("ro.build.version.security_patch"),
                     rollback_index=_integer(props.get("ro.boot.rollback_index", "")))
 
+    def _check_boot_hold(self):
+        if getattr(self, "_boot_hold", False) or self._text(HOLD_STATUS) != "0":
+            raise boot_slot.BootSlotDamagedError("Recovery 引导盘事务挂起，禁止写入，请勿重启或关机")
+
     def require_recovery(self):
+        self._check_boot_hold()
         if (self.mode != "recovery" or not self.root or self._text("getprop ro.bootmode") != "recovery"
                 or self._text("getprop sys.boot_completed") == "1"):
             raise RuntimeError("请进入已解锁的 A 槽或 B 槽 root Recovery")
-        raw_suffix = self._text("getprop ro.boot.slot_suffix").strip().lower().removeprefix("_")
-        if raw_suffix in ("a", "b"):
-            live_slot = raw_suffix
-        else:
-            raw_plain = self._text("getprop ro.boot.slot", check=False).strip().lower().removeprefix("_")
-            if raw_plain not in ("a", "b"):
-                raise RuntimeError("Recovery 活动槽位无效或已改变")
-            live_slot = raw_plain
+        slots = {self._text(f"getprop ro.boot.{prop}").strip().lower().removeprefix("_")
+                 for prop in ("slot_suffix", "slot")} - {""}
+        if len(slots) != 1 or not slots <= {"a", "b"}:
+            raise RuntimeError("Recovery 活动槽位缺失或冲突")
+        live_slot = slots.pop()
         if self.active_slot is not None and live_slot != self.active_slot:
             raise RuntimeError("Recovery 活动槽位无效或已改变")
         self.active_slot = live_slot
@@ -505,6 +531,7 @@ class HostTransport:
         u_idx = gpt.userdata_index
         if self._text("blockdev --getsize64 " + BY_NAME + "userdata", check=False) != str(
                 gpt.userdata.size_bytes):
+            self.require_recovery()
             self._adb("reboot", "recovery")
             self._wait_recovery()
         for index, p in gpt.partitions.items():
@@ -515,6 +542,15 @@ class HostTransport:
                     or self.partition_size(p.name) != p.size_bytes
                     or int(self._text(f"cat /sys/class/block/sda{index}/start")) != p.first_lba * 8):
                 raise RuntimeError(f"{p.name} 映射未刷新，请重新进入 Recovery")
+
+    def check_update_mapping(self, table):
+        for name in ("unixnu-boot", "macos_nvram"):
+            part = table.by_name(name)
+            if (self._check_target(name) != DISK + str(part.index)
+                    or self.partition_size(name) != part.size_bytes
+                    or int(self._text(f"cat /sys/class/block/sda{part.index}/start")) != part.first_lba * 8):
+                raise RuntimeError(f"{name} 升级分区映射已变化")
+
 
     def partition_size(self, name):
         return int(self._text("blockdev --getsize64 " + BY_NAME + name))
@@ -558,24 +594,72 @@ class HostTransport:
         return self._text(f"set -o pipefail; dd if={BY_NAME}{name} bs=4M iflag=count_bytes "
                           f"count={size} status=none | sha256sum", timeout=7200).split()[0]
 
+    def check_metadata_target(self):
+        self._check_target("metadata")
+        size = self.partition_size("metadata")
+        if not 0 < size <= 128 << 20 or size % SECTOR:
+            raise ValueError("metadata 容量不在可验证范围内")
+        return size
+
     def erase(self, name):
         self.require_recovery()
         if name not in ("userdata", "metadata"):
             raise ValueError("禁止清除该分区")
         mount = "/data" if name == "userdata" else "/metadata"
         node = self._check_target(name)
+        if name == "metadata":
+            size = self.check_metadata_target()
+            operation = (f'test "$(blockdev --getsize64 "$dev")" = {size}; '
+                         f'dd if=/dev/zero of="$dev" bs={SECTOR} count={size // SECTOR} '
+                         'conv=notrunc,fsync status=none')
+        else:
+            operation = 'blkdiscard "$dev"'
         self._text(f"set -e; if grep -q ' {mount} ' /proc/mounts; then umount {mount}; fi; "
-                   f"dev=$(readlink -f {node}); test -b \"$dev\"; "
+                   f"dev=$(readlink -f {BY_NAME}{name}); test \"$dev\" = {node}; test -b \"$dev\"; "
                    'test -z "$(ls /sys/class/block/$(basename "$dev")/holders)"; '
-                   'blkdiscard "$dev"; sync', timeout=900)
+                   + operation + "; sync", timeout=900)
+        if name == "metadata" and (self.partition_size(name) != size
+                                   or self.digest(name, size) != _zero_digest(size)):
+            raise RuntimeError("metadata 清空回读失败")
 
-    def shrink(self, old_size, new_size):
+    @staticmethod
+    def esp_root_policy(esp):
+        from . import root_policy
+        _fat32(esp)
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel = Path(tmp) / "kernel.macho"
+            policy = Path(tmp) / "kernel.macho.vroot"
+            for target in (kernel, policy):
+                subprocess.run(["mcopy", "-i", esp, "::/EFI/UniXNU/Payloads/" + target.name, target],
+                               check=True, capture_output=True)
+            return root_policy.load(policy, check_tables=False, kernel=kernel)
+
+    def validate_install_images(self, root, data, esp):
+        from . import root_policy
+        with data.open("rb") as source:
+            head = source.read(SECTOR)
+        if len(head) != SECTOR or head[32:36] != b"NXSB":
+            raise ValueError("Data 缺少 APFS 容器头")
+        block, count = struct.unpack_from("<IQ", head, 36)
+        if block not in (4096, 8192, 16384, 32768, 65536) or not 0 < count * block <= data.stat().st_size:
+            raise ValueError("Data 容器容量不符")
+        root_policy.check_windows(root, self.esp_root_policy(esp), verify_images=True)
+
+    def shrink(self, before, new_size):
         self.require_recovery()
+        part = before.userdata
+        old_size = part.size_bytes
         raw = self._check_target("userdata")
-        raw_name = Path(raw).name
-        start_sectors = int(self._text(f"cat /sys/class/block/{raw_name}/start"))
-        if start_sectors <= 0 or start_sectors % 8:
-            raise RuntimeError("userdata 起始扇区对齐异常")
+        def check_mapping():
+            self.require_recovery()
+            sysfs = f"/sys/class/block/{Path(raw).name}"
+            if (raw != DISK + str(part.index) or self._check_target("userdata") != raw
+                    or int(self._text(f"cat {sysfs}/start")) * 512 != part.first_lba * SECTOR
+                    or int(self._text(f"cat {sysfs}/size")) * 512 != old_size
+                    or self.partition_size("userdata") != old_size
+                    or self.read_gpt() != (before.primary, before.backup)):
+                raise RuntimeError("Recovery userdata 范围或原厂分区表已改变")
+        check_mapping()
         tool = "f2fs-shrink"
         if self.helper:
             tool = "/tmp/f2fs-shrink-" + uuid4().hex
@@ -589,6 +673,7 @@ class HostTransport:
         if probe["partition_bytes"] != old_size or limit >= old_size // SECTOR:
             raise RuntimeError("F2FS 原始容量不符")
         expected = blocks - max(0, (blocks-limit + 511)//512)*512
+        check_mapping()
         self._shell(f"{tool} shrink {raw} {old_size} {blocks} {limit}", timeout=7200)
         self._shell("sync && umount /data")
         self._shell(f"{tool} offline {raw} {old_size} {expected} {limit} "
@@ -607,6 +692,7 @@ class HostTransport:
 
     def trial_boot(self, image):
         before = boot_guard.load(self.read_partition("macos_nvram"))
+        self.require_recovery()
         self._adb("reboot", "bootloader")
         self._run("fastboot", "boot", str(image), timeout=150)
         print(f"试启动后请等待桌面加载，再返回 {self.active_slot.upper()} 槽 Recovery 读取启动计数。", flush=True)
@@ -614,81 +700,112 @@ class HostTransport:
         return boot_guard.confirmed_trial(self.read_partition("macos_nvram"), before)
 
     def switch(self, target, no_reboot):
+        self._check_boot_hold()
         command = "sh -s -- next " + target + (" --no-reboot" if no_reboot else "")
         self._shell(command, input=SWITCH.read_bytes().replace(b"\r\n", b"\n"))
 
-    def mark_boot_slot_successful(self, slot: str, *, backup_dir: Path | None = None) -> bool:
+    def _boot_mapping(self, name):
+        part = Path(self._check_target(name)).name
+        match = re.fullmatch(r"(sd[a-z]+)([1-9][0-9]*)", part)
+        if not match:
+            raise ValueError(f"无法识别引导盘节点 {part}")
+        parent, number = match.groups()
+        fields = dict(line.split("=", 1) for line in self._text(
+            f"cat /sys/class/block/{part}/uevent").splitlines() if "=" in line)
+        if fields.get("PARTN", number) != number or fields.get("PARTNAME") != name:
+            raise ValueError(f"引导分区映射异常 {part}")
+        sector = int(self._text(f"cat /sys/class/block/{parent}/queue/logical_block_size"))
+        if sector not in (512, 4096):
+            raise ValueError("无效的引导盘扇区大小")
+
+        def sectors(node, key):
+            value, remainder = divmod(int(self._text(f"cat /sys/class/block/{node}/{key}")) * 512, sector)
+            if value <= 0 or remainder:
+                raise ValueError(f"引导盘 {node}/{key} 未按扇区对齐")
+            return value
+
+        start = sectors(part, "start")
+        return (parent, sector, sectors(parent, "size")), (int(number), start, start + sectors(part, "size") - 1)
+
+    def _boot_lun(self, slot):
         self.require_recovery()
-        norm_slot = normalize_slot(slot)
-        boot_name = f"boot_{norm_slot}"
-        node = self._check_target(boot_name)
-        part_dev = Path(node).name
-        m = re.fullmatch(r"(sd[a-z]+)(\d+)", part_dev)
-        if not m:
-            raise RuntimeError(f"无法验证 {boot_name} 的 UFS 分区映射 {node}")
-        parent_name, fallback_partn = m[1], int(m[2])
-        parent_dev = f"/dev/block/{parent_name}"
+        slot = normalize_slot(slot)
+        if slot != self.active_slot:
+            raise ValueError("请求标记的槽位与 Recovery 不符")
+        geometry, expected = self._boot_mapping("boot_" + slot)
+        other_geometry, other = self._boot_mapping("boot_b" if slot == "a" else "boot_a")
+        if other_geometry != geometry:
+            raise ValueError("两个引导分区必须位于同一 UFS LUN")
+        disk = _AdbSectorDisk(self, *geometry)
 
-        class _AdbSectorDisk:
-            def __init__(self, host_tx, dev_path: str, sector_bytes: int):
-                self.tx = host_tx
-                self.dev = dev_path
-                self.sector = sector_bytes
+        return disk, expected, other
 
-            def read(self, lba: int, count: int) -> bytes:
-                data = self.tx._shell(
-                    f"dd if={self.dev} bs={self.sector} skip={lba} count={count} status=none"
-                )
-                if len(data) != count * self.sector:
-                    raise ValueError(f"远端扇区 {lba} 读取不完整")
-                return data
+    def preflight_boot_slot(self, slot):
+        disk, expected, other = self._boot_lun(slot)
+        _, primary = boot_slot.read_boot_pair(disk, slot, expected, other)
+        value = primary.entries[primary.slot_byte_offset(expected[0])]
+        if value != boot_slot.compute_marked_slot_byte(value):
+            disk.probe_write()
 
-            def write(self, lba: int, data: bytes) -> None:
-                if not data or len(data) % self.sector != 0:
-                    raise ValueError("远端扇区写入长度未对齐")
-                count = len(data) // self.sector
-                self.tx._shell(
-                    f"dd of={self.dev} bs={self.sector} seek={lba} count={count} conv=notrunc,fsync status=none",
-                    input=data,
-                )
+    def mark_boot_slot_successful(self, slot: str, *, backup_dir: Path) -> bool:
+        dst = Path(backup_dir) / "boot-lun-gpt"
+        hold = dst / "installer-hold"
+        boot_slot.check_hold(hold)
+        disk, expected, other = self._boot_lun(slot)
 
-            def flush(self) -> None:
-                self.tx._shell("sync")
+        def save(copies):
+            for lba, blob in (run for copy in copies for run in copy.runs()):
+                path = dst / f"sector-{lba}.bin"
+                atomic_write(path, blob)
+                if path.read_bytes() != blob:
+                    raise ValueError(f"主机端 GPT 扇区备份 {path.name} 校验失败")
+            # Exercise all output flags with zero blocks before the first real write.
+            disk.probe_write()
 
-        try:
-            uevent = dict(
-                line.split("=", 1)
-                for line in self._text(f"cat /sys/class/block/{part_dev}/uevent").splitlines()
-                if "=" in line
-            )
-            part_num = int(uevent.get("PARTN") or fallback_partn)
-            sector = int(self._text(f"cat /sys/class/block/{parent_name}/queue/logical_block_size"))
-            start_512 = int(self._text(f"cat /sys/class/block/{part_dev}/start"))
-            size_512 = int(self._text(f"cat /sys/class/block/{part_dev}/size"))
-            if start_512 <= 0 or size_512 <= 0 or (start_512 * 512) % sector or (size_512 * 512) % sector:
-                raise ValueError(f"{part_dev} 扇区边界未按 {sector} 对齐")
-            first_lba = (start_512 * 512) // sector
-            last_lba = first_lba + (size_512 * 512) // sector - 1
+        with boot_slot.hold_during_write(hold):
+            self._shell(f"mkdir {REMOTE_HOLD}")
+            try:
+                result = boot_slot.mark_boot_slot(disk, slot=slot, expected_part=expected,
+                                                  other_part=other, backup_cb=save)
+            except boot_slot.BootSlotDamagedError as exc:
+                self._boot_hold = True
+                raise boot_slot.BootSlotDamagedError(f"{exc} 原始扇区备份 {dst}") from exc
+            finally:
+                if not getattr(self, "_boot_hold", False):
+                    try:
+                        self._shell(f"rmdir {REMOTE_HOLD}")
+                    except Exception as error:
+                        self._boot_hold = True
+                        raise boot_slot.BootSlotDamagedError(
+                            f"无法解除引导盘保护，请勿重启或关机，先核对备份 {dst}") from error
+        return result
 
-            def _save_host_backup(copies):
-                if backup_dir is None:
-                    return
-                dst = Path(backup_dir) / "boot-lun-gpt"
-                dst.mkdir(parents=True, exist_ok=True)
-                for lba, blob in (run for copy in copies for run in copy.runs()):
-                    p = dst / f"sector-{lba}.bin"
-                    p.write_bytes(blob)
-                    if p.read_bytes() != blob:
-                        raise ValueError(f"主机端 GPT 扇区备份 {p.name} 校验失败")
 
-            remote_disk = _AdbSectorDisk(self, parent_dev, sector)
-            return boot_slot.mark_boot_slot(
-                remote_disk,
-                slot=norm_slot,
-                expected_part=(part_num, first_lba, last_lba),
-                backup_cb=_save_host_backup,
-            )
-        except boot_slot.BootSlotDamagedError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(f"{boot_name} 启动成功标记未完成，保留原事务以便重试") from exc
+class _AdbSectorDisk:
+    physical = True
+
+    def __init__(self, host, parent, sector, total_sectors):
+        self.host, self.dev = host, f"/dev/block/{parent}"
+        self.sector, self.total_sectors = sector, total_sectors
+
+    def read(self, lba, count):
+        data = self.host._shell(
+            f"dd if={self.dev} bs={self.sector} skip={lba} count={count} iflag=direct status=none")
+        if len(data) != count * self.sector:
+            raise ValueError(f"远端扇区 {lba} 读取不完整")
+        return data
+
+    def _output(self, lba, count):
+        return (f"dd of={self.dev} bs={self.sector} seek={lba} count={count} "
+                "iflag=fullblock oflag=direct conv=notrunc,fsync status=none")
+
+    def probe_write(self):
+        self.host._shell(self._output(0, 0) + " if=/dev/null")
+
+    def write(self, lba, data):
+        if len(data) != self.sector or not 0 < lba < self.total_sectors:
+            raise ValueError("远端扇区写入范围不符")
+        self.host._shell(self._output(lba, 1), input=data)
+
+    def flush(self):
+        self.host._shell("sync")

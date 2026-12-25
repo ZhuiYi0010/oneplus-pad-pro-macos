@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -112,7 +113,7 @@ def normalize_settings(raw=None):
     settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True,
                     accessibility_keyboard=True, skip_setup=True, language=language,
                     locale="en_US" if language == "en" else DEFAULT_LOCALE, time_zone=DEFAULT_TIMEZONE)
-    allowed = set(settings) | {"wifi_ssid", "wifi_psk", "wifi_security"}
+    allowed = set(settings) | {"wifi_ssid", "wifi_psk", "wifi_security", "wifi_install_id"}
     if raw.keys() - allowed:
         raise ValueError("未知的账户设置")
     wifi_ssid = raw.get("wifi_ssid") or ""
@@ -126,6 +127,10 @@ def normalize_settings(raw=None):
         settings["wifi_ssid"] = wifi_ssid
         settings["wifi_psk"] = wifi_psk
         settings["wifi_security"] = wifi_security
+        install_id = raw.get("wifi_install_id") or secrets.token_hex(16)
+        if not isinstance(install_id, str) or not re.fullmatch(r"[a-f0-9]{32}", install_id):
+            raise ValueError("无线安装标识无效")
+        settings["wifi_install_id"] = install_id
     patterns = {
         "user": r"[a-z_][a-z0-9_-]{0,30}",
         "language": r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?",
@@ -157,7 +162,7 @@ def encode_kcpassword(password):
 
 
 def securetoken_disable_daemon_plist() -> bytes:
-    """生成 SIP 安全的一次性开机守护任务：
+    """生成开机和本地账户变更时运行的幂等任务：
     1. 通过 Apple 签名的 /usr/bin/dscl 为所有本地账户（uid >= 500）补齐 ;DisabledTags;SecureToken，
        防止软件密钥袋环境下系统设置修改密码失败（EILSEQ）；
     2. 为各本地 GUI 账户禁用无法在本硬件安装的 macOS 系统在线更新红点通知。
@@ -191,6 +196,8 @@ def securetoken_disable_daemon_plist() -> bytes:
     job = dict(
         Label="org.unixnu.securetoken-disable",
         RunAtLoad=True,
+        WatchPaths=["/var/db/dslocal/nodes/Default/users"],
+        ThrottleInterval=30,
         ProgramArguments=["/bin/sh", "-c", command],
     )
     return plistlib.dumps(job, fmt=plistlib.FMT_XML)
@@ -321,6 +328,7 @@ def generate_seed_entries(settings, originals=None, *, now=None):
         settings.get("wifi_security", ""),
     )
     if wifi_blob is not None:
+        yield WIFI_PROFILE_DIR + "/install-id", (settings["wifi_install_id"] + "\n").encode("ascii"), 0o600, 0, 0
         yield WIFI_PROFILE, wifi_blob, 0o600, 0, 0
 
 

@@ -31,7 +31,7 @@ from installer.state import file_sha256
 from tools.build_installer_img import build_installer_img
 
 REQUIRED = set("busybox-static python3.12-minimal f2fs-tools dmsetup dosfstools mtools e2fsprogs "
-               "gdisk util-linux wpasupplicant iw zstd ca-certificates".split())
+               "gdisk util-linux wpasupplicant iw zstd ca-certificates python3-cryptography python3-cffi-backend".split())
 APPLETS = ("sh mount umount mkdir ln cat sed sleep sync stty watchdog blockdev dd gzip gunzip "
            "sha256sum cp mv rm reboot poweroff insmod ip udhcpc chown chmod env grep kill ps dmesg "
            "touch mktemp find sort head tail tr wc cut readlink ls df free date awk stat").split()

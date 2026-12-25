@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "firmware/ath12k/WCN7850/hw2.0"
@@ -31,9 +32,22 @@ def station_service(out, owner_trust):
                PAD_METAL_LLVM=str(llvm / "lib/llvm-24/bin"),
                PAD_METAL_SDK=str(work / "sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk"),
                LD_LIBRARY_PATH=f"{llvm}/lib/x86_64-linux-gnu:{llvm}/lib/llvm-24/lib")
-    subprocess.run([sys.executable, module / "tools/build-supplicant.py", "--target", "macos"], env=env, check=True)
     binary = out / "unixnu-wpa_supplicant"
-    shutil.copy2(module / "out/wpa-macos/bin/wpa_supplicant", binary)
+    # Upstream stages symlinks and rewrites its out/ directory. Give this
+    # build a private tree, sharing only the locked source inputs.
+    with tempfile.TemporaryDirectory(prefix="opd2404-wpa-", dir=out) as folder:
+        adapter = Path(folder).resolve()
+        for name in ("tools", "userspace"):
+            shutil.copytree(module / name, adapter / name, ignore=shutil.ignore_patterns("__pycache__"))
+        for name in ("deps", "include", "src", "shim"):
+            (adapter / name).symlink_to(module / name, target_is_directory=True)
+        for stem in ("nw_supplicant_frontend", "driver_sheng"):
+            subprocess.run(["patch", "--batch", "--forward", "--fuzz=0",
+                            adapter / "userspace" / (stem + ".c"),
+                            ROOT / "patches/wifi" / (stem + ".patch")], check=True)
+        subprocess.run([sys.executable, adapter / "tools/build-supplicant.py", "--target", "macos"],
+                       env=env, check=True)
+        shutil.copy2(adapter / "out/wpa-macos/bin/wpa_supplicant", binary)
     identifier = "org.unixnu.wifi.supplicant"
     entitlements = out / "supplicant-entitlements.plist"
     entitlements.write_bytes(plistlib.dumps({}))

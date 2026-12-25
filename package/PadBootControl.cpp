@@ -133,6 +133,37 @@ static int pad_boot_next SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, targets[target], strlen(targets[target]) + 1);
 }
 
+// The installer starts with a valid empty record at sequence 1. Cache the
+// firmware handoff before the boot-success daemon can clear its counters.
+// Reading the sysctl never confers eligibility on a later boot.
+static int firstDarwin = -1; // guarded by guardBusy
+static void rememberHandoff(const boot_guard_state &state, int error)
+{
+    if (firstDarwin < 0 && !error)
+        firstDarwin = state.slot == 1 && state.sequence == 2 &&
+            !state.g.launcher && state.g.boot_bin == 1 && state.g.macos == 1 &&
+            !state.g.linux_os;
+}
+
+static int pad_first_darwin SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_nvram_guard_io) return ENOTSUP;
+    if (__atomic_test_and_set(&guardBusy, __ATOMIC_ACQUIRE)) return EBUSY;
+    int error = 0;
+    if (firstDarwin < 0) {
+        boot_guard_io io{guardRead, guardWrite, &error};
+        boot_guard_state state{};
+        boot_guard_load(&io, &state);
+        rememberHandoff(state, error);
+    }
+    const int value = firstDarwin;
+    __atomic_clear(&guardBusy, __ATOMIC_RELEASE);
+    return error ? error : SYSCTL_OUT(req, &value, sizeof(value));
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_first_darwin, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_first_darwin, "I", "OPD2404 first Darwin handoff");
+
 static int pad_boot_guard SYSCTL_HANDLER_ARGS
 {
     if (req->newptr) {
@@ -146,11 +177,13 @@ static int pad_boot_guard SYSCTL_HANDLER_ARGS
     boot_guard_io io{guardRead, guardWrite, &error};
     boot_guard_state state{};
     if (__atomic_test_and_set(&guardBusy, __ATOMIC_ACQUIRE)) return EBUSY;
+    boot_guard_load(&io, &state);
+    rememberHandoff(state, error);
     if (req->newptr) {
-        if (boot_guard_clear(&io) && !error) error = EIO;
-    } else {
-        boot_guard_load(&io, &state);
-        if (state.slot >= 0) error = 0;
+        boot_guard cleared{};
+        if (!error && boot_guard_store(&io, &state, &cleared) && !error) error = EIO;
+    } else if (state.slot >= 0) {
+        error = 0;
     }
     __atomic_clear(&guardBusy, __ATOMIC_RELEASE);
     if (error || req->newptr) return error;

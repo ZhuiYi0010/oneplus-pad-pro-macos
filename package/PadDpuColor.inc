@@ -20,6 +20,12 @@ struct PadColor {
     uint32_t lutIova;
 };
 PadColor *padColor = nullptr;
+// Persist the accepted mode even before the first swap allocates DSPP state.
+uint32_t padActiveColorID = kDisplayColorID;
+
+static bool padSupportsColorId(uint32_t id) {
+    return id >= kDisplayColorID && id <= kDisplayColorID + (padQdcmAvailable ? 6u : 1u);
+}
 static constexpr uint32_t padColorFlush = 1u<<29;
 static constexpr unsigned padDspp(unsigned i) { return 0x55000 + 0x2000*i; }
 
@@ -29,7 +35,9 @@ bool padPrepareColor() {
         if (!padColor) return false;
         pad_dpu::linearGamma(padColor->table);
         padColor->base = padColor->swap = padColor->applied = pad_dpu::unityAffine;
-        padColor->colorId = kDisplayColorID;
+        padColor->colorId = padActiveColorID;
+        if (padQdcmAvailable && padActiveColorID >= kDisplayColorID + 4u)
+            padColor->igcMode = padColor->gamutMode = 4u;
         padColor->ditherMode = 4u; // auto: LUMA dither on 10-bit/FP16/HDR, off on 8-bit SDR
         padColor->ditherHwMode = 0xffu;
     }
@@ -398,6 +406,7 @@ bool padPublishColorElements(OSArray *colors, OSArray *timingColors) {
         {kDisplayColorID + 6u, 10u, 0u, 3u,  9u}, // BT.2020 (RGB) 10-bit HLG
     };
     for (unsigned i = 0; i < 6u; ++i) {
+        if (!padSupportsColorId(kSpecs[i].id)) continue;
         OSObject *el = native_legacy_ioav_color(2u, kSpecs[i].depth, 0u, kSpecs[i].dynRange,
                                                 kSpecs[i].eotf, kSpecs[i].colorimetry, false,
                                                 nullptr, nullptr, nullptr, nullptr);
@@ -415,13 +424,18 @@ bool padPublishColorElements(OSArray *colors, OSArray *timingColors) {
 }
 
 IOReturn padSelectColorId(uint32_t colorID) {
-    if (colorID < kDisplayColorID || colorID > kDisplayColorID + 6u)
-        return kIOReturnBadArgument;
-    const bool changed = !padColor || padColor->colorId != colorID;
+    if (!padSupportsColorId(colorID)) return kIOReturnBadArgument;
+    const bool changed = padActiveColorID != colorID;
+    padActiveColorID = colorID;
     if (padColor) padColor->colorId = colorID;
     padColorDiag.colorId = colorID;
     setProperty("DPColorModeId", colorID, 32);
     if (changed) padLayoutLatched = false;
+    if (padColor && padQdcmAvailable && !(padDpu && padQualified && padDisplayBusLive() && !padBlanked)) {
+        const uint32_t next = colorID >= kDisplayColorID + 4u ? 4u : 0u;
+        if (!padColor->igcManual) padColor->igcMode = next;
+        if (!padColor->gamutManual) padColor->gamutMode = next;
+    }
     if (padColor && padDpu && padQualified && padDisplayBusLive() && !padBlanked) {
         if (padColor->ditherMode == 4u) {
             const uint32_t want = padResolveDitherMode();

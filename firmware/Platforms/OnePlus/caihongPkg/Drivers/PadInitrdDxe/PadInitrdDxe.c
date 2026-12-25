@@ -8,8 +8,6 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/MemoryMapHelperLib.h>
 
-// /dev/block/by-name/vendor_boot_a on this OPD2404, v4 header offset 24.
-#define PAD_VENDOR_RAMDISK_BYTES  18460170U
 #define PACKED_HEADER_BYTES       24U
 #define PACKED_CHUNK_BYTES        SIZE_1MB
 #define PACKED_INDEX_BYTES        8U
@@ -110,14 +108,14 @@ PadInitrdEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
   Start = ReadAddress (StartProp, StartSize);
   End = ReadAddress (EndProp, EndSize);
   if (EFI_ERROR (LocateMemoryRegionByName ("Kernel", &LoadRegion)) ||
-      (Start < LoadRegion.Address) || (End > LoadRegion.Address + LoadRegion.Length) ||
-      (End <= Start) || (End - Start < PACKED_HEADER_BYTES)) {
+      (Start < LoadRegion.Address) || (End <= Start) || (End - LoadRegion.Address > LoadRegion.Length) ||
+      (End - Start < PACKED_HEADER_BYTES)) {
     return EFI_COMPROMISED_DATA;
   }
 
   // ABL may prepend all or part of the vendor ramdisk, without alignment.
   Data = (CONST UINT8 *)(UINTN)Start;
-  LastOffset = MIN ((UINTN)(End - Start - PACKED_HEADER_BYTES), EFI_PAGES_TO_SIZE (EFI_SIZE_TO_PAGES (PAD_VENDOR_RAMDISK_BYTES)));
+  LastOffset = (UINTN)(End - Start - PACKED_HEADER_BYTES);
   for (Offset = 0; Offset <= LastOffset; ++Offset) {
     if (Data[Offset] == 'U') {
       PayloadBytes = PackedFatSize (Data + Offset, (UINTN)(End - Start) - Offset);

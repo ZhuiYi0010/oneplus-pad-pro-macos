@@ -174,7 +174,10 @@ board_dp_rx.write_text(dp_rx_source.replace(old_dp_rx_find, new_dp_rx_find, 1))
 # selection to pin ui.frequency to 2.4 GHz 20 MHz. Apply a +20 dB preference for
 # strong 5 GHz BSSes (>= -78 dBm) so mac80211/ath12k negotiates 5 GHz 11ac/11ax 80/160 MHz.
 mainline_path = Path("src/nw_mainline.c")
-mainline_source = (module / mainline_path).read_text()
+mainline_source = subprocess.check_output([
+    "patch", "--silent", "--batch", "--fuzz=0", "--output=-",
+    module / mainline_path, root / "patches/wifi/nw_mainline.patch",
+], text=True)
 old_join_pick = """  int best_signal = -200;
   for (unsigned i = 0; i < bss_count; i++) {
     const struct nw_bss_info *bss = &bsses[i];
@@ -183,10 +186,13 @@ old_join_pick = """  int best_signal = -200;
     best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
   }"""
 new_join_pick = """  int best_score = -400;
+  u64 now_ms = lx_boottime_ns() / 1000000ULL;
   for (unsigned i = 0; i < bss_count; i++) {
     const struct nw_bss_info *bss = &bsses[i];
     if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
         (address && !ether_addr_equal(address, bss->bssid))) continue;
+    if (now_ms >= bss_heard[i] && now_ms - bss_heard[i] > 60000u) continue;
+    if (!!(bss->caps & 0x10u) != !!password_length) continue;
     int score = bss->signal_dbm;
     if (!address && bss->freq_mhz >= 4900 && bss->signal_dbm >= -78) score += 20;
     if (score <= best_score) continue;
@@ -199,7 +205,8 @@ int opd2404_wifi_disconnect_settled(void) {
   bool settled;
   struct net_device *dev = nw_cfg80211_primary();
   lx_shared_spin_lock(&boundary_lock);
-  settled = !stopping && !radio.pending && ui.operation == 0 && status.state < NW_STA_AUTH;
+  settled = !stopping && !radio.pending &&
+            (!ui.operation || ui.operation == NW_CONTROL_SCAN_REQUEST) && status.state < NW_STA_AUTH;
   lx_shared_spin_unlock(&boundary_lock);
   if (!settled) return 0;
   if (dev && dev->ieee80211_ptr && dev->ieee80211_ptr->connected) return 0;
@@ -254,8 +261,8 @@ void opd2404_wifi_phy_info(uint32_t *flags, uint32_t *bw, uint32_t *nss, uint32_
 uint32_t opd2404_wifi_phy_gi(void) {
   return __atomic_load_n(&opd2404_phy_gi, __ATOMIC_RELAXED);
 }
-unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, unsigned max_count) {
-  if (!out_mhz || !max_count || !g_hw || !g_hw->wiphy) return 0;
+unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, uint8_t *widths, unsigned max_count) {
+  if (!out_mhz || !widths || !max_count || !g_hw || !g_hw->wiphy) return 0;
   unsigned n = 0;
   static const enum nl80211_band bands[] = { NL80211_BAND_2GHZ, NL80211_BAND_5GHZ };
   for (unsigned bi = 0; bi < 2 && n < max_count; bi++) {
@@ -265,10 +272,43 @@ unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, unsigned max_count) {
       const struct ieee80211_channel *ch = &sb->channels[i];
       if (ch->flags & IEEE80211_CHAN_DISABLED) continue;
       if (ch->center_freq < 2412 || ch->center_freq > 5885) continue;
+      // Same snapshot for both Apple80211 channel views. Only advertise
+      // wider modes supported by this band and allowed on this frequency.
+      uint8_t mask = 0;
+      // Keep these flag bits in sync with PadWifiApple80211.h. The live
+      // regulatory domain, not the channel number, determines restrictions.
+      if (ch->flags & IEEE80211_CHAN_RADAR) mask |= 4u;
+      if (ch->flags & IEEE80211_CHAN_NO_IR) mask |= 8u;
+      if (ch->flags & IEEE80211_CHAN_INDOOR_ONLY) mask |= 16u;
+      if (bands[bi] == NL80211_BAND_5GHZ &&
+          sb->ht_cap.ht_supported && (sb->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) &&
+          (!(ch->flags & IEEE80211_CHAN_NO_HT40PLUS) || !(ch->flags & IEEE80211_CHAN_NO_HT40MINUS))) {
+        mask |= 1u;
+        if (sb->vht_cap.vht_supported && !(ch->flags & IEEE80211_CHAN_NO_80MHZ)) mask |= 2u;
+      }
+      widths[n] = mask;
       out_mhz[n++] = (uint16_t)ch->center_freq;
     }
   }
   return n;
+}
+void opd2404_wifi_phy_reset(void) {
+  __atomic_store_n(&opd2404_phy_flags, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_bw, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_nss, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_mcs, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_gi, 0u, __ATOMIC_RELAXED);
+}
+void opd2404_wifi_country(char cc[3]) {
+  cc[0] = cc[1] = 'X'; cc[2] = 0;
+  if (!g_hw || !g_hw->wiphy) return;
+  rcu_read_lock();
+  const struct ieee80211_regdomain *regd = rcu_dereference(g_hw->wiphy->regd);
+  if (regd && regd->alpha2[0] >= 'A' && regd->alpha2[0] <= 'Z' &&
+              regd->alpha2[1] >= 'A' && regd->alpha2[1] <= 'Z') {
+    cc[0] = regd->alpha2[0]; cc[1] = regd->alpha2[1];
+  }
+  rcu_read_unlock();
 }
 int opd2404_wifi_set_country(const char cc[2]) {
   if (!g_hw || !g_hw->wiphy || !cc) return -ENODEV;
@@ -285,6 +325,12 @@ board_wifi_c.write_text(
     wifi_c_source.replace(old_link_state_head, new_link_state_head, 1)
                  .replace(old_link_state_tail, new_link_state_tail, 1)
 )
+control_path = Path("src/nw_cfg80211_control.c")
+board_control = output / "opd2404" / control_path.name
+board_control.write_bytes(subprocess.check_output([
+    "patch", "--silent", "--batch", "--fuzz=0", "--output=-",
+    module / control_path, root / "patches/wifi/nw_cfg80211_control.patch",
+]))
 source = recipe.read_text()
 replacements = {
     "subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()": repr(str(compiler)),
@@ -308,6 +354,8 @@ overrides = (
     f"        src = Path({str(board_dp_peer)!r})\n"
     f"    elif src == module / {dp_rx_path.as_posix()!r}:\n"
     f"        src = Path({str(board_dp_rx)!r})\n"
+    f"    elif src == module / {control_path.as_posix()!r}:\n"
+    f"        src = Path({str(board_control)!r})\n"
     f"    elif src == module / {mainline_path.as_posix()!r}:\n"
     f"        src = Path({str(board_mainline)!r})\n"
     f"    elif src == module / {mhi_path.as_posix()!r}:\n"
@@ -318,7 +366,7 @@ overrides = (
 source = source.replace(job, overrides + job)
 source = source.replace(
     "keep.add('_nw_wifi_set_platform')",
-    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled'})",
+    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled', '_opd2404_wifi_join', '_opd2404_wifi_scan', '_opd2404_wifi_abort_scan', '_opd2404_wifi_observe_requests', '_opd2404_wifi_control_ready', '_opd2404_wifi_adopt_control', '_opd2404_wifi_observe_output', '_opd2404_wifi_clear_cache', '_opd2404_wifi_bss_page', '_opd2404_wifi_phy_reset', '_opd2404_wifi_country'})",
 )
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))
 sys.path.insert(0, str(root / "sources/UniXNU/scripts"))

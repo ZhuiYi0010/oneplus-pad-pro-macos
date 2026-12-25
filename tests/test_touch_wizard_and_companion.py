@@ -65,7 +65,11 @@ class TouchWizardTests(unittest.TestCase):
     def transaction(self, params, *, connected, progress):
         self.assertTrue(connected)
         self.assertTrue(params["confirmed"])
-        self.assertNotIn("wifi_psk", params)
+        if params["action"] == "restore":
+            self.assertNotIn("wifi_psk", params)
+        else:
+            self.assertEqual(params["wifi_ssid"], self.controller.ssid)
+            self.assertNotIn("wifi_psk", self.output.getvalue())
         progress(1)
         progress(2, 25_000_000, 100_000_000)
         progress(3)
@@ -98,9 +102,9 @@ class TouchWizardTests(unittest.TestCase):
         self.assertEqual(self.send("next_storage", keep_android=1, android_gib=80)["screen"], "network")
         scan = self.send("scan_wifi")
         self.assertEqual(self.runner.call_args.args[0], ["iw", "dev", "wlan0", "scan"])
-        self.assertEqual(scan["networks"], [dict(ssid="Pad 测试", signal=100, secure=1),
-                                            dict(ssid="Guest", signal=44, secure=0),
-                                            dict(ssid="Far", signal=0, secure=1)])
+        self.assertEqual(scan["networks"], [dict(ssid="Pad 测试", signal=100, secure=1, security="wpa2-psk"),
+                                            dict(ssid="Guest", signal=44, secure=0, security="open"),
+                                            dict(ssid="Far", signal=0, secure=1, security="wpa2-psk")])
         self.controller.proxy_check.return_value = "http://proxy:8080"
         confirm = self.send("join_wifi", ssid="Pad 测试", psk="testonly", proxy="proxy:8080")
         self.assertEqual(confirm["screen"], "confirm")
@@ -166,6 +170,7 @@ class TouchWizardTests(unittest.TestCase):
         self.assertEqual(self.send("join_wifi", ssid="Guest")["wifi_status"], "proxy_failed")
         self.controller.proxy_check.side_effect = None
         self.send("join_wifi", ssid="Guest")
+        self.assertEqual(self.connect.call_count, 2)
         self.execute.side_effect = RuntimeError("stop")
         self.assertEqual(self.send("confirm"), dict(screen="error", code="runtime_error", detail="stop"))
 
@@ -176,7 +181,8 @@ class TouchWizardTests(unittest.TestCase):
             for i in range(9)
         )
         parsed = wizard.parse_scan(many_bss)
-        self.assertEqual(len(parsed), 9)
+        self.assertEqual([net["ssid"] for net in parsed], [f"Net_{i}" for i in range(8)])
+        self.assertEqual(len(wizard.parse_scan(many_bss, limit=9)), 9)
         self.start()
         self.send("next_storage")
         self.assertEqual(self.send("join_wifi", ssid="", psk="12345678")["wifi_status"], "ssid_unavailable")
@@ -216,7 +222,8 @@ class TouchWizardTests(unittest.TestCase):
             progress_cb("kernel", 200, 900)
             progress_cb("kernel", 900, 900)
 
-        def fetch(*args, progress):
+        def fetch(*args, progress, before_roots):
+            self.assertIs(before_roots(), runtime.cache)
             progress(250, 2000)
             raise OSError("interrupted")
 
@@ -348,9 +355,9 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(daemon["UserName"], "root")
             self.assertIn("/private/var/ngpu/bin/boot-switch daemon", daemon["ProgramArguments"][-1])
             self.assertEqual(plistlib.loads(companion.SRC.with_name("entitlements.plist").read_bytes()), {})
-            (root / "userland/cdhashes.json").write_bytes(b"[]")
+            (root / "userland/cdhashes.json").write_text(json.dumps(hashes), encoding="utf-8")
             base = struct.pack("<I16sI", 2, bytes(16), 0)
-            assemble._compose(Mock(inputs=dict.fromkeys(assemble.TRUST, base)), root)
+            assemble._compose_components(dict.fromkeys(assemble.TRUST, base), root)
             cache = (root / "trustcache").read_bytes()
             count, _, _, _, offset = struct.unpack_from("<5I", cache)
             self.assertEqual(count, 4)

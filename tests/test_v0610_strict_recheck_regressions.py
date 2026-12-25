@@ -25,7 +25,10 @@ from installer import (
 )
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy, wifi_kernel
+from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
+    make_board_userland,
     make_valid_adt_template,
     make_valid_gmu_fw,
     make_valid_nt36532_fw,
@@ -44,6 +47,70 @@ GIB = 1 << 30
 class StrictRecheckRegressionTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_missing_ota_values_and_conflicting_locks(self):
+        for data in (b" ", b"state=", b"status= \n", b"merge_state=\0"):
+            self.assertEqual(baseline.parse_ota_state_bytes(data), (False, True))
+        self.assertEqual(baseline.parse_ota_state_bytes(b"\x08\x03"), (True, False))
+        self.assertEqual(baseline.parse_ota_state_bytes(b"\x08\x05"), (False, False))
+        self.assertFalse(baseline.flash_unlocked([("androidboot.flash.locked", "0"),
+                                                  ("androidboot.vbmeta.device_state", "locked")]))
+
+    def test_failed_relock_retries_even_after_session_teardown(self):
+        runtime = tablet.TabletRuntime()
+        runtime.writable, runtime.read_only = True, False
+        with (patch.object(tablet, "RUN", self.base),
+              patch.object(tablet.os, "sync", create=True),
+              patch.object(tablet, "_run", side_effect=[OSError("setro"), "", "1"]) as command):
+            with self.assertRaises(OSError):
+                runtime.close()
+            self.assertTrue(runtime.writable)
+            runtime.execute("lock-disk", {})
+            self.assertEqual([call.args[1] for call in command.call_args_list], ["--setro", "--setro", "--getro"])
+            self.assertTrue(runtime.read_only)
+            self.assertFalse(runtime.writable)
+
+    def test_invalid_profile_and_compile_arguments(self):
+        kernel = self.base / "kernel"
+        kit = kernel / "prelink/kits/XnuPrelink"
+        profile = kernel / "prelink/profiles/os" / tablet.layout.BOARD["board"]["os_profile"] / "profile.toml"
+        kit.mkdir(parents=True)
+        (kit / "fileset_segmented.py").write_bytes(b"# synthetic")
+        (kernel / "mach.release").write_bytes(wifi_kernel())
+        (kernel / "startup.o.json").write_bytes(b"{}")
+        profile.parent.mkdir(parents=True)
+        profile.write_bytes(b"bad key 12")
+        with self.assertRaises(ValueError):
+            assemble.validate_prelink_inputs(self.base)
+        profile.write_bytes(b"[kernel.prelink]\nroots=['test']\n")
+        with self.assertRaisesRegex(ValueError, "startup.o.json"):
+            assemble.validate_prelink_inputs(self.base)
+
+    def test_absolute_zap_reference_and_memory_scope(self):
+        def fdt(base, size, reference=17):
+            return _make_fdt([
+                ("reserved-memory/memory@9b09a000", {
+                    "phandle": struct.pack(">I", 17), "reg": struct.pack(">QQ", base, size), "no-map": b""}),
+                ("gpu@100000/zap-shader", {"memory-region": struct.pack(">I", reference)}),
+                ("memory@80000000", {"reg": struct.pack(">QQ", 2 * GIB, 12 * GIB)}),
+            ])
+
+        base, size = df.PAD_ZAP_PHYSICAL_BASE, df.PAD_ZAP_PHYSICAL_BYTES
+        zap = make_valid_zap_fw()
+        df.verify_live_fdt_zap_compatibility(fdt(base, size), zap)
+        self.assertEqual(df.parse_fdt_memory_banks(fdt(base, size)), [(2 * GIB, 12 * GIB)])
+        for broken in (fdt(base + 4096, size), fdt(base, size // 2), fdt(base, size, 18)):
+            with self.assertRaises(ValueError):
+                df.verify_live_fdt_zap_compatibility(broken, zap)
+
+    def test_invalid_supplicant_and_diagnostic_arguments(self):
+        make_board_userland(self.base)
+        prebuilt.require_board_userland(self.base)
+        (self.base / "addon" / prebuilt.WIFI_SUPPLICANT[0]).write_bytes(b"placeholder")
+        with self.assertRaises(prebuilt.ComplianceError):
+            prebuilt.require_board_userland(self.base)
+        with self.assertRaises(prebuilt.ComplianceError):
+            prebuilt.audit_kernel_args({"boot": {"args": ["-v", "wifi-aj=2"]}})
 
     def test_sec2_first_write_blocked_before_mkfs_on_missing_verifier_or_bad_fdt(self):
         """第 1、2 节：缺少用户态组件校验模块、坏 FDT 内存布局或 IPSW 引导组件失败时，严禁提前改写或格式化原盘暂存窗口。"""
@@ -69,25 +136,27 @@ class StrictRecheckRegressionTests(unittest.TestCase):
             d.mkdir()
             stages[k] = d
         adt_bytes, adt_slots = make_valid_adt_template()
-        for name in ("stage0.bin", "uefi.bin", "unixnu.toml"):
-            (stages["boot"] / name).write_bytes(b"ok")
+        _, uefi = stage_files(stages["boot"])
+        uefi.rename(stages["boot"] / "uefi.bin")
+        (stages["boot"] / "unixnu.toml").write_bytes(BOOT_TOML)
         (stages["boot"] / "kernel.macho.adt").write_bytes(adt_bytes)
         (stages["boot"] / "identity-offsets.json").write_text(json.dumps(adt_slots), encoding="utf-8")
-        (stages["boot"] / "root-policies.bin").write_bytes(b"VROOTB01" + bytes(16) + struct.pack("<Q", 32))
-        (stages["kernel"] / "mach.development").write_bytes(b"native-kernel")
-        (stages["kernel"] / "startup.o.json").write_text("{}", encoding="utf-8")
+        (stages["boot"] / "root-policies.bin").write_bytes(make_root_policy())
+        (stages["kernel"] / "mach.development").write_bytes(wifi_kernel() + make_policy_anchor())
+        arguments = ["-mkernel", "-fptrauth-function-pointer-type-discrimination",
+                     "-fptrauth-block-descriptor-pointers", "-DXNU_BOARD_OPD2404=1",
+                     "--target=arm64e-apple-ios27.0"]
+        (stages["kernel"] / "startup.o.json").write_text(json.dumps({"arguments": arguments}), encoding="utf-8")
         (stages["kernel"] / "prelink/kits/XnuPrelink").mkdir(parents=True)
         (stages["kernel"] / "prelink/kits/XnuPrelink/fileset_segmented.py").write_text("# ok\n", encoding="utf-8")
         os_prof = tablet.layout.BOARD["board"]["os_profile"]
         (stages["kernel"] / f"prelink/profiles/os/{os_prof}").mkdir(parents=True)
         (stages["kernel"] / f"prelink/profiles/os/{os_prof}/profile.toml").write_text(
-            "[kernel.prelink]\nroots=[]\n", encoding="utf-8"
+            "[kernel.prelink]\nroots=['test.bundle']\n", encoding="utf-8"
         )
         (stages["userland"] / "addon/bin").mkdir(parents=True)
         (stages["userland"] / "addon/bin/initd").write_bytes(b"bin")
-        (stages["userland"] / "cdhashes.json").write_text(json.dumps(["aa" * 20]), encoding="utf-8")
-        (stages["userland"] / "wifi-service").mkdir()
-        (stages["userland"] / "wifi-service/pad-wifi-service").write_bytes(b"stub")
+        make_board_userland(stages["userland"])
         prebuilt.pack_release(stages, rel_staging, version="0.6.11")
         orig_which = shutil.which
 
@@ -162,6 +231,8 @@ class StrictRecheckRegressionTests(unittest.TestCase):
             self.assertIn("scratch_staged", str(wrapped))
             self.assertTrue((run_dir / "last-transaction.json").is_file())
             runtime.close()
+            persisted = json.loads((run_dir / "last-transaction.json").read_bytes())
+            self.assertIn("mkapfs", persisted["error"])
 
         # 3) GPT write_gpt 已成功落盘但 refresh 抛错：必须记录 gpt_written
         disk2 = MemoryDevice()
@@ -279,10 +350,14 @@ class StrictRecheckRegressionTests(unittest.TestCase):
 
     def test_sec5_ota_probe_rejects_unconfirmed_empty_and_all_zero_blobs(self):
         """第 5 节：复现报告表格中全部模拟状态输入，严格区分已确认空文件与未读到/全零/截断。"""
-        for active_report in ("state:ok:2:0803\nprobe_done:1", "state:ok:2:0802\nprobe_done:1"):
+        for active_report in ("merge_state:absent\nstate:ok:2:0803\nprobe_done:1", "merge_state:absent\nstate:ok:2:0802\nprobe_done:1"):
             self.assertEqual(host.inspect_android_ota({}, lambda _c: active_report, "su"), (True, False))
 
         for unknown_report in (
+            "state:absent",
+            "state:absent\nprobe_done:1",
+            "merge_state:absent\nstate:absent",
+            "merge_state:absent\nstate:absent\nstate:absent\nprobe_done:1",
             "state:ok:1:08\nprobe_done:1",
             "meta_err:metadata_unmounted\nprobe_done:1",
             "meta_err:state_read_failed\nprobe_done:1",
@@ -296,9 +371,9 @@ class StrictRecheckRegressionTests(unittest.TestCase):
                 self.assertEqual(host.inspect_android_ota({}, lambda _c: unknown_report, "su"), (False, True))
 
         for safe_report in (
-            "state:absent\nprobe_done:1",
-            "state:empty\nprobe_done:1",
-            "state:ok:2:0805\nprobe_done:1",
+            "merge_state:absent\nstate:absent\nprobe_done:1",
+            "merge_state:absent\nstate:empty\nprobe_done:1",
+            "merge_state:absent\nstate:ok:2:0805\nprobe_done:1",
         ):
             with self.subTest(report=safe_report):
                 self.assertEqual(host.inspect_android_ota({}, lambda _c: safe_report, "su"), (False, False))

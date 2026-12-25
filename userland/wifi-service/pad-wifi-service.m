@@ -38,8 +38,15 @@
 #include <time.h>
 #include <unistd.h>
 
+__attribute__((used)) static const char kWifiServiceABI[] = "opd2404-wifi-v2-service";
+
 extern char **environ;
 
+static const char kMigrationStatusPath[] = "/private/var/db/opd2404-wifi-migration";
+static const char kSeedInstallPath[] = OPD2404_WIFI_PROFILE_DIR "/install-id";
+static const char kBootInstallPath[] = "/private/var/ngpu/etc/wifi/install-id";
+static const char kSeedReceiptPath[] = OPD2404_WIFI_PROFILE_DIR "/first-boot";
+static const char kRestartReceiptPath[] = "/private/var/run/opd2404-airportd-restart";
 static const char kKickReceiptPath[] = "/private/var/run/opd2404-airportd-kick";
 
 struct apple80211_wire_req {
@@ -160,9 +167,9 @@ static int run_launchctl(const char *arg1, const char *arg2, const char *arg3)
     return WEXITSTATUS(status);
 }
 
-static int check_kick_receipt(const char *boot_uuid)
+static int check_boot_receipt(const char *path, const char *boot_uuid)
 {
-    int fd = open(kKickReceiptPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
     char buf[80] = {0};
@@ -176,21 +183,24 @@ static int check_kick_receipt(const char *boot_uuid)
     return (size_t)n == want + 1 && buf[want] == '\n' && memcmp(buf, boot_uuid, want) == 0;
 }
 
-static int write_kick_receipt(const char *boot_uuid)
+static int write_boot_receipt(const char *path, const char *boot_uuid)
 {
-    char tmp_path[] = "/private/var/run/opd2404-airportd-kick.XXXXXX";
+    char tmp_path[1024];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return -1;
     int fd = mkstemp(tmp_path);
     if (fd < 0) return -1;
     (void)fchmod(fd, 0600);
     char line[80];
     int len = snprintf(line, sizeof(line), "%s\n", boot_uuid);
-    if (len <= 0 || write(fd, line, (size_t)len) != len) {
+    if (len <= 0 || (size_t)len >= sizeof(line) ||
+        write(fd, line, (size_t)len) != len || fsync(fd) != 0) {
         close(fd);
         unlink(tmp_path);
         return -1;
     }
     close(fd);
-    if (rename(tmp_path, kKickReceiptPath) != 0) {
+    if (rename(tmp_path, path) != 0) {
         unlink(tmp_path);
         return -1;
     }
@@ -216,69 +226,82 @@ static int wait_for_airportd_adoption(unsigned seconds, pid_t *adopted_out)
 // ---------------------------------------------------------------------------
 // Subcommand 1: `kick`
 // ---------------------------------------------------------------------------
+static int check_seed_lifetime(const char *boot, int first_check);
+
 static int cmd_kick(void)
 {
     if (geteuid() != 0) return 1;
     char boot[64];
     if (read_boot_uuid(boot) != 0) return 1;
-    if (check_kick_receipt(boot)) return 0;
+    // Bound the seed even when the driver never starts or launchd cannot run join.
+    if (check_seed_lifetime(boot, 1) < 0)
+        fprintf(stderr, "pad-wifi-service kick: unable to bind first-boot profile\n");
+    // The receipt proves adoption only. A failed launch must remain retryable.
+    if (!check_boot_receipt(kKickReceiptPath, boot)) {
 
-    int ready = 0;
-    for (unsigned i = 0; i < 180; ++i) {
-        if (read_sysctl_int("machdep.opd2404_wifi_ready", &ready) == 0 && ready == 1) {
-            break;
+        int ready = 0;
+        for (unsigned i = 0; i < 180; ++i) {
+            if (read_sysctl_int("machdep.opd2404_wifi_ready", &ready) == 0 && ready == 1) {
+                break;
+            }
+            sleep(1);
         }
-        sleep(1);
-    }
-    if (ready != 1) {
-        fprintf(stderr, "pad-wifi-service kick: stage=driver_ready status=timeout after=180s\n");
-        return 1;
-    }
-    fprintf(stdout, "pad-wifi-service kick: stage=driver_ready status=ok\n");
-    fflush(stdout);
-
-    pid_t adopted_pid = 0;
-    const char *mode = "observed";
-    if (!wait_for_airportd_adoption(12, &adopted_pid)) {
-        pid_t cur = find_daemon_pid("airportd");
-        if (cur > 0) {
-            mode = "restarted";
-            (void)run_launchctl("kickstart", "-k", "system/com.apple.airportd");
-        } else {
-            mode = "started";
-            (void)run_launchctl("kickstart", "system/com.apple.airportd", NULL);
-        }
-        if (!wait_for_airportd_adoption(30, &adopted_pid)) {
-            fprintf(stderr, "pad-wifi-service kick: stage=airportd_adoption status=timeout mode=%s\n", mode);
+        if (ready != 1) {
+            fprintf(stderr, "pad-wifi-service kick: stage=driver_ready status=timeout after=180s\n");
             return 1;
         }
+        fprintf(stdout, "pad-wifi-service kick: stage=driver_ready status=ok\n");
+        fflush(stdout);
+
+        pid_t adopted_pid = 0;
+        const char *mode = "observed";
+        if (!wait_for_airportd_adoption(12, &adopted_pid)) {
+            pid_t cur = find_daemon_pid("airportd");
+            if (cur > 0) {
+                // KeepAlive retries must never loop over hard restarts of a live daemon.
+                mode = "waiting";
+                if (!check_boot_receipt(kRestartReceiptPath, boot)) {
+                    if (write_boot_receipt(kRestartReceiptPath, boot) != 0) return 1;
+                    mode = "restarted";
+                    (void)run_launchctl("kickstart", "-k", "system/com.apple.airportd");
+                }
+            } else {
+                mode = "started";
+                (void)run_launchctl("kickstart", "system/com.apple.airportd", NULL);
+            }
+            if (!wait_for_airportd_adoption(30, &adopted_pid)) {
+                fprintf(stderr, "pad-wifi-service kick: stage=airportd_adoption status=timeout mode=%s\n", mode);
+                return 1;
+            }
+        }
+
+        if (write_boot_receipt(kKickReceiptPath, boot) != 0) return 1;
+        fprintf(stdout, "pad-wifi-service kick: stage=airportd_adoption status=ok mode=%s airportd_pid=%d\n",
+                mode, (int)adopted_pid);
+        fflush(stdout);
     }
 
-    if (write_kick_receipt(boot) != 0) return 1;
-    fprintf(stdout, "pad-wifi-service kick: stage=airportd_adoption status=ok mode=%s airportd_pid=%d\n",
-            mode, (int)adopted_pid);
-    fflush(stdout);
-
+    if (check_seed_lifetime(boot, 0) < 0) return 1;
     struct stat pst;
     if (lstat(OPD2404_WIFI_PROFILE_PATH, &pst) != 0) {
+        if (errno != ENOENT) return 1;
         fprintf(stdout, "pad-wifi-service kick: stage=join_trigger status=skipped(no_profile)\n");
         fflush(stdout);
         return 0;
     }
 
-    int join_started = 0;
+    int launched = 0;
     for (unsigned i = 0; i < 15; ++i) {
-        if (run_launchctl("kickstart", "system/org.opd2404.wifi-join", NULL) == 0) {
-            join_started = 1;
-            break;
-        }
+        if (!launched)
+            launched = run_launchctl("kickstart", "system/org.opd2404.wifi-join", NULL) == 0;
         sleep(1);
+        if (lstat(OPD2404_WIFI_PROFILE_PATH, &pst) != 0 && errno == ENOENT) {
+            fprintf(stdout, "pad-wifi-service kick: stage=join_trigger status=seed_retired\n");
+            return 0;
+        }
     }
-    fprintf(join_started ? stdout : stderr,
-            "pad-wifi-service kick: stage=join_trigger status=%s\n",
-            join_started ? "ok" : "failed");
-    fflush(join_started ? stdout : stderr);
-    return join_started ? 0 : 1;
+    fprintf(stderr, "pad-wifi-service kick: stage=join_trigger status=unclaimed launched=%d\n", launched);
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +464,7 @@ static int safe_open_profile(const char *path)
         fprintf(stderr, "pad-wifi-service join: directory must be root-owned mode 0700\n");
         return -1;
     }
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT ? -2 : -1;
     struct stat fs;
     if (fstat(fd, &fs) != 0 || !S_ISREG(fs.st_mode) || fs.st_uid != 0 ||
@@ -453,32 +476,33 @@ static int safe_open_profile(const char *path)
     return fd;
 }
 
-// Overwrite the seeded plaintext profile with zeros, fsync, unlink, and remove its
-// directory if empty so subsequent boots or "Forget This Network" never re-import it.
-static void consume_and_shred_profile(const char *path)
+// Remove the pathname before provisioning, then zero and sync the open file.
+static int consume_and_shred_profile(const char *path, int fd)
 {
-    if (!path || !path[0]) return;
-    int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd >= 0) {
-        struct stat fs;
-        if (fstat(fd, &fs) == 0 && S_ISREG(fs.st_mode) && fs.st_uid == 0 &&
-            fs.st_size > 0 && fs.st_size <= 4096) {
-            uint8_t zeros[512];
-            memset(zeros, 0, sizeof(zeros));
-            off_t rem = fs.st_size;
-            off_t off = 0;
-            while (rem > 0) {
-                const size_t chunk = (size_t)rem > sizeof(zeros) ? sizeof(zeros) : (size_t)rem;
-                if (pwrite(fd, zeros, chunk, off) <= 0) break;
-                off += (off_t)chunk;
-                rem -= (off_t)chunk;
-            }
-            (void)fsync(fd);
-        }
-        close(fd);
+    struct stat fs, entry;
+    if (fstat(fd, &fs) != 0 || lstat(path, &entry) != 0 ||
+        fs.st_dev != entry.st_dev || fs.st_ino != entry.st_ino ||
+        !S_ISREG(fs.st_mode) || fs.st_nlink != 1 || fs.st_size <= 0 || fs.st_size > 4096)
+        return -1;
+    // Unlink first: even if the importer terminates while waiting for
+    // System.keychain, a later boot must not re-add a forgotten network.
+    if (unlink(path) != 0) return -1;
+    if (!strcmp(path, OPD2404_WIFI_PROFILE_PATH) &&
+        unlink(kSeedReceiptPath) != 0 && errno != ENOENT)
+        fprintf(stderr, "pad-wifi-service join: cannot remove first-boot receipt\n");
+    if (!strcmp(path, OPD2404_WIFI_PROFILE_PATH) &&
+        unlink(kSeedInstallPath) != 0 && errno != ENOENT)
+        fprintf(stderr, "pad-wifi-service join: cannot remove install marker\n");
+    uint8_t zeros[512] = {0};
+    for (off_t off = 0; off < fs.st_size;) {
+        size_t size = (size_t)(fs.st_size - off);
+        if (size > sizeof(zeros)) size = sizeof(zeros);
+        ssize_t n = pwrite(fd, zeros, size, off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        off += n;
     }
-    (void)unlink(path);
-
+    if (fsync(fd) != 0) return -1;
     char dir[1024];
     const size_t len = strlen(path);
     if (len > 1 && len < sizeof(dir)) {
@@ -489,6 +513,64 @@ static void consume_and_shred_profile(const char *path)
             (void)rmdir(dir);
         }
     }
+    return 0;
+}
+
+// Use boot identity and uptime rather than wall time (unreliable before network time sync).
+// Firmware, not launchd ordering, determines the eligible boot.
+static int current_install_seed(void)
+{
+    // Fresh Data and the boot addon carry the same random identifier.
+    // Upgrade replaces the addon marker even if an older seed survived.
+    int fd = open(kBootInstallPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    char id[34] = {0};
+    int valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+                !(st.st_mode & 022) && st.st_size == 33 && read(fd, id, sizeof(id)) == 33;
+    close(fd);
+    if (!valid || id[32] != '\n' || strspn(id, "0123456789abcdef") != 32) return 0;
+    id[32] = 0;
+    return check_boot_receipt(kSeedInstallPath, id);
+}
+
+static int check_seed_lifetime(const char *boot, int first_check)
+{
+    int fd = safe_open_profile(OPD2404_WIFI_PROFILE_PATH);
+    if (fd == -2) return 0;
+    if (fd < 0) return -1;
+    struct timespec uptime;
+    if (clock_gettime(CLOCK_UPTIME_RAW, &uptime) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct stat st;
+    int first = 0, operation = -1;
+    int observed = -1;
+    for (unsigned i = 0; i < 5; ++i) {
+        observed = read_sysctl_int("hw.opd2404_first_darwin", &first);
+        if (!observed || errno != EBUSY) break;
+        usleep(50000);
+    }
+    // Operation zero is the initial intent. Never rebase onto a later user
+    // operation, even if kick is restarted before its receipt has been saved.
+    const int bound = !observed && first == 1 && current_install_seed() &&
+        read_sysctl_int("machdep.opd2404_wifi_operation", &operation) == 0 && operation == 0;
+    if (bound && first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
+        if (write_boot_receipt(kSeedReceiptPath, boot) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    int result = 0;
+    if (!bound || uptime.tv_sec >= 600 || !check_boot_receipt(kSeedReceiptPath, boot)) {
+        if (write_boot_receipt(kMigrationStatusPath, "manual-join-required") != 0)
+            fprintf(stderr, "pad-wifi-service join: cannot save expiry status\n");
+        result = consume_and_shred_profile(OPD2404_WIFI_PROFILE_PATH, fd) == 0 ? 1 : -1;
+        fprintf(stderr, "pad-wifi-service join: unbound or expired installer seed, retired=%d\n", result > 0);
+    }
+    close(fd);
+    return result;
 }
 
 static enum known_state inspect_known_networks(NSDictionary *records, NSData *ssid, uint64_t mask, BOOL exact)
@@ -526,9 +608,30 @@ static CWFKeyValueStore *open_known_store(void)
     return store;
 }
 
+static BOOL migration_allowed(CWInterface *iface, int baseline, int installer)
+{
+    int current = -1;
+    if (!iface || !iface.powerOn || iface.ssidData.length || baseline < 0) return NO;
+    if (installer) {
+        // Forgetting an absent/disconnected network need not cause an ioctl.
+        // Once a desktop can edit profiles, leave the choice to the user.
+        uid_t uid = 0;
+        gid_t gid = 0;
+        CFStringRef user = SCDynamicStoreCopyConsoleUser(NULL, &uid, &gid);
+        BOOL desktop = user && uid >= 501 && !CFEqual(user, CFSTR("loginwindow")) &&
+                       !CFEqual(user, CFSTR("_mbsetupuser"));
+        if (user) CFRelease(user);
+        int handedOff = 0;
+        if (desktop || baseline != 0 ||
+            read_sysctl_int("machdep.opd2404_wifi_power_explicit", &handedOff) != 0 || handedOff) return NO;
+    }
+    return read_sysctl_int("machdep.opd2404_wifi_operation", &current) == 0 && current == baseline;
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ssid, NSData *password)
+static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ssid, NSData *password,
+    CWInterface *iface, int baseline, int installer)
 {
     const char *apps[] = { NULL, "/usr/libexec/airportd" };
     NSMutableArray *trusted = [NSMutableArray array];
@@ -559,6 +662,10 @@ static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ss
         (UInt32)(sizeof(attrs) / sizeof(attrs[0])),
         attrs,
     };
+    if (!migration_allowed(iface, baseline, installer)) {
+        CFRelease(access);
+        return errSecUserCanceled;
+    }
     st = SecKeychainItemCreateFromContent(
         kSecGenericPasswordItemClass, &list,
         (UInt32)password.length, password.bytes,
@@ -567,7 +674,8 @@ static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ss
     return st;
 }
 
-static enum saved_state ensure_system_keychain_password(NSData *ssid, NSString *password)
+static enum saved_state ensure_system_keychain_password(NSData *ssid, NSString *password,
+    CWInterface *iface, int baseline, int installer)
 {
     if (SecKeychainSetUserInteractionAllowed(false) != errSecSuccess) return kSavedUnavailable;
     SecKeychainRef keychain = NULL;
@@ -593,19 +701,23 @@ static enum saved_state ensure_system_keychain_password(NSData *ssid, NSString *
             CFRelease(keychain);
             return kSavedUnavailable;
         }
-        st = create_airport_keychain_item(keychain, ssid, pwData);
+        st = create_airport_keychain_item(keychain, ssid, pwData, iface, baseline, installer);
         if (st == errSecSuccess || st == errSecDuplicateItem) {
             st = CWKeychainFindWiFiPassword(kCWKeychainDomainSystem, ssid, &stored);
         }
     }
     CFRelease(keychain);
+    if (st == errSecUserCanceled) return kSavedPreserved;
     if (st != errSecSuccess) return kSavedUnavailable;
     return [stored isEqualToString:password] ? kSavedReady : kSavedPreserved;
 }
 #pragma clang diagnostic pop
 
-static enum saved_state provision_known_network(const struct opd2404_wifi_profile *p)
+static enum saved_state provision_known_network(const struct opd2404_wifi_profile *p,
+    CWInterface *iface, int baseline, int installer)
 {
+    if (!iface) return kSavedUnavailable;
+    if (!migration_allowed(iface, baseline, installer)) return kSavedPreserved;
     NSData *ssid = [NSData dataWithBytes:p->ssid length:p->ssid_len];
     CWMutableNetworkProfile *mutableProfile = [CWMutableNetworkProfile networkProfile];
     mutableProfile.ssidData = ssid;
@@ -631,11 +743,12 @@ static enum saved_state provision_known_network(const struct opd2404_wifi_profil
     if (p->psk_len > 0) {
         NSString *pw = [[NSString alloc] initWithBytes:p->psk length:p->psk_len encoding:NSUTF8StringEncoding];
         if (!pw) return kSavedUnavailable;
-        enum saved_state cred = ensure_system_keychain_password(ssid, pw);
+        enum saved_state cred = ensure_system_keychain_password(ssid, pw, iface, baseline, installer);
         if (cred != kSavedReady) return cred;
     }
 
     if (known == kKnownMatches) return kSavedReady;
+    if (!migration_allowed(iface, baseline, installer)) return kSavedPreserved;
     if (CWAddNetworkProfile(mutableProfile, nil) != errSecSuccess) return kSavedUnavailable;
 
     store = open_known_store();
@@ -659,55 +772,79 @@ static int cmd_join(const char *profile_path)
     if (fd < 0) return 1;
 
     char boot[64];
-    if (read_boot_uuid(boot) != 0 || !check_kick_receipt(boot)) {
+    if (read_boot_uuid(boot) != 0 || !check_boot_receipt(kKickReceiptPath, boot)) {
         close(fd);
         return 1;
     }
 
+    if (!strcmp(profile_path, OPD2404_WIFI_PROFILE_PATH)) {
+        const int lifetime = check_seed_lifetime(boot, 0);
+        if (lifetime != 0) {
+            close(fd);
+            return lifetime < 0 ? 1 : 0;
+        }
+    }
+    // Record no SSID or credentials. A crash after removal must not be
+    // mistaken for a successful migration, and must never trigger re-seeding.
+    const int installer_seed = !strcmp(profile_path, OPD2404_WIFI_PROFILE_PATH);
+    if (installer_seed && write_boot_receipt(kMigrationStatusPath, "manual-join-required") != 0)
+        fprintf(stderr, "pad-wifi-service join: cannot save migration status\n");
     uint8_t raw[4097];
     memset(raw, 0, sizeof(raw));
     const ssize_t got = pread(fd, raw, sizeof(raw), 0);
-    close(fd);
-    if (got <= 0 || got == (ssize_t)sizeof(raw)) {
+    struct stat file;
+    if (got <= 0 || got == (ssize_t)sizeof(raw) || fstat(fd, &file) || got != file.st_size ||
+        consume_and_shred_profile(profile_path, fd) != 0) {
+        fprintf(stderr, "pad-wifi-service join: unable to read or retire installer seed\n");
+        close(fd);
         secure_wipe(raw, sizeof(raw));
         return 1;
     }
-
+    close(fd);
     struct opd2404_wifi_profile prof;
     const char *problem = opd2404_wifi_profile_parse(raw, (uint32_t)got, &prof);
     secure_wipe(raw, sizeof(raw));
     if (problem) {
         fprintf(stderr, "pad-wifi-service join: rejected corrupt profile (%s); shredding\n", problem);
-        consume_and_shred_profile(profile_path);
         opd2404_wifi_profile_wipe(&prof);
         return 1;
     }
 
     alarm(180);
     @autoreleasepool {
+        int initialOperation = 0;
+        const int canObserve = installer_seed ||
+            read_sysctl_int("machdep.opd2404_wifi_operation", &initialOperation) == 0;
         NSString *bsdName = CFBridgingRelease(copy_wifi_bsd_name());
         CWInterface *iface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:bsdName];
 
-        enum saved_state st = provision_known_network(&prof);
+        enum saved_state st = canObserve ?
+            provision_known_network(&prof, iface, initialOperation, installer_seed) : kSavedPreserved;
         if (st == kSavedUnavailable) {
             // System.keychain may still be initializing on first boot; retry once after 10s.
             sleep(10);
-            st = provision_known_network(&prof);
+            st = provision_known_network(&prof, iface, initialOperation, installer_seed);
         }
         fprintf(stdout, "pad-wifi-service join: known-network state=%s\n",
                 st == kSavedReady ? "verified" : (st == kSavedPreserved ? "preserved" : "unavailable"));
         fflush(stdout);
 
-        if (st == kSavedReady || st == kSavedPreserved) {
-            // One-shot migration complete: shred and remove the installer seed immediately
-            // so future reboots or user "Forget This Network" choices are strictly respected.
-            consume_and_shred_profile(profile_path);
+        if (st == kSavedUnavailable) {
+            fprintf(stderr, "pad-wifi-service join: migration failed after retry, seed retired\n");
+            opd2404_wifi_profile_wipe(&prof);
+            return 1;
         }
 
-        if (st == kSavedReady && iface && iface.powerOn) {
+        if (installer_seed && write_boot_receipt(kMigrationStatusPath,
+                st == kSavedReady ? "saved" : "preserved") != 0)
+            fprintf(stderr, "pad-wifi-service join: cannot confirm migration status\n");
+        if (st == kSavedReady && canObserve && iface && iface.powerOn) {
             NSData *wantSsid = [NSData dataWithBytes:prof.ssid length:prof.ssid_len];
-            const uint64_t compat = (prof.security == Opd2404WifiSecSae) ? 0x40ULL
-                                  : (prof.psk_len > 0) ? 0x10ULL : 0ULL;
+            CWMutableNetworkProfile *saved = [CWMutableNetworkProfile networkProfile];
+            saved.ssidData = wantSsid;
+            saved.security = (prof.security == Opd2404WifiSecSae) ? kCWSecurityWPA3Personal
+                : (prof.psk_len ? kCWSecurityWPA2Personal : kCWSecurityNone);
+            const uint64_t compat = [saved coreWiFiNetworkProfile].supportedSecurityTypes;
             // Wait up to 12s for airportd native Auto-Join. Stop immediately if the interface
             // connects to ANY network (never hijack an active user connection) or powers off.
             for (unsigned w = 0; w < 12; ++w) {
@@ -718,8 +855,8 @@ static int cmd_join(const char *profile_path)
                 sleep(1);
             }
             CWFKeyValueStore *store = open_known_store();
-            if (!iface.powerOn || iface.ssidData.length > 0 ||
-                (compat && inspect_known_networks([store dictionaryRepresentation], wantSsid, compat, NO) != kKnownMatches)) {
+            if (!compat || !iface.powerOn || iface.ssidData.length > 0 ||
+                inspect_known_networks([store dictionaryRepresentation], wantSsid, compat, YES) != kKnownMatches) {
                 opd2404_wifi_profile_wipe(&prof);
                 return 0;
             }
@@ -731,9 +868,16 @@ static int cmd_join(const char *profile_path)
             }
             CWNetwork *best = nil;
             for (CWNetwork *cand in nets) {
+                if (![cand.ssidData isEqualToData:wantSsid] || ![cand supportsSecurity:saved.security]) continue;
                 if (!best || cand.rssiValue > best.rssiValue) best = cand;
             }
             if (best) {
+                store = open_known_store();
+                    if (!migration_allowed(iface, initialOperation, installer_seed) ||
+                    inspect_known_networks([store dictionaryRepresentation], wantSsid, compat, YES) != kKnownMatches) {
+                    opd2404_wifi_profile_wipe(&prof);
+                    return 0;
+                }
                 NSString *pw = prof.psk_len
                     ? [[NSString alloc] initWithBytes:prof.psk length:prof.psk_len encoding:NSUTF8StringEncoding]
                     : nil;
@@ -752,6 +896,18 @@ static int cmd_join(const char *profile_path)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "status") == 0) {
+        // Never open, reimport or print an installer profile in a status query.
+        const char *states[] = {"saved", "preserved", "manual-join-required"};
+        for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+            if (check_boot_receipt(kMigrationStatusPath, states[i])) {
+                puts(states[i]);
+                return 0;
+            }
+        }
+        puts("unknown");
+        return 1;
+    }
     if (argc >= 2 && strcmp(argv[1], "kick") == 0) {
         return cmd_kick();
     }
@@ -763,6 +919,6 @@ int main(int argc, char **argv)
         const char *path = (argc >= 3) ? argv[2] : OPD2404_WIFI_PROFILE_PATH;
         return cmd_join(path);
     }
-    fprintf(stderr, "usage: pad-wifi-service <kick|controls [--probe]|join [profile]>\n");
+    fprintf(stderr, "usage: pad-wifi-service <status|kick|controls [--probe]|join [profile]>\n");
     return 2;
 }

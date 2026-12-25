@@ -119,6 +119,7 @@ extern int opd2404_wifi_set_power_explicit(int) __attribute__((weak_import));
 extern int opd2404_wifi_get_ready(void) __attribute__((weak_import));
 extern int opd2404_wifi_get_airportd_pid(void) __attribute__((weak_import));
 extern uint32_t opd2404_wifi_get_airportd_reqs(void) __attribute__((weak_import));
+extern uint32_t opd2404_wifi_get_operation(void) __attribute__((weak_import));
 extern unsigned opd2404_watchdog_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_watchdog_arm_sec(int) __attribute__((weak_import));
 extern int opd2404_watchdog_trigger_test(int) __attribute__((weak_import));
@@ -252,6 +253,15 @@ pad_wifi_airportd_reqs SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_airportd_reqs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_wifi_airportd_reqs, "IU", "Total Apple80211 requests issued by airportd");
+
+static int
+pad_wifi_operation SYSCTL_HANDLER_ARGS
+{
+    uint32_t value = opd2404_wifi_get_operation ? opd2404_wifi_get_operation() : 0u;
+    return SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_operation, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_operation, "IU", "Current OPD2404 wireless operation generation");
 
 static int
 pad_bluetooth_status SYSCTL_HANDLER_ARGS

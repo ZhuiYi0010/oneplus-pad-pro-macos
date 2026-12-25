@@ -180,8 +180,16 @@ static inline int opd2404_wifi_validate_associate(
     const bool is_sae = (auth_upper & 0x1000u) != 0u;
     const uint32_t psk_mask = 0x02u | 0x08u | 0x10u | 0x40u | 0x0400u;
     if (is_sae) {
-        // WPA3-SAE takes an 8..64 byte password with cipher 10.
+        // The installer and supplicant reserve exactly 64 hex bytes for a PSK.
         if (key_cipher != 10u || key_len < 8u || key_len > 64u) return EINVAL;
+        bool hex_pmk = key_len == 64u;
+        for (uint32_t i = 0; i < key_len; ++i) {
+            const uint8_t c = key[i];
+            if (c < 0x20 || c == 0x7f) return EINVAL;
+            if (!((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+                  (c >= '0' && c <= '9'))) hex_pmk = false;
+        }
+        if (hex_pmk) return EINVAL;
         memcpy(out_pass, key, key_len);
         *out_pass_len = key_len;
         *out_auth_upper = 0x1000u;
@@ -197,6 +205,8 @@ static inline int opd2404_wifi_validate_associate(
         }
         *out_pass_len = 64u;
     } else if (key_cipher == 10u && key_len >= 8u && key_len <= 63u) {
+        for (uint32_t i = 0; i < key_len; ++i)
+            if (key[i] < 0x20 || key[i] == 0x7f) return EINVAL;
         memcpy(out_pass, key, key_len);
         *out_pass_len = key_len;
     } else {
@@ -263,9 +273,11 @@ struct opd2404_wifi_chan_record {
     uint32_t flags;
 };
 
-static inline bool opd2404_wifi_is_dfs_freq(uint16_t mhz)
+// Same byte as opd2404_wifi_supported_freqs in build_pad_ath12k.py.
+// Bits 0/1 are 40/80 MHz. Bits 2/3/4 carry RADAR/NO_IR/INDOOR_ONLY.
+static inline bool opd2404_wifi_passive(uint8_t flags)
 {
-    return mhz >= 5250u && mhz <= 5730u;
+    return (flags & (4u | 8u)) != 0;
 }
 
 static inline uint32_t opd2404_wifi_freq_to_channel(uint16_t mhz)
@@ -276,17 +288,11 @@ static inline uint32_t opd2404_wifi_freq_to_channel(uint16_t mhz)
     return 0u;
 }
 
-// Single source of truth for 40/80 MHz channel bonding capability:
-// 5 GHz channels support 40/80 MHz except ISM standalone 20 MHz channel 165 (5825 MHz).
-static inline bool opd2404_wifi_freq_supports_wide_bw(uint16_t mhz)
-{
-    const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
-    return mhz >= 4900u && ch != 0u && ch != 165u;
-}
-
+// Width masks are collected with the channel list from the live wiphy.
+// Bit 0 permits 40 MHz and bit 1 permits 80 MHz.
 static inline uint32_t opd2404_wifi_fill_supported_channels(
     struct opd2404_wifi_chan_record *list, uint32_t max_entries,
-    const uint16_t *freqs, uint32_t freq_count)
+    const uint16_t *freqs, uint32_t freq_count, const uint8_t *widths)
 {
     if (!list || !freqs || max_entries == 0u) return 0u;
     uint32_t n = 0u;
@@ -295,19 +301,21 @@ static inline uint32_t opd2404_wifi_fill_supported_channels(
         const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
         if (ch == 0u) continue;
         const bool is_5g = mhz >= 4900u;
-        const uint32_t band_flag = (is_5g ? 0x10u : 0x8u) | 0x80u;
+        const uint32_t band_flag = (is_5g ? 0x10u : 0x8u) |
+            (widths && !opd2404_wifi_passive(widths[i]) ? 0x80u : 0u);
 
         list[n].version = 1u;
         list[n].channel = ch;
         list[n].flags = 0x2u | band_flag;
         ++n;
 
-        if (opd2404_wifi_freq_supports_wide_bw(mhz) && n + 2u <= max_entries) {
+        if (widths && (widths[i] & 1u) && n < max_entries) {
             list[n].version = 1u;
             list[n].channel = ch;
             list[n].flags = 0x4u | band_flag;   // 40 MHz
             ++n;
-
+        }
+        if (widths && (widths[i] & 2u) && n < max_entries) {
             list[n].version = 1u;
             list[n].channel = ch;
             list[n].flags = 0x400u | band_flag; // 80 MHz
@@ -318,7 +326,7 @@ static inline uint32_t opd2404_wifi_fill_supported_channels(
 }
 
 static inline uint32_t opd2404_wifi_fill_channels_info(
-    uint8_t *out, uint32_t capacity, const uint16_t *freqs, uint32_t freq_count)
+    uint8_t *out, uint32_t capacity, const uint16_t *freqs, uint32_t freq_count, const uint8_t *widths)
 {
     if (!out || capacity < OPD2404_WIFI_CHANNELS_INFO_BYTES) return 0u;
     memset(out, 0, OPD2404_WIFI_CHANNELS_INFO_BYTES);
@@ -332,21 +340,19 @@ static inline uint32_t opd2404_wifi_fill_channels_info(
         const uint16_t mhz = freqs[i];
         const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
         const bool is_5g = mhz >= 4900u;
-        const bool is_dfs = is_5g && opd2404_wifi_is_dfs_freq(mhz);
-        const bool wide_bw = opd2404_wifi_freq_supports_wide_bw(mhz);
+        const uint8_t allowed = widths ? widths[i] : 8u;
+        const bool passive = opd2404_wifi_passive(allowed);
         const uint16_t spec = (uint16_t)((is_5g ? 0xd000u : 0x1000u) | (ch & 0xffu));
         out[OPD2404_WIFI_CHINFO_SPEC_AT + (uint32_t)i * 2u] = (uint8_t)(spec & 0xffu);
         out[OPD2404_WIFI_CHINFO_SPEC_AT + (uint32_t)i * 2u + 1u] = (uint8_t)(spec >> 8);
         out[OPD2404_WIFI_CHINFO_CHAN_AT + i] = (uint8_t)ch;
-        out[OPD2404_WIFI_CHINFO_INDOOR_AT + i] = (mhz >= 5150u && mhz <= 5250u) ? 1u : 0u;
-        out[OPD2404_WIFI_CHINFO_DFS_AT + i] = is_dfs ? 1u : 0u;
-        out[OPD2404_WIFI_CHINFO_PASSIVE_AT + i] = is_dfs ? 1u : 0u;
-        if (wide_bw) {
-            out[OPD2404_WIFI_CHINFO_BW40_AT + i] = 1u;
-            out[OPD2404_WIFI_CHINFO_BW80_AT + i] = 1u;
-        }
+        out[OPD2404_WIFI_CHINFO_INDOOR_AT + i] = (allowed & 16u) != 0;
+        out[OPD2404_WIFI_CHINFO_DFS_AT + i] = (allowed & 4u) != 0;
+        out[OPD2404_WIFI_CHINFO_PASSIVE_AT + i] = passive ? 1u : 0u;
+        out[OPD2404_WIFI_CHINFO_BW40_AT + i] = (allowed & 1u) != 0;
+        out[OPD2404_WIFI_CHINFO_BW80_AT + i] = (allowed & 2u) != 0;
         uint32_t bitmap = 0x2u | (is_5g ? 0x10u : 0x8u);
-        if (!is_dfs) bitmap |= 0x80u;
+        if (!passive) bitmap |= 0x80u;
         for (unsigned b = 0; b < 4u; ++b) {
             out[OPD2404_WIFI_CHINFO_BITMAP_AT + (uint32_t)i * 4u + b] = (uint8_t)(bitmap >> (8u * b));
         }

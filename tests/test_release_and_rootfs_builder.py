@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import stat
 import struct
@@ -18,7 +19,10 @@ from unittest.mock import patch
 from installer import prebuilt
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import build_pad_osk as osk, build_pad_release as release, build_pad_wifi_service as wifi_svc
-from tests.synthetic_fixtures import make_valid_adt_template, pack_adt_prop
+from tests.synthetic_fixtures import installer_tools, wifi_kernel
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy
+from tests.synthetic_fixtures import BOOT_TOML
+from tests.synthetic_fixtures import make_supplicant, make_valid_adt_template, pack_adt_prop
 from tests.test_osk_and_bare_tablet_seed import signed_package
 from tools import build_installer_img as image, build_installer_rootfs as fs
 
@@ -285,6 +289,7 @@ class ReleaseTests(TempCase):
         super().setUp()
         adt_bytes, slots = make_valid_adt_template()
         self.put("addon/bin/coverd", mode=0o755)
+        make_supplicant(self.root / "addon", interval=30)
         self.put("core/" + release.KIT + "/fileset_segmented.py")
         self.put("core/" + release.KIT + "/unrelated.o")
         self.put("core/" + release.PROFILE, b"[kernel.prelink]\nroots=[]\n")
@@ -297,20 +302,27 @@ class ReleaseTests(TempCase):
                                (osk, "pad-osk"), (wifi_svc, "wifi-service")):
             cd_list.append(signed_package(module, self.root / folder))
         img = self.root / "installer.img"
-        image.build_installer_img(self.put("Image"), img, gzip_overlay=True, version="1.2.3")
+        image.build_installer_img(self.put("Image"), img, extra_bin=installer_tools(self.root), gzip_overlay=True, version="1.2.3")
         self.output = self.root / "release"
         self.args = dict(output=self.output, version="v1.2.3", stage0=self.put("stage0.bin"),
                          uefi=self.put("uefi.bin"), adt=self.put("kernel.macho.adt", adt_bytes),
                          identity_offsets=self.put("identity-offsets.json", json.dumps(slots).encode()),
-                         unixnu_toml=self.put("unixnu.toml", b"[boot]\n"),
-                         root_policies=self.put("boot/root-policies.bin", b"VROOTB01" + bytes(16)
-                                                + struct.pack("<Q", 32)),
-                         kernel=self.put("mach.release"), startup_json=self.put("startup.o.json", b"{}"),
+                         unixnu_toml=self.put("unixnu.toml", BOOT_TOML),
+                         root_policies=self.put("boot/root-policies.bin", make_root_policy(external_dir=self.root / "boot")),
+                         kernel=self.put("mach.release", wifi_kernel() + make_policy_anchor()), startup_json=self.put("startup.o.json", b"{}"),
                          unixnu_root=self.root / "core", userland_addon=self.root / "addon",
                          cdhashes=self.put("cdhashes.json", json.dumps(sorted(set(cd_list))).encode()),
                          boot_switch=self.root / "boot-switch", companion=self.root / "pad-companion",
                          osk=self.root / "pad-osk", wifi_service=self.root / "wifi-service",
                          host_tools=self.root / "host", installer_img=img)
+
+    def test_effective_kernel_args(self):
+        text = BOOT_TOML.decode()
+        self.assertEqual(prebuilt.audit_boot_config(text), text)
+        for invalid in ("", "ethernet=0", "opd2404-wifi-pcie=2", "wifi-aj=2", "gpu-addon=0"):
+            conflict = text.replace("observe=1", "observe=1 " + invalid) if invalid else text.replace("observe=1", "observe=0")
+            with self.subTest(invalid=invalid), self.assertRaises(prebuilt.ComplianceError):
+                prebuilt.audit_boot_config(conflict)
 
     def test_complete_release(self):
         manifest = release.build_release(**self.args)
@@ -333,9 +345,15 @@ class ReleaseTests(TempCase):
                      "host_tools/lzfse", "host_tools/mkapfs", "host_tools/apfsck"):
             self.assertTrue((dest / name).is_file(), name)
         self.assertFalse(list(dest.rglob("unrelated.o")))
+        job = dest / "userland/addon" / prebuilt.WIFI_SUPPLICANT[-1]
+        self.assertEqual(plistlib.loads(job.read_bytes())["ThrottleInterval"], 1)
+        (self.root / "addon" / prebuilt.WIFI_SUPPLICANT[0]).unlink()
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "unixnu-wpa_supplicant"):
+            release.build_release(**dict(self.args, output=self.root / "no-supplicant"))
+        make_supplicant(self.root / "addon")
         # 跨包一致性门禁：旧版本 installer.img 或漏传 wifi-service 必须被拦截
         stale_img = self.root / "stale-installer.img"
-        image.build_installer_img(self.put("Image"), stale_img, gzip_overlay=True, version="1.2.2")
+        image.build_installer_img(self.put("Image"), stale_img, extra_bin=installer_tools(self.root), gzip_overlay=True, version="1.2.2")
         with self.assertRaisesRegex(prebuilt.ComplianceError, "不一致"):
             release.build_release(**dict(self.args, output=self.root / "bad-ver", installer_img=stale_img))
         with self.assertRaisesRegex(prebuilt.ComplianceError, "wifi-service"):

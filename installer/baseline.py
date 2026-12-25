@@ -32,6 +32,22 @@ _PROTO_OTA_SAFE_STATES = frozenset({0, 5, 7})       # None=0, MergeCompleted=5, 
 _PROTO_OTA_ACTIVE_STATES = frozenset({1, 2, 3, 4, 6})  # Initiated=1, Unverified=2, Merging=3, MergeNeedsReboot=4, MergeFailed=6
 
 
+def ram_class(ram_bytes: int) -> int | float:
+    """MemTotal may exclude reserved memory. Keep measured GiB outside known bins."""
+    return next((n for n in (8, 12, 16, 24) if (n - 2) * GIB < ram_bytes <= n * GIB),
+                ram_bytes / GIB)
+
+
+def flash_unlocked(items) -> bool:
+    # Do not collapse duplicate command-line keys before comparing all sources.
+    expected = {"flash.locked": "0", "vbmeta.device_state": "unlocked"}
+    flags = [value == expected[key.removeprefix(prefix)]
+             for key, value in items
+             for prefix in ("ro.boot.", "androidboot.", "oplusboot.")
+             if key.startswith(prefix) and key.removeprefix(prefix) in expected]
+    return bool(flags) and all(flags)
+
+
 def normalize_slot(value):
     if isinstance(value, str):
         slot = value.strip().lower().removeprefix("_")
@@ -124,7 +140,7 @@ def parse_ota_state_bytes(raw: bytes | str | None) -> tuple[bool, bool]:
     if not data:
         return False, False
     if b"\x00" not in data and not data.strip():
-        return False, False
+        return False, True
     # 先尝试无二进制控制字符的纯文本格式（兼容旧版文本状态与带尾随 NUL 的键值行；拒绝全零二进制伪装为空文本）
     trimmed = data.rstrip(b"\x00")
     if trimmed:
@@ -140,6 +156,8 @@ def parse_ota_state_bytes(raw: bytes | str | None) -> tuple[bool, bool]:
                     if lowered.startswith(prefix):
                         lowered = lowered[len(prefix):].strip()
                         break
+                if not lowered:
+                    return False, True
                 if lowered in _SAFE_OTA_WORDS:
                     return False, False
                 if _ACTIVE_OTA_RE.search(cleaned):
@@ -449,6 +467,29 @@ def _get(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+def android_version_fields(props, *, required=False):
+    api = str(props.get("ro.build.version.sdk") or "").strip()
+    release = str(props.get("ro.build.version.release") or "").strip()
+    if required and not (api or release):
+        raise ValueError("无法确认 Android 系统版本，已中止操作")
+    if ((api and not re.fullmatch(r"[1-9][0-9]{0,2}", api))
+            or (release and not re.fullmatch(r"[1-9][0-9]?(?:\.[0-9]+)*", release))):
+        raise ValueError("Android 系统版本格式无效")
+    api = int(api) if api else None
+    major = int(release.split(".")[0]) if release else None
+    if api and major and ((api in (34, 35, 36) or major in (14, 15, 16)) and api != major + 20):
+        raise ValueError("Android API 与系统版本冲突")
+    return dict(android_api=api, os_version=release or None)
+
+
+def check_android_version(fields):
+    version = android_version_fields({"ro.build.version.sdk": fields.get("android_api"),
+                                      "ro.build.version.release": fields.get("os_version")})
+    if ((version["android_api"] or BASELINE_MIN_ANDROID_API) < BASELINE_MIN_ANDROID_API
+            or (_major(version) or 15) < 15):
+        raise ValueError("需要 Android 15 或更高版本，请先升级原厂系统")
+
+
 def _major(obj):
     value = _get(obj, "android_major") or _get(obj, "os_version")
     return int(str(value).split(".")[0]) if value else None
@@ -456,6 +497,25 @@ def _major(obj):
 
 def _patch(value):
     return date.fromisoformat(value + "-01" if len(value) == 7 else value)
+
+
+def supported_soc(value):
+    return not value or bool(re.fullmatch(r"SM8650(?:-[A-Z]{2})?", str(value).strip().upper()))
+
+
+def android_hardware(props):
+    """Reject conflicting identifiers before selecting a firmware or storage profile."""
+    models = [props[k].strip() for k in ("ro.product.model", "ro.product.vendor.model") if props.get(k)]
+    if len(set(models)) > 1:
+        raise ValueError("Android 产品与厂商机型不一致")
+    projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name", "ro.separate.soft")
+                if props.get(k)}
+    if len(projects) > 1:
+        raise ValueError("设备项目号相互冲突")
+    soc = props.get("ro.soc.model")
+    if not supported_soc(soc):
+        raise ValueError("仅支持 SM8650 平板")
+    return dict(model=models[0] if models else None, soc=soc, project_id=next(iter(projects), None))
 
 
 def evaluate_baseline_and_downgrade(device_state, package_info=None):
@@ -466,6 +526,9 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
     storage = get("storage_gib", (get("storage_bytes") or
                                   (get("total_sectors") or 0) * 4096) / GIB)
     if (get("model") not in CFG["supported_models"] or (ram or 0) < CFG["min_ram_gib"]
+            or not supported_soc(get("soc"))
+            or (get("source_model") and get("model") != get("source_model"))
+            or (get("project_id") and get("project_id") not in CFG["supported_project_ids"])
             or (storage or 0) < 200):
         return BaselineResult("BLOCKED_UNSUPPORTED_HW", "需要 OPD2404/OPD2403、12 GiB 内存和 200 GiB 存储")
     try:
@@ -479,6 +542,10 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
     if get("unlocked") is not True:
         return BaselineResult("BLOCKED_LOCKED", "请确认引导加载程序已解锁")
     api = get("android_api") or get("api_level")
+    try:
+        check_android_version(dict(android_api=api, os_version=get("android_major") or get("os_version")))
+    except ValueError as exc:
+        return BaselineResult("BLOCKED_BASELINE", str(exc))
     current = _major(device_state) or ({35: 15, 36: 16}.get(api))
     if package_info is not None:
         old, new = get("rollback_index"), _get(package_info, "rollback_index")
@@ -492,8 +559,6 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
             return BaselineResult("BLOCKED_INCOMPLETE", "请提供完整镜像并读取设备回滚索引、系统版本和补丁日期")
         if major < 15:
             return BaselineResult("BLOCKED_BASELINE", "固件包需要 Android 15 或更高版本")
-    if (api is not None and int(api) < BASELINE_MIN_ANDROID_API) or (current and current < 15):
-        return BaselineResult("BLOCKED_BASELINE", "请通过 ColorOS 本地安装升级到 Android 15 或更高版本")
     return BaselineResult("READY", f"建议使用 ColorOS {RECOMMENDED_ANDROID_MAJOR} 和 GKI v4")
 
 
