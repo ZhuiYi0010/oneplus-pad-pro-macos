@@ -978,6 +978,7 @@ class TabletRuntime:
         files = {name: {"size": (self.backup / name).stat().st_size,
                         "sha256": file_sha256(self.backup / name)} for name in names}
         return dict(action=self.action, serial=self.device["serial"], slot=self.slot,
+                    wifi_sha256=self.device.get("wifi_sha256"),
                     model=self.device.get("source_model"), project_id=self.device.get("project_id"),
                     disk_guid=self.before.disk_guid, original_gpt=executor._gpt_hash(self.before),
                     planned_gpt=executor._gpt_hash(self.after), files=files,
@@ -1348,8 +1349,9 @@ class TabletRuntime:
             expected_slot=self.slot,
             allow_erased_metadata=(self.metadata_erased or allow_blank_restore),
         )
-        if current["serial"] != self.device["serial"]:
-            raise ValueError("平板序列号已改变")
+        for field in ("serial", "source_model", "project_id", "android_api", "os_version", "wifi_sha256"):
+            if self.device.get(field) != current.get(field):
+                raise ValueError(f"平板身份或交接信息已改变 {field}")
         if self.disk.read_gpt() != self.initial_gpt:
             raise ValueError("磁盘布局已改变")
         if not self.writable:

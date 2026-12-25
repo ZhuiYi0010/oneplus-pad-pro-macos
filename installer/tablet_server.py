@@ -233,6 +233,7 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                 heartbeat()
                 emit("BEGIN " + tag)
                 rc = 1
+                disconnected = False
                 reboot = None
                 verb = ""
                 try:
@@ -269,6 +270,7 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     emit("数据传输中断" + note)
                     return
                 except (BrokenPipeError, ConnectionResetError):
+                    disconnected = True
                     # The pool waits for disk work before close() touches the journal.
                     if runtime:
                         runtime.progress_lost = True
@@ -290,7 +292,8 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                         emit("错误 " + msg[:2048])
                 finally:
                     heartbeat()
-                    emit(f"END {tag} {rc}")
+                    if not disconnected:
+                        emit(f"END {tag} {rc}")
                 if reboot:
                     runtime.reboot(reboot)
                     return

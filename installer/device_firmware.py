@@ -510,13 +510,14 @@ def _extract_nt36532_from_fdt(fdt_bytes: bytes) -> bytes | None:
 def _extract_fdt_board_id_word(fdt_bytes: bytes | None) -> int | None:
     if not fdt_bytes:
         return None
-    with suppress(ValueError):
-        for node_path, props in _iter_fdt_nodes(fdt_bytes):
-            if node_path == "/":
-                raw = props.get("qcom,board-id")
-                if raw and len(raw) >= 4:
-                    return struct.unpack_from(">I", raw, 0)[0]
-                break
+    for node_path, props in _iter_fdt_nodes(fdt_bytes):
+        if node_path == "/":
+            raw = props.get("qcom,board-id")
+            if raw is None:
+                return None
+            if len(raw) < 4 or len(raw) % 4:
+                raise ValueError("触控 FDT 板号被截断")
+            return struct.unpack_from(">I", raw)[0]
     return None
 
 
@@ -544,13 +545,13 @@ def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None
     _, total, header_size, entry_size, count, entries_off, _, version = struct.unpack_from(">8I", dtbo_bytes, 0)
     if version != 0 or header_size < 32 or entry_size < 32 or total > len(dtbo_bytes):
         raise ValueError("Android DTBO 表头无效")
-    if entries_off + count * entry_size > total:
+    if entries_off < header_size or entries_off + count * entry_size > total:
         raise ValueError("Android DTBO 条目表越界")
     scored_entries: list[tuple[int, int, bytes]] = []
     for idx in range(count):
         e_pos = entries_off + idx * entry_size
         length, offset, entry_id, _entry_rev = struct.unpack_from(">IIII", dtbo_bytes, e_pos)
-        if not length or offset + length > total:
+        if not length or offset < entries_off + count * entry_size or offset + length > total:
             continue
         blob_slice = dtbo_bytes[offset:offset + length]
         # A revision is not a board ID. An explicit contradiction is a
@@ -560,7 +561,7 @@ def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None
         except ValueError:
             continue
         ids = {value for value in (entry_id, fdt_bid) if value}
-        if live_bid is not None and ids and ids != {live_bid}:
+        if len(ids) > 1 or (live_bid is not None and ids and ids != {live_bid}):
             continue
         rank = 0 if live_bid is not None and live_bid in ids else 1
         scored_entries.append((rank, idx, blob_slice))
@@ -912,6 +913,9 @@ def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
     dir_parts = parts[:-1]
     ids = {seg for seg in dir_parts if re.fullmatch(r"\d{5,6}", seg)}
     ids.update(re.findall(r"(?:^|[_-])(?:PRJ|PROJECT)[_-]?(\d{5,6})(?=[_.-]|$)", filename_upper))
+    # A leading project field followed by the panel vendor is unambiguous.
+    # Keep bare version/date suffixes out of board selection.
+    ids.update(re.findall(r"^FW_NT36532[_-](\d{5,6})[_-](?:CSOT|HUAXING)(?:[_.-]|$)", filename_upper))
     if ids - {prj}:
         prj_rank = 2
     elif project_explicit and prj and prj in ids:
@@ -1013,6 +1017,8 @@ def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
                     warnings.append(f"跳过异项目触控固件 {rel}，目标项目 {project_id}")
                 continue
             try:
+                if item.stat().st_size > 1 << 20:
+                    raise ValueError("触控固件超出 1 MiB 读取限制")
                 payload = extract_nt36532_from_fwup(item.read_bytes())
             except (OSError, ValueError) as exc:
                 if warnings is not None:

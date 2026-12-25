@@ -510,9 +510,37 @@ class OnlineBootstrapTests(TemporaryCase):
             self.prepare()
         self.assertNotIn("push", self.events)
 
+    def test_short_radio_read_or_changed_source_never_reaches_helper(self):
+        orig = self.root
+        for mode in ("short", "changed"):
+            reads = []
+
+            def read(cmd):
+                blob = orig(cmd)
+                if "regdb.bin" in cmd:
+                    reads.append(cmd)
+                    if mode == "short":
+                        return blob[1:]
+                    if len(reads) > 1:
+                        return b"!" + blob[1:]
+                return blob
+
+            with patch.object(self, "root", read), self.assertRaisesRegex(ValueError, "WCN7850"):
+                self.prepare()
+            self.assertNotIn("push", self.events)
+
+    def test_standalone_plain_f2fs_exports_stock_before_handoff(self):
+        self.raw = self.dm
+        with patch.object(cli, "_backup_online") as export:
+            self.assertIsNone(self.prepare())
+            export.assert_called_once()
+            self.assertIsNone(export.call_args.args[-1])
+        self.assertNotIn("push", self.events)
+
     def test_unknown_live_inputs_block_online_resize(self):
         props = self.live_props
-        for invalid in ("", props + "\n[ro.boot.slot]: [a]", "[ro.boot.slot]: [b]"):
+        for invalid in ("", props.replace("[35]", "[34]"), props + "\n[ro.build.version.release]: [16]",
+                        props + "\n[ro.boot.slot]: [a]", "[ro.boot.slot]: [b]"):
             self.live_props = invalid
             with self.subTest(props=invalid), self.assertRaises(ValueError):
                 self.prepare()

@@ -202,6 +202,10 @@ class ImageTests(TemporaryCase):
 
 
 class BootstrapTests(TemporaryCase):
+    def image(self, **kwargs):
+        kwargs.setdefault("version", "0.3.0")
+        return super().image(**kwargs)
+
     def setUp(self):
         super().setUp()
         self.serial = "TEST-PAD"
@@ -211,11 +215,30 @@ class BootstrapTests(TemporaryCase):
         self.battery = "level: 60\nstatus: 3"
         self.calls = []
         self.channel = MagicMock()
-        self.channel.command.side_effect = lambda cmd: {
-            "ping": "pong", "info": json.dumps({"serial": self.serial})}.get(cmd, "{}")
+        self.channel.command.side_effect = self.tablet_command
+        self.enterContext(patch.object(cli, "_fetch_upstream_wcn7850", return_value={}))
         self.factory = MagicMock()
         self.factory.return_value.__enter__.return_value = self.channel
         self.cache = self.base / "cache"
+
+    def tablet_command(self, cmd, *, download=None, size=None):
+        verb, _, value = cmd.partition(" ")
+        if verb == "unlock-disk":
+            self.action = json.loads(value)["action"]
+        if verb == "recovery-index":
+            names = (*cli.executor.GPT_FILES, *cli.executor.slot_boot_files("a"))
+            payloads = {name: name.encode() for name in names}
+            sums = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+            payloads["manifest.json"] = json.dumps(dict(serial=self.serial, disk_guid="demo",
+                                                         slot="a", sha256=sums)).encode()
+            self.payloads = payloads
+            files = {name: dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                     for name, data in payloads.items()}
+            return json.dumps(dict(serial=self.serial, action=self.action, slot="a", disk_guid="demo", files=files))
+        if verb == "recovery-file":
+            self.assertEqual(size, len(self.payloads[value]))
+            download.write(self.payloads[value])
+        return {"ping": "pong", "info": json.dumps({"serial": self.serial})}.get(cmd, "{}")
 
     def tool(self, argv, **kwargs):
         self.assertEqual(argv[1:3], ["-s", self.serial])
@@ -310,13 +333,15 @@ class BootstrapTests(TemporaryCase):
         self.assertTrue(apple.call_args.kwargs["host"])
         self.assertEqual(self.calls[-1][3], "boot")
         commands = [c.args[0].split()[0] for c in self.channel.command.call_args_list]
-        self.assertEqual(commands, ["ping", "info", "unlock-disk", "run-assemble", "run-apply", "lock-disk"])
+        self.assertEqual(commands, ["ping", "info", "unlock-disk", "recovery-index",
+                                    *(["recovery-file"] * 6), "run-assemble", "run-apply", "lock-disk"])
         self.assertTrue(self.channel.send_file.called)
         self.channel.send_window.assert_called_once_with(root, "apple/OS.raw.dmg", 0,
                                                          hashlib.sha256(b"raw").hexdigest())
 
     def test_tablet_wifi_handoff(self):
-        with (patch.object(prebuilt, "download_release", side_effect=self.release) as download,
+        with (patch.object(cli, "prepare_encrypted_userdata_online", return_value=None),
+              patch.object(prebuilt, "download_release", side_effect=self.release) as download,
               patch.object(tablet_setup, "fetch_apple") as apple):
             self.execute("--yes", "--mode", "tablet-wifi", "--wifi-ssid", "测试网络", "--wifi-psk",
                          "secret-value", "--tablet-proxy", "http://proxy.lan:7897")

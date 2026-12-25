@@ -658,23 +658,25 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 return b""
         return data if len(data) <= max_bytes else b""
 
+    plain = False
+    if plan["keep_android_data"]:
+        raw = root("readlink -f /dev/block/by-name/userdata")
+        if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", raw):
+            raise ValueError("userdata 分区映射不符")
+        head = read(raw, head_blocks)
+        plain = any(struct.unpack_from("<I", head, pos)[0] == f2fs_shrink.F2FS_MAGIC
+                    for pos in (f2fs_shrink.F2FS_SUPER_OFFSET, f2fs_shrink.F2FS_SUPER_BACKUP_OFFSET))
+        if plain and not standalone:
+            return None  # host-usb will export the tablet's transaction before any writes.
+
     total_bytes = int(root(f"blockdev --getsize64 {host.DISK}"))
     if total_bytes % block or int(root(f"blockdev --getss {host.DISK}")) != block:
         raise ValueError("UFS 容量或扇区大小无效")
     total = total_bytes // block
     first, last = layout.region_sizes(read(host.DISK, 1, 1))
     table = layout.parse_gpt(read(host.DISK, first), read(host.DISK, last, total - last), total)
-    if not plan["keep_android_data"]:
+    if plain or not plan["keep_android_data"]:
         if layout.detect_layout(table) == "stock":
-            _backup_online(plan, info, table, root, read, None)
-        return None
-    raw = root("readlink -f /dev/block/by-name/userdata")
-    if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", raw):
-        raise ValueError("userdata 分区映射不符")
-    head = read(raw, head_blocks)
-    if any(struct.unpack_from("<I", head, pos)[0] == f2fs_shrink.F2FS_MAGIC
-           for pos in (f2fs_shrink.F2FS_SUPER_OFFSET, f2fs_shrink.F2FS_SUPER_BACKUP_OFFSET)):
-        if standalone and layout.detect_layout(table) == "stock":
             _backup_online(plan, info, table, root, read, None)
         return None
     if layout.detect_layout(table) != "stock":

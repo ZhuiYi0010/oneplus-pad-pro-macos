@@ -107,7 +107,8 @@ def check_windows(path, objects, *, verify_images=False):
         for i in range(count):
             raw, start, length, unit, flags, digest = struct.unpack_from("<32sQQII32s", header, 24 + i * 128)
             name = raw.rstrip(b"\0").decode("ascii")
-            _need(remaining.pop(name, None) == (length, digest) and start == cursor
+            _need((i < len(NAMES)) == (name in NAMES)
+                  and remaining.pop(name, None) == (length, digest) and start == cursor
                   and (unit, flags) == ((512, 1) if name in NAMES else (SECTOR, 3))
                   and start + length <= end, f"根窗口与策略不匹配 {name}")
             cursor += (length + MIB - 1) // MIB * MIB
