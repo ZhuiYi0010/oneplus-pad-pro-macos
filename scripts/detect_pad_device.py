@@ -13,6 +13,8 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from installer.layout import MIN_SECTORS, SECTOR
 sys.path.insert(0, str(ROOT / "scripts"))
 from pad_device_identity import (
     ensure_evidence_dir,
@@ -123,13 +125,14 @@ def main():
         if rc_blk == 0:
             lines = [x.strip() for x in blk_out.splitlines() if x.strip()]
             nums = [int(x) for x in lines[:4] if x.isdigit()]
-            if len(nums) == 4:
+            if len(nums) == 4 and nums[0] >= 512 and nums[0] % 512 == 0:
                 lba_bytes, total_512, ud_start_512, ud_size_512 = nums
                 factor = lba_bytes // 512
                 first_lba = ud_start_512 // factor
                 last_lba = (ud_start_512 + ud_size_512) // factor - 1
                 storage_info = {
                     "lba_bytes": lba_bytes,
+                    "total_bytes": total_512 * 512,
                     "total_gib": round((total_512 * 512) / (1024**3), 1),
                     "userdata_device": lines[4] if len(lines) >= 5 else "",
                     "userdata_first_lba": first_lba,
@@ -180,7 +183,7 @@ def main():
     if storage_info:
         if storage_info.get("lba_bytes") != 4096:
             warnings.append(f"Unexpected UFS logical block size {storage_info.get('lba_bytes')} (expected 4096)")
-        elif storage_info.get("total_gib", 0) < 100:
+        elif storage_info["total_bytes"] < MIN_SECTORS * SECTOR:
             warnings.append(f"Total UFS storage {storage_info.get('total_gib')} GiB is below dual-boot minimum")
         elif board_ud and (
             storage_info["userdata_first_lba"] != board_ud.get("first_lba")

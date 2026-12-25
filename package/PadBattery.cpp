@@ -99,7 +99,7 @@ public:
         removeProperty("CycleCount");
         setProperty("BatteryInstalled", v[Present] == 1);
         setProperty("FullyCharged", v[Present] == 1 && v[Status] == 4);
-        setProperty("PermanentFailureStatus", 0ULL, 32);
+        removeProperty("PermanentFailureStatus");
         if (OSDictionary *bd = OSDictionary::withCapacity(10)) {
             auto putU32 = [&](const char *k, uint32_t val) {
                 if (OSNumber *n = OSNumber::withNumber(val, 32)) { bd->setObject(k, n); n->release(); }
@@ -151,6 +151,10 @@ class CaihongBattery : public IOPMPowerSource {
         removeProperty(name);
     }
 public:
+    void markSample(bool current) {
+        setProperty("PMICSampleValid", current);
+        if (pack0) pack0->setProperty("PMICSampleValid", current);
+    }
     void attachPack(const int32_t *v, uint32_t valid) {
         if (pack0) { pack0->refresh(v, valid); return; }
         auto *p = new AppleSmartBatteryPack;
@@ -224,18 +228,7 @@ public:
             if (bdKey) { setPSProperty(bdKey, bd); bdKey->release(); }
             bd->release();
         }
-        if (OSDictionary *chargerData = OSDictionary::withCapacity(2)) {
-            if (OSNumber *ncr = OSNumber::withNumber(0ULL, 32)) {
-                chargerData->setObject("NotChargingReason", ncr);
-                ncr->release();
-            }
-            const OSSymbol *cdKey = OSSymbol::withCString("ChargerData");
-            if (cdKey) {
-                setPSProperty(cdKey, chargerData);
-                cdKey->release();
-            }
-            chargerData->release();
-        }
+        // PMIC does not report a reason code. Leave ChargerData absent.
         PadChargerState chg{};
         const bool haveChg = opd2404_charger_state(&chg);
         if (online) {
@@ -316,6 +309,7 @@ public:
         } else removeProperty("CaihongCharger");
         updateStatus();
         attachPack(v, valid);
+        markSample(true);
     }
 };
 OSDefineMetaClassAndStructors(CaihongBattery, IOPMPowerSource)
@@ -336,14 +330,17 @@ extern "C" void opd2404_battery_power_sample(int32_t *outVoltageUv, int32_t *out
 extern "C" void opd2404_touch_power_connected(bool) __attribute__((weak_import));
 extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
 {
+    static CaihongBattery *battery;
     const int32_t *v = r->value;
     if ((r->valid & 0xff) != 0xff || unsigned(v[Capacity]) > 10000 ||
         unsigned(v[Online]) > 1 || unsigned(v[Present]) > 1 || unsigned(v[Status]) > 4 ||
-        v[Voltage] <= 0 || v[Charge] < 0) return false;
+        v[Voltage] <= 0 || v[Charge] < 0) {
+        if (battery) battery->markSample(false);
+        return false;
+    }
     __atomic_store_n(&gLastVoltageUv, v[Voltage], __ATOMIC_RELAXED);
     __atomic_store_n(&gLastCurrentUa, v[Current], __ATOMIC_RELAXED);
     if (opd2404_touch_power_connected) opd2404_touch_power_connected(v[Online] != 0);
-    static CaihongBattery *battery;
     static bool registeredClass;
     static bool failedRegistration;
     if (!registeredClass) {

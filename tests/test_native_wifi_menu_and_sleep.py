@@ -192,10 +192,12 @@ static void test_apple80211_protocol(void)
     static uint8_t chinfo[OPD2404_WIFI_CHANNELS_INFO_BYTES];
     struct opd2404_wifi_chan_record list[32];
     const uint16_t freqs[] = { 2412, 5180, 5260, 5825 };
-    assert(opd2404_wifi_fill_channels_info(chinfo, sizeof(chinfo), freqs, 4u) == 0x2720u);
-    const uint32_t list_n = opd2404_wifi_fill_supported_channels(list, 32u, freqs, 4u);
-    /* ch1: 20MHz (1), ch36: 20/40/80 (3), ch52: 20/40/80 (3), ch165: 20MHz ONLY (1) => 8 entries */
-    assert(list_n == 8u);
+    const uint8_t widths[] = { 0, 3, 1, 0 };
+    assert(opd2404_wifi_fill_channels_info(chinfo, sizeof(chinfo), freqs, 4u, widths) == 0x2720u);
+    const uint32_t list_n = opd2404_wifi_fill_supported_channels(list, 32u, freqs, 4u, widths);
+    /* ch1: 20MHz (1), ch36: 20/40/80 (3), ch52: 20/40 (2), ch165: 20MHz ONLY (1) => 7 entries */
+    assert(list_n == 7u);
+    assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 2] == 1u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 2] == 0u);
     assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 1] == 1u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 1] == 1u);
     assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 3] == 0u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 3] == 0u);
     unsigned ch165_count = 0;
@@ -427,8 +429,7 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
             stage_dir = Path(tmp) / "stage"
             (stage_dir / "userland/addon/bin").mkdir(parents=True)
             (stage_dir / "userland/addon/bin/coverd").write_bytes(b"coverd")
-            make_supplicant(stage_dir / "userland/addon")
-            cdhashes = []
+            cdhashes = [make_supplicant(stage_dir / "userland/addon")]
             for spec, pkg_name in (
                 (switch, "boot-switch"),
                 (companion, "pad-companion"),

@@ -110,6 +110,8 @@ volatile uint32_t gHallWakes = 0;
 volatile uint32_t gPowerWakes = 0;
 volatile uint32_t gSpuriousHall = 0;
 volatile uint32_t gWillSleepMsgs = 0;
+// Skip RPMh sleep votes if PCIe teardown could not be confirmed.
+volatile int32_t gWifiSuspendStatus = 0;
 volatile uint32_t gHasPoweredOnMsgs = 0;
 volatile uint32_t gTickCount = 0;
 volatile uint32_t gSystemSleeping = 0;
@@ -143,7 +145,7 @@ void sleepPrepare()
     if (&opd2404_wdt_sleep_prepare) {
         opd2404_wdt_sleep_prepare();
     }
-    if (&opd2404_rpmh_program_sleep_wake) {
+    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gLastRpmhTcsCmds, opd2404_rpmh_program_sleep_wake(true), __ATOMIC_RELEASE);
     }
     if (gTlmm) {
@@ -174,6 +176,8 @@ void sleepPrepare()
 
 int sleepShouldWake(uint32_t intid)
 {
+    // Accept the next wake interrupt instead of filtering it back to sleep.
+    if (__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) return 1;
     if (intid == kTlmmSummaryIntid && gTlmm) {
         const uint32_t curHall = readHallRaw();
         const uint32_t st = *tlmmReg(kHallGpio, kRegIntrStatus);
@@ -205,7 +209,7 @@ void sleepRestore()
     if (&opd2404_bcast_sleep_disarm) {
         opd2404_bcast_sleep_disarm();
     }
-    if (&opd2404_rpmh_program_sleep_wake) {
+    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
         (void)opd2404_rpmh_program_sleep_wake(false);
     }
     if (gTlmm) {
@@ -231,7 +235,7 @@ void sleepTick()
     if (&opd2404_wdt_sleep_tick) {
         opd2404_wdt_sleep_tick();
     }
-    if (&opd2404_rpmh_program_sleep_wake) {
+    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gLastRpmhTcsCmds, opd2404_rpmh_program_sleep_wake(true), __ATOMIC_RELEASE);
     }
 }
@@ -256,6 +260,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         gDisplayWasAwake = !(&opd2404_gop_asleep && opd2404_gop_asleep());
         if (&opd2404_wifi_system_will_sleep) {
             const int status = opd2404_wifi_system_will_sleep();
+            __atomic_store_n(&gWifiSuspendStatus, status, __ATOMIC_RELEASE);
             if (status) IOLog("OPD2404 sleep: wireless suspend %s\n",
                               status < 0 ? "timed out" : "failed");
         }
@@ -479,7 +484,7 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
     const int n = snprintf(out, size,
         "OPD2404 sleep: stage=%d reg_rc=%d armcpu_en=%u pmrd_disabled=%u wake_after_s=%u "
         "will_sleep=%u has_woken=%u prep=%u hall_wakes=%u pwr_wakes=%u spur_hall=%u ticks=%u "
-        "rpmh_tcs=%d pdc=(ver=0x%x,en0=0x%x)\n"
+        "wifi_suspend=%d rpmh_tcs=%d pdc=(ver=0x%x,en0=0x%x)\n"
         "  armcpu: phase=%u entries=%u asleep_ms=%llu last_intid=%u last_reason=%u "
         "spurious=%u masked=%u ticks=%u unarmed=%u cpu_off_fail=%u "
         "deep=(cold=%u,warm=%u,rc=%d)\n"
@@ -496,6 +501,7 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
         __atomic_load_n(&gPowerWakes, __ATOMIC_RELAXED),
         __atomic_load_n(&gSpuriousHall, __ATOMIC_RELAXED),
         __atomic_load_n(&gTickCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gLastRpmhTcsCmds, __ATOMIC_ACQUIRE),
         gPdcVer, gPdcEn0,
         phase, entries, static_cast<unsigned long long>(asleepMs),

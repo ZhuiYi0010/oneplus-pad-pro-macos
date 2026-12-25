@@ -254,8 +254,8 @@ void opd2404_wifi_phy_info(uint32_t *flags, uint32_t *bw, uint32_t *nss, uint32_
 uint32_t opd2404_wifi_phy_gi(void) {
   return __atomic_load_n(&opd2404_phy_gi, __ATOMIC_RELAXED);
 }
-unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, unsigned max_count) {
-  if (!out_mhz || !max_count || !g_hw || !g_hw->wiphy) return 0;
+unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, uint8_t *widths, unsigned max_count) {
+  if (!out_mhz || !widths || !max_count || !g_hw || !g_hw->wiphy) return 0;
   unsigned n = 0;
   static const enum nl80211_band bands[] = { NL80211_BAND_2GHZ, NL80211_BAND_5GHZ };
   for (unsigned bi = 0; bi < 2 && n < max_count; bi++) {
@@ -265,6 +265,16 @@ unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, unsigned max_count) {
       const struct ieee80211_channel *ch = &sb->channels[i];
       if (ch->flags & IEEE80211_CHAN_DISABLED) continue;
       if (ch->center_freq < 2412 || ch->center_freq > 5885) continue;
+      // Same snapshot for both Apple80211 channel views. Only advertise
+      // wider modes supported by this band and allowed on this frequency.
+      uint8_t mask = 0;
+      if (bands[bi] == NL80211_BAND_5GHZ && ch->center_freq != 5825 &&
+          sb->ht_cap.ht_supported && (sb->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) &&
+          (!(ch->flags & IEEE80211_CHAN_NO_HT40PLUS) || !(ch->flags & IEEE80211_CHAN_NO_HT40MINUS))) {
+        mask |= 1u;
+        if (sb->vht_cap.vht_supported && !(ch->flags & IEEE80211_CHAN_NO_80MHZ)) mask |= 2u;
+      }
+      widths[n] = mask;
       out_mhz[n++] = (uint16_t)ch->center_freq;
     }
   }

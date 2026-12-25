@@ -40,6 +40,7 @@
 
 extern char **environ;
 
+static const char kMigrationStatusPath[] = "/private/var/db/opd2404-wifi-migration";
 static const char kSeedReceiptPath[] = OPD2404_WIFI_PROFILE_DIR "/first-boot";
 static const char kRestartReceiptPath[] = "/private/var/run/opd2404-airportd-restart";
 static const char kKickReceiptPath[] = "/private/var/run/opd2404-airportd-kick";
@@ -716,6 +717,11 @@ static int cmd_join(const char *profile_path)
             return lifetime < 0 ? 1 : 0;
         }
     }
+    // Record no SSID or credentials. A crash after removal must not be
+    // mistaken for a successful migration, and must never trigger re-seeding.
+    const int installer_seed = !strcmp(profile_path, OPD2404_WIFI_PROFILE_PATH);
+    if (installer_seed && write_boot_receipt(kMigrationStatusPath, "manual-join-required") != 0)
+        fprintf(stderr, "pad-wifi-service join: cannot save migration status\n");
     uint8_t raw[4097];
     memset(raw, 0, sizeof(raw));
     const ssize_t got = pread(fd, raw, sizeof(raw), 0);
@@ -760,6 +766,9 @@ static int cmd_join(const char *profile_path)
             return 1;
         }
 
+        if (installer_seed && write_boot_receipt(kMigrationStatusPath,
+                st == kSavedReady ? "saved" : "preserved") != 0)
+            fprintf(stderr, "pad-wifi-service join: cannot confirm migration status\n");
         if (st == kSavedReady && canObserve && iface && iface.powerOn) {
             NSData *wantSsid = [NSData dataWithBytes:prof.ssid length:prof.ssid_len];
             CWMutableNetworkProfile *saved = [CWMutableNetworkProfile networkProfile];

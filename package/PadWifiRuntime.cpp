@@ -274,17 +274,31 @@ extern "C" int opd2404_wifi_is_up(void) {
     nw_wifi_status_get(&station);
     return station.state == NW_STA_UP ? 1 : 0;
 }
+// The power thread owns the radio before the driver can publish its endpoint.
+// Pair the two sequentially consistent checks so sleep cannot miss that handoff.
+extern "C" bool opd2404_wifi_begin_power(void) {
+    __atomic_store_n(&gWorkerActive, 1u, __ATOMIC_SEQ_CST);
+    if (!(__atomic_load_n(&gSleepRequest, __ATOMIC_SEQ_CST) & 1u)) return true;
+    __atomic_store_n(&gWorkerActive, 0u, __ATOMIC_SEQ_CST);
+    return false;
+}
+extern "C" bool opd2404_wifi_sleep_pending(void) { return sleepRequested(); }
+extern "C" void opd2404_wifi_end_power(bool stopped) {
+    __atomic_store_n(&gWorkerActive, stopped ? 0u : 2u, __ATOMIC_SEQ_CST);
+}
 extern "C" int opd2404_wifi_system_will_sleep(void) {
     uint32_t current = __atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE);
     uint32_t request;
     do {
         request = ((current & ~1u) + 2u) | 1u;
     } while (!__atomic_compare_exchange_n(&gSleepRequest, &current, request, false,
-                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-    if (!__atomic_load_n(&gWorkerActive, __ATOMIC_ACQUIRE)) return 0;
+                                          __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE));
+    if (!__atomic_load_n(&gWorkerActive, __ATOMIC_SEQ_CST)) return 0;
     thread_wakeup(event_t(&gSleepRequest));
     sheng_wifi_wake();
     for (unsigned waited = 0; waited < 5000; waited += 5) {
+        const uint32_t worker = __atomic_load_n(&gWorkerActive, __ATOMIC_SEQ_CST);
+        if (worker != 1u) return worker == 0u ? 0 : 1;
         const uint32_t ack = __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE);
         if ((ack >> 1) == (request >> 1)) return int(ack & 1u);
         IOSleep(5);
@@ -417,12 +431,10 @@ extern "C" void opd2404_wifi_start(bool trained) {
         return;
     }
     if (dbi) {
-        dbi->retain();
         gMsiDbi = reinterpret_cast<volatile uint32_t *>(dbi->getVirtualAddress());
     }
     gCfg = reinterpret_cast<volatile uint32_t *>(config->getVirtualAddress());
     auto *registers = reinterpret_cast<volatile uint32_t *>(bar->getVirtualAddress());
-    bar->retain(); // Boot-lifetime BHI readback also covers a failed driver start.
     bootRegs = registers;
     publishMac();
     setStage(2);
@@ -439,9 +451,14 @@ extern "C" void opd2404_wifi_start(bool trained) {
     if (runtimeResult) {
         native_wifi_logf(3, "wifi: control endpoint registration failed: %d", runtimeResult);
         IOLog("OPD2404 ath12k: control endpoint registration failed: %d\n", runtimeResult);
+        gMsiDbi = nullptr;
+        gCfg = nullptr;
+        bootRegs = nullptr;
         return;
     }
-    __atomic_store_n(&gWorkerActive, 1u, __ATOMIC_RELEASE);
+    // Only the running worker holds boot-lifetime MMIO references.
+    if (dbi) dbi->retain();
+    bar->retain();
 
     constexpr unsigned kMaxBootAttempts = 3;
     constexpr uint64_t kBootTimeoutMs = 25000;
@@ -621,7 +638,13 @@ extern "C" void opd2404_wifi_start(bool trained) {
     unsigned consecutiveDeadEe = 0;
     int prevResult = 0;
 
+    bool faultPending = false;
+    uint64_t nextFaultAttempt = 0;
     auto armWakeTracking = [&]() {
+        if (faultPending) {
+            __atomic_add_fetch(&fwFaultRecoveries, 1u, __ATOMIC_RELAXED);
+            faultPending = false;
+        }
         const uint64_t now = pNow();
         wakeCycleActive = realWakePending;
         if (realWakePending) __atomic_add_fetch(&wakeRecoveries, 1u, __ATOMIC_RELAXED);
@@ -747,9 +770,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
             if (nowSnap >= nextDpSnap) {
                 nextDpSnap = nowSnap + 500;
                 const uint32_t liveEe = bootRegs[(bhiOffset + 0x28) / 4];
-                if (liveEe == 4u || liveEe == 0xffffffffu) {
-                    if (++consecutiveDeadEe >= 2u &&
-                        __atomic_load_n(&fwFaultRecoveries, __ATOMIC_RELAXED) < 8u) {
+                if (liveEe == 4u || liveEe >= 8u) {
+                    if (++consecutiveDeadEe >= 2u) {
                         IOLog("OPD2404 ath12k: runtime firmware/link fault (ee=0x%x), self-healing\n", liveEe);
                         consecutiveDeadEe = 0;
                         setStage(2);
@@ -763,13 +785,19 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         if (opd2404_wifi_suspend_pci && !opd2404_wifi_suspend_pci()) {
                             __atomic_add_fetch(&suspendFailures, 1u, __ATOMIC_RELAXED);
                         }
+                        faultPending = true;
+                        if (opd2404_wifi_net_set_online) opd2404_wifi_net_set_online(false);
+                        if (nowSnap < nextFaultAttempt || sleepRequested()) {
+                            nextRetryAt = nextFaultAttempt ? nextFaultAttempt : nowSnap + 10000;
+                            continue;
+                        }
+                        nextFaultAttempt = nowSnap + 30000;
                         IOSleep(50);
                         published = bringUpRadio(true);
                         if (published) {
                             nextRetryAt = 0;
                             retryBackoffTries = 0;
                             nextNetAttachAt = netAttached ? 0 : (pNow() + 2000);
-                            __atomic_add_fetch(&fwFaultRecoveries, 1u, __ATOMIC_RELAXED);
                             armWakeTracking();
                         } else {
                             if (opd2404_wifi_net_set_online) opd2404_wifi_net_set_online(false);
@@ -779,6 +807,9 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         prevUp = false;
                         continue;
                     }
+                    // Avoid a data-path snapshot on a suspect endpoint.
+                    waitForRadio(250);
+                    continue;
                 } else {
                     consecutiveDeadEe = 0;
                 }

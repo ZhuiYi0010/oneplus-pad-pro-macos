@@ -18,6 +18,9 @@ static unsigned padWifiPowerReady;
 static bool padWifiRailsReady;
 #if defined(XNU_PAD_WIFI_STACK)
 extern "C" void opd2404_wifi_start(bool trained);
+extern "C" bool opd2404_wifi_begin_power(void);
+extern "C" bool opd2404_wifi_sleep_pending(void);
+extern "C" void opd2404_wifi_end_power(bool stopped);
 extern "C" void opd2404_bluetooth_start() __attribute__((weak_import));
 extern "C" unsigned opd2404_wifi_report(char *, size_t);
 #endif
@@ -69,6 +72,23 @@ static bool padWifiVotes(PadWifiPower &state)
     if (!valid || id != 0x00030200 || read32(root, 0xc) != 0x800c8104) return false;
     const auto l = qcom_rsc_layout(id);
     const auto tcs = root + 0xd00, own = tcs + slot * l.tcs_stride;
+    // Only finish a late request that this worker actually issued. Never
+    // reset a busy TCS or clear an IRQ belonging to another requester.
+    static bool pending = false;
+    auto finish = [&]() -> bool {
+        const uint32_t status = read32(tcs, l.irq_status);
+        if (status == UINT32_MAX || !(status & bit) || read32(own, l.status) != 1) return false;
+        QcomRpmhWrite writes[16]{};
+        const unsigned end = qcom_rpmh_finish(&l, slot, writes, 16);
+        if (!end) return false;
+        write32(own, l.control, 1u << 16);
+        for (unsigned j = 0; j < end; ++j) write32(tcs, writes[j].offset, writes[j].value);
+        write32(own, l.wait_for_cmpl, 0);
+        __asm__ volatile("dsb sy" ::: "memory");
+        pending = false;
+        return true;
+    };
+    if (pending && !finish()) return false;
     const uint32_t irq = read32(tcs, 0);
     if (irq == UINT32_MAX || read32(tcs, l.irq_status) & bit ||
         read32(own, l.status) != 1 || read32(own, l.cmd_enable) || read32(own, l.control)) return false;
@@ -79,19 +99,19 @@ static bool padWifiVotes(PadWifiPower &state)
         const uint32_t values[] = {padWifiRails[i].millivolts, 1};
         QcomRpmhWrite writes[16]{};
         const unsigned count = qcom_rpmh_active_request(&l, slot, addresses, values, 2, writes, 16);
-        if (!count) return false;
+        if (!count) { padWifiBits(tcs, 0, bit, irq & bit); return false; }
+        pending = true;
         for (unsigned j = 0; j < count; ++j) write32(tcs, writes[j].offset, writes[j].value);
         __asm__ volatile("dsb sy" ::: "memory");
-        if (!padWifiWait(tcs, l.irq_status, bit, bit, 2000) || read32(own, l.status) != 1) return false;
+        if (!padWifiWait(tcs, l.irq_status, bit, bit, 2000) || read32(own, l.status) != 1) {
+            (void)finish();
+            padWifiBits(tcs, 0, bit, irq & bit);
+            return false;
+        }
         const uint32_t response = (1u << 16) | (1u << 8);
         bool completed = padWifiWait(own, 0x40, response, response, 1) &&
                          padWifiWait(own, 0x40 + l.cmd_stride, response, response, 1);
-        write32(own, l.control, 1u << 16);
-        const unsigned end = qcom_rpmh_finish(&l, slot, writes, 16);
-        for (unsigned j = 0; j < end; ++j) write32(tcs, writes[j].offset, writes[j].value);
-        write32(own, l.wait_for_cmpl, 0);
-        __asm__ volatile("dsb sy" ::: "memory");
-        if (!completed) { padWifiBits(tcs, 0, bit, irq & bit); return false; }
+        if (!finish() || !completed) { padWifiBits(tcs, 0, bit, irq & bit); return false; }
         ++state.rails;
     }
     padWifiBits(tcs, 0, bit, irq & bit);
@@ -374,15 +394,24 @@ static void padWifiPowerThread(void *, wait_result_t)
         // The two consumers own separate TCS slots.
         for (unsigned i = 0; i < 500 && !__atomic_load_n(&padA750CxReady, __ATOMIC_ACQUIRE); ++i) IOSleep(2);
     }
+#if defined(XNU_PAD_WIFI_STACK)
+    unsigned mode = 0;
+    const bool managed = (PE_get_default("opd2404-wifi-pcie", &mode, sizeof(mode)) ||
+                          PE_parse_boot_argn("opd2404-wifi-pcie", &mode, sizeof(mode))) && mode == 4;
+    if (managed) while (!opd2404_wifi_begin_power()) IOSleep(100);
+    auto stopping = [managed]() { return managed && opd2404_wifi_sleep_pending(); };
+#else
+    auto stopping = []() { return false; };
+#endif
     state.step = 1;
     padWifiRailsReady = false;
-    for (unsigned v = 0; v < 3; ++v) {
+    for (unsigned v = 0; v < 3 && !stopping(); ++v) {
         state.rails = 0;
         if (padWifiVotes(state)) { padWifiRailsReady = true; break; }
         IOSleep(10);
     }
     if (padWifiRailsReady) {
-        for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        for (unsigned attempt = 1; attempt <= 3 && !stopping(); ++attempt) {
             state.attempts = attempt;
             padWifiTrain(state, attempt > 1);
             if (state.step == 18) break;
@@ -397,13 +426,24 @@ static void padWifiPowerThread(void *, wait_result_t)
           state.rails, state.attempts, state.step, state.core, state.domain, state.clocks, state.phy,
           state.ltssm, state.endpoint, state.bar, state.bhi, state.ee, state.bank, state.slot);
 #if defined(XNU_PAD_WIFI_STACK)
-    unsigned mode = 0;
-    if ((PE_get_default("opd2404-wifi-pcie", &mode, sizeof(mode)) ||
-         PE_parse_boot_argn("opd2404-wifi-pcie", &mode, sizeof(mode))) && mode == 4) {
-        if (padWifiRailsReady && opd2404_bluetooth_start) opd2404_bluetooth_start();
+    if (managed) {
+        if (padWifiRailsReady && opd2404_bluetooth_start && !stopping()) opd2404_bluetooth_start();
         // A failed cold train must enter recovery too. The worker will not
         // access endpoint registers until a successful retrain.
-        opd2404_wifi_start(padWifiRailsReady && state.step == 18);
+        bool trained = padWifiRailsReady && state.step == 18;
+        for (;;) {
+            opd2404_wifi_start(trained);
+            // Only a failed mapping or control registration returns here.
+            bool stopped = opd2404_wifi_suspend_pci();
+            opd2404_wifi_end_power(stopped);
+            if (!stopped) {
+                IOLog("OPD2404 WiFi: setup failed and PCIe teardown incomplete\n");
+                break;
+            }
+            IOSleep(10000);
+            while (!opd2404_wifi_begin_power()) IOSleep(100);
+            trained = false;
+        }
     }
 #endif
     thread_terminate(current_thread());

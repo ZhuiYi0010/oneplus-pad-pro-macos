@@ -35,7 +35,7 @@ def receipt_matches(folder, receipt):
     target = str(record.get('target') or '')
     label = record.get('target_partlabel')
     valid_target = (
-        (label is None or label == 'unixnu-boot')
+        label == 'unixnu-boot'
         and (target == '/dev/block/by-name/unixnu-boot' or bool(re.fullmatch(r'/dev/block/sda[1-9][0-9]*', target)))
     )
     return (record['serial'] == SERIAL and valid_target and record['readback_verified']
