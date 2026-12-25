@@ -387,10 +387,12 @@ static void render_network(void)
     for (int i = 0; i < g_st.wifi_count && i < PAD_UI_MAX_WIFI; ++i) {
         char id[32];
         snprintf(id, sizeof(id), "wifi_%d", i);
-        int selected = (strcmp(g_st.selected_ssid, g_st.wifi_list[i].ssid) == 0);
+        int selected = (strcmp(g_st.selected_ssid, g_st.wifi_list[i].ssid) == 0 &&
+                        wifi_security == g_st.wifi_list[i].security);
         snprintf(label, sizeof(label), "%s  (%d%%)%s",
                  g_st.wifi_list[i].ssid, g_st.wifi_list[i].signal,
-                 g_st.wifi_list[i].secure ? L(" · 加密", " · Lock") : "");
+                 g_st.wifi_list[i].security == 2 ? " · WPA3" :
+                 g_st.wifi_list[i].secure ? " · WPA2" : L(" · 开放", " · Open"));
         draw_card_btn(id, 160, 340 + i * 136, 1260, 116, label, NULL, selected, 1, COL_ACCENT);
     }
 
@@ -665,8 +667,12 @@ static void parse_wifi_array(const char *line)
         json_get_str(p, "ssid", item->ssid, sizeof(item->ssid));
         json_get_int(p, "signal", &item->signal);
         json_get_int(p, "secure", &item->secure);
+        char mode[16] = {0};
+        json_get_str(p, "security", mode, sizeof(mode));
+        item->security = !strcmp(mode, "wpa3-sae") ? 2u : item->secure ? 1u : 3u;
         if (item->ssid[0]) {
             if (!g_st.selected_ssid[0]) {
+                wifi_security = item->security;
                 snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", item->ssid);
             }
             ++g_st.wifi_count;
@@ -746,9 +752,10 @@ static void activate_button(const char *id)
     if (strncmp(id, "wifi_", 5) == 0) {
         int idx = atoi(id + 5);
         if (idx >= 0 && idx < g_st.wifi_count) {
-            if (strcmp(g_st.selected_ssid, g_st.wifi_list[idx].ssid) != 0)
+            if (strcmp(g_st.selected_ssid, g_st.wifi_list[idx].ssid) != 0 ||
+                wifi_security != g_st.wifi_list[idx].security)
                 memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
-            wifi_security = 0;
+            wifi_security = g_st.wifi_list[idx].security;
             snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", g_st.wifi_list[idx].ssid);
             render_all();
         }

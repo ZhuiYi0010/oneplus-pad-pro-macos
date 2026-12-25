@@ -321,7 +321,10 @@ def supplicant_cdhash(addon):
     binary, config, job = (Path(addon) / name for name in WIFI_SUPPLICANT)
     ident = "org.unixnu.wifi.supplicant"
     try:
-        cdhash = verify_macho_cdhash(binary.read_bytes(), ident)["cdhash"]
+        image = binary.read_bytes()
+        cdhash = verify_macho_cdhash(image, ident)["cdhash"]
+        if b"opd2404-join-akm-v1" not in image:
+            raise ValueError("请重建无线插件以支持显式 WPA2 和 SAE 选择")
         daemon = plistlib.loads(job.read_bytes())
         body = config.read_text(encoding="utf-8")
     except (OSError, ValueError, plistlib.InvalidFileException) as exc:
@@ -363,8 +366,38 @@ def audit_kernel_args(value):
     elif isinstance(value, list):
         for entry in value:
             audit_kernel_args(entry)
-    elif isinstance(value, str) and re.search(r"(?:^|[\s\x00])wifi-aj(?:=|[\s\x00]|$)", value):
-        raise ComplianceError("正式启动参数禁止 wifi-aj")
+    elif isinstance(value, str):
+        for word in re.split(r"[\s\x00]+", value):
+            key, _, option = word.partition("=")
+            if key == "wifi-aj":
+                raise ComplianceError("正式启动参数禁止 wifi-aj")
+            expected = {"ethernet": "1", "opd2404-wifi-pcie": "4",
+                        "opd2404-a750-clock-observe": "1", "gpu-addon": "1"}
+            if key in expected and option != expected[key]:
+                raise ComplianceError(f"正式启动参数冲突 {key}")
+
+
+def audit_boot_config(text):
+    """核对实际传给 XNU 的参数，确保默认入口与可选内核入口一致。"""
+    try:
+        config = tomllib.loads(text)
+    except (ValueError, TypeError) as exc:
+        raise ComplianceError("无法解析 unixnu.toml") from exc
+    audit_kernel_args(config)
+    boot, entries = config.get("boot"), config.get("entry")
+    if (not isinstance(boot, dict) or not isinstance(entries, list) or
+            not all(isinstance(e, dict) and isinstance(e.get("id"), str) and e["id"] for e in entries)):
+        raise ComplianceError("unixnu.toml 缺少引导入口")
+    kernel = [e for e in entries if e.get("type") == "xnu"]
+    if (len({e["id"] for e in entries}) != len(entries) or
+            boot.get("default") not in {e["id"] for e in kernel}):
+        raise ComplianceError("默认引导入口必须唯一且指向 XNU")
+    for entry in kernel:
+        args = entry.get("args")
+        if (not isinstance(args, str) or "\0" in args or
+                args.split().count("opd2404-a750-clock-observe=1") != 1):
+            raise ComplianceError("正式引导入口必须启用 opd2404-a750-clock-observe=1")
+    return text
 
 
 def audit_adt_template(data: bytes, offsets: dict) -> None:
@@ -542,6 +575,9 @@ def _checked_manifest(path, sums):
     if path.is_symlink() or file_sha256(path) != sums[MANIFEST_NAME]:
         raise ValueError("发布清单 SHA-256 不匹配")
     manifest = json.loads(path.read_bytes())
+    version = manifest.get("version")
+    if not isinstance(version, str) or not version or _version(version) != version:
+        raise ValueError("发布清单版本为空或格式不符")
     if (manifest.get("format") != MANIFEST_FORMAT or not manifest.get("archives")
             or not isinstance(manifest["archives"], dict)):
         raise ValueError("发布清单格式无效")
@@ -584,14 +620,28 @@ def verify_release_dir(release_dir, *, audit=True):
                     adt_bytes = archive.extractfile(by_name["kernel.macho.adt"]).read()
                     offsets = json.loads(archive.extractfile(by_name["identity-offsets.json"]).read())
                     audit_adt_template(adt_bytes, offsets)
-                    if "unixnu.toml" in by_name:
-                        audit_kernel_args(tomllib.loads(archive.extractfile(by_name["unixnu.toml"]).read().decode()))
+                    if "unixnu.toml" not in by_name:
+                        raise ComplianceError("启动包缺少 unixnu.toml")
+                    audit_boot_config(archive.extractfile(by_name["unixnu.toml"]).read().decode())
             elif kind == "userland":
-                with _audited(archive_file, kind) as (archive, members):
-                    key = "addon/" + WIFI_SUPPLICANT[0]
-                    for member in members:
-                        if member.name == key and not member.mode & 0o111:
-                            raise ComplianceError("归档中的无线认证程序缺少可执行权限")
+                with _audited(archive_file, kind) as (archive, members), tempfile.TemporaryDirectory() as tmp:
+                    # Verify the archived modes and bytes, even on a host whose
+                    # native filesystem does not preserve Unix execute bits.
+                    needed = {"cdhashes.json", *("addon/" + rel for rel in WIFI_SUPPLICANT),
+                              *(pkg + "/report.json" for pkg in BOARD_PACKAGES)}
+                    selected = {m.name: m for m in members if m.isfile() and m.name in needed}
+                    if selected.keys() != needed:
+                        raise ComplianceError("正式用户态归档缺少必需文件 " + ", ".join(sorted(needed - selected.keys())))
+                    if not selected["addon/" + WIFI_SUPPLICANT[0]].mode & 0o111:
+                        raise ComplianceError("归档中的无线认证程序缺少可执行权限")
+                    for name, member in selected.items():
+                        dest = Path(tmp) / name
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with archive.extractfile(member) as source, dest.open("wb") as out:
+                            shutil.copyfileobj(source, out)
+                        if os.name != "nt":
+                            dest.chmod(member.mode & 0o755)
+                    require_board_userland(tmp)
             else:
                 audit_prebuilt_archive(archive_file, kind=kind)
     return manifest

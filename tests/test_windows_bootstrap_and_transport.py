@@ -18,7 +18,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from installer import layout, prebuilt, tablet_server, tablet_setup, usb_transport
 from scripts import pad_install as cli
-from tests.synthetic_fixtures import make_valid_adt_template
+from tests.synthetic_fixtures import BOOT_TOML, make_board_userland, make_valid_adt_template
 from tools import build_installer_img as builder
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -289,8 +289,11 @@ class BootstrapTests(TemporaryCase):
         (stage / "component").write_bytes(b"payload")
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
+        (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
         (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
-        return prebuilt.pack_release({"boot": boot_stage, "kernel": stage, "userland": stage}, folder,
+        userland = self.base / "board-userland"
+        make_board_userland(userland)
+        return prebuilt.pack_release({"boot": boot_stage, "kernel": stage, "userland": userland}, folder,
                                      version=kwargs["version"], installer_img=image)
 
     def test_host_usb(self):
@@ -334,13 +337,16 @@ class BootstrapTests(TemporaryCase):
         self.channel.command.assert_called_with("lock-disk")
 
     def test_wifi_runner_and_safety(self):
-        runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="  SSID: 网络".encode()))
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="  SSID: 网络\n  inet 192.0.2.4/24".encode()))
         start = Mock()
         start.return_value.poll.return_value = None
-        with patch.object(tablet_setup, "_wifi_process", None):
+        with (patch.object(tablet_setup, "_wifi_process", None),
+              patch.object(tablet_setup, "_dhcp_process", None)):
             tablet_setup.connect_wifi("网络", "secret-value", runner=runner, start=start, directory=self.base)
-        self.assertEqual([call.args[0][0] for call in runner.call_args_list], ["ip", "udhcpc", "iw"])
-        self.assertEqual(start.call_args.args[0][0], "wpa_supplicant")
+        self.assertEqual([call.args[0][0] for call in runner.call_args_list], ["ip", "ip", "iw", "ip"])
+        self.assertEqual([c.args[0][0] for c in start.call_args_list], ["wpa_supplicant", "udhcpc"])
+        self.assertIn("-f", start.call_args.args[0])
+        self.assertNotIn("-q", start.call_args.args[0])
         self.assertNotIn("secret-value", str(runner.call_args_list) + str(start.call_args_list))
         self.assertEqual(tablet_setup.kernel_option("pad.http_proxy", "pad.http_proxy=http://lan:80 x=1"),
                          "http://lan:80")

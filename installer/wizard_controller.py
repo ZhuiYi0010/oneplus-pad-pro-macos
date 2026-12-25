@@ -45,12 +45,15 @@ def parse_scan(text, limit=8):
         suites = re.findall(r"(?m)^\s*\*\s*Authentication suites:\s*(.+)$", block)
         if suites and not any(re.search(r"\b(?:PSK|SAE)\b", s) for s in suites):
             continue  # 不将企业认证、OWE 等不支持的网络显示为个人密码网络
-        entry = dict(ssid=ssid, signal=strength, secure=int(secure or is_sae))
-        if is_sae:
-            entry["security"] = "wpa3-sae"
-        prev = found.get(ssid)
-        if prev is None or strength > prev["signal"]:
-            found[ssid] = entry
+        # A transition AP offers two choices. Do not borrow another BSSID's
+        # security mode or signal merely because it advertises the same name.
+        modes = ["wpa3-sae"] if is_sae else []
+        if not is_sae or any(re.search(r"\bPSK\b", suite) for suite in suites):
+            modes.append("wpa2-psk" if secure or suites else "open")
+        for mode in modes:
+            key = (ssid, mode)
+            if key not in found or strength > found[key]["signal"]:
+                found[key] = dict(ssid=ssid, signal=strength, secure=int(mode != "open"), security=mode)
     return sorted(found.values(), key=lambda item: -item["signal"])[:limit]
 
 
@@ -74,7 +77,8 @@ def json_line(obj):
 def probe_device():
     info = tablet_setup.device_info()
     disk = tablet_setup.LocalDisk()
-    table = tablet_setup.executor._parse(info, disk.read_gpt())
+    table, pending = tablet_setup.read_layout_for_restore(disk, info, disk.read_gpt())
+    info["restore_gpt_pending"] = bool(pending)
     u_part = table.userdata
     info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba,
                 userdata_first_lba=u_part.first_lba, userdata_index=u_part.index)
@@ -127,6 +131,7 @@ class WizardController:
                 self.ssid = ""
                 self._connected_psk = self._connected_sec = None
                 self.host_connected = True
+                tablet_setup._stop_wifi()
                 self.show("host_usb", status="connected")
             return self.screen == "host_usb"
 
@@ -144,7 +149,8 @@ class WizardController:
                   unlocked=int(info["unlocked"]), layout=self.kind,
                   slot=info.get("current_slot") or "",
                   ota_snapshot=int(ota_blocked_welcome),
-                  can_upgrade=int(installed and not info.get("ota_snapshot_unknown")),
+                  can_upgrade=int(installed and not info.get("ota_snapshot_unknown")
+                                  and not info.get("restore_gpt_pending")),
                   can_restore=int(installed))
 
     def _ota_blocked(self, *, allow_blank_restore: bool = False):
@@ -240,12 +246,13 @@ class WizardController:
             self.network("ssid_unavailable")
             return
         psk = event.get("psk") or None
-        sec = event.get("security") or next(
-            (item.get("security") for item in self.networks if item.get("ssid") == ssid), None
-        )
-        if not psk and any(net["ssid"] == ssid and net.get("secure") for net in self.networks):
-            self.network("join_failed")
-            return
+        sec = event.get("security")
+        matching = [net for net in self.networks if net["ssid"] == ssid]
+        if not sec:
+            if not psk and any(net["secure"] for net in matching):
+                self.network("join_failed")
+                return
+            sec = next((net.get("security") for net in matching if bool(net["secure"]) == bool(psk)), None)
         try:
             # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
             tablet_setup.wifi_config(ssid, psk, security=sec)
@@ -256,11 +263,14 @@ class WizardController:
             return
         self.network("connecting")
         try:
-            if ssid != self.ssid or psk != self._connected_psk or sec != self._connected_sec:
-                if sec == "wpa3-sae":
-                    self.connect(ssid, psk, security=sec)
-                else:
-                    self.connect(ssid, psk)
+            if sec == "wpa3-sae":
+                self.connect(ssid, psk, security=sec)
+            else:
+                self.connect(ssid, psk)
+            with self.lock:
+                if self.check_host():
+                    tablet_setup._stop_wifi()
+                    return
                 self.ssid = ssid
                 self._connected_psk = psk
                 self._connected_sec = sec
@@ -324,10 +334,11 @@ class WizardController:
         params = dict(action=self.action, confirmed=True, serial=self.info["serial"],
                       version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
                       keep_android_data=self.keep, erase_userdata=not self.keep, proxy=self.proxy)
-        if self.action == "install":
+        if self.action != "restore":
             params.update(wifi_ssid=self.ssid, wifi_psk=self._connected_psk or "",
-                          wifi_security=self._connected_sec or "",
-                          android_gib=self.android, account_user=self.account_user,
+                          wifi_security=self._connected_sec or "")
+        if self.action == "install":
+            params.update(android_gib=self.android, account_user=self.account_user,
                           account_password=self.account_password, auto_login=self.auto_login,
                           language=self.language, time_zone=self.time_zone)
         with self.lock:
@@ -363,9 +374,12 @@ class WizardController:
             elif name == "use_host_usb":
                 self.ssid = ""
                 self._connected_psk = self._connected_sec = None
+                tablet_setup._stop_wifi()
                 self.show("host_usb", status="waiting")
             elif name == "select_action" and self.screen == "welcome":
                 self.action = event["action"]
+                if self.info.get("restore_gpt_pending") and self.action != "restore":
+                    raise ValueError("检测到未完成的原厂 GPT 恢复，只能核实后继续恢复")
                 if self.kind == "installed_legacy":
                     raise ValueError(
                         "检测到旧版三分区双系统布局（缺少 macos_nvram 启动守卫分区），请连接电脑备份数据并先恢复原厂布局后再重新安装"

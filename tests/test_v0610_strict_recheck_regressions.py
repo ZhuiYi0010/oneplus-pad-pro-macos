@@ -25,6 +25,7 @@ from installer import (
 )
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
     make_board_userland,
     make_valid_adt_template,
@@ -136,7 +137,7 @@ class StrictRecheckRegressionTests(unittest.TestCase):
         adt_bytes, adt_slots = make_valid_adt_template()
         _, uefi = stage_files(stages["boot"])
         uefi.rename(stages["boot"] / "uefi.bin")
-        (stages["boot"] / "unixnu.toml").write_bytes(b"[boot]\n")
+        (stages["boot"] / "unixnu.toml").write_bytes(BOOT_TOML)
         (stages["boot"] / "kernel.macho.adt").write_bytes(adt_bytes)
         (stages["boot"] / "identity-offsets.json").write_text(json.dumps(adt_slots), encoding="utf-8")
         (stages["boot"] / "root-policies.bin").write_bytes(b"VROOTB01" + bytes(16) + struct.pack("<Q", 32))

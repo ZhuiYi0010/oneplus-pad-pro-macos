@@ -98,9 +98,9 @@ class TouchWizardTests(unittest.TestCase):
         self.assertEqual(self.send("next_storage", keep_android=1, android_gib=80)["screen"], "network")
         scan = self.send("scan_wifi")
         self.assertEqual(self.runner.call_args.args[0], ["iw", "dev", "wlan0", "scan"])
-        self.assertEqual(scan["networks"], [dict(ssid="Pad 测试", signal=100, secure=1),
-                                            dict(ssid="Guest", signal=44, secure=0),
-                                            dict(ssid="Far", signal=0, secure=1)])
+        self.assertEqual(scan["networks"], [dict(ssid="Pad 测试", signal=100, secure=1, security="wpa2-psk"),
+                                            dict(ssid="Guest", signal=44, secure=0, security="open"),
+                                            dict(ssid="Far", signal=0, secure=1, security="wpa2-psk")])
         self.controller.proxy_check.return_value = "http://proxy:8080"
         confirm = self.send("join_wifi", ssid="Pad 测试", psk="testonly", proxy="proxy:8080")
         self.assertEqual(confirm["screen"], "confirm")
@@ -166,6 +166,7 @@ class TouchWizardTests(unittest.TestCase):
         self.assertEqual(self.send("join_wifi", ssid="Guest")["wifi_status"], "proxy_failed")
         self.controller.proxy_check.side_effect = None
         self.send("join_wifi", ssid="Guest")
+        self.assertEqual(self.connect.call_count, 2)
         self.execute.side_effect = RuntimeError("stop")
         self.assertEqual(self.send("confirm"), dict(screen="error", code="runtime_error", detail="stop"))
 

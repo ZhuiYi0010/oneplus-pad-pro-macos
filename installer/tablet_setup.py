@@ -41,10 +41,6 @@ def kernel_option(key, cmdline=None):
     return next((item.split("=", 1)[1] for item in text.split() if item.startswith(key + "=")), None)
 
 
-def _escape_wpa_quoted(text):
-    return text.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def wifi_config(ssid, psk=None, *, security=None):
     if not ssid or len(ssid.encode()) > 32:
         raise ValueError("需要有效的 Wi-Fi 名称")
@@ -61,8 +57,10 @@ def wifi_config(ssid, psk=None, *, security=None):
         raw_pw = psk.encode()
         if not (8 <= len(raw_pw) <= 64) or any(b < 0x20 or b == 0x7F for b in raw_pw):
             raise ValueError("WPA3-SAE 密码长度需为 8 至 64 字节可打印字符")
-        quoted = _escape_wpa_quoted(psk)
-        auth = f'key_mgmt=SAE\n    ieee80211w=2\n    sae_password="{quoted}"'
+        if re.fullmatch("[0-9a-fA-F]{64}", psk):
+            raise ValueError("WPA3-SAE 不能使用 64 位十六进制密钥")
+        # Hex preserves quotes, backslashes and UTF-8 in wpa_config_parse_string.
+        auth = f'key_mgmt=SAE\n    ieee80211w=2\n    sae_password={raw_pw.hex()}'
     elif re.fullmatch("[0-9a-fA-F]{64}", psk):
         auth = "psk=" + psk
     elif 8 <= len(psk.encode()) <= 63:
@@ -72,21 +70,22 @@ def wifi_config(ssid, psk=None, *, security=None):
     return f"network={{\n ssid={ssid.encode().hex()}\n scan_ssid=1\n {auth}\n}}\n".encode()
 
 
-_wifi_process = None
-_wifi_lock = threading.Lock()
+_wifi_process = _dhcp_process = None
+_wifi_lock = threading.RLock()
 
 
 def _stop_wifi():
-    global _wifi_process
-    process = _wifi_process
-    if process is not None and process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-    _wifi_process = None
+    global _wifi_process, _dhcp_process
+    with _wifi_lock:
+        for process in (_dhcp_process, _wifi_process):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+        _wifi_process = _dhcp_process = None
 
 
 atexit.register(_stop_wifi)
@@ -99,10 +98,21 @@ def _associated_ssid(interface, runner):
                   match[1]) if match else None
 
 
+def _wifi_ready(ssid, runner, interface="wlan0"):
+    with _wifi_lock:
+        if any(p is None or p.poll() is not None for p in (_wifi_process, _dhcp_process)):
+            return False
+        if _associated_ssid(interface, runner) != ssid.encode():
+            return False
+        addresses = runner(["ip", "-4", "addr", "show", "dev", interface],
+                           capture_output=True, check=True, timeout=5).stdout
+        return bool(re.search(rb"(?m)^\s*inet\s+\d+\.\d+\.\d+\.\d+/", addresses))
+
+
 def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interface="wlan0",
                  directory=RUN, start=subprocess.Popen):
     """WCN7850 由基础系统加载。SSID 和密钥不经过 shell 或进程参数。"""
-    global _wifi_process
+    global _wifi_process, _dhcp_process
     content = wifi_config(ssid, psk, security=security)
     macos_seed.format_wifi_profile(ssid, psk, security)
     directory.mkdir(parents=True, exist_ok=True)
@@ -110,17 +120,24 @@ def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interf
         config.write(content)
         config.flush()
         _stop_wifi()
-        dhcp = ["udhcpc", "-q", "-n", "-t", "15", "-i", interface]
-        if Path("/etc/udhcpc.script").is_file():
-            dhcp.extend(["-s", "/etc/udhcpc.script"])
+        # Keep a client alive through the download. Discard addresses from
+        # the previous SSID before accepting a new lease.
         runner(["ip", "link", "set", interface, "up"], check=True, timeout=10)
+        runner(["ip", "-4", "addr", "flush", "dev", interface], check=True, timeout=10)
+        quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             _wifi_process = start(["wpa_supplicant", "-D", "nl80211", "-i", interface,
-                                   "-c", config.name], stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            runner(dhcp, check=True, timeout=90)
-            if _wifi_process.poll() is not None or _associated_ssid(interface, runner) != ssid.encode():
-                raise ValueError("无线接口实际连接的网络与选择不符")
+                                   "-c", config.name], **quiet)
+            _dhcp_process = start(["udhcpc", "-f", "-t", "15", "-A", "5", "-i", interface,
+                                   "-s", "/etc/udhcpc.script"], **quiet)
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                if _wifi_process.poll() is not None or _dhcp_process.poll() is not None:
+                    raise ValueError("无线认证或 DHCP 客户端已退出")
+                if _wifi_ready(ssid, runner, interface):
+                    return
+                time.sleep(0.5)
+            raise ValueError("无线接口未关联到指定网络或未取得地址")
         except BaseException:
             _stop_wifi()
             raise
@@ -364,6 +381,68 @@ def checked_layout(info, table, action, data_gib=None, android_gib=None):
     return table
 
 
+RESTORE_RECEIPT = "::/EFI/CAIHONG/backup/restore.json"
+
+
+def _restore_receipt(before, after, info, slot, manifest):
+    return dict(format="opd2404-restore-gpt-v1", serial=info["serial"], slot=slot,
+                disk_guid=before.disk_guid, before=executor._gpt_hash(before),
+                after=executor._gpt_hash(after), installed_backup=before.backup.hex(),
+                verified_manifest=manifest, stage="boot_verified_data_erased")
+
+
+def _interrupted_restore(info, raw, record):
+    # Only the precise window after the secondary GPT was replaced and before
+    # the primary changed is resumable. Normal stock media never enter here.
+    if (not isinstance(record, dict) or info.get("ota_unknown_reason") != "metadata_blank"
+            or info.get("ota_snapshot_pending") or not isinstance(record.get("installed_backup"), str)
+            or len(record["installed_backup"]) != len(raw[1]) * 2):
+        raise ValueError("恢复检查点或 metadata 状态不符")
+    before = executor._parse(info, (raw[0], bytes.fromhex(record["installed_backup"])))
+    if (layout.detect_layout(before) != "installed_v2" or before.backup == raw[1]
+            or record.get("format") != "opd2404-restore-gpt-v1"
+            or record.get("serial") != info["serial"] or record.get("disk_guid") != before.disk_guid
+            or record.get("slot") != baseline.normalize_slot(info["current_slot"])
+            or record.get("stage") != "boot_verified_data_erased"
+            or record.get("before") != executor._gpt_hash(before)):
+        raise ValueError("恢复检查点与本机、槽位或主 GPT 不匹配")
+    return before
+
+
+def read_layout_for_restore(disk, info, raw):
+    try:
+        return executor._parse(info, raw), None
+    except ValueError:
+        if not isinstance(disk, LocalDisk) or info.get("ota_unknown_reason") != "metadata_blank":
+            raise
+    with tempfile.TemporaryDirectory(dir=RUN) as tmp:
+        dest = Path(tmp) / "restore.json"
+        node = disk.node("unixnu-boot")
+        _run("mcopy", "-i", node, RESTORE_RECEIPT, dest)
+        if dest.stat().st_size > 2 * len(raw[1]) + 4096:
+            raise ValueError("恢复检查点过大")
+        record = json.loads(dest.read_bytes())
+        before = _interrupted_restore(info, raw, record)
+        disk.check_esp_mapping(before)
+        for name in executor.GPT_FILES:
+            _run("mcopy", "-i", node, "::/EFI/CAIHONG/backup/" + name, Path(tmp) / name)
+        target = executor._parse(info, tuple((Path(tmp) / name).read_bytes() for name in executor.GPT_FILES))
+        if (layout.detect_layout(target) != "stock" or target.disk_guid != before.disk_guid
+                or raw[1] != target.backup or executor._gpt_hash(target) != record.get("after")):
+            raise ValueError("备 GPT 与恢复检查点目标不符")
+    return before, record
+
+
+def _verify_esp_backup(node, folder, slot):
+    with tempfile.TemporaryDirectory(dir=RUN) as tmp:
+        for name in ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(slot)):
+            dest = Path(tmp) / name
+            _run("mcopy", "-i", node, "::/EFI/CAIHONG/backup/" + name, dest)
+            if file_sha256(dest) != file_sha256(folder / name):
+                raise ValueError(f"ESP 原厂备份回读不符 {name}")
+            dest.unlink()
+
+
 class LocalDisk:
     """适配已有事务的块设备接口，只允许校验过的标签和 GPT 范围。"""
 
@@ -508,6 +587,31 @@ class LocalDisk:
                 if self.readback_progress:
                     self.readback_progress(name, total - size)
         return digest.hexdigest()
+
+    def check_esp_mapping(self, table):
+        part = table.by_name("unixnu-boot")
+        node = self.node("unixnu-boot")
+        if (node.name != f"sda{part.index}" or part.size_bytes != layout.GIB
+                or self.partition_size("unixnu-boot") != part.size_bytes
+                or int(_read(Path("/sys/class/block") / node.name / "start")) * 512 != part.first_lba * layout.SECTOR):
+            raise ValueError("恢复检查点所在的 ESP 范围不符")
+        return node
+
+    def prepare_restore_commit(self, before, after, folder, info, slot):
+        if self.read_gpt() != executor._raw(before):
+            raise ValueError("写入恢复检查点前 GPT 发生变化")
+        node = self.check_esp_mapping(before)
+        record = _restore_receipt(before, after, info, slot, file_sha256(folder / "manifest.json"))
+        with tempfile.TemporaryDirectory(dir=RUN) as tmp:
+            src = Path(tmp) / "restore.json"
+            atomic_write(src, json.dumps(record, sort_keys=True).encode())
+            _run("mcopy", "-o", "-i", node, src, RESTORE_RECEIPT)
+            os.sync()
+            saved = Path(tmp) / "readback.json"
+            _run("mcopy", "-i", node, RESTORE_RECEIPT, saved)
+            if saved.read_bytes() != src.read_bytes():
+                raise ValueError("恢复检查点回读失败")
+        _verify_esp_backup(node, folder, slot)
 
     def discard_installed_volume(self, table, name):
         # 只允许已确认恢复事务清空当前 v2 用户数据区，保留含备份的 ESP。
@@ -772,6 +876,7 @@ def unpack_install_assets(release, manifest, stage):
     for name in ("stage0.bin", "uefi.bin", "unixnu.toml", "kernel.macho.adt", "identity-offsets.json"):
         if not (boot / name).is_file():
             raise ValueError(f"启动包缺少 {name}")
+    prebuilt.audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8"))
     boot_hook.validate_stage0_template(boot_hook.read_regular(boot / "stage0.bin", boot_hook.STAGE0_LIMIT))
     boot_hook.read_uefi_input(boot_hook.read_regular(boot / "uefi.bin", boot_hook.MAX_BYTES))
     return cdhashes
@@ -1077,7 +1182,12 @@ class TabletRuntime:
         self.device = self.info()
         if params.get("serial") != self.device["serial"]:
             raise ValueError("平板序列号不匹配")
-        self.before = executor._parse(self.device, self.disk.read_gpt())
+        self.initial_gpt = self.disk.read_gpt()
+        self.resume_receipt = None
+        if action == "restore":
+            self.before, self.resume_receipt = read_layout_for_restore(self.disk, self.device, self.initial_gpt)
+        else:
+            self.before = executor._parse(self.device, self.initial_gpt)
         data_gib, android_gib = params.get("data_gib"), params.get("android_gib")
         self.after = checked_layout(self.device, self.before, action, data_gib, android_gib)
         if _run("blockdev", "--getro", DISK) != "1":
@@ -1120,6 +1230,8 @@ class TabletRuntime:
                 self.disk.node("metadata")
         else:
             esp = self.work / "boot.fat"
+            if isinstance(self.disk, LocalDisk):
+                self.disk.check_esp_mapping(self.before)
             self.disk.dump_esp(esp)
             prefix = "::/EFI/CAIHONG/backup/"
             _run("mcopy", "-i", esp, prefix + "manifest.json", self.backup)
@@ -1130,7 +1242,9 @@ class TabletRuntime:
             original, _ = executor._verify_backup(self.disk, self.backup, self.device, self.before)
             if action == "restore":
                 self.after = original
-                if isinstance(self.disk, LocalDisk) and not shutil.which("blkdiscard"):
+                if self.resume_receipt:
+                    self._verify_restore_commit()
+                if isinstance(self.disk, LocalDisk) and not self.resume_receipt and not shutil.which("blkdiscard"):
                     raise ValueError("恢复前缺少 blkdiscard")
         if action != "restore" and self._needs_hardware():
             fw = self.work / "firmware"
@@ -1152,6 +1266,20 @@ class TabletRuntime:
         else:
             self.disk.require_recovery()
 
+    def _verify_restore_commit(self):
+        current = self.info()
+        executor._preflight(current, expected_slot=self.slot, allow_erased_metadata=True)
+        live = self.disk.read_gpt()
+        before = _interrupted_restore(current, live, self.resume_receipt)
+        after, hashes = executor._verify_backup(self.disk, self.backup, current, before)
+        expected = _restore_receipt(before, after, current, self.slot, file_sha256(self.backup / "manifest.json"))
+        if (live != self.initial_gpt or live != (self.before.primary, self.after.backup)
+                or expected != self.resume_receipt or executor._raw(after) != executor._raw(self.after)):
+            raise ValueError("无法确认上次恢复的写入边界")
+        for name in executor.slot_triplet(self.slot):
+            if self.disk.digest(name, self.disk.partition_size(name)) != hashes[name + ".img"]:
+                raise ValueError(f"恢复检查点引导摘要不符 {name}")
+
     def _unlock(self):
         current = self.info(allow_erased_metadata=self.metadata_erased)
         allow_blank_restore = bool(
@@ -1167,7 +1295,7 @@ class TabletRuntime:
         )
         if current["serial"] != self.device["serial"]:
             raise ValueError("平板序列号已改变")
-        if self.disk.read_gpt() != executor._raw(self.before):
+        if self.disk.read_gpt() != self.initial_gpt:
             raise ValueError("磁盘布局已改变")
         if not self.writable:
             # 即使工具在切换后返回错误，也必须进入只读锁回流程。
@@ -1223,7 +1351,8 @@ class TabletRuntime:
                 from tools.boot_hook import hook_boot_image
 
                 boot_files = assemble._apple_files(self.cache, "upgrade")
-                inputs = SimpleNamespace(inputs=boot_files, require_device_inputs=require_dev,
+                inputs = SimpleNamespace(inputs=boot_files, seed_settings=self.seed_settings,
+                                         require_device_inputs=require_dev,
                                          root_device=None, boot_device=None)
                 if (self.backup / "addon").is_dir():
                     shutil.copytree(self.backup / "addon", stage / "vendor/addon", symlinks=True)
@@ -1363,6 +1492,8 @@ class TabletRuntime:
                                       require_device_inputs=require_dev,
                                       reference_utc=self._current_reference_utc(),
                                       reference_utc_anchor=self.reference_utc_anchor, **devices)
+        if isinstance(self.disk, LocalDisk) and plan.manifest["version"] != (ROOT / "VERSION").read_text().strip():
+            raise ValueError("安装镜像与发布版本不匹配")
         if plan.manifest["version"] != self.params["version"]:
             raise ValueError("发布版本不匹配")
         if install:
@@ -1408,6 +1539,12 @@ class TabletRuntime:
                     local(name, current)
 
             assemble.run_assembly(plan, runner=step)
+            if not install:
+                # Preserve the already verified dump without a second 1 GiB
+                # copy. Publishing replaces boot.fat with a different inode.
+                self.previous_esp = self.work / "previous-esp.fat"
+                os.link(self.work / "boot.fat", self.previous_esp)
+                self.previous_esp_digest = file_sha256(self.previous_esp)
             local.publish()
         boot = self.work / f"boot_{self.slot}.img"
         if executor._stock(boot.read_bytes()) != (self.backup / boot.name).read_bytes():
@@ -1419,6 +1556,9 @@ class TabletRuntime:
         for item in self.backup.iterdir():
             if item.is_file():
                 _run("mcopy", "-o", "-i", esp, item, "::/EFI/CAIHONG/backup/")
+        # A digest of the FAT image alone does not prove the backup is readable.
+        if isinstance(self.disk, LocalDisk):
+            _verify_esp_backup(esp, self.backup, self.slot)
         self.hashes = {p.name: file_sha256(p) for p in (boot, esp)}
         self.assembled = True
 
@@ -1431,7 +1571,15 @@ class TabletRuntime:
         opts = dict(execute=True, work=self.work / "transaction", backup=self.backup,
                     keep_android_data=self.keep_android_data, erase_userdata=not self.keep_android_data)
         if self.action == "restore":
-            executor.cmd_restore_android(self.disk, opts)
+            if self.resume_receipt:
+                # No discard and no boot rewrite on this path, even on retry.
+                self._verify_restore_commit()
+                self._record_stage("restore_gpt_resume")
+                executor._apply(self.disk, self.before, self.after,
+                                on_gpt_written=lambda: self._record_stage("gpt_written"))
+                self._record_stage("gpt_committed")
+            else:
+                executor.cmd_restore_android(self.disk, opts)
             self._record_stage("restore_committed")
             return
         esp = self.work / "boot.fat"
@@ -1440,7 +1588,9 @@ class TabletRuntime:
         if any(file_sha256(p) != self.hashes[p.name] for p in (esp, boot)):
             raise ValueError("待提交的启动镜像发生变化")
         if self.action == "upgrade":
-            executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True))
+            executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True,
+                                                previous_esp=self.previous_esp,
+                                                previous_esp_digest=self.previous_esp_digest))
             self._record_stage("upgrade_committed")
             return
         tx = executor._Transaction(self.disk, opts, "install", opts["work"])
@@ -1552,10 +1702,12 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
     action = params["action"]
     if action == "install" and params.get("wifi_ssid"):
         macos_seed.format_wifi_profile(params["wifi_ssid"], params.get("wifi_psk"), params.get("wifi_security"))
-    if action != "restore" and not connected:
-        connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"),
-                     security=params.get("wifi_security"), runner=runner)
     try:
+        if action != "restore" and connected and params.get("wifi_ssid"):
+            connected = _wifi_ready(params["wifi_ssid"], runner)
+        if action != "restore" and not connected:
+            connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"),
+                         security=params.get("wifi_security"), runner=runner)
         runtime.execute("unlock-disk", params)
         if action != "restore":
             downloads = {}
@@ -1625,7 +1777,11 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
             runtime.disk.readback_progress = None
         primary = sys.exception()
         try:
-            runtime.close()
+            try:
+                runtime.close()
+            finally:
+                if action != "restore":
+                    _stop_wifi()
         except Exception as cleanup:
             if primary is not None:
                 raise RuntimeError(f"{primary}，锁盘清理失败 {cleanup}") from primary
@@ -1638,6 +1794,7 @@ def main():
     parser.add_argument("--proxy")
     parser.add_argument("--wifi-ssid")
     parser.add_argument("--wifi-psk")
+    parser.add_argument("--wifi-security", choices=("open", "wpa2-psk", "wpa3-sae"))
     parser.add_argument("--config", type=Path, default=RUN / "setup.json")
     args = parser.parse_args()
     if args.stdin:
@@ -1648,7 +1805,8 @@ def main():
         params = dict(action=kernel_option("pad.action") or "install",
                       confirmed=kernel_option("pad.apply") == "1",
                       erase_userdata=kernel_option("pad.erase_userdata") == "1",
-                      wifi_ssid=kernel_option("pad.wifi_ssid"))
+                      wifi_ssid=kernel_option("pad.wifi_ssid"),
+                      wifi_security=kernel_option("pad.wifi_security"))
     else:
         marker = RUN / "waiting"
         marker.touch()
@@ -1659,7 +1817,7 @@ def main():
             args.config.unlink()
         finally:
             marker.unlink(missing_ok=True)
-    for key in ("proxy", "wifi_ssid", "wifi_psk"):
+    for key in ("proxy", "wifi_ssid", "wifi_psk", "wifi_security"):
         if getattr(args, key):
             params[key] = getattr(args, key)
     params.setdefault("version", (ROOT / "VERSION").read_text().strip())

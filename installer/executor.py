@@ -550,7 +550,28 @@ def _update(tx):
         _need(new.stat().st_size == old.stat().st_size, f"{boot_part} 容量不匹配")
 
     _preflight(t.query(), expected_slot=slot)
-    tx.step("write_boot_esp", lambda: _write(t, "unixnu-boot", esp, digest))
+    def write_esp():
+        rollback = _opt(opts, "previous_esp")
+        if not rollback:
+            _write(t, "unixnu-boot", esp, digest)
+            return
+        previous = Path(rollback)
+        saved = _opt(opts, "previous_esp_digest")
+        size = t.partition_size("unixnu-boot")
+        _need(esp.stat().st_size == size and file_sha256(esp) == digest, "待写入的 ESP 已改变")
+        _need(previous.stat().st_size == size and file_sha256(previous) == saved
+              and t.digest("unixnu-boot", size) == saved, "升级前 ESP 或原始备份发生变化")
+        try:
+            _write(t, "unixnu-boot", esp, digest)
+        except Exception as error:
+            try:
+                _need(t.read_gpt() == _raw(tx.before), "回滚前 GPT 发生变化")
+                _write(t, "unixnu-boot", previous, saved)
+            except Exception as rollback_error:
+                raise RuntimeError(f"ESP 写入失败 {error}，原卷回滚失败 {rollback_error}") from error
+            raise
+
+    tx.step("write_boot_esp", write_esp)
 
     def reset_guard():
         data = bytearray(_full_read(t, "macos_nvram"))
@@ -616,6 +637,9 @@ def _restore(tx):
         for name in ("userdata", "unixnu-root", "unixnu-data"):
             tx.step("erase_" + name, lambda name=name: discard(tx.before, name))
         tx.step("erase_metadata", lambda: t.erase("metadata"))
+        prepare = getattr(t, "prepare_restore_commit", None)
+        if prepare:
+            tx.step("restore_checkpoint", lambda: prepare(tx.before, table, folder, tx.info, target_slot))
         tx.partition(table)
     else:
         tx.partition(table)

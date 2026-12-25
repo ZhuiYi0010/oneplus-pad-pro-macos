@@ -21,6 +21,7 @@ import zipfile
 from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
+from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
     make_board_userland,
     make_valid_adt_template,
@@ -220,9 +221,12 @@ class AppleTests(unittest.TestCase):
         (stage / "test").write_bytes(b"stage")
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
+        (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
         (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
         release = self.base / "release"
-        pack_release({"boot": boot_stage, "kernel": stage, "userland": stage}, release)
+        userland = self.base / "board-userland"
+        make_board_userland(userland)
+        pack_release({"boot": boot_stage, "kernel": stage, "userland": userland}, release)
         for key, data in inputs().items():
             (cache / key).write_bytes(data)
 
@@ -304,7 +308,7 @@ class AppleTests(unittest.TestCase):
         adt_tpl, slots = make_valid_adt_template()
         (boot / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot / "identity-offsets.json").write_text(json.dumps(slots))
-        (boot / "unixnu.toml").write_text('version = "new"')
+        (boot / "unixnu.toml").write_bytes(BOOT_TOML)
         (dirs["kernel"] / "mach.native").write_bytes(b"native")
         (userland / "addon").mkdir()
         (userland / "addon/app").write_bytes(b"app")

@@ -1,0 +1,73 @@
+--- a/nw_supplicant_frontend.c
++++ b/nw_supplicant_frontend.c
+@@ -38,6 +38,9 @@
+   if (os_strlcpy(buffer, text, sizeof(buffer)) >= sizeof(buffer)) return -1;
+   return command(supplicant, buffer, 0);
+ }
++/* Retained in the signed binary so a reused addon cannot silently ignore the
++ * board's explicit WPA2/SAE selector. */
++static const char opd2404_join_abi[] __attribute__((used)) = "opd2404-join-akm-v1";
+ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view *event)
+ {
+   size_t ssid_length, password_length;
+@@ -48,11 +51,19 @@
+   if (!ssid || !ssid_length || ssid_length > 32 || password_length > 64 ||
+       (password_length && password_length < 8) ||
+       (bssid && (bssid_length != ETH_ALEN || is_zero_ether_addr(bssid) || is_multicast_ether_addr(bssid)))) return -1;
++  u32 akm = 0;
++  size_t akm_length;
++  if (nw_control_get(event, NW_CONTROL_ATTR_AKM, &akm_length) &&
++      (nw_control_get_u32(event, NW_CONTROL_ATTR_AKM, &akm) || !password_length ||
++       (akm != 0x000fac08u && akm != 0x000fac02u))) return -1;
++  const int sae = akm == 0x000fac08u;
++  const int psk_only = akm == 0x000fac02u;
+   int hex_pmk = 0;
+   if (password_length == 64) {
+     u8 psk[32];
+     hex_pmk = hexstr2bin((const char *)password, psk, sizeof(psk)) == 0;
+     forced_memzero(psk, sizeof(psk));
++    if ((sae && hex_pmk) || (psk_only && !hex_pmk)) return -1;
+   }
+   /* wifid retains saved networks. The supplicant holds only its active profile
+    * in RAM; REMOVE_NETWORK also clears old SME, PMK and handshake ownership. */
+@@ -71,13 +82,13 @@
+     if (command(supplicant, text, 0)) goto fail;
+   }
+   const char *key_mgmt = "NONE";
+-  if (password_length == 64 && !hex_pmk) {
++  if (sae || (password_length == 64 && !hex_pmk)) {
+ #ifdef CONFIG_SAE
+     key_mgmt = "SAE";
+ #else
+     goto fail;
+ #endif
+-  } else if (password_length == 64 && hex_pmk) {
++  } else if (psk_only || (password_length == 64 && hex_pmk)) {
+     /* A PMK the daemon derived (cipher 6) is no SAE password: SAE derives its PMK from the passphrase itself. With SAE
+      * listed too, a WPA2/WPA3 transition network would be joined by SAE and fail as a wrong key. */
+     key_mgmt = "WPA-PSK WPA-PSK-SHA256";
+@@ -97,7 +108,7 @@
+       os_memcpy(encoded, password, 64); encoded[64] = 0;
+       os_snprintf(text, sizeof(text), "SET_NETWORK %d psk %s", id, encoded);
+       result = command(supplicant, text, 0);
+-    } else if (password_length == 64) {
++    } else if (sae || password_length == 64) {
+       /* P"..." is the form wpa_config_parse_string decodes; a plain quoted value is kept as written. */
+       printf_encode(encoded, sizeof(encoded), password, password_length);
+       os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_password P\"%s\"", id, encoded);
+@@ -112,13 +123,13 @@
+     }
+     forced_memzero(encoded, sizeof(encoded)); forced_memzero(text, sizeof(text));
+     if (result) goto fail;
+-    os_snprintf(text, sizeof(text), "SET_NETWORK %d proto WPA RSN", id);
++    os_snprintf(text, sizeof(text), "SET_NETWORK %d proto %s", id, sae ? "RSN" : "WPA RSN");
+     if (command(supplicant, text, 0)) goto fail;
+     os_snprintf(text, sizeof(text), "SET_NETWORK %d pairwise CCMP TKIP", id);
+     if (command(supplicant, text, 0)) goto fail;
+     os_snprintf(text, sizeof(text), "SET_NETWORK %d group CCMP TKIP", id);
+     if (command(supplicant, text, 0)) goto fail;
+-    os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
++    os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w %d", id, sae ? 2 : 1);
+     if (command(supplicant, text, 0)) goto fail;
+   }
+   os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);

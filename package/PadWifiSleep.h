@@ -164,13 +164,15 @@ static inline bool opd2404_wifi_pci_suspend_sequence(
     const bool coreCollapsed = opd2404_wifi_hw_bits(
         ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF, 1u, 1u);
     if (!phyCollapsed || !coreCollapsed) all_ok = false;
-    const uint32_t phy_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_GDSC_OFF);
-    const uint32_t core_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
-    if (phy_after == 0xffffffffu || (phy_after & 1u) == 0u ||
-        core_after == 0xffffffffu || (core_after & 1u) == 0u) {
-        all_ok = false;
+    // SW_COLLAPSE is a request. Also wait for both PWR_ON bits to fall.
+    for (unsigned poll = 0; poll < 50; ++poll) {
+        const uint32_t phy_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_GDSC_OFF);
+        const uint32_t core_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
+        if ((phy_after & 0x80000001u) == 1u && (core_after & 0x80000001u) == 1u)
+            return all_ok;
+        ops->sleep_ms(ctx, 1u);
     }
-    return all_ok;
+    return false;
 }
 
 // Ephemeral in-memory session snapshot:

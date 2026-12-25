@@ -180,8 +180,16 @@ static inline int opd2404_wifi_validate_associate(
     const bool is_sae = (auth_upper & 0x1000u) != 0u;
     const uint32_t psk_mask = 0x02u | 0x08u | 0x10u | 0x40u | 0x0400u;
     if (is_sae) {
-        // WPA3-SAE takes an 8..64 byte password with cipher 10.
+        // The installer and supplicant reserve exactly 64 hex bytes for a PSK.
         if (key_cipher != 10u || key_len < 8u || key_len > 64u) return EINVAL;
+        bool hex_pmk = key_len == 64u;
+        for (uint32_t i = 0; i < key_len; ++i) {
+            const uint8_t c = key[i];
+            if (c < 0x20 || c == 0x7f) return EINVAL;
+            if (!((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+                  (c >= '0' && c <= '9'))) hex_pmk = false;
+        }
+        if (hex_pmk) return EINVAL;
         memcpy(out_pass, key, key_len);
         *out_pass_len = key_len;
         *out_auth_upper = 0x1000u;
@@ -197,6 +205,8 @@ static inline int opd2404_wifi_validate_associate(
         }
         *out_pass_len = 64u;
     } else if (key_cipher == 10u && key_len >= 8u && key_len <= 63u) {
+        for (uint32_t i = 0; i < key_len; ++i)
+            if (key[i] < 0x20 || key[i] == 0x7f) return EINVAL;
         memcpy(out_pass, key, key_len);
         *out_pass_len = key_len;
     } else {

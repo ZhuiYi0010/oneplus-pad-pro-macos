@@ -55,6 +55,7 @@ def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_pol
                          (root_policies, "root-policies.bin")):
         _copy(source, boot / name)
     _audit_adt(boot)
+    prebuilt.audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8"))
     for table in Path(root_policies).parent.glob("*.vroot"):
         _copy(table, boot / table.name)
 
@@ -151,7 +152,11 @@ def _audit_image(image, *, expected_version=None):
         raw_ver = extract_ramdisk_file(image, "opt/caihong/VERSION").decode("utf-8").strip()
     except (ValueError, UnicodeDecodeError) as exc:
         raise ComplianceError(f"发布安装镜像缺少有效的 /opt/caihong/VERSION: {exc}") from exc
+    if not raw_ver:
+        raise ComplianceError("发布安装镜像内置 VERSION 为空")
     img_version = prebuilt._version(raw_ver)
+    if raw_ver != img_version:
+        raise ComplianceError("发布安装镜像内置 VERSION 必须使用规范版本号")
     if expected_version is not None and img_version != prebuilt._version(expected_version):
         raise ComplianceError(
             f"发布安装镜像内置版本 {img_version!r} 与发布版本 {prebuilt._version(expected_version)!r} 不一致"

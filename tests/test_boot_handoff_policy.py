@@ -223,10 +223,11 @@ int main(void)
 """
 
 
-def signed_fixture():
+def signed_fixture(payload=b""):
     """两页代码，最后一页不满，签名区从第二页中间开始。"""
     name = build.IDENT.encode() + b"\0"
     code = bytearray(4096 + 128)
+    code[128:128 + len(payload)] = payload
     hashes = 44 + len(name)
     cd = bytearray(hashes + 64)
     size = 20 + len(cd)

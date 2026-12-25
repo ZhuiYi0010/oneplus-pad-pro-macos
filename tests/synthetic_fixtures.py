@@ -8,6 +8,9 @@ import struct
 from installer import assemble, device_firmware, prebuilt
 
 
+BOOT_TOML = b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\nargs = "opd2404-a750-clock-observe=1"\n'
+
+
 def make_supplicant(addon, *, interval=1):
     binary, config, daemon = (addon / name for name in prebuilt.WIFI_SUPPLICANT)
     for path in (binary, config, daemon):
@@ -18,7 +21,7 @@ def make_supplicant(addon, *, interval=1):
 
     ident = "org.unixnu.wifi.supplicant"
     with patch.object(switch, "IDENT", ident):
-        content, digest = signed_fixture()
+        content, digest = signed_fixture(b"opd2404-join-akm-v1")
     binary.write_bytes(content)
     binary.chmod(0o755)
     config.write_bytes(b"ap_scan=1\n")

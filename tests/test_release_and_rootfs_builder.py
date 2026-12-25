@@ -19,6 +19,7 @@ from unittest.mock import patch
 from installer import prebuilt
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import build_pad_osk as osk, build_pad_release as release, build_pad_wifi_service as wifi_svc
+from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import make_supplicant, make_valid_adt_template, pack_adt_prop
 from tests.test_osk_and_bare_tablet_seed import signed_package
 from tools import build_installer_img as image, build_installer_rootfs as fs
@@ -304,7 +305,7 @@ class ReleaseTests(TempCase):
         self.args = dict(output=self.output, version="v1.2.3", stage0=self.put("stage0.bin"),
                          uefi=self.put("uefi.bin"), adt=self.put("kernel.macho.adt", adt_bytes),
                          identity_offsets=self.put("identity-offsets.json", json.dumps(slots).encode()),
-                         unixnu_toml=self.put("unixnu.toml", b"[boot]\n"),
+                         unixnu_toml=self.put("unixnu.toml", BOOT_TOML),
                          root_policies=self.put("boot/root-policies.bin", b"VROOTB01" + bytes(16)
                                                 + struct.pack("<Q", 32)),
                          kernel=self.put("mach.release"), startup_json=self.put("startup.o.json", b"{}"),
@@ -313,6 +314,14 @@ class ReleaseTests(TempCase):
                          boot_switch=self.root / "boot-switch", companion=self.root / "pad-companion",
                          osk=self.root / "pad-osk", wifi_service=self.root / "wifi-service",
                          host_tools=self.root / "host", installer_img=img)
+
+    def test_effective_kernel_args(self):
+        text = BOOT_TOML.decode()
+        self.assertEqual(prebuilt.audit_boot_config(text), text)
+        for invalid in ("", "ethernet=0", "opd2404-wifi-pcie=2", "wifi-aj=2", "gpu-addon=0"):
+            conflict = text.replace("observe=1", "observe=1 " + invalid) if invalid else text.replace("observe=1", "observe=0")
+            with self.subTest(invalid=invalid), self.assertRaises(prebuilt.ComplianceError):
+                prebuilt.audit_boot_config(conflict)
 
     def test_complete_release(self):
         manifest = release.build_release(**self.args)

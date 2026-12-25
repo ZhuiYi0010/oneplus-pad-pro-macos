@@ -41,6 +41,8 @@
 extern char **environ;
 
 static const char kMigrationStatusPath[] = "/private/var/db/opd2404-wifi-migration";
+static const char kSeedInstallPath[] = OPD2404_WIFI_PROFILE_DIR "/install-id";
+static const char kBootInstallPath[] = "/private/var/ngpu/etc/wifi/install-id";
 static const char kSeedReceiptPath[] = OPD2404_WIFI_PROFILE_DIR "/first-boot";
 static const char kRestartReceiptPath[] = "/private/var/run/opd2404-airportd-restart";
 static const char kKickReceiptPath[] = "/private/var/run/opd2404-airportd-kick";
@@ -486,6 +488,9 @@ static int consume_and_shred_profile(const char *path, int fd)
     if (!strcmp(path, OPD2404_WIFI_PROFILE_PATH) &&
         unlink(kSeedReceiptPath) != 0 && errno != ENOENT)
         fprintf(stderr, "pad-wifi-service join: cannot remove first-boot receipt\n");
+    if (!strcmp(path, OPD2404_WIFI_PROFILE_PATH) &&
+        unlink(kSeedInstallPath) != 0 && errno != ENOENT)
+        fprintf(stderr, "pad-wifi-service join: cannot remove install marker\n");
     uint8_t zeros[512] = {0};
     for (off_t off = 0; off < fs.st_size;) {
         size_t size = (size_t)(fs.st_size - off);
@@ -511,6 +516,22 @@ static int consume_and_shred_profile(const char *path, int fd)
 
 // Use boot identity and uptime rather than wall time (unreliable before network time sync).
 // Only the kick job may bind an installer seed to its first observed boot.
+static int current_install_seed(void)
+{
+    // Fresh Data and the boot addon carry the same random identifier.
+    // Upgrade replaces the addon marker even if an older seed survived.
+    int fd = open(kBootInstallPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    char id[34] = {0};
+    int valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+                !(st.st_mode & 022) && st.st_size == 33 && read(fd, id, sizeof(id)) == 33;
+    close(fd);
+    if (!valid || id[32] != '\n' || strspn(id, "0123456789abcdef") != 32) return 0;
+    id[32] = 0;
+    return check_boot_receipt(kSeedInstallPath, id);
+}
+
 static int check_seed_lifetime(const char *boot, int first_check)
 {
     int fd = safe_open_profile(OPD2404_WIFI_PROFILE_PATH);
@@ -522,16 +543,17 @@ static int check_seed_lifetime(const char *boot, int first_check)
         return -1;
     }
     struct stat st;
-    if (first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
+    const int bound = current_install_seed();
+    if (bound && first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
         if (write_boot_receipt(kSeedReceiptPath, boot) != 0) {
             close(fd);
             return -1;
         }
     }
     int result = 0;
-    if (uptime.tv_sec >= 600 || !check_boot_receipt(kSeedReceiptPath, boot)) {
+    if (!bound || uptime.tv_sec >= 600 || !check_boot_receipt(kSeedReceiptPath, boot)) {
         result = consume_and_shred_profile(OPD2404_WIFI_PROFILE_PATH, fd) == 0 ? 1 : -1;
-        fprintf(stderr, "pad-wifi-service join: first-boot window expired, retired=%d\n", result > 0);
+        fprintf(stderr, "pad-wifi-service join: unbound or expired installer seed, retired=%d\n", result > 0);
     }
     close(fd);
     return result;
@@ -754,7 +776,10 @@ static int cmd_join(const char *profile_path)
         if (st == kSavedUnavailable) {
             // System.keychain may still be initializing on first boot; retry once after 10s.
             sleep(10);
-            st = provision_known_network(&prof);
+            int currentOperation = 0;
+            if (canObserve && read_sysctl_int("machdep.opd2404_wifi_operation", &currentOperation) == 0 &&
+                currentOperation == initialOperation && iface && iface.powerOn && !iface.ssidData.length)
+                st = provision_known_network(&prof);
         }
         fprintf(stdout, "pad-wifi-service join: known-network state=%s\n",
                 st == kSavedReady ? "verified" : (st == kSavedPreserved ? "preserved" : "unavailable"));

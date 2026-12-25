@@ -1984,7 +1984,6 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
         __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED)));
 }
 
-extern "C" int opd2404_wifi_is_up(void) __attribute__((weak_import));
 
 static void padClearQcomDloadCookie()
 {
@@ -2242,26 +2241,8 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                     break;
                 }
             }
-            // 4. Check Wi-Fi link-loss recovery (only after Wi-Fi was previously UP, >= 60s continuously down)
-            {
-                static bool padWatchdogWifiEverUp = false;
-                static uint32_t padWatchdogWifiDownTicks = 0;
-                if (&opd2404_wifi_is_up) {
-                    if (opd2404_wifi_is_up()) {
-                        padWatchdogWifiEverUp = true;
-                        padWatchdogWifiDownTicks = 0;
-                    } else if (padWatchdogWifiEverUp) {
-                        if (++padWatchdogWifiDownTicks >= 15) {
-                            uint32_t s = 0, d = 0;
-#if defined(XNU_PAD_A750_GRAPHICS)
-                            if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) (void)native_adreno_fences(&s, &d);
-#endif
-                            padWatchdogDumpAndReset("wifi-down-60s", s, d, padWatchdogWifiDownTicks * 4000ULL);
-                            break;
-                        }
-                    }
-                }
-            }
+            // Wi-Fi can be intentionally off or out of range. Only the radio
+            // worker owns link recovery; network availability is not liveness.
 
             // Pet Layer 0 external PMK8550 PMIC hardware watchdog every 4s
             // (unless temporarily paused by non-destructive mode=5 S1 bark check).
@@ -2418,6 +2399,22 @@ static void padEnsureWatchdogStarted(void)
     opd2404_start_watchdog_service();
 }
 
+// Only retry failure to create a thread. Once launched, each worker owns
+// its own error recovery and must never be started a second time.
+static bool padStartBoardWorker(thread_continue_t entry, const char *name)
+{
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        thread_t worker = THREAD_NULL;
+        if (kernel_thread_start(entry, nullptr, &worker) == KERN_SUCCESS) {
+            thread_deallocate(worker);
+            return true;
+        }
+        if (attempt < 3) IOSleep(10u << attempt);
+    }
+    IOLog("OPD2404 failed to create %s worker after retries\n", name);
+    return false;
+}
+
 static void padEnsureBoardDevicesStarted(void)
 {
     if (__atomic_exchange_n(&padBoardDevicesStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
@@ -2432,23 +2429,21 @@ static void padEnsureBoardDevicesStarted(void)
     unsigned gpuClocks = 0;
     if (PE_parse_boot_argn("opd2404-a750-clock-observe", &gpuClocks, sizeof(gpuClocks)) && gpuClocks == 1) {
         __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
-        thread_t gpuThread = THREAD_NULL;
-        if (kernel_thread_start(padObserveA750Clocks, nullptr, &gpuThread) == KERN_SUCCESS)
-            thread_deallocate(gpuThread);
-        else
+        if (!padStartBoardWorker(padObserveA750Clocks, "A750"))
             __atomic_store_n(&padA750Clocks.status, -3, __ATOMIC_RELEASE);
     }
     unsigned wifi = 0;
     if ((PE_get_default("opd2404-wifi-pcie", &wifi, sizeof(wifi)) ||
          PE_parse_boot_argn("opd2404-wifi-pcie", &wifi, sizeof(wifi))) &&
         (wifi >= 1 && wifi <= 4)) {
-        padObserveWifiPcie();
+#if defined(XNU_PAD_WIFI_STACK)
+        // Mode 4 observes the root port only after registering the power worker.
+        if (wifi != 4)
+#endif
+            padObserveWifiPcie();
     }
     if (wifi >= 2 && wifi <= 4) {
-        thread_t wifiThread = THREAD_NULL;
-        if (kernel_thread_start(padWifiPowerThread, nullptr, &wifiThread) == KERN_SUCCESS) {
-            thread_deallocate(wifiThread);
-        }
+        (void)padStartBoardWorker(padWifiPowerThread, "WiFi");
     }
     opd2404_touch_start();
 #ifdef XNU_PAD_IRIS33

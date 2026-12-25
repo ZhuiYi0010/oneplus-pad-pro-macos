@@ -127,6 +127,22 @@ class Transactions(unittest.TestCase):
     def restore(self, **kwargs):
         return e.cmd_restore_android(self.t, dict(self.opts, backup=self.backup) | kwargs)
 
+    def test_resume_only_the_recorded_secondary_gpt(self):
+        from installer import tablet_setup as setup
+        target = e._parse(self.t.info, self.t.read_gpt())
+        self.install()
+        before = e._parse(self.t.info, self.t.read_gpt())
+        info = dict(self.t.info, ota_snapshot_unknown=True, ota_unknown_reason="metadata_blank")
+        record = setup._restore_receipt(before, target, info, info["current_slot"], "manifest")
+        mixed = (before.primary, target.backup)
+        self.assertEqual(e._raw(setup._interrupted_restore(info, mixed, record)), e._raw(before))
+        for change in ({"serial": "another"}, {"ota_unknown_reason": "probe_failed"}, {"ota_snapshot_pending": True}):
+            with self.assertRaises(ValueError):
+                setup._interrupted_restore(info | change, mixed, record)
+        for raw in (e._raw(before), e._raw(target)):
+            with self.assertRaises(ValueError):
+                setup._interrupted_restore(info, raw, record)
+
     def test_blank_metadata_restore_without_old_workdir(self):
         self.install()
         self.t.events.clear()

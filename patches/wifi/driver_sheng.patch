@@ -1,0 +1,43 @@
+--- a/driver_sheng.c
++++ b/driver_sheng.c
+@@ -17,6 +17,7 @@
+   uint64_t generation;
+   unsigned references;
+   unsigned join_frequency;
++  u32 manual_scan_cookie, request_cookie;
+   int closing, failed, drain_scheduled;
+ };
+ static void sheng_drain(void *context, void *unused);
+@@ -132,7 +133,10 @@
+   }
+   // The hint belongs to this first scan only; retries use upstream's search.
+   driver->join_frequency = 0;
++  u32 cookie = driver->manual_scan_cookie;
++  driver->manual_scan_cookie = 0;
+   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_SCAN)) return -1;
++  if (cookie && nw_control_put_u32(&b, NW_CONTROL_ATTR_COOKIE, cookie)) return sheng_invalid(&b);
+   if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, parameters->num_ssids * 33) ||
+       nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, count * 4) ||
+       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
+@@ -316,6 +320,8 @@
+   u8 bytes[128]; struct nw_control_builder b; struct nw_control_view reply;
+   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_REPORT_RESULT)) return;
+   if (nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, status) ||
++      (operation == NW_CONTROL_SCAN_REQUEST &&
++       nw_control_put_u32(&b, NW_CONTROL_ATTR_COOKIE, driver->request_cookie)) ||
+       nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, operation)) { sheng_invalid(&b); return; }
+   sheng_rpc(driver, &b, &reply);
+ }
+@@ -368,7 +374,11 @@
+       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
+       if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
+     }
+-    nw_supplicant_request(driver->context, view);
++    driver->request_cookie = sheng_value(view, NW_CONTROL_ATTR_COOKIE, 0);
++    if (operation != NW_CONTROL_SCAN_REQUEST) driver->manual_scan_cookie = 0;
++    if (!nw_supplicant_request(driver->context, view) && operation == NW_CONTROL_SCAN_REQUEST)
++      driver->manual_scan_cookie = driver->request_cookie;
++    driver->request_cookie = 0;
+     return;
+   }
+   if (view->header.generation != driver->generation) return;

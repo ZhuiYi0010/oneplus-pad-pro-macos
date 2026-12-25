@@ -51,7 +51,7 @@ extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause) __attribute__((weak
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" int opd2404_wifi_system_will_sleep(void) __attribute__((weak_import));
-extern "C" void opd2404_wifi_system_did_wake(void) __attribute__((weak_import));
+extern "C" void opd2404_wifi_system_did_wake(bool slept) __attribute__((weak_import));
 extern "C" void opd2404_rpmh_prepare_sleep_cx(void) __attribute__((weak_import));
 extern "C" int opd2404_rpmh_program_sleep_wake(bool enable) __attribute__((weak_import));
 extern "C" bool opd2404_rpmh_sleep_stats_read(uint32_t *, uint64_t *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -283,7 +283,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
             opd2404_display_sleep_request(false);
         }
         if (&opd2404_wifi_system_did_wake) {
-            opd2404_wifi_system_did_wake();
+            opd2404_wifi_system_did_wake(false);
         }
         break;
     case kIOMessageSystemWillPowerOn: {
@@ -308,7 +308,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
             opd2404_display_sleep_request(false);
         }
         if (&opd2404_wifi_system_did_wake) {
-            opd2404_wifi_system_did_wake();
+            opd2404_wifi_system_did_wake(true);
         }
         if (root) {
             const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);

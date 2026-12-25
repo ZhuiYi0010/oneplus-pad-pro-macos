@@ -9,6 +9,8 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <string.h>
 #include "PadBattery.h"
 
@@ -154,6 +156,15 @@ public:
     void markSample(bool current) {
         setProperty("PMICSampleValid", current);
         if (pack0) pack0->setProperty("PMICSampleValid", current);
+        if (!current) {
+            const char *const fields[] = {"Voltage", "Amperage", "InstantAmperage", "AverageCurrent",
+                                          "Temperature", "AdapterDetails", "BatteryData", "CaihongCharger"};
+            for (const char *field : fields) {
+                clearReading(field);
+                if (pack0) pack0->removeProperty(field);
+            }
+            updateStatus();
+        }
     }
     void attachPack(const int32_t *v, uint32_t valid) {
         if (pack0) { pack0->refresh(v, valid); return; }
@@ -317,13 +328,32 @@ OSDefineMetaClassAndStructors(CaihongBattery, IOPMPowerSource)
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pad_battery_class_init() __asm__("__GLOBAL__sub_I_PadBattery.cpp");
 
-static volatile int32_t gLastVoltageUv = 0;
-static volatile int32_t gLastCurrentUa = 0;
+// One PMIC writer. Refuse torn, failed and stale samples, including across sleep.
+static uint64_t gPowerSampleTime, gPowerSampleValues;
+static uint32_t gPowerSampleSequence;
 
-extern "C" void opd2404_battery_power_sample(int32_t *outVoltageUv, int32_t *outCurrentUa)
+static void publishPowerSample(int32_t uv, int32_t ua)
 {
-    if (outVoltageUv) *outVoltageUv = __atomic_load_n(&gLastVoltageUv, __ATOMIC_RELAXED);
-    if (outCurrentUa) *outCurrentUa = __atomic_load_n(&gLastCurrentUa, __ATOMIC_RELAXED);
+    const uint64_t when = uv > 0 ? mach_continuous_time() : 0;
+    __atomic_add_fetch(&gPowerSampleSequence, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gPowerSampleValues, (uint64_t(uint32_t(uv)) << 32) | uint32_t(ua), __ATOMIC_RELAXED);
+    __atomic_store_n(&gPowerSampleTime, when, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gPowerSampleSequence, 1u, __ATOMIC_RELEASE);
+}
+
+extern "C" bool opd2404_battery_power_sample(int32_t *outVoltageUv, int32_t *outCurrentUa)
+{
+    const uint32_t seq = __atomic_load_n(&gPowerSampleSequence, __ATOMIC_ACQUIRE);
+    const uint64_t when = __atomic_load_n(&gPowerSampleTime, __ATOMIC_RELAXED);
+    const uint64_t values = __atomic_load_n(&gPowerSampleValues, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!when || (seq & 1) || seq != __atomic_load_n(&gPowerSampleSequence, __ATOMIC_RELAXED)) return false;
+    uint64_t age;
+    absolutetime_to_nanoseconds(mach_continuous_time() - when, &age);
+    if (age > 30000000000ull) return false;
+    if (outVoltageUv) *outVoltageUv = int32_t(values >> 32);
+    if (outCurrentUa) *outCurrentUa = int32_t(values);
+    return true;
 }
 
 // Called only on the PMIC transport thread.
@@ -335,11 +365,11 @@ extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
     if ((r->valid & 0xff) != 0xff || unsigned(v[Capacity]) > 10000 ||
         unsigned(v[Online]) > 1 || unsigned(v[Present]) > 1 || unsigned(v[Status]) > 4 ||
         v[Voltage] <= 0 || v[Charge] < 0) {
+        publishPowerSample(0, 0);
         if (battery) battery->markSample(false);
         return false;
     }
-    __atomic_store_n(&gLastVoltageUv, v[Voltage], __ATOMIC_RELAXED);
-    __atomic_store_n(&gLastCurrentUa, v[Current], __ATOMIC_RELAXED);
+    publishPowerSample(v[Voltage], v[Current]);
     if (opd2404_touch_power_connected) opd2404_touch_power_connected(v[Online] != 0);
     static bool registeredClass;
     static bool failedRegistration;

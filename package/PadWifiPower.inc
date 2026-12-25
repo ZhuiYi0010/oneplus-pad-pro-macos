@@ -370,10 +370,14 @@ extern "C" bool opd2404_wifi_retrain_pci(void)
         state.rails = 0;
         if (!padWifiVotes(state)) return false;
         padWifiRailsReady = true;
-#if defined(XNU_PAD_WIFI_STACK)
-        if (opd2404_bluetooth_start) opd2404_bluetooth_start();
-#endif
     }
+#if defined(XNU_PAD_WIFI_STACK)
+    if (opd2404_wifi_sleep_pending()) return false;
+    // A sleep request may have interrupted cold boot after the shared votes
+    // succeeded but before the one-time Bluetooth start.
+    if (opd2404_bluetooth_start) opd2404_bluetooth_start();
+    if (opd2404_wifi_sleep_pending()) return false;
+#endif
     ++state.attempts;
     padWifiTrain(state, true);
     padWifiPower = state;
@@ -398,7 +402,10 @@ static void padWifiPowerThread(void *, wait_result_t)
     unsigned mode = 0;
     const bool managed = (PE_get_default("opd2404-wifi-pcie", &mode, sizeof(mode)) ||
                           PE_parse_boot_argn("opd2404-wifi-pcie", &mode, sizeof(mode))) && mode == 4;
-    if (managed) while (!opd2404_wifi_begin_power()) IOSleep(100);
+    if (managed) {
+        while (!opd2404_wifi_begin_power()) IOSleep(100);
+        padObserveWifiPcie();
+    }
     auto stopping = [managed]() { return managed && opd2404_wifi_sleep_pending(); };
 #else
     auto stopping = []() { return false; };
@@ -436,9 +443,13 @@ static void padWifiPowerThread(void *, wait_result_t)
             // Only a failed mapping or control registration returns here.
             bool stopped = opd2404_wifi_suspend_pci();
             opd2404_wifi_end_power(stopped);
-            if (!stopped) {
-                IOLog("OPD2404 WiFi: setup failed and PCIe teardown incomplete\n");
-                break;
+            while (!stopped) {
+                // Keep reporting an incomplete suspend. Never train a new
+                // endpoint over a previous one whose teardown is uncertain.
+                IOLog("OPD2404 WiFi: retrying incomplete PCIe teardown\n");
+                IOSleep(1000);
+                stopped = opd2404_wifi_suspend_pci();
+                opd2404_wifi_end_power(stopped);
             }
             IOSleep(10000);
             while (!opd2404_wifi_begin_power()) IOSleep(100);

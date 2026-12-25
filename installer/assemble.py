@@ -23,7 +23,7 @@ from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _g
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
 from .layout import BOARD, CFG, SECTOR
-from .prebuilt import extract_archive, require_board_userland, verify_release_dir
+from .prebuilt import audit_boot_config, extract_archive, require_board_userland, verify_release_dir
 from .state import atomic_write, file_sha256, work_lock
 
 MIB = 1 << 20
@@ -455,10 +455,11 @@ def _compose(plan, stage):
     require_board_userland(stage / "userland")
     if _requires_board_inputs(plan):
         device_firmware.require_wifi_firmware(stage / "vendor/addon")
-    _compose_components(plan.inputs, stage)
+    settings = getattr(plan, "seed_settings", {})
+    _compose_components(plan.inputs, stage, install_id=settings.get("wifi_install_id") or "-")
 
 
-def _compose_components(inputs, stage):
+def _compose_components(inputs, stage, *, install_id=None):
     """校验组件签名，流式写 NGPUADD2 并合并对应的 trustcache。"""
     import zlib
 
@@ -492,6 +493,16 @@ def _compose_components(inputs, stage):
                 modes[name] = mode
     if not entries:
         raise ValueError("缺少插件目录")
+    # Upgrade keeps Data. Always replace the boot-side marker, including
+    # when this installation carries no first-boot Wi-Fi profile.
+    if install_id is not None:
+        name = "etc/wifi/install-id"
+        if name in entries:
+            raise ValueError("无线安装标识必须由本次组装生成")
+        marker = stage / "wifi-install-id"
+        marker.write_bytes((install_id + "\n").encode("ascii"))
+        entries[name] = marker
+        modes[name] = 0o644
     with (stage / "addon.bin").open("wb") as out:
         out.write(bytes(24))
         for name, source in sorted(entries.items()):
@@ -783,7 +794,7 @@ def _fat(plan, stage, target):
     build_boot_fat_tree(tree, kernel_path=stage / "kernel.macho", adt_path=stage / "board.adt",
                         addon_path=stage / "addon.bin", trustcache_path=stage / "trustcache",
                         vroot_path=stage / "root.vroot", previous_efi_dir=previous,
-                        unixnu_toml_text=(boot / "unixnu.toml").read_text(encoding="utf-8"))
+                        unixnu_toml_text=audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8")))
     with target.open("xb") as out:
         out.truncate(CFG["boot_gib"] << 30)
     subprocess.run(["mkfs.fat", "-F", "32", "-S", str(SECTOR), "-n", BOARD["payload"]["volume"],
