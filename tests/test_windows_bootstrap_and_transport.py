@@ -228,7 +228,7 @@ class BootstrapTests(TemporaryCase):
         elif tail == ["shell", "id -u"]:
             out = "0"
         elif tail[0] == "shell" and "/metadata/ota/state" in tail[-1]:
-            out = "state:absent\nprobe_done:1"
+            out = "merge_state:absent\nstate:absent\nprobe_done:1"
         elif tail == ["shell", "readlink -f /dev/block/by-name/userdata"]:
             out = "/dev/block/sda14"
         elif tail[:2] == ["shell", "-T"] and "dd if=/dev/block/sda14" in tail[-1]:
@@ -334,10 +334,14 @@ class BootstrapTests(TemporaryCase):
         self.channel.command.assert_called_with("lock-disk")
 
     def test_wifi_runner_and_safety(self):
-        runner = Mock()
-        tablet_setup.connect_wifi("网络", "secret-value", runner=runner, directory=self.base)
-        self.assertEqual([call.args[0][0] for call in runner.call_args_list], ["ip", "wpa_supplicant", "udhcpc"])
-        self.assertNotIn("secret-value", str(runner.call_args_list))
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="  SSID: 网络".encode()))
+        start = Mock()
+        start.return_value.poll.return_value = None
+        with patch.object(tablet_setup, "_wifi_process", None):
+            tablet_setup.connect_wifi("网络", "secret-value", runner=runner, start=start, directory=self.base)
+        self.assertEqual([call.args[0][0] for call in runner.call_args_list], ["ip", "udhcpc", "iw"])
+        self.assertEqual(start.call_args.args[0][0], "wpa_supplicant")
+        self.assertNotIn("secret-value", str(runner.call_args_list) + str(start.call_args_list))
         self.assertEqual(tablet_setup.kernel_option("pad.http_proxy", "pad.http_proxy=http://lan:80 x=1"),
                          "http://lan:80")
         sectors = 60_817_408

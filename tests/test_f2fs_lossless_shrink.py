@@ -27,6 +27,7 @@ from tests.synthetic_fixtures import (
     make_valid_sqe_fw,
     make_valid_zap_fw,
 )
+from tests.test_boot_v2_and_device_firmware import _make_fdt
 from tools import build_installer_img as builder
 if __package__:
     from .test_installer_transactions import MemoryDevice
@@ -374,8 +375,12 @@ class OnlineBootstrapTests(TemporaryCase):
         self.events = []
         self.fail = False
         self.su = "/debug_ramdisk/su"
-        self.ota = "state:absent\nprobe_done:1"
+        self.ota = "merge_state:absent\nstate:absent\nprobe_done:1"
+        self.live_props = "[ro.boot.flash.locked]: [0]\n[ro.boot.slot_suffix]: [_b]"
+        self.live_battery = "level: 88\nstatus: 3"
         self.remote_files = {
+            "/sys/firmware/fdt": _make_fdt([("memory@80000000", {
+                "device_type": b"memory\0", "reg": struct.pack(">QQ", 2 * GIB, 12 * GIB)})]),
             "/vendor/firmware/gmu_gen70900.bin": make_valid_gmu_fw(),
             "/vendor/firmware/gen70900_sqe.fw": make_valid_sqe_fw(),
             "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn": make_valid_zap_fw(),
@@ -402,7 +407,11 @@ class OnlineBootstrapTests(TemporaryCase):
             if cmd == "id -u":
                 out = "2000"
             elif cmd == "getprop":
-                out = "[ro.virtual_ab.merge_state]: [none]"
+                out = self.live_props
+            elif cmd == "dumpsys battery":
+                out = self.live_battery
+            elif cmd == "cat /sys/class/power_supply/battery/capacity":
+                out = ""
             else:
                 su, flag, cmd = shlex.split(cmd)
                 if su != self.su:
@@ -469,6 +478,21 @@ class OnlineBootstrapTests(TemporaryCase):
     def prepare(self):
         return cli.prepare_encrypted_userdata_online(self.info, self.args, self.plan, adb=self.adb)
 
+    def test_unknown_live_inputs_block_online_resize(self):
+        props = self.live_props
+        for invalid in ("", props + "\n[ro.boot.slot]: [a]", "[ro.boot.slot]: [b]"):
+            self.live_props = invalid
+            with self.subTest(props=invalid), self.assertRaises(ValueError):
+                self.prepare()
+        self.live_props = props
+        self.live_battery = ""
+        with self.assertRaisesRegex(ValueError, "实时电量"):
+            self.prepare()
+        self.remote_files.pop("/sys/firmware/fdt")
+        with self.assertRaisesRegex(ValueError, "设备树"):
+            self.prepare()
+        self.assertNotIn("push", self.events)
+
     def test_wizard_boot_and_cleanup(self):
         original = self.img.read_bytes()
         sb = fs.parse_f2fs_superblock(self.dm)
@@ -526,15 +550,15 @@ class OnlineBootstrapTests(TemporaryCase):
             self.prepare()
         self.assertNotIn("push", self.events)
         self.remote_files["/vendor/firmware/gmu_gen70900.bin"] = saved_gmu
-        self.ota = "file:vendor_b\nstate:absent\nprobe_done:1"
+        self.ota = "file:vendor_b\nmerge_state:absent\nstate:absent\nprobe_done:1"
         with self.assertRaisesRegex(ValueError, "OTA"):
             self.prepare()
         self.assertNotIn("push", self.events)
-        self.ota = "state:ok:2:0803\nprobe_done:1"
+        self.ota = "merge_state:absent\nstate:ok:2:0803\nprobe_done:1"
         with self.assertRaisesRegex(ValueError, "OTA"):
             self.prepare()
         self.assertNotIn("push", self.events)
-        self.ota = "state:absent\nprobe_done:1"
+        self.ota = "merge_state:absent\nstate:absent\nprobe_done:1"
         self.fail = True
         with self.assertRaisesRegex(ValueError, "内核在线缩容失败"):
             self.prepare()

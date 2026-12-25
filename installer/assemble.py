@@ -23,7 +23,7 @@ from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _g
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
 from .layout import BOARD, CFG, SECTOR
-from .prebuilt import extract_archive, verify_release_dir
+from .prebuilt import extract_archive, require_board_userland, verify_release_dir
 from .state import atomic_write, file_sha256, work_lock
 
 MIB = 1 << 20
@@ -426,6 +426,9 @@ def _compose(plan, stage):
     """流式写 NGPUADD2，回填每个文件的压缩长度。"""
     import zlib
 
+    require_board_userland(stage / "userland")
+    if plan.require_device_inputs:
+        device_firmware.require_wifi_firmware(stage / "vendor/addon")
     entries = {}
     for base in (stage / "userland/addon", stage / "vendor/addon"):
         for source in base.rglob("*"):
@@ -435,6 +438,7 @@ def _compose(plan, stage):
                     raise ValueError(f"插件条目冲突或为链接 {name}")
                 entries[name] = source
     hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
+    listed = {h.lower() for h in hashes}
     from scripts.stage_pad_dualmode import (stage_boot_switch_into_addon, stage_companion_into_addon,
                                             stage_osk_into_addon, stage_wifi_service_into_addon)
     modes = {}
@@ -445,7 +449,9 @@ def _compose(plan, stage):
         folder = stage / "userland" / package
         if folder.is_dir():
             verified = {}
-            verify(verified, hashes, folder, required=True)
+            report = verify(verified, hashes, folder, required=True)
+            if report["cdhash"].lower() not in listed:
+                raise ValueError(f"{package} 缺少签名摘要")
             for name, (mode, _) in verified.items():
                 if name in modes:
                     raise ValueError(f"插件条目重复 {name}")
@@ -586,26 +592,10 @@ def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict, *, require_h
             raise ValueError(f"解析本机设备树物理内存布局失败: {exc}") from exc
         return
     # 支持跨 4 GiB 边界的单个连续大内存段及非连续多高段，拒绝重叠段与巨型未映射空洞
-    upper_segments = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
-    if not upper_segments:
-        if require_hw:
-            raise ValueError("本机设备树未报告 4 GiB 以上的高地址物理内存段")
+    envelope = device_firmware.memory_envelope(banks, require_hw=require_hw)
+    if envelope is None:
         return
-    total_ram = sum(s for _b, s in banks)
-    upper_ram = sum(end - start for start, end in upper_segments)
-    if require_hw and (total_ram < (10 << 30) or upper_ram < (8 << 30)):
-        raise ValueError(f"本机设备树可用物理内存总量不足 12 GiB 档位要求: {total_ram / (1 << 30):.2f} GiB")
-    low = min(b for b, _s in banks)
-    upper_start = min(seg[0] for seg in upper_segments)
-    high = max(seg[1] for seg in upper_segments)
-    window = high - upper_start
-    if window < upper_ram or (window - upper_ram) > (2 << 30):
-        raise ValueError(
-            f"本机高地址物理内存窗口跨度 ({window / (1 << 30):.2f} GiB) 与实际物理容量 "
-            f"({upper_ram / (1 << 30):.2f} GiB) 存在异常空洞，无法安全生成连续 DarwinBoot 窗口"
-        )
-    if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
-        raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
+    low, high, window = envelope
     mem_targets = (
         ("dram-base", low),
         ("dram-size", high - low),

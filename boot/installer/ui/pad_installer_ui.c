@@ -53,6 +53,8 @@ struct pad_canvas {
 
 static struct pad_canvas    g_cv;
 static struct pad_ui_state  g_st;
+static unsigned wifi_security;
+static const char *const security_ids[] = {"", "wpa2-psk", "wpa3-sae", "open"};
 static struct pad_ui_button g_btns[PAD_UI_MAX_BUTTONS];
 static int                  g_btn_count;
 
@@ -397,11 +399,13 @@ static void render_network(void)
 
     snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 名称", "SSID"),
              g_st.selected_ssid[0] ? g_st.selected_ssid : L("点选左侧或轻触手动输入", "Pick on left or tap to enter"));
-    draw_card_btn("field_ssid", 1560, 340, 1280, 132, label, NULL,
+    draw_card_btn("field_ssid", 1560, 340, 822, 132, label, NULL,
                   g_st.active_field == FIELD_SSID, 1, COL_ACCENT);
+    const char *security_labels[] = {L("安全类型 · 自动", "Security · Auto"), "WPA2", "WPA3-SAE", L("开放", "Open")};
+    draw_pill_btn("btn_security", 2400, 350, 440, 112, security_labels[wifi_security], 0, 1);
 
     snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 密码", "Password"),
-             g_st.psk_buf[0] ? g_st.psk_buf : L("轻触输入（开放网络留空）", "Tap to enter (blank if open)"));
+             g_st.psk_buf[0] ? "********" : L("轻触输入（开放网络留空）", "Tap to enter (blank if open)"));
     draw_card_btn("field_psk", 1560, 500, 1280, 132, label, NULL,
                   g_st.active_field == FIELD_PSK, 1, COL_ACCENT);
 
@@ -675,7 +679,7 @@ static void parse_wifi_array(const char *line)
 
 static void activate_button(const char *id)
 {
-    char buf[512], e1[128], e2[128], e3[128];
+    char buf[768], e1[128], e2[160], e3[384];
 
     if (strcmp(id, "btn_lang") == 0) {
         g_st.lang = (g_st.lang == UI_LANG_ZH) ? UI_LANG_EN : UI_LANG_ZH;
@@ -734,9 +738,17 @@ static void activate_button(const char *id)
         return;
     }
     if (strcmp(id, "btn_scan") == 0) { emit_json("{\"event\":\"scan_wifi\"}"); return; }
+    if (strcmp(id, "btn_security") == 0) {
+        wifi_security = (wifi_security + 1) % 4;
+        render_all();
+        return;
+    }
     if (strncmp(id, "wifi_", 5) == 0) {
         int idx = atoi(id + 5);
         if (idx >= 0 && idx < g_st.wifi_count) {
+            if (strcmp(g_st.selected_ssid, g_st.wifi_list[idx].ssid) != 0)
+                memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
+            wifi_security = 0;
             snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", g_st.wifi_list[idx].ssid);
             render_all();
         }
@@ -763,7 +775,8 @@ static void activate_button(const char *id)
         json_escape(g_st.selected_ssid, e1, sizeof(e1));
         json_escape(g_st.psk_buf, e2, sizeof(e2));
         json_escape(g_st.proxy_buf, e3, sizeof(e3));
-        snprintf(buf, sizeof(buf), "{\"event\":\"join_wifi\",\"ssid\":\"%s\",\"psk\":\"%s\",\"proxy\":\"%s\"}", e1, e2, e3);
+        snprintf(buf, sizeof(buf), "{\"event\":\"join_wifi\",\"ssid\":\"%s\",\"psk\":\"%s\",\"security\":\"%s\",\"proxy\":\"%s\"}",
+                 e1, e2, security_ids[wifi_security], e3);
         emit_json(buf);
         return;
     }

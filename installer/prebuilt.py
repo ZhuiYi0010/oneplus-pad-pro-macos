@@ -304,6 +304,23 @@ def audit_prebuilt_archive(archive_path, *, kind=None):
         pass
 
 
+WIFI_SUPPLICANT = (
+    "bin/unixnu-wpa_supplicant", "etc/wifi/wpa_supplicant.conf",
+    "Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist",
+)
+BOARD_PACKAGES = ("boot-switch", "pad-companion", "pad-osk", "wifi-service")
+
+
+def require_board_userland(directory):
+    base = Path(directory)
+    for rel in [*(f"addon/{p}" for p in WIFI_SUPPLICANT),
+                *(f"{p}/report.json" for p in BOARD_PACKAGES)]:
+        path = base / rel
+        if not path.is_file() or path.is_symlink() or not path.stat().st_size:
+            raise ComplianceError(f"正式用户态归档缺少必需文件 {rel}")
+
+
+
 def audit_adt_template(data: bytes, offsets: dict) -> None:
     """强制验证模板 kernel.macho.adt 为完整结构化 Apple Device Tree，且身份/内存/蓝牙属性精确对齐。"""
     from .assemble import _encode_identity_field, _walk_adt, derive_device_identity
@@ -333,6 +350,12 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
         raise ComplianceError("模板 kernel.macho.adt 未被完整消费或缺少根节点、/chosen、/arm-io/bluetooth 必需节点")
 
     chosen_props = nodes[("chosen",)][3]
+    defaults = nodes.get(("defaults",), (None, None, None, {}))[3]
+    off, size = defaults.get("opd2404-wifi-pcie", (0, 0))
+    if size != 4 or int.from_bytes(data[off:off + size], "little") != 4:
+        raise ComplianceError("正式 ADT 需要 /defaults/opd2404-wifi-pcie=4")
+    if any("wifi-aj" in node[3] for node in nodes.values()):
+        raise ComplianceError("正式 ADT 禁止启用诊断自动加入 wifi-aj")
     for forbidden in (
         "opd2404-nt36532-fw", "opd2404-nt36532-probe-fw", "opd2404-a750-gmu-fw",
         "opd2404-a750-sqe-fw", "opd2404-a750-zap-fw", "opd2404-bt-rampatch",

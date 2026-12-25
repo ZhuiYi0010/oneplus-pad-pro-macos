@@ -5,6 +5,7 @@
 import argparse
 import json
 from pathlib import Path, PurePosixPath
+import plistlib
 import re
 import shutil
 import subprocess
@@ -87,6 +88,12 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             raise ComplianceError(f"插件含链接 {name}")
         if source.is_file():
             _copy(source, dest / "addon" / name)
+    # Reused addons can predate the current reconnect policy.
+    job = dest / "addon" / prebuilt.WIFI_SUPPLICANT[-1]
+    if job.is_file():
+        daemon = plistlib.loads(job.read_bytes())
+        daemon["ThrottleInterval"] = 1
+        job.write_bytes(plistlib.dumps(daemon))
     _copy(cdhashes, dest / "cdhashes.json")
     hashes = json.loads((dest / "cdhashes.json").read_bytes())
     if not isinstance(hashes, list) or any(not isinstance(h, str) or not re.fullmatch(
@@ -115,6 +122,8 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             target.write_bytes(data)
             target.chmod(mode)
         validate({}, [], folder, required=True)
+    (dest / "cdhashes.json").write_text(json.dumps(hashes) + "\n", encoding="utf-8")
+    prebuilt.require_board_userland(dest)
 
 
 REQUIRED_USERLAND_PACKAGES = (
@@ -150,6 +159,7 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
+        prebuilt.require_board_userland(dest)
         cdhashes_path = dest / "cdhashes.json"
         if not cdhashes_path.is_file():
             raise ComplianceError("发布用户态归档缺少 cdhashes.json")
@@ -187,7 +197,7 @@ def verify_release(directory):
     has_installer = "installer" in manifest
     _audit_userland_archive(
         directory / manifest["archives"]["userland"]["filename"],
-        require_all_packages=has_installer,
+        require_all_packages=True,
     )
     if has_installer:
         _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])

@@ -518,11 +518,8 @@ BSS 11:22:33:44:55:77(on wlan0)
             run_dir = Path(tmp)
             calls = []
             def fake_connect(ssid, psk=None, *, security=None):
-                tablet_setup.connect_wifi(
-                    ssid, psk, security=security,
-                    runner=lambda cmd, **kw: calls.append(cmd),
-                    directory=run_dir,
-                )
+                calls.append((ssid, psk, security))
+                tablet_setup.wifi_config(ssid, psk, security=security)
 
             out = io.StringIO()
             ctrl = wizard.WizardController(
@@ -544,10 +541,12 @@ BSS 11:22:33:44:55:77(on wlan0)
             ctrl.handle({"event": "set_storage", "keep_android": 0, "android_gib": 64})
             ctrl.handle({"event": "next_storage", "keep_android": 0, "android_gib": 64})
             ctrl.handle({"event": "join_wifi", "ssid": "Studio_WPA3", "psk": sae_pw_64})
-            seed_file = run_dir / "wifi-seed.profile"
-            self.assertTrue(seed_file.is_file())
-            ssid, psk, sec = tablet_setup._parse_seeded_wifi_profile(seed_file.read_bytes())
-            self.assertEqual((ssid, psk, sec), ("Studio_WPA3", sae_pw_64, "wpa3-sae"))
+            self.assertFalse((run_dir / "wifi-seed.profile").exists())
+            self.assertEqual(ctrl.screen, "confirm")
+            ctrl.apply()
+            settings = ctrl.execute.call_args.args[0]
+            self.assertEqual(settings["wifi_security"], "wpa3-sae")
+            self.assertEqual(settings["wifi_psk"], sae_pw_64)
 
         args = pad_install.parser().parse_args([
             "bootstrap", "--wifi-ssid", "LabWiFi", "--wifi-psk", "sae_password_123",

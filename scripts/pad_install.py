@@ -119,7 +119,7 @@ def _fastboot_info(serial, runner, model=None):
                 battery_percent=None, charging=False)
 
 
-def _check_device(info):
+def _check_device(info, *, action=None):
     if info["model"] not in ("OPD2404", "OPD2403"):
         raise ValueError("仅支持 OPD2404 和 OPD2403")
     if info.get("mode") in ("device", "recovery") and info.get("ram_gib") is None:
@@ -128,7 +128,10 @@ def _check_device(info):
         raise ValueError(f"运行内存不足，至少需要 {layout.CFG['min_ram_gib']} GiB")
     if info.get("current_slot") not in baseline.VALID_SLOTS:
         raise ValueError("未识别到有效的活动槽位（需要 A 槽或 B 槽）")
-    if info.get("ota_snapshot_unknown"):
+    # The tablet rechecks the disk layout, backup and OTA state before unlocking.
+    reason = info.get("ota_unknown_reason")
+    defer = (reason == "root_unavailable" or (action == "restore" and reason == "metadata_blank"))
+    if info.get("ota_snapshot_unknown") and not defer:
         raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
     if info.get("ota_snapshot_pending"):
         raise ValueError("检测到未合并完成的系统 OTA 动态分区快照，请先正常开机进入 Android 桌面等待合并完成")
@@ -204,21 +207,22 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
     slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
     current_slot = "" if (slot_suffix and slot_plain and slot_suffix != slot_plain) else (slot_suffix or slot_plain)
-    ota_pending, ota_unknown = host.inspect_android_ota(props, shell, host.detect_android_su(shell))
+    ota_pending, ota_unknown, ota_reason = host.inspect_android_ota_detailed(
+        props, shell, host.detect_android_su(shell))
     project_raw = props.get("ro.boot.prjname") or props.get("ro.separate.soft") or ""
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
                               ram_gib=ram_gib,
                               ota_snapshot_pending=ota_pending,
-                              ota_snapshot_unknown=ota_unknown,
+                              ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
                               project_id=project_raw,
                               project_explicit=bool(project_raw.strip()),
                               model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
                               current_slot=current_slot,
-                              battery_percent=percent, charging=charging))
+                              battery_percent=percent, charging=charging), action=args.action)
 
 
 def plan_bootstrap(args, info):
-    _check_device(info)
+    _check_device(info, action=args.action)
     wizard = args.mode == "tablet-wizard"
     if args.action not in tablet_setup.ACTIONS:
         raise ValueError("未知操作")
@@ -317,6 +321,9 @@ def _cache_inputs(args, plan):
             uploads.extend((release / name, "release/" + name) for name in names)
     image = plan["image"]
     inspect_installer_img(image)
+    embedded = extract_ramdisk_file(image, "opt/caihong/VERSION").decode("ascii").strip()
+    if embedded != plan["version"]:
+        raise ValueError(f"安装镜像内置版本 {embedded!r} 与所选版本 {plan['version']!r} 不一致")
     digest = file_sha256(image)
     if args.installer_img:
         sidecar = image.with_name(image.name + ".sha256")
@@ -399,19 +406,12 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
         raise ValueError("在线预缩容前固件预检未通过，缺少 super 或当前槽位 dtbo 分区，已保持原盘不动")
 
     live_fdt = read_remote("/sys/firmware/fdt", max_bytes=4 << 20)
-    if live_fdt:
-        try:
-            banks = device_firmware.parse_fdt_memory_banks(live_fdt)
-            upper = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
-            total_ram = sum(s for _b, s in banks)
-            upper_ram = sum(e - b for b, e in upper)
-            if not upper or total_ram < (10 << 30) or upper_ram < (8 << 30):
-                raise ValueError(f"本机设备树可用物理内存不足 12 GiB 要求 ({total_ram / (1 << 30):.2f} GiB)")
-            window = max(e for _b, e in upper) - min(b for b, _e in upper)
-            if window < upper_ram or (window - upper_ram) > (2 << 30) or (window & 0x1FFFFF) != 0:
-                raise ValueError("本机设备树高地址物理内存段存在异常空洞或未按 2 MiB 对齐")
-        except ValueError as exc:
-            raise ValueError(f"在线预缩容前设备树内存核验未通过（{exc}），已保持原盘不动") from exc
+    if not live_fdt:
+        raise ValueError("在线预缩容前无法读取本机设备树，已保持原盘不动")
+    try:
+        device_firmware.memory_envelope(device_firmware.parse_fdt_memory_banks(live_fdt))
+    except ValueError as exc:
+        raise ValueError(f"在线预缩容前设备树内存核验未通过（{exc}），已保持原盘不动") from exc
 
     def first_valid(candidates: tuple[str, ...], validator, label: str) -> bytes:
         last_err = "未找到文件"
@@ -581,18 +581,17 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     if blocks is not None:
         # 下载期间可能出现电量下降、槽位切换或新的 OTA 快照，执行首次在线缩容前实时全量复核。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
-        if "ro.boot.flash.locked" in props:
-            live_unlocked = props["ro.boot.flash.locked"] == "0"
-        elif "ro.boot.vbmeta.device_state" in props:
-            live_unlocked = props["ro.boot.vbmeta.device_state"] == "unlocked"
-        else:
-            live_unlocked = bool(info.get("unlocked"))
-        if not live_unlocked:
+        locks = [props[key] == expected for key, expected in (
+            ("ro.boot.flash.locked", "0"), ("ro.boot.vbmeta.device_state", "unlocked"))
+            if key in props]
+        if not locks or not all(locks):
             raise ValueError("引导加载程序未处于解锁状态，已中止在线缩容")
         s_suf = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
         s_pln = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
         live_slot = "" if (s_suf and s_pln and s_suf != s_pln) else (s_suf or s_pln)
-        if live_slot and live_slot != slot:
+        if not live_slot:
+            raise ValueError("实时活动槽位缺失或冲突，已中止在线缩容")
+        if live_slot != slot:
             raise ValueError(f"下载期间平板活动槽位已从 {slot.upper()} 变为 {live_slot.upper()}，已中止在线缩容")
         live_batt = ""
         with suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -607,9 +606,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                     live_pct = int(cap_raw)
                     live_chg = shell("cat /sys/class/power_supply/battery/status").strip() in ("Charging", "Full")
         if live_pct is None:
-            # 某些桩测试未模拟二次 dumpsys battery，回退初始已通过 _check_device 验证的非空电量
-            live_pct = info.get("battery_percent")
-            live_chg = bool(info.get("charging"))
+            raise ValueError("无法读取缩容前实时电量，已保持原盘不动")
         min_pct = 15 if live_chg else 30
         if live_pct is None or not min_pct <= live_pct <= 100:
             raise ValueError(f"执行缩容前实时电量不足（至少需要 {min_pct}%），已保持原盘不动")
@@ -618,6 +615,14 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
             raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
         if ota_p:
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
+        if (int(root(f"blockdev --getsize64 {host.DISK}")) != total_bytes
+                or int(root(f"blockdev --getss {host.DISK}")) != block
+                or read(host.DISK, first) != table.primary
+                or read(host.DISK, last, total - last) != table.backup
+                or root("readlink -f /dev/block/by-name/userdata") != raw
+                or root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split() != [dm]
+                or int(root(f"blockdev --getsize64 {node}")) != original):
+            raise ValueError("在线缩容前磁盘布局或数据映射已改变")
         _run_online_resize(plan["image"], blocks, root, push)
     root("sync", timeout=120)
     root(f"blockdev --flushbufs {raw}", timeout=120)
@@ -725,7 +730,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             raise ValueError("连接的平板与预检设备不一致")
         if "current_slot" in live and baseline.normalize_slot(live["current_slot"]) != slot:
             raise ValueError("平板活动槽位与预检不一致")
-        if live.get("ota_snapshot_unknown"):
+        if live.get("ota_snapshot_unknown") and not (
+                args.action == "restore" and live.get("ota_unknown_reason") == "metadata_blank"):
             raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
         if live.get("ota_snapshot_pending"):
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)

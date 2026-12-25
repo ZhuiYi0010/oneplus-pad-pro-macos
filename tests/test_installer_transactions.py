@@ -56,6 +56,8 @@ class MemoryDevice:
                                "unixnu-boot": b"0000", "macos_nvram": bytes(8 << 20)})
 
     def partition_size(self, name):
+        if name == "userdata":
+            return layout.parse_gpt(*self.raw, self.info["total_sectors"]).userdata.size_bytes
         return len(self.parts[name])
 
     def read_partition(self, name):
@@ -125,6 +127,31 @@ class Transactions(unittest.TestCase):
     def restore(self, **kwargs):
         return e.cmd_restore_android(self.t, dict(self.opts, backup=self.backup) | kwargs)
 
+    def test_blank_metadata_restore_without_old_workdir(self):
+        self.install()
+        self.t.events.clear()
+        self.t.info.update(ota_snapshot_unknown=True, ota_unknown_reason="metadata_blank")
+        self.restore(work=self.base / "after-reboot")
+        self.assertEqual(self.t.raw, self.raw)
+        self.assertEqual(self.t.events[-2:], ["erase userdata", "erase metadata"])
+
+    def test_restore_rechecks_unknown_reason_before_first_write(self):
+        self.install()
+        self.t.events.clear()
+        blank = dict(self.t.info, ota_snapshot_unknown=True, ota_unknown_reason="metadata_blank")
+        unreadable = dict(blank, ota_unknown_reason="probe_failed")
+        with patch.object(self.t, "query", side_effect=[blank, unreadable]):
+            with self.assertRaisesRegex(ValueError, "BLOCKED_OTA_UNKNOWN"):
+                self.restore(work=self.base / "after-reboot")
+        self.assertFalse(self.t.events)
+
+    def test_esp_write_failure_prevents_discard(self):
+        self.t.interrupt = "unixnu-boot"
+        with self.assertRaises(InterruptedError):
+            self.install()
+        self.assertNotIn("erase userdata", self.t.events)
+        self.assertNotIn("erase metadata", self.t.events)
+
     def test_preview_and_gates(self):
         self.install(execute=False, erase_userdata=False)
         self.assertFalse(self.work.exists())
@@ -143,8 +170,8 @@ class Transactions(unittest.TestCase):
             stage0_path=self.opts["stage0"], uefi_path=self.opts["uefi"], android_path=source,
             boot_bytes=len(self.original))
         self.install()
-        self.assertEqual(self.t.events, ["erase userdata", "erase metadata", "GPT", "unixnu-root",
-                                         "unixnu-data", "unixnu-boot", "macos_nvram", "trial", "boot_a"])
+        self.assertEqual(self.t.events, ["GPT", "unixnu-boot", "macos_nvram", "erase userdata",
+                                         "erase metadata", "unixnu-root", "unixnu-data", "trial", "boot_a"])
         self.assertEqual((self.backup / "boot_a.img").read_bytes(), self.original)
         self.assertFalse(any(self.t.parts["macos_nvram"][:8192]))
         self.t.events.clear()
@@ -198,8 +225,8 @@ class Transactions(unittest.TestCase):
             self.install(android_gib=70, **opts)
         self.install(**opts)
         self.assertEqual(manifest.stat().st_mtime_ns, before)
-        self.assertEqual(self.t.events, ["shrink", "GPT", "unixnu-root", "unixnu-data",
-                                         "unixnu-data", "unixnu-boot", "macos_nvram"])
+        self.assertEqual(self.t.events, ["shrink", "GPT", "unixnu-boot", "macos_nvram",
+                                         "unixnu-root", "unixnu-data", "unixnu-data"])
 
     def test_power_loss_between_gpt_copies(self):
         self.t.interrupt = "GPT"

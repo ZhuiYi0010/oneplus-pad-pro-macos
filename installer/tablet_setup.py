@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """OPD2404 内存安装器的本地事务和 Wi-Fi 下载入口。"""
 
+import atexit
 import argparse
 from contextlib import ExitStack, contextmanager, suppress
 import hashlib
@@ -61,11 +62,7 @@ def wifi_config(ssid, psk=None, *, security=None):
         if not (8 <= len(raw_pw) <= 64) or any(b < 0x20 or b == 0x7F for b in raw_pw):
             raise ValueError("WPA3-SAE 密码长度需为 8 至 64 字节可打印字符")
         quoted = _escape_wpa_quoted(psk)
-        if len(raw_pw) <= 63:
-            pmk = hashlib.pbkdf2_hmac("sha1", raw_pw, ssid.encode(), 4096, 32).hex()
-            auth = f'key_mgmt=SAE WPA-PSK\n ieee80211w=1\n sae_password="{quoted}"\n psk={pmk}'
-        else:
-            auth = f'key_mgmt=SAE\n ieee80211w=2\n sae_password="{quoted}"'
+        auth = f'key_mgmt=SAE\n    ieee80211w=2\n    sae_password="{quoted}"'
     elif re.fullmatch("[0-9a-fA-F]{64}", psk):
         auth = "psk=" + psk
     elif 8 <= len(psk.encode()) <= 63:
@@ -75,44 +72,58 @@ def wifi_config(ssid, psk=None, *, security=None):
     return f"network={{\n ssid={ssid.encode().hex()}\n scan_ssid=1\n {auth}\n}}\n".encode()
 
 
-def _parse_seeded_wifi_profile(raw_bytes):
-    """从内存暂存的 profile 字节提取 (ssid, psk, security)。"""
-    values = {}
-    for line in raw_bytes.decode("utf-8").splitlines():
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        values[k] = v
-    ssid = values.get("ssid", "")
-    psk = values.get("psk", "")
-    sec = values.get("security", "")
-    macos_seed.format_wifi_profile(ssid, psk, sec)
-    return ssid, psk, sec
+_wifi_process = None
+_wifi_lock = threading.Lock()
 
 
-def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interface="wlan0", directory=RUN):
+def _stop_wifi():
+    global _wifi_process
+    process = _wifi_process
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+    _wifi_process = None
+
+
+atexit.register(_stop_wifi)
+
+
+def _associated_ssid(interface, runner):
+    link = runner(["iw", "dev", interface, "link"], capture_output=True, check=True, timeout=5)
+    match = re.search(rb"(?m)^[ \t]*SSID: ?([^\r\n]*)", link.stdout)
+    return re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes.fromhex(m[1].decode()),
+                  match[1]) if match else None
+
+
+def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interface="wlan0",
+                 directory=RUN, start=subprocess.Popen):
     """WCN7850 由基础系统加载。SSID 和密钥不经过 shell 或进程参数。"""
+    global _wifi_process
     content = wifi_config(ssid, psk, security=security)
-    profile_blob = macos_seed.format_wifi_profile(ssid, psk, security)
+    macos_seed.format_wifi_profile(ssid, psk, security)
     directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
-        config = Path(tmp.name)
-        tmp.write(content)
-    try:
+    with _wifi_lock, tempfile.NamedTemporaryFile(dir=directory) as config:
+        config.write(content)
+        config.flush()
+        _stop_wifi()
         dhcp = ["udhcpc", "-q", "-n", "-t", "15", "-i", interface]
         if Path("/etc/udhcpc.script").is_file():
             dhcp.extend(["-s", "/etc/udhcpc.script"])
-        for command in (["ip", "link", "set", interface, "up"],
-                        ["wpa_supplicant", "-B", "-D", "nl80211", "-i", interface, "-c", str(config)],
-                        dhcp):
-            runner(command, check=True, timeout=90)
-        if profile_blob is not None:
-            seed_path = Path(directory) / "wifi-seed.profile"
-            atomic_write(seed_path, profile_blob)
-            with suppress(OSError):
-                seed_path.chmod(0o600)
-    finally:
-        config.unlink(missing_ok=True)
+        runner(["ip", "link", "set", interface, "up"], check=True, timeout=10)
+        try:
+            _wifi_process = start(["wpa_supplicant", "-D", "nl80211", "-i", interface,
+                                   "-c", config.name], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            runner(dhcp, check=True, timeout=90)
+            if _wifi_process.poll() is not None or _associated_ssid(interface, runner) != ssid.encode():
+                raise ValueError("无线接口实际连接的网络与选择不符")
+        except BaseException:
+            _stop_wifi()
+            raise
 
 
 def _read(path):
@@ -293,8 +304,7 @@ def device_info(*, allow_erased_metadata: bool = False):
     is_live_tablet = DISK.is_block_device() and (RUN / "abl-cmdline").is_file()
     metadata = LABELS / "metadata"
     ota_pending, ota_unknown, ota_reason = inspect_tablet_ota_snapshot_detailed(
-        metadata_node=None if allow_erased_metadata else metadata,
-        require_metadata=(False if allow_erased_metadata else is_live_tablet),
+        metadata_node=metadata, require_metadata=is_live_tablet,
     )
     return dict(serial=serial, model=model, current_slot=slot, soc="SM8650",
                 ota_snapshot_pending=ota_pending,
@@ -353,6 +363,7 @@ class LocalDisk:
     """适配已有事务的块设备接口，只允许校验过的标签和 GPT 范围。"""
 
     readback_progress = None
+    gpt_progress = None
     def query(self):
         return device_info()
 
@@ -407,10 +418,18 @@ class LocalDisk:
     def write_gpt(self, primary, backup):
         with DISK.open("r+b") as stream:
             for offset, whence, data in ((-len(backup), os.SEEK_END, backup), (0, os.SEEK_SET, primary)):
+                label = "backup" if whence == os.SEEK_END else "primary"
+                if self.gpt_progress:
+                    self.gpt_progress(f"gpt_{label}_writing")
                 stream.seek(offset, whence)
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+                stream.seek(offset, whence)
+                if stream.read(len(data)) != data:
+                    raise ValueError(f"GPT {label} 回读不符")
+                if self.gpt_progress:
+                    self.gpt_progress(f"gpt_{label}_verified")
 
     def refresh(self, table):
         _run("blockdev", "--rereadpt", DISK)
@@ -649,6 +668,8 @@ class TabletRuntime:
         self.pre_shrunk_volume = None
         self.metadata_erased = False
         self.persistent_stages: list[str] = []
+        self.failure = None
+        self.read_only = None
         self.reference_utc = None
         self.reference_utc_anchor: tuple[float, float] | None = None
         self.action = None
@@ -719,7 +740,9 @@ class TabletRuntime:
         return True
 
     def _persist_session_journal(self, *, failed_error: str | None = None) -> None:
-        if not self.persistent_stages and failed_error is None:
+        if failed_error and not self.failure:
+            self.failure = failed_error
+        if not self.persistent_stages and not self.failure:
             return
         payload = {
             "action": self.action,
@@ -730,8 +753,13 @@ class TabletRuntime:
             "metadata_erased": bool(self.metadata_erased),
             "updated_utc": int(time.time()),
         }
-        if failed_error:
-            payload["error"] = failed_error
+        payload["read_only"] = self.read_only
+        if self.failure:
+            payload["error"] = self.failure
+        if any(s.startswith("gpt_") for s in self.persistent_stages):
+            payload["gpt_readback"] = "unavailable"
+            with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                payload["gpt_readback"] = [hashlib.sha256(data).hexdigest() for data in self.disk.read_gpt()]
         with suppress(OSError):
             RUN.mkdir(parents=True, exist_ok=True)
             atomic_write(RUN / "last-transaction.json", json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
@@ -744,6 +772,8 @@ class TabletRuntime:
         stage_Set = set(stages)
         if self._backup_readable_on_esp():
             backup_hint = "原厂备份已核实位于 unixnu-boot 分区 EFI/CAIHONG/backup/"
+        elif any(s.startswith("gpt_") for s in stages) and "gpt_committed" not in stages:
+            backup_hint = "GPT 写入已开始，主备表可能不一致，请先核对两份回读与恢复备份"
         elif not (stage_Set & {"gpt_committed", "gpt_written", "tx:partition", "boot_committed"}):
             if "scratch_staged" in stage_Set and "userdata_shrunk" not in stage_Set:
                 backup_hint = "原厂分区表与 Android 引导分区尚未改动，但原 userdata 尾部暂存区间已写入数据（unixnu-boot 备份分区尚未提交）"
@@ -753,7 +783,8 @@ class TabletRuntime:
                 backup_hint = "原厂分区表与引导分区尚未提交（unixnu-boot 备份分区尚未生效）"
         else:
             backup_hint = "分区表已发生变更，但未能确认 unixnu-boot 分区内的备份可读，请先检查 /run/caihong/last-transaction.json"
-        return f"（中止前已执行的写盘阶段: {', '.join(stages)}；磁盘现已锁回只读，{backup_hint}）"
+        protection = "已核实磁盘只读" if self.read_only else "磁盘只读状态尚未确认"
+        return f"（中止前已执行的写盘阶段: {', '.join(stages)}，{protection}，{backup_hint}）"
 
     def wrap_failure(self, exc: Exception) -> Exception:
         note = self.format_stage_note()
@@ -782,18 +813,12 @@ class TabletRuntime:
             info = device_info(allow_erased_metadata=allow_erased_metadata)
         else:
             info = self.disk.query()
-            if (allow_erased_metadata and info.get("ota_snapshot_unknown")
-                    and not info.get("ota_snapshot_pending")):
-                reason = info.get("ota_unknown_reason")
-                if reason in (None, "", "metadata_unmountable", "metadata_blank", "metadata_erased", "metadata_missing"):
-                    info = dict(info, ota_snapshot_unknown=False)
         info["setup_status"] = _read(RUN / "setup-status")
         return info
 
     def close(self):
         if self.session is not None:
             self._sync_executor_stages()
-            self._persist_session_journal()
             try:
                 self.windows.close()
             finally:
@@ -801,10 +826,22 @@ class TabletRuntime:
                     if self.writable:
                         os.sync()
                         _run("blockdev", "--setro", DISK)
+                        self.read_only = _run("blockdev", "--getro", DISK) == "1"
+                        if not self.read_only:
+                            raise RuntimeError("磁盘只读锁回读失败")
                         self.writable = False
+                except Exception as exc:
+                    self.read_only = False
+                    self._persist_session_journal(failed_error=str(exc))
+                    raise
                 finally:
+                    self._persist_session_journal()
+                    if isinstance(self.disk, LocalDisk):
+                        self.disk.gpt_progress = None
                     self.session.close()
                     self.session = None
+                    self.params = None
+                    self.seed_settings = {}
                     self.assembled = False
                     self.metadata_erased = False
 
@@ -837,11 +874,6 @@ class TabletRuntime:
                 seed_raw["wifi_ssid"] = params["wifi_ssid"]
                 seed_raw["wifi_psk"] = params.get("wifi_psk") or ""
                 seed_raw["wifi_security"] = params.get("wifi_security") or ""
-            elif (RUN / "wifi-seed.profile").is_file():
-                with suppress(OSError, UnicodeDecodeError, ValueError):
-                    w_ssid, w_psk, w_sec = _parse_seeded_wifi_profile((RUN / "wifi-seed.profile").read_bytes())
-                    if w_ssid:
-                        seed_raw.update(wifi_ssid=w_ssid, wifi_psk=w_psk, wifi_security=w_sec)
             self.seed_settings = macos_seed.normalize_settings(seed_raw)
         erase = params.get("erase_userdata", False)
         keep = params.get("keep_android_data", erase is not True)
@@ -856,6 +888,10 @@ class TabletRuntime:
         self.pre_shrunk_volume = None
         self.metadata_erased = False
         self.persistent_stages = []
+        self.failure = None
+        self.read_only = None
+        if isinstance(self.disk, LocalDisk):
+            self.disk.gpt_progress = self._record_stage
         self.session = ExitStack()
         self.windows = ExitStack()
         self.session.enter_context(work_lock(RUN))
@@ -872,6 +908,7 @@ class TabletRuntime:
         self.after = checked_layout(self.device, self.before, action, data_gib, android_gib)
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("安装前磁盘必须只读")
+        self.read_only = True
         if action == "install" and keep:
             self.userdata_node = self.disk.node("userdata")
             if isinstance(self.disk, LocalDisk):
@@ -955,6 +992,7 @@ class TabletRuntime:
             raise ValueError("磁盘布局已改变")
         if not self.writable:
             _run("blockdev", "--setrw", DISK)
+            self.read_only = False
             self.writable = True
 
     def preflight_release_and_environment(self, *, check_boot_inputs: bool = False):
@@ -962,6 +1000,8 @@ class TabletRuntime:
         if self.action == "restore":
             return
         manifest = prebuilt.verify_release_dir(self.release, audit=True)
+        if isinstance(self.disk, LocalDisk) and manifest["version"] != (ROOT / "VERSION").read_text().strip():
+            raise ValueError("安装器与目标发布包版本不一致")
         if (manifest["version"] != self.params["version"]
                 or not {"boot", "kernel", "userland"} <= manifest["archives"].keys()):
             raise ValueError("发布包不完整或版本不符")
@@ -1003,6 +1043,8 @@ class TabletRuntime:
                 if not (ROOT / "sources/UniXNU" / item).is_file():
                     raise ValueError(f"内核包和基础系统均缺少 {item}")
 
+            if require_dev:
+                device_firmware.require_wifi_firmware(self.backup / "addon")
             userland_entry = manifest["archives"].get("userland") or {}
             cdhashes = []
             if "filename" in userland_entry:
@@ -1012,13 +1054,14 @@ class TabletRuntime:
                 if not cdhashes_path.is_file():
                     raise ValueError("用户态归档缺少 cdhashes.json")
                 cdhashes = json.loads(cdhashes_path.read_bytes())
+                prebuilt.require_board_userland(stage / "userland")
+                listed = {h.lower() for h in cdhashes}
                 from scripts.stage_pad_dualmode import (
                     stage_boot_switch_into_addon,
                     stage_companion_into_addon,
                     stage_osk_into_addon,
                     stage_wifi_service_into_addon,
                 )
-                has_any_entry = any(p.is_file() for p in (stage / "userland/addon").rglob("*")) if (stage / "userland/addon").is_dir() else False
                 for pkg_name, verifier in (
                     ("boot-switch", stage_boot_switch_into_addon),
                     ("pad-companion", stage_companion_into_addon),
@@ -1028,11 +1071,11 @@ class TabletRuntime:
                     pkg_dir = stage / "userland" / pkg_name
                     if pkg_dir.is_dir():
                         verified: dict = {}
-                        verifier(verified, cdhashes, pkg_dir, required=True)
-                        if verified:
-                            has_any_entry = True
-                if not has_any_entry:
-                    raise ValueError("用户态归档缺少可用插件条目")
+                        report = verifier(verified, cdhashes, pkg_dir, required=True)
+                        if not verified or report["cdhash"].lower() not in listed:
+                            raise ValueError(f"用户态组件 {pkg_name} 缺少签名摘要")
+            else:
+                raise ValueError("发布包缺少用户态归档")
 
             prebuilt.extract_archive(self.release / manifest["archives"]["boot"]["filename"],
                                      stage / "boot", kind="boot")
@@ -1088,8 +1131,9 @@ class TabletRuntime:
         """收到第一份大镜像前完成全部发布包、签名组件、设备树内存图与引导输入核验，避免因缺少安装依赖提前缩容或改写数据。"""
         if self.action != "install" or self.cache.parent == INPUT:
             return
-        has_all_boot_inputs = all((self.cache / c).is_file() for c in assemble.BOOT_INPUTS)
-        self.preflight_release_and_environment(check_boot_inputs=(check_boot_inputs or has_all_boot_inputs))
+        # All entry points (including a USB root window) must satisfy the
+        # same check. Resolve IPSW receipts and aliases in preflight.
+        self.preflight_release_and_environment(check_boot_inputs=True)
         self._require_recovery()
         if self.keep_android_data and self.pre_shrunk_volume is not None:
             volume = self.pre_shrunk_volume
@@ -1130,7 +1174,7 @@ class TabletRuntime:
                    *prebuilt.ARCHIVE_NAMES.values())
         if name in ("release/" + n for n in release) and offset is None and not self.writable:
             return self.work / name
-        if name in ("apple/" + n for n in assemble.BOOT_INPUTS) and offset is None:
+        if name in ("apple/" + n for n in assemble.BOOT_INPUTS) and offset is None and not self.writable:
             return self.cache / Path(name).name
         if self.action == "install" and name.startswith("apple/"):
             for component in apple_inputs.ROOT_COMPONENTS:
@@ -1174,12 +1218,14 @@ class TabletRuntime:
             def step(name, current):
                 if name == "seed_data_volume":
                     _verify_roots(current)
+                    self._record_stage("root_verified")
                     self.scratch.close()
                     os_window = current.windows[0]
                     with (_loop(self.after.by_name("unixnu-data")) as data,
                           _loop(self.after.by_name("unixnu-root"), offset=os_window.offset,
                                 size=os_window.size, read_only=True) as system):
                         _seed(system, data, settings=current.seed_settings)
+                    self._record_stage("data_seeded")
                 else:
                     local(name, current)
 
@@ -1355,24 +1401,14 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
             fetch_kwargs = {}
             if action == "install":
                 fetch_kwargs["before_roots"] = _prepare_before_roots
-            try:
-                if progress:
-                    progress(2)
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy,
-                                progress=lambda done, total: progress(2, done, total),
-                                **fetch_kwargs)
-                    progress(3)
-                else:
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy, **fetch_kwargs)
-            except TypeError:
-                # 兼容测试中未声明 before_roots 参数的自定义 fetch_apple 桩函数
-                runtime.prepare_storage()
-                if progress:
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy,
-                                progress=lambda done, total: progress(2, done, total))
-                    progress(3)
-                else:
-                    fetch_apple(params.get("ipsw"), runtime.cache, action, proxy)
+            if progress:
+                progress(2)
+                fetch_apple(params.get("ipsw"), runtime.cache, action, proxy,
+                            progress=lambda done, total: progress(2, done, total),
+                            **fetch_kwargs)
+                progress(3)
+            else:
+                fetch_apple(params.get("ipsw"), runtime.cache, action, proxy, **fetch_kwargs)
             if action == "install" and runtime.cache.parent != INPUT:
                 runtime.prepare_storage(check_boot_inputs=True)
             assemble_params = dict(params)

@@ -38,8 +38,8 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
 
     adt = bytearray()
     offsets: dict[str, list[int]] = {"bt_mac": []}
-    # root node (2 children: chosen, arm-io)
-    adt.extend(struct.pack("<II", len(root_props), 2))
+    # root node (3 children: chosen, arm-io, defaults)
+    adt.extend(struct.pack("<II", len(root_props), 3))
     for key, val in root_props:
         val_off = len(adt) + 36
         adt.extend(pack_adt_prop(key, val))
@@ -71,6 +71,9 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
         adt.extend(pack_adt_prop(key, val))
         if key == "local-mac-address":
             offsets["bt_mac"].append(val_off)
+    adt.extend(struct.pack("<II", 2, 0))
+    adt.extend(pack_adt_prop("name", b"defaults\0"))
+    adt.extend(pack_adt_prop("opd2404-wifi-pcie", struct.pack("<I", 4)))
     return bytes(adt), offsets
 
 

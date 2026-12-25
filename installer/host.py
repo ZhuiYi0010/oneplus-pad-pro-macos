@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """绑定单一 USB 序列号的 ADB、Recovery 与 Fastboot 传输。"""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -82,6 +83,13 @@ else
                     printf 'meta_err:metadata_unreadable\n'
                 fi
             else
+                # An unmountable volume can only be exempted after a full,
+                # bounded, byte-for-byte zero check of the block device.
+                bytes=$(blockdev --getsize64 "$meta_dev" 2>/dev/null || true)
+                if [ -n "$bytes" ] && [ "$bytes" -gt 0 ] && [ "$bytes" -le 134217728 ]; then
+                    digest=$(sha256sum "$meta_dev" 2>/dev/null || true)
+                    printf 'blank_check:%s:%s\n' "$bytes" "${digest%% *}"
+                fi
                 printf 'meta_err:metadata_unmounted\n'
             fi
         fi
@@ -189,59 +197,60 @@ def _decode_ota_field(raw_text: str) -> tuple[bytes, bool]:
     return raw_text.encode("utf-8", errors="surrogateescape"), False
 
 
-def inspect_android_ota(props, shell, su) -> tuple[bool, bool]:
-    """三态查询运行态 Android / Recovery 的 OTA 快照状态，返回 (pending, unknown)。"""
+def inspect_android_ota_detailed(props, shell, su):
+    """Keep the source of unknown status across transport and transaction boundaries."""
     prop_pending, _ = inspect_android_ota_snapshot(props, "")
-    if su is None or prop_pending:
-        return prop_pending, False
+    if prop_pending:
+        return True, False, ""
+    if su is None:
+        return False, True, "root_unavailable"
     try:
         report = shell(root_command(su, _OTA_PROBE))
     except (OSError, subprocess.SubprocessError):
-        return False, True
+        return False, True, "probe_failed"
     lines = [line.strip() for line in report.splitlines() if line.strip()]
-    has_done = "probe_done:1" in lines
-    has_legacy_marker = any(line.startswith("state:") for line in lines)
-    if not has_done and not has_legacy_marker:
-        return False, True
-    meta_err = any(line.startswith("meta_err:") for line in lines)
-    state_bytes = b""
-    saw_state = False
-    merge_bytes = b""
-    for line in lines:
-        if line.startswith("state:"):
-            saw_state = True
-            tail = line[6:].split("meta_err:", 1)[0]
-            if "meta_err:" in line[6:]:
-                meta_err = True
-            decoded, bad = _decode_ota_field(tail)
-            if bad:
-                meta_err = True
-            else:
-                state_bytes = decoded
-        elif line.startswith("merge_state:"):
-            decoded, bad = _decode_ota_field(line[12:])
-            if bad:
-                meta_err = True
-            else:
-                merge_bytes = decoded
-        elif line.startswith("merge_hex:"):
-            decoded, bad = _decode_ota_field("hex:" + line[10:])
-            if bad:
-                meta_err = True
-            else:
-                merge_bytes = decoded
-    if not saw_state and not meta_err:
-        meta_err = True
-    return inspect_android_ota_snapshot(
-        props,
-        "",
-        root_verified=True,
-        ota_state_bytes=state_bytes,
-        merge_state_bytes=merge_bytes,
-        active_cow_entries=[s[4:] for s in lines if s.startswith("cow:")],
-        snapshot_files=[s[5:] for s in lines if s.startswith("file:")],
-        metadata_unreadable=meta_err,
-    )
+    if not lines or lines[-1] != "probe_done:1" or lines.count("probe_done:1") != 1:
+        return False, True, "probe_incomplete"
+    cows = [s[4:] for s in lines if s.startswith("cow:")]
+    snapshots = [s[5:] for s in lines if s.startswith("file:")]
+    if cows or snapshots:
+        return True, False, ""
+    errors = [s[9:] for s in lines if s.startswith("meta_err:")]
+    if errors:
+        if len(lines) == 3 and errors == ["metadata_unmounted"]:
+            match = re.fullmatch(r"blank_check:([1-9][0-9]{0,8}):([0-9a-f]{64})", lines[0])
+            if match and int(match[1]) <= 128 << 20:
+                remaining = int(match[1])
+                digest = hashlib.sha256()
+                zero = bytes(1 << 20)
+                while remaining:
+                    size = min(remaining, len(zero))
+                    digest.update(zero[:size])
+                    remaining -= size
+                if match[2] == digest.hexdigest():
+                    return False, True, "metadata_blank"
+        return False, True, errors[0] or "metadata_unreadable"
+    fields = {}
+    for line in lines[:-1]:
+        key, _, raw = line.partition(":")
+        if key not in ("state", "merge_state") or key in fields:
+            return False, True, "probe_malformed"
+        if raw not in ("empty", "absent") and not raw.startswith("ok:"):
+            return False, True, "probe_malformed"
+        value, bad = _decode_ota_field(raw)
+        if bad:
+            return False, True, "probe_malformed"
+        fields[key] = value
+    if set(fields) != {"state", "merge_state"}:
+        return False, True, "probe_incomplete"
+    pending, unknown = inspect_android_ota_snapshot(
+        props, "", root_verified=True, ota_state_bytes=fields["state"],
+        merge_state_bytes=fields["merge_state"])
+    return pending, unknown, "state_unknown" if unknown else ""
+
+
+def inspect_android_ota(props, shell, su) -> tuple[bool, bool]:
+    return inspect_android_ota_detailed(props, shell, su)[:2]
 
 
 def query_android_ota(props, shell, su):
@@ -439,7 +448,7 @@ class HostTransport:
             slot = ""
         else:
             slot = slot_suffix or slot_plain
-        pending, ota_unknown = inspect_android_ota(props, shell, self.su)
+        pending, ota_unknown, ota_reason = inspect_android_ota_detailed(props, shell, self.su)
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
         # MemTotal 已扣除保留内存，优先读取标称值。
         nominal = _integer(props.get("ro.boot.ram_size", ""))
@@ -457,7 +466,7 @@ class HostTransport:
         return dict(mode=self.mode, serial=self.serial, model=model, ram_gib=gib, ram_bytes=ram,
                     storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
                     ota_snapshot_pending=pending,
-                    ota_snapshot_unknown=ota_unknown,
+                    ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
                     current_slot=slot, unlocked=props.get("ro.boot.flash.locked") == "0"
                     or (not props.get("ro.boot.flash.locked") and props.get("ro.boot.vbmeta.device_state") == "unlocked"),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
@@ -470,14 +479,11 @@ class HostTransport:
         if (self.mode != "recovery" or not self.root or self._text("getprop ro.bootmode") != "recovery"
                 or self._text("getprop sys.boot_completed") == "1"):
             raise RuntimeError("请进入已解锁的 A 槽或 B 槽 root Recovery")
-        raw_suffix = self._text("getprop ro.boot.slot_suffix").strip().lower().removeprefix("_")
-        if raw_suffix in ("a", "b"):
-            live_slot = raw_suffix
-        else:
-            raw_plain = self._text("getprop ro.boot.slot", check=False).strip().lower().removeprefix("_")
-            if raw_plain not in ("a", "b"):
-                raise RuntimeError("Recovery 活动槽位无效或已改变")
-            live_slot = raw_plain
+        slots = {self._text(f"getprop ro.boot.{prop}").strip().lower().removeprefix("_")
+                 for prop in ("slot_suffix", "slot")} - {""}
+        if len(slots) != 1 or not slots <= {"a", "b"}:
+            raise RuntimeError("Recovery 活动槽位缺失或冲突")
+        live_slot = slots.pop()
         if self.active_slot is not None and live_slot != self.active_slot:
             raise RuntimeError("Recovery 活动槽位无效或已改变")
         self.active_slot = live_slot

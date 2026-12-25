@@ -42,16 +42,16 @@ def parse_scan(text, limit=12):
         strength = max(0, min(100, round(2 * (float(signal[1]) + 100))))
         secure = bool(re.search(r"(?m)^\s*(?:RSN:|WPA:|capability:.*\bPrivacy\b)", block))
         is_sae = bool(re.search(r"(?m)^\s*\*\s*Authentication suites:.*\bSAE\b", block))
-        entry = dict(ssid=ssid, signal=strength, secure=int(secure))
+        entry = dict(ssid=ssid, signal=strength, secure=int(secure or is_sae))
         if is_sae:
             entry["security"] = "wpa3-sae"
         prev = found.get(ssid)
         if prev is None or strength > prev["signal"]:
-            if prev is not None and prev.get("security") == "wpa3-sae" and "security" not in entry:
-                entry["security"] = "wpa3-sae"
+            if prev and prev.get("security") == "wpa3-sae":
+                entry.update(secure=1, security="wpa3-sae")
             found[ssid] = entry
-        elif is_sae and "security" not in prev:
-            prev["security"] = "wpa3-sae"
+        elif is_sae:
+            prev.update(secure=1, security="wpa3-sae")
     return sorted(found.values(), key=lambda item: -item["signal"])[:limit]
 
 
@@ -125,6 +125,8 @@ class WizardController:
         with self.lock:
             # 已经开始写盘时由 TabletRuntime 持有事务锁，先完成或回滚再交接。
             if not self.host_connected and self.screen != "progress" and self.host_marker.exists():
+                self.ssid = ""
+                self._connected_psk = self._connected_sec = None
                 self.host_connected = True
                 self.show("host_usb", status="connected")
             return self.screen == "host_usb"
@@ -242,8 +244,9 @@ class WizardController:
         sec = event.get("security") or next(
             (item.get("security") for item in self.networks if item.get("ssid") == ssid), None
         )
-        if not psk and sec == "wpa3-sae":
-            sec = None
+        if not psk and any(net["ssid"] == ssid and net.get("secure") for net in self.networks):
+            self.network("join_failed")
+            return
         try:
             # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
             tablet_setup.wifi_config(ssid, psk, security=sec)
@@ -321,7 +324,9 @@ class WizardController:
                       version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
                       keep_android_data=self.keep, erase_userdata=not self.keep, proxy=self.proxy)
         if self.action == "install":
-            params.update(android_gib=self.android, account_user=self.account_user,
+            params.update(wifi_ssid=self.ssid, wifi_psk=self._connected_psk or "",
+                          wifi_security=self._connected_sec or "",
+                          android_gib=self.android, account_user=self.account_user,
                           account_password=self.account_password, auto_login=self.auto_login,
                           language=self.language, time_zone=self.time_zone)
         with self.lock:
@@ -342,6 +347,7 @@ class WizardController:
         finally:
             stop.set()
             worker.join()
+        self._connected_psk = None
         self.progress(5)
         self.show("done", action=self.action)
 
@@ -354,6 +360,8 @@ class WizardController:
             if name == "ready" and self.screen is None:
                 self.welcome()
             elif name == "use_host_usb":
+                self.ssid = ""
+                self._connected_psk = self._connected_sec = None
                 self.show("host_usb", status="waiting")
             elif name == "select_action" and self.screen == "welcome":
                 self.action = event["action"]

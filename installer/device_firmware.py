@@ -390,6 +390,32 @@ def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int] | None:
     return base, size
 
 
+def memory_envelope(banks, *, require_hw=True):
+    """Validate the exact DDR window used by both online shrink and DarwinBoot."""
+    upper_segments = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
+    if not upper_segments:
+        if require_hw:
+            raise ValueError("本机设备树未报告 4 GiB 以上的高地址物理内存段")
+        return
+    total_ram = sum(s for _b, s in banks)
+    upper_ram = sum(end - start for start, end in upper_segments)
+    if require_hw and (total_ram < (10 << 30) or upper_ram < (8 << 30)):
+        raise ValueError(f"本机设备树可用物理内存总量不足 12 GiB 档位要求: {total_ram / (1 << 30):.2f} GiB")
+    low = min(b for b, _s in banks)
+    upper_start = min(seg[0] for seg in upper_segments)
+    high = max(seg[1] for seg in upper_segments)
+    window = high - upper_start
+    if window < upper_ram or (window - upper_ram) > (2 << 30):
+        raise ValueError(
+            f"本机高地址物理内存窗口跨度 ({window / (1 << 30):.2f} GiB) 与实际物理容量 "
+            f"({upper_ram / (1 << 30):.2f} GiB) 存在异常空洞，无法安全生成连续 DarwinBoot 窗口"
+        )
+    if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
+        raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
+    return low, high, window
+
+
+
 def verify_live_fdt_zap_compatibility(fdt_bytes: bytes | None, zap_payload: bytes) -> None:
     """结合本机运行设备树 reserved-memory、内核编译常量与当前 ZAP 固件载荷核对三方一致性。"""
     validate_a750_zap_firmware(zap_payload, max_relocated_bytes=PAD_ZAP_PHYSICAL_BYTES)
@@ -1032,6 +1058,22 @@ def _visible_source_labels(labels: Path, slot: str) -> list[str]:
     return [name for name in names if (labels / name).exists()]
 
 
+WIFI_FIRMWARE = ("amss.bin", "m3.bin", "board.bin", "regdb.bin")
+
+
+def _missing_wifi_files(fw):
+    root = Path(fw) / "ath12k/WCN7850/hw2.0"
+    return [name for name in WIFI_FIRMWARE
+            if not (root / name).is_file() or not (root / name).stat().st_size]
+
+
+def require_wifi_firmware(addon):
+    missing = _missing_wifi_files(Path(addon) / "firmware")
+    if missing:
+        raise ValueError("WCN7850 固件缺失或为空，已中止安装 " + ", ".join(missing))
+
+
+
 def _has_complete_core_files(fw_dir: Path) -> bool:
     tp_valid = False
     for tp_rel in ("novatek/odm-nt36532.bin", "novatek/DT-novatek-nt36532.bin"):
@@ -1056,7 +1098,7 @@ def _has_complete_core_files(fw_dir: Path) -> bool:
             validator(p.read_bytes())
         except (OSError, ValueError):
             return False
-    return True
+    return not _missing_wifi_files(fw_dir)
 
 
 def _staged_slot_matches(fw_dir: Path, slot: str, labels: Path | None = None) -> tuple[bool, bool]:
@@ -1554,6 +1596,7 @@ def stage_macos_vendor_addon(addon_dir: Path, *, slot=None, labels_dir="/dev/dis
     if any(item.startswith("firmware/ath12k/") for item in copied):
         _write_bytes(addon / "firmware/ath12k/WCN7850/hw2.0/join.txt", b"\n\n", copied, addon)
 
+    require_wifi_firmware(addon)
     return {"slot": slot, "files": sorted(set(copied))}
 
 

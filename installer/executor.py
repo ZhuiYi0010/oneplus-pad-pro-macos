@@ -146,9 +146,7 @@ def _preflight(info, *, expected_slot=None, allow_erased_metadata=False):
     checked = dict(info) if isinstance(info, dict) else info
     if (allow_erased_metadata and isinstance(checked, dict)
             and checked.get("ota_snapshot_unknown") and not checked.get("ota_snapshot_pending")):
-        # 仅豁免因本次已核实擦除（或全零空白）导致 metadata 分区无文件系统的单一未知来源，保留其他探测异常阻断
-        unknown_reason = checked.get("ota_unknown_reason")
-        if unknown_reason in (None, "", "metadata_unmountable", "metadata_blank", "metadata_erased", "metadata_missing"):
+        if checked.get("ota_unknown_reason") == "metadata_blank":
             checked["ota_snapshot_unknown"] = False
     result = evaluate_baseline_and_downgrade(checked)
     _need(result.ready, f"{result.status} {result.message}")
@@ -319,10 +317,9 @@ class _Transaction:
             and self.state.serial == self.info.get("serial")
             and "erase_metadata" in self.state.completed_steps
         )
-        if resuming_erased and isinstance(self.info, dict) and not self.info.get("ota_unknown_reason"):
-            if self.info.get("ota_snapshot_unknown") and not self.info.get("ota_snapshot_pending"):
-                self.info = dict(self.info, ota_unknown_reason="metadata_erased")
-        _preflight(self.info, allow_erased_metadata=resuming_erased)
+        blank_restore = (operation == "restore-android" and _opt(opts, "erase_userdata") is True
+                         and self.info.get("ota_unknown_reason") == "metadata_blank")
+        _preflight(self.info, allow_erased_metadata=resuming_erased or blank_restore)
         self.slot = normalize_slot(self.info["current_slot"])
         if self.execute:
             t.require_recovery()
@@ -337,6 +334,9 @@ class _Transaction:
         else:
             self.before = _parse(self.info, self.live)
         self.layout = detect_layout(self.before)
+        self.blank_restore = blank_restore and self.layout == "installed_v2"
+        if blank_restore:
+            _need(self.blank_restore or resuming_erased, "空白 metadata 仅允许恢复已安装的双系统")
 
     def start(self, target, folder, inputs):
         manifest = str((folder / "manifest.json").resolve()) if folder else None
@@ -445,20 +445,11 @@ def _install(tx):
     _need(t.read_gpt() == tx.live, "准备期间 GPT 已变化")
     erased_before_shrink = (not keep) and ("erase_metadata" in tx.state.completed_steps)
     live_before_shrink = t.query()
-    if erased_before_shrink and isinstance(live_before_shrink, dict) and not live_before_shrink.get("ota_unknown_reason"):
-        if live_before_shrink.get("ota_snapshot_unknown") and not live_before_shrink.get("ota_snapshot_pending"):
-            live_before_shrink = dict(live_before_shrink, ota_unknown_reason="metadata_erased")
     _preflight(live_before_shrink, expected_slot=slot, allow_erased_metadata=erased_before_shrink)
     if keep:
         tx.step("shrink", lambda: t.shrink(tx.before.userdata.size_bytes,
                                            plan.gpt.userdata.size_bytes))
-    else:
-        for name in ("userdata", "metadata"):
-            tx.step("erase_" + name, lambda name=name: t.erase(name))
     tx.partition(plan.gpt)
-    for step, name, key in (("write_root", "unixnu-root", "root_image"),
-                            ("write_data", "unixnu-data", "data_image")):
-        tx.step(step, lambda name=name, key=key: _write(t, name, paths[key], hashes[key], full=False))
     tx.step("write_boot_esp", lambda: _write(t, "unixnu-boot", esp, esp_hash))
 
     def init_guard():
@@ -468,6 +459,20 @@ def _install(tx):
         _write(t, "macos_nvram", path, sha256(data))
 
     tx.step("init_nvram", init_guard)
+    # Keep the independently verified host backup until the new on-device
+    # recovery copy is readable. Never discard the old, pre-resize userdata node.
+    _need(t.read_gpt() == _raw(plan.gpt), "恢复分区写入后 GPT 发生变化")
+    _need(t.digest("unixnu-boot", esp.stat().st_size) == esp_hash, "平板原厂备份回读失败")
+    if erase:
+        _need(t.partition_size("userdata") == plan.gpt.userdata.size_bytes, "userdata 映射未刷新")
+        fresh = t.query()
+        _need(fresh["serial"] == tx.info["serial"], "设备序列号已改变")
+        _preflight(fresh, expected_slot=slot, allow_erased_metadata=erased_before_shrink)
+        for name in ("userdata", "metadata"):
+            tx.step("erase_" + name, lambda name=name: t.erase(name))
+    for step, name, key in (("write_root", "unixnu-root", "root_image"),
+                            ("write_data", "unixnu-data", "data_image")):
+        tx.step(step, lambda name=name, key=key: _write(t, name, paths[key], hashes[key], full=False))
     if mode == "stage0":
         def trial():
             _need(t.trial_boot(hooked) is True, f"试启动未确认，保留原 {boot_part}")
@@ -475,9 +480,6 @@ def _install(tx):
         tx.step("trial_boot", trial)
         erased_meta = (not keep) and ("erase_metadata" in tx.state.completed_steps)
         live_before_commit = t.query()
-        if erased_meta and isinstance(live_before_commit, dict) and not live_before_commit.get("ota_unknown_reason"):
-            if live_before_commit.get("ota_snapshot_unknown") and not live_before_commit.get("ota_snapshot_pending"):
-                live_before_commit = dict(live_before_commit, ota_unknown_reason="metadata_erased")
         _preflight(live_before_commit, expected_slot=slot, allow_erased_metadata=erased_meta)
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
@@ -577,10 +579,10 @@ def _restore(tx):
         return tx.finish()
     erased_meta = "erase_metadata" in tx.state.completed_steps
     live_restore = t.query()
-    if erased_meta and isinstance(live_restore, dict) and not live_restore.get("ota_unknown_reason"):
-        if live_restore.get("ota_snapshot_unknown") and not live_restore.get("ota_snapshot_pending"):
-            live_restore = dict(live_restore, ota_unknown_reason="metadata_erased")
-    _preflight(live_restore, expected_slot=target_slot, allow_erased_metadata=erased_meta)
+    _need(live_restore["serial"] == tx.info["serial"], "恢复设备序列号已改变")
+    _need(t.read_gpt() == tx.live, "恢复前 GPT 发生变化")
+    _preflight(live_restore, expected_slot=target_slot,
+               allow_erased_metadata=erased_meta or tx.blank_restore)
     if not bool(_opt(opts, "allow_mismatched_baseline")):
         for companion_part in triplet[:2]:
             if "restore_" + companion_part in tx.state.completed_steps:

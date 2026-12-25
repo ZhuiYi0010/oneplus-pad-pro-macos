@@ -162,6 +162,8 @@ class StrictRecheckRegressionTests(unittest.TestCase):
             self.assertIn("scratch_staged", str(wrapped))
             self.assertTrue((run_dir / "last-transaction.json").is_file())
             runtime.close()
+            persisted = json.loads((run_dir / "last-transaction.json").read_bytes())
+            self.assertIn("mkapfs", persisted["error"])
 
         # 3) GPT write_gpt 已成功落盘但 refresh 抛错：必须记录 gpt_written
         disk2 = MemoryDevice()
@@ -279,10 +281,14 @@ class StrictRecheckRegressionTests(unittest.TestCase):
 
     def test_sec5_ota_probe_rejects_unconfirmed_empty_and_all_zero_blobs(self):
         """第 5 节：复现报告表格中全部模拟状态输入，严格区分已确认空文件与未读到/全零/截断。"""
-        for active_report in ("state:ok:2:0803\nprobe_done:1", "state:ok:2:0802\nprobe_done:1"):
+        for active_report in ("merge_state:absent\nstate:ok:2:0803\nprobe_done:1", "merge_state:absent\nstate:ok:2:0802\nprobe_done:1"):
             self.assertEqual(host.inspect_android_ota({}, lambda _c: active_report, "su"), (True, False))
 
         for unknown_report in (
+            "state:absent",
+            "state:absent\nprobe_done:1",
+            "merge_state:absent\nstate:absent",
+            "merge_state:absent\nstate:absent\nstate:absent\nprobe_done:1",
             "state:ok:1:08\nprobe_done:1",
             "meta_err:metadata_unmounted\nprobe_done:1",
             "meta_err:state_read_failed\nprobe_done:1",
@@ -296,9 +302,9 @@ class StrictRecheckRegressionTests(unittest.TestCase):
                 self.assertEqual(host.inspect_android_ota({}, lambda _c: unknown_report, "su"), (False, True))
 
         for safe_report in (
-            "state:absent\nprobe_done:1",
-            "state:empty\nprobe_done:1",
-            "state:ok:2:0805\nprobe_done:1",
+            "merge_state:absent\nstate:absent\nprobe_done:1",
+            "merge_state:absent\nstate:empty\nprobe_done:1",
+            "merge_state:absent\nstate:ok:2:0805\nprobe_done:1",
         ):
             with self.subTest(report=safe_report):
                 self.assertEqual(host.inspect_android_ota({}, lambda _c: safe_report, "su"), (False, False))
