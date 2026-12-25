@@ -33,7 +33,8 @@ def _zero_digest(length):
 
 DISK = "/dev/block/sda"
 REMOTE_HOLD = "/tmp/opd2404-boot-lun-hold"
-HOLD_STATUS = f"if [ -e {REMOTE_HOLD} ]; then echo 1; else echo 0; fi"
+WRITE_HOLD = "/tmp/opd2404-partition-writing"
+HOLD_STATUS = f"if [ -e {REMOTE_HOLD} ] || [ -e {WRITE_HOLD} ]; then echo 1; else echo 0; fi"
 BY_NAME = "/dev/block/by-name/"
 SWITCH = Path(__file__).resolve().parents[1] / "userland/boot-switch/android/pad-boot-switch.sh"
 
@@ -552,6 +553,20 @@ class HostTransport:
                 raise RuntimeError(f"{name} 升级分区映射已变化")
 
 
+    def verify_root_contents(self, table, policy):
+        from . import root_policy
+        part = table.by_name("unixnu-root")
+        node = self._check_target(part.name)
+        if (node != DISK + str(part.index) or self.partition_size(part.name) != part.size_bytes
+                or int(self._text(f"cat /sys/class/block/sda{part.index}/start")) != part.first_lba * 8):
+            raise RuntimeError("根分区映射与 GPT 不符")
+        header = self._shell(f"dd if={node} bs={root_policy.SECTOR} count=1 status=none")
+        for name, offset, length, digest in root_policy.validate_index(header, part.size_bytes, policy):
+            actual = self._text(f"set -o pipefail; dd if={node} bs=4M iflag=skip_bytes,count_bytes "
+                                f"skip={offset} count={length} status=none | sha256sum", timeout=7200)
+            if actual.split()[0] != digest.hex():
+                raise ValueError(f"根窗口内容错误 {name}")
+
     def partition_size(self, name):
         return int(self._text("blockdev --getsize64 " + BY_NAME + name))
 
@@ -587,7 +602,9 @@ class HostTransport:
             raise ValueError("禁止直接写入 Android 数据分区")
         node = self._check_target(name)
         with path.open("rb") as stream:
-            self._shell(f"dd of={node} bs=4M conv=notrunc,fsync status=none",
+            self._shell(f"mkdir {WRITE_HOLD} || exit 1; "
+                        f"dd of={node} bs=4M conv=notrunc,fsync status=none; "
+                        f"rc=$?; rmdir {WRITE_HOLD} || exit 1; exit $rc",
                         stdin=stream, timeout=14400)
 
     def digest(self, name, size):
@@ -732,13 +749,25 @@ class HostTransport:
         slot = normalize_slot(slot)
         if slot != self.active_slot:
             raise ValueError("请求标记的槽位与 Recovery 不符")
+        geometry, expected, other = self.boot_geometry(slot)
+        return _AdbSectorDisk(self, *geometry), expected, other
+
+    def boot_geometry(self, slot):
         geometry, expected = self._boot_mapping("boot_" + slot)
         other_geometry, other = self._boot_mapping("boot_b" if slot == "a" else "boot_a")
+        if geometry[0] == Path(DISK).name:
+            raise ValueError("引导盘不能与重分区主盘共用 LUN")
         if other_geometry != geometry:
             raise ValueError("两个引导分区必须位于同一 UFS LUN")
-        disk = _AdbSectorDisk(self, *geometry)
+        return geometry, expected, other
 
-        return disk, expected, other
+    def describe_boot_slot(self, slot):
+        disk, expected, other = self._boot_lun(slot)
+        return boot_slot.describe_slot(boot_slot.read_boot_pair(disk, slot, expected, other), expected[0])
+
+    def verify_boot_success(self, slot):
+        disk, expected, other = self._boot_lun(slot)
+        boot_slot.verify_success(boot_slot.read_boot_pair(disk, slot, expected, other), expected[0])
 
     def preflight_boot_slot(self, slot):
         disk, expected, other = self._boot_lun(slot)
@@ -774,7 +803,7 @@ class HostTransport:
                 if not getattr(self, "_boot_hold", False):
                     try:
                         self._shell(f"rmdir {REMOTE_HOLD}")
-                    except Exception as error:
+                    except BaseException as error:
                         self._boot_hold = True
                         raise boot_slot.BootSlotDamagedError(
                             f"无法解除引导盘保护，请勿重启或关机，先核对备份 {dst}") from error

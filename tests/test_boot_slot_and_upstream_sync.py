@@ -484,16 +484,15 @@ class UpstreamAndPortableAdaptationsTests(unittest.TestCase):
         self.assertIs(sw_update.get("AutomaticallyInstallMacOSUpdates"), False)
         self.assertIs(sw_update.get("ConfigDataInstall"), True)
 
-    def test_securetoken_disable_daemon_plist_is_valid_and_idempotent(self):
-        raw = macos_seed.securetoken_disable_daemon_plist()
-        job = plistlib.loads(raw)
-        self.assertEqual(job["Label"], "org.unixnu.securetoken-disable")
-        self.assertTrue(job["RunAtLoad"])
-        self.assertIn("/var/db/dslocal/nodes/Default/users", job["WatchPaths"])
-        self.assertGreater(job["ThrottleInterval"], 0)
-        script = job["ProgramArguments"][2]
-        self.assertIn(";DisabledTags;SecureToken", script)
-        self.assertIn("SoftwareUpdateNotificationManager", script)
+    def test_reject_legacy_account_job(self):
+        from installer import prebuilt
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            job = Path(root) / "addon" / prebuilt.LEGACY_ACCOUNT_JOB
+            job.parent.mkdir(parents=True)
+            job.write_bytes(b"legacy")
+            with self.assertRaisesRegex(prebuilt.ComplianceError, "全账户"):
+                prebuilt.require_board_userland(root)
 
     def test_upstream_xnu_patches_and_cursor_plane_present(self):
         edge = (ROOT / "patches/xnu/edge-series").read_text(encoding="utf-8").splitlines()

@@ -17,7 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from installer import prebuilt
-from installer.assemble import derive_device_identity
+from installer.assemble import PRELINK_FILES, derive_device_identity, validate_prelink_inputs
 from installer.prebuilt import ComplianceError
 from scripts import stage_pad_dualmode as stage
 from tools.build_installer_img import RUNTIME, extract_ramdisk_file, inspect_installer_img
@@ -72,18 +72,13 @@ def _stage_kernel(dest, kernel, startup_json, unixnu_root):
     _copy(kernel, dest / kernel.name)
     prebuilt.measure_kernel(dest)
     _copy(startup_json, dest / "startup.o.json")
-    if unixnu_root:
-        core = Path(unixnu_root)
-        tools = list((core / KIT).glob("*.py"))
-        if not tools:
-            raise ValueError("缺少 XnuPrelink Python 工具")
-        for tool in tools:
-            _copy(tool, dest / "prelink" / KIT / tool.name)
-        # Ship only the board profile's matching symbol map, byte for byte.
-        fixture = core / KIT / "fixtures/fileset-26C5035r-symbols.json"
-        if fixture.is_file():
-            _copy(fixture, dest / "prelink" / KIT / "fixtures" / fixture.name)
-        _copy(core / PROFILE, dest / "prelink" / PROFILE)
+    core = Path(unixnu_root) if unixnu_root else ROOT / "sources/UniXNU"
+    if not (core / PROFILE).is_file():
+        raise ValueError("内核包需要配套 OS 配置，请指定 --unixnu-root")
+    for rel in PRELINK_FILES:
+        _copy(ROOT / "tools/xnuprelink" / rel, dest / "prelink" / KIT / rel)
+    _copy(core / PROFILE, dest / "prelink" / PROFILE)
+    validate_prelink_inputs(dest.parent)
 
 
 def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_service=None):
@@ -98,11 +93,9 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             raise ComplianceError(f"插件含链接 {name}")
         if source.is_file():
             _copy(source, dest / "addon" / name)
-    from installer import macos_seed
-    st_daemon = dest / "addon" / macos_seed.SECURETOKEN_DISABLE_DAEMON
-    st_daemon.parent.mkdir(parents=True, exist_ok=True)
-    st_daemon.write_bytes(macos_seed.securetoken_disable_daemon_plist())
-    st_daemon.chmod(0o644)
+    # Account setup is scoped to the new Data volume's seeded user.
+    # Do not carry forward the legacy all-users launch daemon from an old addon.
+    (dest / "addon" / prebuilt.LEGACY_ACCOUNT_JOB).unlink(missing_ok=True)
     # Reused addons can predate the current reconnect policy.
     job = dest / "addon" / prebuilt.WIFI_SUPPLICANT[-1]
     if job.is_file():
@@ -215,6 +208,11 @@ def verify_release(directory):
     manifest = prebuilt.verify_release_dir(directory, audit=True)
     if not {"boot", "kernel", "userland"} <= manifest["archives"].keys():
         raise ComplianceError("发布目录缺少引导、内核或用户态归档")
+    with tempfile.TemporaryDirectory() as tmp:
+        stage_root = Path(tmp)
+        prebuilt.extract_archive(directory / manifest["archives"]["kernel"]["filename"],
+                                 stage_root / "kernel", kind="kernel")
+        validate_prelink_inputs(stage_root)
     with prebuilt._audited(directory / manifest["archives"]["boot"]["filename"], "boot") as (_, members):
         names = {m.name for m in members if m.isfile()}
         if not {"kernel.macho.adt", "identity-offsets.json"} <= names:

@@ -24,7 +24,6 @@ constexpr Key keys[] = {
     {code("B0AC"), code("si16"), 2, 0x84},
     {code("B0FC"), code("ui16"), 2, 0x84},
     {code("B0RM"), code("ui16"), 2, 0x84},
-    {code("B0CT"), code("ui16"), 2, 0x84},
     {code("TB0T"), code("sp78"), 2, 0x84},
     {code("TPCD"), code("sp78"), 2, 0x84},
     {code("TG0D"), code("sp78"), 2, 0x84},
@@ -164,9 +163,6 @@ class AppleSMCClient : public IOUserClient {
                 const uint16_t mah = uint16_t(sample.remaining);
                 out->bytes[0] = uint8_t(mah);
                 out->bytes[1] = uint8_t(mah >> 8);
-            } else if (name == code("B0CT")) {
-                out->bytes[0] = 1u;
-                out->bytes[1] = 0u;
             } else if (name == code("TB0T")) {
                 // PMIC GLINK reports battery temperature in centi-degrees C (e.g. 2300 = 23.00 C).
                 const int32_t centiC = sample.temperature;

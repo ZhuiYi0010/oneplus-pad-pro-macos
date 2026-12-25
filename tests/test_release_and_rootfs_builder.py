@@ -292,7 +292,7 @@ class ReleaseTests(TempCase):
         make_supplicant(self.root / "addon", interval=30)
         self.put("core/" + release.KIT + "/fileset_segmented.py")
         self.put("core/" + release.KIT + "/unrelated.o")
-        self.put("core/" + release.PROFILE, b"[kernel.prelink]\nroots=[]\n")
+        self.put("core/" + release.PROFILE, b"[kernel.prelink]\nroots=[\"fixture\"]\n")
         for name in ("OS", "App", "SystemOS"):
             self.put("boot/" + name + ".vroot")
         for tool in ("mkapfs", "apfsck", "lzfse"):
@@ -309,7 +309,11 @@ class ReleaseTests(TempCase):
                          identity_offsets=self.put("identity-offsets.json", json.dumps(slots).encode()),
                          unixnu_toml=self.put("unixnu.toml", BOOT_TOML),
                          root_policies=self.put("boot/root-policies.bin", make_root_policy(external_dir=self.root / "boot")),
-                         kernel=self.put("mach.release", wifi_kernel() + make_policy_anchor()), startup_json=self.put("startup.o.json", b"{}"),
+                         kernel=self.put("mach.release", wifi_kernel() + make_policy_anchor()), startup_json=self.put(
+                             "startup.o.json", json.dumps({"arguments": [
+                                 "--target=arm64e-apple-darwin", "-DXNU_BOARD_OPD2404=1",
+                                 "-mkernel", "-fptrauth-function-pointer-type-discrimination",
+                                 "-fptrauth-block-descriptor-pointers"]}).encode()),
                          unixnu_root=self.root / "core", userland_addon=self.root / "addon",
                          cdhashes=self.put("cdhashes.json", json.dumps(sorted(set(cd_list))).encode()),
                          boot_switch=self.root / "boot-switch", companion=self.root / "pad-companion",

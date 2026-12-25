@@ -380,11 +380,9 @@ def _stage_windows(plan, target, policy_dir):
 
 
 def _prelink_file(stage, relative):
-    bundled = ROOT / "sources/UniXNU"
-    for base in (stage / "kernel/prelink", Path(os.environ.get("UNIXNU_ROOT") or bundled), bundled):
-        path = base / relative
-        if path.is_file():
-            return path
+    path = stage / "kernel/prelink" / relative
+    if path.is_file() and not path.is_symlink():
+        return path
     raise ValueError(f"缺少预链接文件 {relative}")
 
 
@@ -425,8 +423,29 @@ BOARD_PRELINK_EXTRA_ROOTS = (
 )
 
 
+PRELINK_FILES = (
+    "emit_prelink.py", "fileset_emit.py", "fileset_layout.py", "fileset_match.py",
+    "fileset_names.py", "fileset_segmented.py", "fileset_shape.py", "kc_image.py",
+    "native_prelink.py", "fixtures/fileset-26C5035r-symbols.json",
+)
+
+
+def validate_prelink_kit(kit):
+    """Bind entry point, dependencies and symbol map to the board wrapper."""
+    digest = hashlib.sha256()
+    for rel in sorted(PRELINK_FILES):
+        path = kit / rel
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f"预链接套件缺少 {rel}")
+        data = path.read_bytes().replace(b"\r\n", b"\n")
+        digest.update(rel.encode() + b"\0" + hashlib.sha256(data).digest())
+    if digest.hexdigest() != BOARD["kernel"]["prelink"]["kit_sha256"]:
+        raise ValueError("预链接工具或符号表与板级版本不匹配")
+
+
 def validate_prelink_inputs(stage):
     kit = _prelink_file(stage, "kits/XnuPrelink/fileset_segmented.py").parent
+    validate_prelink_kit(kit)
     for script in kit.rglob("*.py"):
         try:
             compile(script.read_bytes(), str(script), "exec", dont_inherit=True)

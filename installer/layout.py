@@ -344,6 +344,8 @@ def interrupted_install_tables(primary, backup, total):
 
 def plan_at_esp_lba(gpt, start):
     """Recreate the deterministic v2 entries from a verified stock table."""
+    _require(not any(p.name in {"boot_a", "boot_b"} for p in gpt.partitions.values()),
+             "主盘含引导槽，不支持在同一 LUN 上重分区")
     u_idx = gpt.userdata_index
     u_start = gpt.userdata.first_lba
     end = gpt.last_usable_lba + 1

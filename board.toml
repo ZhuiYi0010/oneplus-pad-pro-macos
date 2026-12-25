@@ -42,6 +42,7 @@ archives = [
 embedded_components = { ArmDTPlatform = "build_pad_armdtplatform.py", VirtioMmioBlock = "build_pad_source_storage.py", ShengUfs = "build_pad_source_storage.py", RamBlock = "build_pad_source_storage.py", AppleKeyStoreState = "build_pad_display.py" }
 
 [kernel.prelink]
+kit_sha256 = "941c33b4005084509455062e1a144869d90e373df9dcc5c6d2fe641888247350"
 tool = "scripts/prelink_pad_kernel.py"
 kernelcache_sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
 early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe00098497a8"
@@ -125,10 +126,9 @@ unique-model = "OP5D77L1"
 artwork-display-gamut = "sRGB"
 
 [adt.defaults.u32]
-# The board has CPU_ON for all cores. System suspend and its wake path are unimplemented.
+# Keep system sleep opt-in until suspend and wake are qualified on this board.
+# Let XNU size its vnode cache from actual usable RAM.
 sleep-disabled = 1
-# XNU's macOS vnode sizing formula for the measured 0x3745fc000 usable bytes.
-"kern.maxvnodes" = 227423
 
 [payload.runtime]
 tool = "scripts/build_pad_boot_runtime.py"
@@ -201,5 +201,7 @@ min_android_gib = 24
 min_ram_gib = 12
 supported_models = ["OPD2404", "OPD2403"]
 supported_project_ids = ["23926"]
+zap_base = 0x9B09A000
+zap_bytes = 0x2000
 
 # The qualified direct UFS build selects the GOP backend. XNU presentation is a later checkpoint.

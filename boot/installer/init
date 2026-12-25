@@ -23,8 +23,11 @@ mkdir -p /run/caihong
 DISK=/dev/sda
 restart() {
     sync
-    while [ -f /run/installer-hold ]; do sleep 60; done
-    blockdev --setro "$DISK" 2>/dev/null || :
+    while [ -e /run/installer-hold ] || [ -d /run/caihong/upgrade-undo ] ||
+          [ -e /run/caihong/disk-writable ]; do sleep 60; done
+    if [ -b "$DISK" ]; then
+        until blockdev --setro "$DISK" && [ "$(blockdev --getro "$DISK")" = 1 ]; do sleep 60; done
+    fi
     if [ -f /run/installer-host ] || [ ! -f /run/caihong/wifi ]; then
         reboot-bootloader || reboot -f bootloader
     fi
@@ -55,7 +58,7 @@ echo "${up%.*}" >/run/installer-active
     if [ -r /proc/bootconfig ]; then
         sed 's/ = /=/;s/"//g' /proc/bootconfig
     fi
-} | tr ' ' '\n' | grep -E '^(androidboot|oplusboot)\.' >/run/caihong/abl-cmdline
+} | tr ' ' '\n' | grep -E '^((androidboot|oplusboot)\.|(msm_drm|oplus_bsp_tp_custom)\.dsi_display0=|pad\.project_id=)' >/run/caihong/abl-cmdline
 i=0
 until [ -b "$DISK" ]; do
     i=$((i+1))

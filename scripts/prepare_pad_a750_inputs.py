@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import tomllib
 
 from prepare_pad_touch_inputs import cells, digest, strings, tree
 
@@ -266,6 +267,10 @@ def main():
     if not scheduler:
         raise ValueError("Original GPU scheduling implementation is absent")
     zap_reservation, = describe_region(nodes, zap)["regions"]
+    board = tomllib.loads((ROOT / "board.toml").read_text(encoding="utf-8"))["installer"]
+    if zap_reservation["base"] != board["zap_base"] or zap_reservation["bytes"] < board["zap_bytes"]:
+        raise ValueError("GPU ZAP reservation differs from board.toml")
+    zap_reservation = {"base": board["zap_base"], "bytes": board["zap_bytes"]}
     record = dict(serial=capture["adb_serial"], model=gpu_model, chip_id=hex(chip_id),
                   stock_fdt=original, vendor_revision=CATALOG_REVISION, vendor_catalog_sha256=digest(catalog),
                   vendor_scheduler=scheduler[1].decode(),

@@ -29,10 +29,11 @@ def zap_nodes(size=8192, *, enabled=True, no_map=True):
 
 
 def installer_tools(directory, *, omit=()):
-    from tools.build_installer_img import COMMON_TOOLS, INSTALL_TOOLS
+    from tools.build_installer_img import COMMON_TOOLS, INSTALL_TOOLS, SHELL_COMMANDS, INSTALL_COMMANDS
     tool = directory / "stub-arm64"
     tool.write_bytes(b"synthetic-tool:recover-gpt")
-    return [f"{tool}:{name}" for name in (*COMMON_TOOLS, *INSTALL_TOOLS) if name not in omit]
+    commands = ["bin/" + name for name in SHELL_COMMANDS + INSTALL_COMMANDS]
+    return [f"{tool}:{name}" for name in (*COMMON_TOOLS, *INSTALL_TOOLS, *commands) if name not in omit]
 
 
 @cache
@@ -170,7 +171,8 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
         adt.extend(pack_adt_prop(key, val))
         if key == "local-mac-address":
             offsets["bt_mac"].append(val_off)
-    adt.extend(struct.pack("<II", 2, 0))
+    adt.extend(struct.pack("<II", 3, 0))
+    adt.extend(pack_adt_prop("sleep-disabled", struct.pack("<I", 1)))
     adt.extend(pack_adt_prop("name", b"defaults\0"))
     adt.extend(pack_adt_prop("opd2404-wifi-pcie", struct.pack("<I", 4)))
     return bytes(adt), offsets

@@ -404,8 +404,13 @@ def supplicant_cdhash(addon):
     return cdhash
 
 
+LEGACY_ACCOUNT_JOB = "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist"
+
+
 def require_board_userland(directory):
     base = Path(directory)
+    if (base / "addon" / LEGACY_ACCOUNT_JOB).exists():
+        raise ComplianceError("用户态包包含旧版全账户修改任务，请重建插件")
     for rel in [*(f"addon/{p}" for p in WIFI_SUPPLICANT),
                 *(f"{p}/report.json" for p in BOARD_PACKAGES)]:
         path = base / rel
@@ -426,6 +431,8 @@ def audit_kernel_args(value):
         for key, entry in value.items():
             if key == "wifi-aj":
                 raise ComplianceError("正式启动配置禁止 wifi-aj")
+            if key == "kern.maxvnodes" or (key == "sleep-disabled" and entry != 1):
+                raise ComplianceError(f"正式启动配置冲突 {key}")
             audit_kernel_args(entry)
     elif isinstance(value, list):
         for entry in value:
@@ -435,7 +442,9 @@ def audit_kernel_args(value):
             key, _, option = word.partition("=")
             if key == "wifi-aj":
                 raise ComplianceError("正式启动参数禁止 wifi-aj")
-            expected = {"ethernet": "1", "opd2404-wifi-pcie": "4",
+            if key == "kern.maxvnodes":
+                raise ComplianceError("正式启动参数禁止覆盖动态 vnode 缓存大小")
+            expected = {"sleep-disabled": "1", "ethernet": "1", "opd2404-wifi-pcie": "4",
                         "opd2404-a750-clock-observe": "1", "gpu-addon": "1"}
             if key in expected and option != expected[key]:
                 raise ComplianceError(f"正式启动参数冲突 {key}")
@@ -494,6 +503,11 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
 
     chosen_props = nodes[("chosen",)][3]
     defaults = nodes.get(("defaults",), (None, None, None, {}))[3]
+    off, size = defaults.get("sleep-disabled", (0, 0))
+    if size != 4 or int.from_bytes(data[off:off + size], "little") != 1:
+        raise ComplianceError("正式 ADT 必须保持 sleep-disabled=1")
+    if "kern.maxvnodes" in defaults:
+        raise ComplianceError("正式 ADT 禁止覆盖 XNU 动态 vnode 缓存大小")
     off, size = defaults.get("opd2404-wifi-pcie", (0, 0))
     if size != 4 or int.from_bytes(data[off:off + size], "little") != 4:
         raise ComplianceError("正式 ADT 需要 /defaults/opd2404-wifi-pcie=4")

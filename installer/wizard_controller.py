@@ -91,6 +91,11 @@ def probe_device():
     info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba,
                 userdata_first_lba=u_part.first_lba, userdata_index=u_part.index)
     if info["layout"] == "installed_v2":
+        if not pending:
+            try:
+                tablet_setup.verify_tablet_install(disk, info, table)
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+                info["install_unverified"] = str(exc)
         info.update(android_gib=u_part.size_bytes // GIB,
                     macos_gib=table.by_name("unixnu-data").size_bytes // GIB)
     return info
@@ -144,6 +149,7 @@ class WizardController:
             return self.screen == "host_usb"
 
     def welcome(self):
+        tablet_setup.boot_slot.check_restart(tablet_setup.RUN)
         self.info = info = self.device_info()
         self.kind = info["layout"]
         installed = self.kind == "installed_v2"
@@ -158,7 +164,8 @@ class WizardController:
                   slot=info.get("current_slot") or "",
                   ota_snapshot=int(ota_blocked_welcome),
                   can_upgrade=int(installed and not info.get("ota_snapshot_unknown")
-                                  and not info.get("restore_gpt_pending")),
+                                  and not info.get("restore_gpt_pending") and not info.get("install_unverified")),
+                  install_unverified=int(bool(info.get("install_unverified"))),
                   can_restore=int(installed))
 
     def _ota_blocked(self, *, allow_blank_restore: bool = False):
@@ -409,6 +416,8 @@ class WizardController:
                     self.review()
                     return
                 self.action = action
+                if self.info.get("install_unverified") and self.action != "restore":
+                    raise ValueError("新装未核实，禁止升级。" + self.info["install_unverified"])
                 if self.info.get("restore_gpt_pending") and self.action != "restore":
                     raise ValueError("检测到未完成的原厂 GPT 恢复，只能核实后继续恢复")
                 if self.kind == "installed_legacy":
@@ -449,7 +458,7 @@ class WizardController:
                 else:
                     self.welcome()
             elif name == "reboot" and event.get("target") in ("android", "macos", "fastboot"):
-                tablet_setup.boot_slot.check_hold()
+                tablet_setup.boot_slot.check_restart(tablet_setup.RUN)
                 self.reboot(event["target"])
         except f2fs_shrink.F2fsMetadataLockedError as exc:
             self.show("error", code="f2fs_locked", detail=str(exc)[:240])
@@ -461,7 +470,14 @@ class WizardController:
                 code = "ota_snapshot"
             else:
                 code = "runtime_error"
-            self.show("error", code=code, detail=msg[:240])
+            try:
+                tablet_setup.boot_slot.check_restart(tablet_setup.RUN)
+            except (RuntimeError, OSError) as hold:
+                code = "recovery_hold"
+                msg = str(hold) + "。" + msg
+                if (tablet_setup.RUN / tablet_setup.boot_slot.UNDO_DIR).is_dir():
+                    msg = "USB export-undo   /run/caihong/upgrade-undo   " + msg
+            self.show("error", code=code, detail=msg[:480])
         self.check_host()
 
     def run(self, stream):

@@ -76,6 +76,7 @@ struct pad_ui_state {
     int  ota_snapshot;
     char layout[32];
     int  can_upgrade;
+    int  install_unverified;
     int  can_restore;
 
     /* Action & storage */
@@ -110,7 +111,7 @@ struct pad_ui_state {
 
     /* Error & USB host takeover */
     char error_code[32];
-    char error_detail[256];
+    char error_detail[1536];
     char host_status[64];
 };
 

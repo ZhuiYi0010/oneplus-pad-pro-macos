@@ -8,7 +8,7 @@ import subprocess
 from typing import Protocol
 
 from tools import boot_hook
-from . import boot_guard, boot_slot
+from . import baseline, boot_guard, boot_slot
 from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot, parse_boot_header
 from .host import HostTransport, prepare_esp
 from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_at_esp_lba, plan_layout
@@ -193,6 +193,17 @@ def _verify_backup_with_slot(t, folder, info, current):
           and current.userdata_index == u_idx
           and all(table.partitions[i].raw == current.partitions[i].raw for i in range(1, u_idx)),
           "原厂 GPT 不匹配")
+    # Only userdata's last LBA may change in a legacy installation.
+    kind = detect_layout(current)
+    _need(current.userdata.raw[:40] == table.userdata.raw[:40]
+          and current.userdata.raw[48:] == table.userdata.raw[48:]
+          and current.last_usable_lba == table.last_usable_lba,
+          "原厂 GPT 不匹配，userdata 起点、标识或范围已改变")
+    if kind == "installed_v2":
+        expected = plan_at_esp_lba(table, current.by_name("unixnu-boot").first_lba).gpt
+        _need(_raw(current) == _raw(expected), "双系统 GPT 与原厂备份重建结果不匹配")
+    elif kind == "stock":
+        _need(_raw(current) == _raw(table), "原厂 GPT 已变化")
     for name in slot_triplet(slot):
         path = folder / (name + ".img")
         _need(0 < path.stat().st_size == t.partition_size(name), f"{name} 容量不符")
@@ -208,6 +219,53 @@ def _verify_backup_with_slot(t, folder, info, current):
 def _verify_backup(t, folder, info, current):
     table, hashes, _ = _verify_backup_with_slot(t, folder, info, current)
     return table, hashes
+
+
+def _check_versions(*records, require=False):
+    """Boot v4 can omit its OS version. Never invent missing evidence."""
+    majors = set()
+    for rec in records:
+        api = rec.get("android_api") or rec.get("api_level")
+        release = rec.get("os_version") or rec.get("android_major")
+        if not (api or release):
+            continue
+        baseline.check_android_version(dict(android_api=api, os_version=release))
+        if release:
+            majors.add(int(str(release).split(".")[0]))
+        if api and int(api) in (34, 35, 36):
+            majors.add(int(api) - 20)
+    _need(len(majors) <= 1, "Android 系统版本与启动镜像或备份不配套")
+    _need(not require or majors or any(r.get("android_api") for r in records),
+          "无法确认 Android 系统版本，请从原厂系统交接版本信息")
+
+
+def verify_install_boot(info, stock):
+    _check_versions(info, parse_boot_header(stock), require=True)
+
+
+def verify_restore_source(t, folder, info, slot, hashes, *, force=False):
+    # A normal installed Stage 0 image differs from the archived boot by design.
+    # Compare its reconstructed stock bytes, including the original footer.
+    if force:
+        return
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    recorded = manifest.get("baseline") or {}
+    _need(isinstance(recorded, dict), "原厂备份基线无效")
+    for name in slot_triplet(slot):
+        live = _full_read(t, name)
+        if name == slot_boot_partition(slot):
+            live = _stock(live)
+            header = parse_boot_header(live)
+            _check_versions(info, recorded, header)
+            for field in ("rollback_index", "security_patch"):
+                # Compare like sources. A boot patch month can differ from the system patch day.
+                expected, actual = recorded.get(field), header.get(field)
+                if expected is not None and actual is not None:
+                    _need(str(expected) == str(actual), f"备份 {field} 与原厂启动头不匹配")
+                if field == "rollback_index" and expected is not None and info.get(field) is not None:
+                    _need(str(info[field]) == str(expected), "Android 回滚索引与原厂备份不匹配")
+        _need(sha256(live) == hashes[name + ".img"],
+              f"当前槽位的 {name} 在安装后已被改写，旧备份与现有 Android 底包不配套，已中止恢复")
 
 
 def _backup(t, folder, info, gpt, supplied):
@@ -263,7 +321,7 @@ def _commit_boot(disk, boot, digest, stock, stock_digest, *, slot="a"):
     _need(file_sha256(stock) == stock_digest, "原厂启动备份已改变")
     try:
         _write(disk, part, boot, digest)
-    except Exception:
+    except BaseException:
         _write(disk, part, stock, stock_digest)
         raise
 
@@ -456,9 +514,27 @@ class _Transaction:
         _need(file_sha256(path) == digest, f"{path.name} 暂存摘要不符")
         return digest
 
+    def confirmed(self):
+        print(self.operation, "上次事务已完成，已复核分区表和引导文件，未重复写入")
+        return self.state
+
+    def check_outputs(self, esp_hash, boot_hash=None):
+        _need(esp_hash and self.t.digest("unixnu-boot", self.t.partition_size("unixnu-boot")) == esp_hash,
+              "历史记录与当前启动卷不符，需先核实已安装版本")
+        if boot_hash:
+            part = slot_boot_partition(self.slot)
+            _need(self.t.digest(part, self.t.partition_size(part)) == boot_hash,
+                  f"历史记录与当前 {part} 不符")
+            verify = getattr(self.t, "verify_boot_success", None)
+            if verify:
+                verify(self.slot)
+        guard = boot_guard.load(_full_read(self.t, "macos_nvram"))
+        _need(guard.slot >= 0, "启动守卫无有效记录，请先检查当前安装")
+
     def finish(self):
         self.step("complete", lambda: None)
-        print(self.operation, "完成")
+        with suppress(OSError):
+            print(self.operation, "完成")
         return self.state
 
 
@@ -506,13 +582,18 @@ def _install(tx):
     folder = work / "backup"
     tx.start(plan.gpt, folder, dict(hashes, erase=erase, boot_mode=mode))
     if "complete" in tx.state.completed_steps:
-        return tx.finish()
+        _need(mode != "stage0" or tx.state.details.get("prepare_boot"), "缺少历史引导摘要")
+        tx.check_outputs(tx.state.details.get("prepare_esp"), tx.state.details.get("prepare_boot"))
+        _need(t.digest("unixnu-root", paths["root_image"].stat().st_size) == hashes["root_image"],
+              "已安装根卷内容与原镜像不符")
+        return tx.confirmed()
     tx.step("backup", lambda: _backup(t, folder, tx.info, tx.before, paths.get("stock_boot_backup")))
     table, original = _verify_backup(t, folder, tx.info, tx.before)
     digest = file_sha256(folder / "manifest.json")
     _need(tx.state.details.setdefault("manifest_sha256", digest) == digest, "备份清单已更改")
     tx.state.save(work)
     _need(table == tx.before, "原 GPT 与备份不符")
+    verify_install_boot(tx.info, (folder / f"{boot_part}.img").read_bytes())
     hooked = work / "hooked.img"
     if mode == "stage0":
         stock = folder / f"{boot_part}.img"
@@ -570,12 +651,70 @@ def mark_transaction_slot(tx, backup_dir):
     marker = getattr(tx.t, "mark_boot_slot_successful", None)
     _need(callable(marker), "当前传输未提供启动槽双表验证")
 
-    def mark():
+    # Save intent before the last hardware operation. A stale completion
+    # record never substitutes for re-reading both GPT copies on resume.
+    state = tx.state
+    step = f"mark_{slot_boot_partition(tx.slot)}_successful"
+    pending = state.details.get("slot_commit_pending") or step in state.completed_steps
+    describe = getattr(tx.t, "describe_boot_slot", None)
+    if describe:
+        live = describe(tx.slot)
+        intent = state.details.setdefault("slot_intent", dict(live, backup=str(backup_dir)))
+        _need(live["before"] in (intent["before"], intent["after"])
+              and live["after"] == intent["after"], "引导盘与事务的原值和目标值均不符")
+    if not pending:
+        state.details["slot_commit_pending"] = True
+        try:
+            state.save(tx.work)
+        except BaseException:
+            state.details.pop("slot_commit_pending", None)
+            raise
+    try:
         changed = marker(tx.slot, backup_dir=backup_dir)
-        _need(type(changed) is bool, "启动槽未完成双表校验")
-        tx.state.details["boot_slot_changed"] = changed
+    except boot_slot.BootSlotDamagedError:
+        raise
+    except BaseException:
+        # An interrupt may also land between verified I/O and return to Python.
+        # Never undo ESP on an unknown outcome or an already committed slot.
+        if not pending and (not describe or describe(tx.slot)["before"] == intent["before"]):
+            state.details.pop("slot_commit_pending", None)
+        raise
+    _need(type(changed) is bool, "启动槽未完成双表校验")
+    if describe:
+        _need(describe(tx.slot)["before"] == intent["after"], "启动槽提交后双表与记录不匹配")
+    state.details["boot_slot_changed"] = changed or state.details.get("boot_slot_changed", False)
+    if step not in state.completed_steps:
+        state.completed_steps.append(step)
+    state.details.pop("slot_commit_pending", None)
+    state.save(tx.work)
 
-    tx.step(f"mark_{slot_boot_partition(tx.slot)}_successful", mark)
+
+INSTALL_RECEIPT_FORMAT = "opd2404-install-gpt-v1"
+INSTALL_RECEIPT = "::/EFI/CAIHONG/backup/install.json"
+
+
+def verify_installed_boot(t, info, table, esp, *, require_hook=False):
+    """Only a verified hook follows the optional erases in a tablet install."""
+    slot = normalize_slot(info["current_slot"])
+    listing = subprocess.check_output(["mdir", "-b", "-i", esp, "::/EFI/CAIHONG/backup/"])
+    has_receipt = any(line.strip().rsplit(b"/", 1)[-1].lower() == b"install.json"
+                      for line in listing.splitlines())
+    if not (has_receipt or require_hook):
+        return  # A manual tethered installation can have an unmodified boot.
+    if has_receipt:
+        raw = subprocess.check_output(["mcopy", "-i", esp, INSTALL_RECEIPT, "-"])
+        _need(0 < len(raw) <= 16384, "新装凭据大小异常")
+        record = json.loads(raw)
+        _need(isinstance(record, dict) and record.get("format") == INSTALL_RECEIPT_FORMAT
+              and record.get("action") == "install" and record.get("serial") == info["serial"]
+              and record.get("slot") == slot and record.get("disk_guid") == table.disk_guid
+              and record.get("planned_gpt") == _gpt_hash(table)
+              and type(record.get("keep_android_data")) is bool, "新装凭据与设备或分区表不符")
+    live = _full_read(t, slot_boot_partition(slot))
+    _need(boot_hook.inspect_boot(live)["hooked"], "分区表已提交，清理结果和启动挂接尚未确认")
+    if has_receipt and "boot_sha256" in record:
+        _need(sha256(live) == record["boot_sha256"], "启动镜像与安装凭据不一致")
+    t.verify_boot_success(slot)
 
 
 def _update(tx):
@@ -607,7 +746,11 @@ def _update(tx):
         inputs["previous_esp"] = _opt(opts, "previous_esp_digest")
     tx.start(tx.before, None, inputs)
     if "complete" in tx.state.completed_steps:
-        return tx.finish()
+        _need(not update_boot or tx.state.details.get("prepare_boot"), "缺少历史引导摘要")
+        tx.check_outputs(inputs["esp_image"] if "previous_esp" in inputs else tx.state.details.get("prepare_esp"),
+                         tx.state.details.get("prepare_boot"))
+        return tx.confirmed()
+    verify_install_boot(tx.info, _stock(_full_read(t, boot_part)))
     t.refresh(tx.before)
     _need(t.read_gpt() == _raw(tx.before), "更新前 GPT 不匹配")
     if bool(_opt(opts, "esp_preassembled", False)):
@@ -623,8 +766,12 @@ def _update(tx):
         esp = work / "prepared-esp.img"
         digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
         if hasattr(t, "esp_root_policy"):
-            _need(t.esp_root_policy(esp) == t.esp_root_policy(previous),
+            if "write_boot_esp" not in tx.state.completed_steps and not tx.state.details.get("writing_update"):
+                verify_installed_boot(t, tx.info, tx.before, previous)
+            policy = t.esp_root_policy(esp)
+            _need(policy == t.esp_root_policy(previous),
                   "升级镜像的根窗口与现有系统不一致")
+            t.verify_root_contents(tx.before, policy)
     if update_boot:
         old = work / "previous-boot.img"
         original = tx.stage("backup_boot", old, lambda: atomic_write(old, _full_read(t, boot_part)))
@@ -690,6 +837,9 @@ def _commit_update(tx, changes):
     # transaction can be ahead of its journal by exactly the in-flight step.
     done = state.completed_steps
     details = state.details
+    mark_step = f"mark_{slot_boot_partition(tx.slot)}_successful"
+    committed = details.get("slot_commit_pending") or mark_step in done
+    _need(not (committed and details.get("rolling_back")), "槽位状态与回滚日志冲突，需人工核实")
     residue = details.setdefault("rollback_residue", {})
     sources = {part: saved for _, part, _, saved, _, _ in changes}
     _need(details.setdefault("rollback_sources", sources) == sources, "恢复来源与原升级事务不符")
@@ -700,6 +850,7 @@ def _commit_update(tx, changes):
               file_sha256(old) == saved and file_sha256(new) == wanted,
               f"{part} 镜像、备份或分区容量不匹配")
         actual = t.digest(part, size)
+        _need(not committed or actual == wanted, f"槽位提交后 {part} 与目标不符，保留备份")
         if actual == saved:
             if step in done and saved != wanted:
                 _need(details.get("rolling_back"), f"{part} 已提交内容发生变化")
@@ -712,6 +863,10 @@ def _commit_update(tx, changes):
             if step not in done and actual == wanted:
                 done.append(step)
 
+    preserve = _opt(tx.opts, "prepare_undo")
+    if preserve:
+        state.save(tx.work)
+        preserve(tx.work)
     writing = None
     try:
         if details.get("rolling_back"):
@@ -736,7 +891,10 @@ def _commit_update(tx, changes):
     except boot_slot.BootSlotDamagedError:
         # Leave the ESP (including boot-LUN backups) and all undo sources intact.
         raise
-    except Exception as error:
+    except BaseException as error:
+        if committed or details.get("slot_commit_pending") or mark_step in done:
+            raise UpdateRollbackError(
+                f"启动槽提交后事务尚未确认，已保留新分区和备份，请核实两表并重试原事务。{error}") from error
         details["rolling_back"] = True
         if "complete" in done:
             done.remove("complete")
@@ -760,7 +918,7 @@ def _commit_update(tx, changes):
                 residue.pop(part, None)
                 if step in done:
                     done.remove(step)
-            except Exception as rollback_error:
+            except BaseException as rollback_error:
                 failures.append(f"{part} {rollback_error}")
                 if restoring or step == writing:
                     with suppress(Exception):
@@ -770,6 +928,9 @@ def _commit_update(tx, changes):
         if not failures:
             details.pop("writing_update", None)
             details.pop("rolling_back", None)
+            release = _opt(tx.opts, "finish_undo")
+            if release:
+                release()
         try:
             state.save(tx.work)
         except OSError as save_error:
@@ -787,6 +948,8 @@ def _restore(tx):
     folder = Path(_opt(opts, "backup"))
     table, hashes, target_slot = _verify_backup_with_slot(t, folder, tx.info, tx.before)
     triplet = slot_triplet(target_slot)
+    force = _opt(opts, "allow_mismatched_baseline") is True
+    verify_restore_source(t, folder, tx.info, target_slot, hashes, force=force)
     print(f"恢复 {'、'.join(triplet)}，恢复 GPT，清除 userdata 和 metadata")
     if not tx.execute:
         print("只读预览")
@@ -796,24 +959,17 @@ def _restore(tx):
         t.check_metadata_target()
     tx.start(table, folder, dict(manifest=file_sha256(folder / "manifest.json")))
     if "complete" in tx.state.completed_steps:
-        return tx.finish()
+        for name in triplet:
+            _need(t.digest(name, t.partition_size(name)) == hashes[name + ".img"],
+                  f"历史恢复记录与 {name} 不符，禁止重复清除")
+        return tx.confirmed()
     erased_meta = "erase_metadata" in tx.state.completed_steps
     live_restore = t.query()
     _need(live_restore["serial"] == tx.info["serial"], "恢复设备序列号已改变")
     _need(t.read_gpt() == tx.live, "恢复前 GPT 发生变化")
     _preflight(live_restore, expected_slot=target_slot,
                allow_erased_metadata=erased_meta or tx.blank_restore)
-    if not bool(_opt(opts, "allow_mismatched_baseline")):
-        for companion_part in triplet[:2]:
-            if "restore_" + companion_part in tx.state.completed_steps:
-                continue
-            live_digest = sha256(_full_read(t, companion_part))
-            _need(
-                live_digest == hashes[companion_part + ".img"],
-                f"当前槽位的 {companion_part} 在安装后已被系统更新改写，旧备份与现有 Android 底包不配套；"
-                "为防止混刷无法启动已中止恢复（请先刷回配套原厂引导，或在电脑端命令行使用 "
-                "restore-android --allow-mismatched-baseline 强制写回旧备份引导）",
-            )
+    verify_restore_source(t, folder, live_restore, target_slot, hashes, force=force)
     for name in triplet:
         filename = name + ".img"
         if "restore_" + name in tx.state.completed_steps:

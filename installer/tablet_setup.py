@@ -321,10 +321,6 @@ def device_info(*, allow_erased_metadata: bool = False):
         slot = ""
     device_firmware.verify_panel_selection(cmdline_text)
     fields = [token.split("=", 1) for token in cmdline_text.split() if "=" in token]
-    projects = {v for k, v in fields if k in ("oplusboot.prjname", "androidboot.project_name") and v}
-    if len(projects) > 1 or not projects.issubset(layout.CFG["supported_project_ids"]):
-        raise ValueError("设备项目号与板级配置不匹配")
-    project = next(iter(projects), None)
     models = {v for k, v in fields if k == "androidboot.model" and v}
     socs = {v for k, v in fields if k in ("androidboot.soc_model", "oplusboot.soc_model") and v}
     # The installer's own DT describes the target, not the physical SKU.
@@ -347,15 +343,27 @@ def device_info(*, allow_erased_metadata: bool = False):
     handed_off = {}
     if is_live_tablet:
         cmdline = _read(Path("/proc/cmdline"))
-        for key in ("android_api", "os_version", "wifi_sha256", "source_model"):
+        for key in ("android_api", "os_version", "wifi_sha256", "source_model", "firmware_sha256", "project_id"):
             values = [arg.partition("=")[2] for arg in cmdline.split() if arg.partition("=")[0] == "pad." + key]
             if values:
                 if len(values) != 1 or not values[0]:
                     raise ValueError("平板启动参数缺值或重复")
                 handed_off[key] = values[0]
+    properties = {}
+    for key in device_firmware.PROJECT_PROPS:
+        with suppress(FileNotFoundError):
+            properties[key] = (Path("/proc/device-tree") / key).read_bytes()
+    project = device_firmware.resolve_project(
+        cmdline_text + " pad.project_id=" + handed_off.get("project_id", ""), properties)
+    if project and project not in layout.CFG["supported_project_ids"]:
+        raise ValueError("设备项目号与板级配置不匹配")
     source = handed_off.get("source_model")
     if source:
         models.add(source)
+    # Only the explicitly shared template can disagree with the host SKU.
+    if (source and dt_models == {"OPD2404"} and "ONEPLUS PAD PRO OPD2404" in dt
+            and "ONEPLUS,OPD2404" in dt and "QCOM,SM8650" in dt):
+        dt_models.clear()
     if len(models) > 1 or (models and (not models.issubset(layout.CFG["supported_models"])
                                       or (dt_models and models != dt_models))):
         raise ValueError("启动参数中的机型与本机识别结果不一致")
@@ -375,6 +383,7 @@ def device_info(*, allow_erased_metadata: bool = False):
             version[key] = value
     return dict(serial=serial, model=model, current_slot=slot, soc=next(iter(socs), None), project_id=project, **version,
                 source_model=model or None, wifi_sha256=handed_off.get("wifi_sha256"),
+                firmware_sha256=handed_off.get("firmware_sha256"),
                 ota_snapshot_pending=ota_pending,
                 ota_snapshot_unknown=ota_unknown,
                 ota_unknown_reason=ota_reason,
@@ -477,8 +486,13 @@ def read_layout_for_restore(disk, info, raw):
     return before, record
 
 
-INSTALL_RECEIPT_FORMAT = "opd2404-install-gpt-v1"
-INSTALL_RECEIPT = "::/EFI/CAIHONG/backup/install.json"
+INSTALL_RECEIPT_FORMAT = executor.INSTALL_RECEIPT_FORMAT
+INSTALL_RECEIPT = executor.INSTALL_RECEIPT
+
+
+def verify_tablet_install(disk, info, table):
+    disk.check_esp_mapping(table)
+    executor.verify_installed_boot(disk, info, table, disk.node("unixnu-boot"), require_hook=True)
 
 
 def read_interrupted_install(disk, info, raw):
@@ -515,12 +529,14 @@ def recover_install_gpt(expected):
     """Explicitly confirmed GPT repair only. Never erase or hook boot here."""
     disk = LocalDisk()
     with work_lock(RUN):
+        boot_slot.check_restart(RUN)
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("提交前磁盘必须只读")
         before, target, record = read_interrupted_install(disk, disk.query(), disk.read_gpt())
         if not expected or record != expected:
             raise ValueError("确认期间新装检查点发生变化")
         disk.require_recovery()
+        (RUN / boot_slot.RELOCK).touch(exist_ok=False)
         try:
             _run("blockdev", "--setrw", DISK)
             live = disk.query()
@@ -533,6 +549,7 @@ def recover_install_gpt(expected):
             _run("blockdev", "--setro", DISK)
             if _run("blockdev", "--getro", DISK) != "1":
                 raise RuntimeError("修复后磁盘只读锁回读失败")
+            (RUN / boot_slot.RELOCK).unlink()
 
 
 def _verify_esp_backup(node, folder, slot):
@@ -693,12 +710,12 @@ class LocalDisk:
 
     def check_update_mapping(self, table):
         self.check_esp_mapping(table)
-        part = table.by_name("macos_nvram")
-        node = self.node(part.name)
-        if (node.name != f"sda{part.index}" or self.partition_size(part.name) != part.size_bytes
-                or int(_read(Path("/sys/class/block") / node.name / "start")) * 512 != part.first_lba * layout.SECTOR):
-            raise ValueError("启动计数分区映射已变化")
-
+        for name in ("macos_nvram", "unixnu-root"):
+            part = table.by_name(name)
+            node = self.node(name)
+            if (node.name != f"sda{part.index}" or self.partition_size(name) != part.size_bytes
+                    or int(_read(Path("/sys/class/block") / node.name / "start")) * 512 != part.first_lba * layout.SECTOR):
+                raise ValueError(f"升级分区映射已变化 {name}")
 
     def check_esp_mapping(self, table):
         part = table.by_name("unixnu-boot")
@@ -774,9 +791,21 @@ class LocalDisk:
         parent, sector, expected = boot_slot.resolve_sysfs_boot_partition(self.node("boot_" + slot))
         other, other_sector, inactive = boot_slot.resolve_sysfs_boot_partition(
             self.node("boot_b" if slot == "a" else "boot_a"))
+        if parent.name == DISK.name:
+            raise ValueError("引导盘不能与重分区主盘共用 LUN")
         if (parent, sector) != (other, other_sector) or not parent.is_block_device():
             raise ValueError("两槽引导盘映射不一致")
         return parent, sector, expected, inactive
+
+    def describe_boot_slot(self, slot):
+        parent, sector, expected, other = self._boot_mapping(slot)
+        with closing(boot_slot.DirectSectorDisk(parent, sector, read_only=True)) as disk:
+            return boot_slot.describe_slot(boot_slot.read_boot_pair(disk, slot, expected, other), expected[0])
+
+    def verify_boot_success(self, slot):
+        parent, sector, expected, other = self._boot_mapping(slot)
+        with closing(boot_slot.DirectSectorDisk(parent, sector, read_only=True)) as disk:
+            boot_slot.verify_success(boot_slot.read_boot_pair(disk, slot, expected, other), expected[0])
 
     def preflight_boot_slot(self, slot):
         parent, sector, expected, other = self._boot_mapping(slot)
@@ -807,7 +836,7 @@ class LocalDisk:
                         _run("blockdev", "--setro", parent)
                         if _run("blockdev", "--getro", parent) != "1":
                             raise RuntimeError("只读状态不符")
-                    except Exception as exc:
+                    except BaseException as exc:
                         raise boot_slot.BootSlotDamagedError(
                             f"引导盘 {parent} 只读锁恢复失败，需核对双表，请勿重启或关机") from exc
 
@@ -1087,6 +1116,40 @@ class TabletRuntime:
                 self.stage_sink = None
                 self.progress_lost = True
 
+    def undo_index(self):
+        if self.session:
+            raise ValueError("事务仍在进行")
+        folder = RUN / boot_slot.UNDO_DIR
+        with work_lock(RUN):
+            record = json.loads((folder / "install-state.json").read_bytes())
+            files = {}
+            for name in boot_slot.UNDO_FILES:
+                path = folder / name
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f"升级恢复材料缺失 {name}")
+                files[name] = dict(size=path.stat().st_size, sha256=file_sha256(path))
+            return dict(serial=record["serial"], slot=record["details"]["slot"],
+                        files=files, disk_guid=record["disk_guid"])
+
+    def _prepare_undo(self, work):
+        # Reserve all four links *before* the first destructive write.
+        dest = RUN / boot_slot.UNDO_DIR
+        dest.mkdir(mode=0o700)
+        try:
+            for name in boot_slot.UNDO_FILES:
+                path = self.previous_esp if name == "previous-esp.fat" else work / name
+                os.link(path, dest / name)
+        except BaseException:
+            self._drop_undo()
+            raise
+
+    @staticmethod
+    def _drop_undo():
+        dest = RUN / boot_slot.UNDO_DIR
+        for name in boot_slot.UNDO_FILES:
+            (dest / name).unlink(missing_ok=True)
+        dest.rmdir()
+
     def recovery_index(self):
         if not self.session or self.writable or self.assembled:
             raise ValueError("仅允许在只读预检后导出本次原厂备份")
@@ -1098,6 +1161,7 @@ class TabletRuntime:
                         "sha256": file_sha256(self.backup / name)} for name in names}
         return dict(action=self.action, serial=self.device["serial"], slot=self.slot,
                     wifi_sha256=self.device.get("wifi_sha256"),
+                    firmware_sha256=self.device.get("firmware_sha256"),
                     model=self.device.get("source_model"), project_id=self.device.get("project_id"),
                     disk_guid=self.before.disk_guid, original_gpt=executor._gpt_hash(self.before),
                     planned_gpt=executor._gpt_hash(self.after), files=files,
@@ -1244,8 +1308,10 @@ class TabletRuntime:
                 _run("blockdev", "--setro", DISK)
                 if _run("blockdev", "--getro", DISK) != "1":
                     raise RuntimeError("磁盘只读锁回读失败")
+                (RUN / boot_slot.RELOCK).unlink(missing_ok=True)
                 self.writable = False
                 self.read_only = True
+                self.lock_failure = None
         except Exception as exc:
             self.read_only = False
             self.lock_failure = str(exc)
@@ -1287,17 +1353,22 @@ class TabletRuntime:
 
     def reboot(self, mode):
         with work_lock(RUN):
-            boot_slot.check_hold()
+            boot_slot.check_restart(RUN)
             os.sync()
             if mode == "fastboot":
                 _run("reboot-bootloader")
             else:
-                if mode in ("android", "macos") and shutil.which("boot-switch"):
-                    subprocess.run(["boot-switch", "set-next", mode], check=False, stdin=subprocess.DEVNULL)
+                if mode in ("android", "macos"):
+                    table = executor._parse(self.info(), self.disk.read_gpt())
+                    if layout.detect_layout(table) == "stock":
+                        if mode != "android":
+                            raise ValueError("恢复原厂后只能进入 Android")
+                    else:
+                        _run("boot-switch", "set-next", mode)
                 _run("reboot", "-f")
 
     def _begin(self, params):
-        boot_slot.check_hold()
+        boot_slot.check_restart(RUN)
         if self.writable or self.session is not None or params.get("confirmed") is not True:
             raise ValueError("需要明确确认安装事务")
         action = params["action"]
@@ -1342,6 +1413,7 @@ class TabletRuntime:
         self.session = ExitStack()
         self.windows = ExitStack()
         self.session.enter_context(work_lock(RUN))
+        boot_slot.check_restart(RUN)
         self.work = Path(self.session.enter_context(tempfile.TemporaryDirectory(dir=RUN)))
         self.backup = self.work / "backup"
         self.backup.mkdir()
@@ -1358,6 +1430,8 @@ class TabletRuntime:
             self.before = executor._parse(self.device, self.initial_gpt)
         data_gib, android_gib = params.get("data_gib"), params.get("android_gib")
         self.after = checked_layout(self.device, self.before, action, data_gib, android_gib)
+        if action == "upgrade" and isinstance(self.disk, LocalDisk):
+            verify_tablet_install(self.disk, self.device, self.before)
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("安装前磁盘必须只读")
         self.read_only = True
@@ -1407,15 +1481,22 @@ class TabletRuntime:
             self.slot = executor._check_manifest_slot(manifest, self.device)
             for name in (*executor.GPT_FILES, *executor.slot_boot_files(self.slot)):
                 _run("mcopy", "-i", esp, prefix + name, self.backup)
-            original, _ = executor._verify_backup(self.disk, self.backup, self.device, self.before)
+            original, backup_hashes = executor._verify_backup(self.disk, self.backup, self.device, self.before)
             if action == "restore":
                 self.after = original
+                executor.verify_restore_source(self.disk, self.backup, self.device, self.slot, backup_hashes)
                 if self.resume_receipt:
                     self._verify_restore_commit()
                 if isinstance(self.disk, LocalDisk) and not self.resume_receipt and not shutil.which("blkdiscard"):
                     raise ValueError("恢复前缺少 blkdiscard")
-        if action != "restore" and isinstance(self.disk, LocalDisk):
-            self.disk.preflight_boot_slot(self.slot)
+        if action != "restore":
+            boot_name = executor.slot_boot_partition(self.slot)
+            stock = (self.backup / (boot_name + ".img")).read_bytes()
+            executor.verify_install_boot(self.device, stock)
+            if action == "upgrade":
+                executor.verify_restore_source(self.disk, self.backup, self.device, self.slot, backup_hashes)
+            if isinstance(self.disk, LocalDisk):
+                self.disk.preflight_boot_slot(self.slot)
         if action != "restore" and self._needs_hardware():
             fw = self.work / "firmware"
             self.fw_blobs = device_firmware.verify_required_firmware(
@@ -1425,9 +1506,16 @@ class TabletRuntime:
                 device_firmware.verify_live_fdt_zap_compatibility(
                     Path("/sys/firmware/fdt").read_bytes(), self.fw_blobs["opd2404-a750-zap-fw"])
                 expected = self.device.get("wifi_sha256")
-                if expected:
+                summary = self.device.get("firmware_sha256")
+                if self.pre_shrunk_volume and not (summary and expected):
+                    raise ValueError("缺少在线预缩容的固件交接记录，请重新从 Android 启动安装器")
+                if expected or summary:
                     wifi = self.backup / "addon/firmware/ath12k/WCN7850/hw2.0"
                     files = {name: (wifi / name).read_bytes() for name in device_firmware.WIFI_FIRMWARE}
+                    addon = self.backup / "addon" / device_firmware.VPU_ADDON
+                    vpu = addon.read_bytes() if addon.is_file() else None
+                    if summary and device_firmware.firmware_digest(self.fw_blobs, files, vpu) != summary:
+                        raise ValueError("平板触控、图形、视频或无线固件与在线检查记录不一致")
                     if device_firmware.wifi_digest(files) != expected:
                         raise ValueError("平板选用的无线固件与本次预缩容记录不一致")
         self.release = self.work / "release"
@@ -1472,13 +1560,14 @@ class TabletRuntime:
             expected_slot=self.slot,
             allow_erased_metadata=(self.metadata_erased or allow_blank_restore),
         )
-        for field in ("serial", "source_model", "project_id", "android_api", "os_version", "wifi_sha256"):
+        for field in ("serial", "source_model", "project_id", "android_api", "os_version", "wifi_sha256", "firmware_sha256"):
             if self.device.get(field) != current.get(field):
                 raise ValueError(f"平板身份或交接信息已改变 {field}")
         if self.disk.read_gpt() != self.initial_gpt:
             raise ValueError("磁盘布局已改变")
         if not self.writable:
             # 即使工具在切换后返回错误，也必须进入只读锁回流程。
+            (RUN / boot_slot.RELOCK).touch(exist_ok=False)
             self.read_only = False
             self.writable = True
             _run("blockdev", "--setrw", DISK)
@@ -1737,8 +1826,9 @@ class TabletRuntime:
                 # Preserve the already verified dump without a second 1 GiB
                 # copy. Publishing replaces boot.fat with a different inode.
                 if isinstance(self.disk, LocalDisk):
+                    self.disk.check_update_mapping(self.before)
                     policy = root_policy.load(local.stage / "root.vroot", check_tables=False)
-                    root_policy.check_windows(self.disk.node("unixnu-root"), policy)
+                    root_policy.check_windows(self.disk.node("unixnu-root"), policy, verify_images=True)
                 self.previous_esp = self.work / "previous-esp.fat"
                 os.link(self.work / "boot.fat", self.previous_esp)
                 self.previous_esp_digest = file_sha256(self.previous_esp)
@@ -1756,6 +1846,7 @@ class TabletRuntime:
                 _run("mcopy", "-o", "-i", esp, item, "::/EFI/CAIHONG/backup/")
         if self.action == "install" and isinstance(self.disk, LocalDisk):
             receipt = dict(self._backup_index(), format=INSTALL_RECEIPT_FORMAT,
+                           boot_sha256=file_sha256(boot),
                            stages=["backup_verified"], keep_android_data=self.keep_android_data)
             marker = self.work / "install.json"
             atomic_write(marker, json.dumps(receipt, sort_keys=True).encode())
@@ -1798,21 +1889,23 @@ class TabletRuntime:
         if any(file_sha256(p) != self.hashes[p.name] for p in (esp, boot)):
             raise ValueError("待提交的启动镜像发生变化")
         if self.action == "upgrade":
+            retained = RUN / boot_slot.UNDO_DIR
             try:
                 executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True,
+                                                    prepare_undo=self._prepare_undo,
+                                                    finish_undo=self._drop_undo,
                                                     previous_esp=self.previous_esp,
                                                     previous_esp_digest=self.previous_esp_digest))
             except (executor.UpdateRollbackError, boot_slot.BootSlotDamagedError) as exc:
-                # close() removes the session's TemporaryDirectory. Retain only
-                # recovery material, on the same tmpfs, without duplicating ESP.
-                retained = Path(tempfile.mkdtemp(prefix="upgrade-undo-", dir=RUN))
-                try:
-                    for path in (self.previous_esp, opts["work"] / "previous-guard.img",
-                                 opts["work"] / "previous-boot.img", opts["work"] / "install-state.json"):
-                        os.link(path, retained / path.name)
-                except OSError as preserve_error:
-                    raise RuntimeError(f"{exc}，未完整保留恢复材料 {retained} {preserve_error}") from exc
-                raise RuntimeError(f"{exc}，请勿重启，先导出内存中的升级前备份 {retained}") from exc
+                # Keep the pre-write log even if tmpfs is too full to refresh it.
+                if retained.is_dir():
+                    with suppress(OSError):
+                        atomic_write(retained / "install-state.json",
+                                     (opts["work"] / "install-state.json").read_bytes())
+                    raise RuntimeError(f"请勿重启，先用 export-undo 导出 {retained}。{exc}") from exc
+                raise
+            if retained.is_dir():
+                self._drop_undo()
             self._record_stage("upgrade_committed")
             return
         tx = executor._Transaction(self.disk, opts, "install", opts["work"])
@@ -1874,6 +1967,10 @@ class TabletRuntime:
         try:
             if verb == "lock-disk":
                 self.close()
+                if (RUN / boot_slot.RELOCK).exists():
+                    with work_lock(RUN):
+                        self.writable = True
+                        self._lock_read_only()
             elif verb == "unlock-disk":
                 self._begin(params)
             elif verb == "wifi-setup" and not self.session:

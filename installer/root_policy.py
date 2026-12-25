@@ -139,25 +139,33 @@ def load(path, *, check_tables=True, kernel=None):
     return objects
 
 
+def validate_index(header, capacity, objects):
+    windows = []
+    _need(len(header) == SECTOR and hashlib.sha256(header[:-32]).digest() == header[-32:],
+          "根窗口索引摘要错误")
+    magic, version, count, end = struct.unpack_from("<8sIIQ", header)
+    _need(magic == b"SHNGROOT" and count == len(objects) and version == (2 if count == 6 else 1)
+          and end <= min(capacity, CFG["root_gib"] << 30), "根窗口索引无效")
+    cursor = MIB
+    remaining = objects.copy()
+    for i in range(count):
+        raw, start, length, unit, flags, digest = struct.unpack_from("<32sQQII32s", header, 24 + i * 128)
+        name = raw.rstrip(b"\0").decode("ascii")
+        _need((i < len(NAMES)) == (name in NAMES)
+              and remaining.pop(name, None) == (length, digest) and start == cursor
+              and (unit, flags) == ((512, 1) if name in NAMES else (SECTOR, 3))
+              and start + length <= end, f"根窗口与策略不匹配 {name}")
+        cursor += (length + MIB - 1) // MIB * MIB
+        windows.append((name, start, length, digest))
+    _need(not remaining and cursor == end, "根窗口边界不符")
+    return windows
+
+
 def check_windows(path, objects, *, verify_images=False):
     """Read the header and external tables from the target, without writing it."""
     with Path(path).open("rb") as stream:
         header = stream.read(SECTOR)
-        _need(len(header) == SECTOR and hashlib.sha256(header[:-32]).digest() == header[-32:],
-              "根窗口索引摘要错误")
-        magic, version, count, end = struct.unpack_from("<8sIIQ", header)
-        _need(magic == b"SHNGROOT" and count == len(objects) and version == (2 if count == 6 else 1)
-              and end <= min(stream.seek(0, 2), CFG["root_gib"] << 30), "根窗口索引无效")
-        cursor = MIB
-        remaining = objects.copy()
-        for i in range(count):
-            raw, start, length, unit, flags, digest = struct.unpack_from("<32sQQII32s", header, 24 + i * 128)
-            name = raw.rstrip(b"\0").decode("ascii")
-            _need((i < len(NAMES)) == (name in NAMES)
-                  and remaining.pop(name, None) == (length, digest) and start == cursor
-                  and (unit, flags) == ((512, 1) if name in NAMES else (SECTOR, 3))
-                  and start + length <= end, f"根窗口与策略不匹配 {name}")
-            cursor += (length + MIB - 1) // MIB * MIB
+        for name, start, length, digest in validate_index(header, stream.seek(0, 2), objects):
             if verify_images or name not in NAMES:
                 stream.seek(start)
                 actual = hashlib.sha256()
@@ -167,4 +175,3 @@ def check_windows(path, objects, *, verify_images=False):
                     actual.update(chunk)
                     length -= len(chunk)
                 _need(actual.digest() == digest, f"根窗口内容错误 {name}")
-        _need(not remaining and cursor == end, "根窗口边界不符")

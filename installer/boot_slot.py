@@ -11,6 +11,7 @@
 from collections import namedtuple
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import mmap
 import os
 from pathlib import Path
@@ -258,6 +259,24 @@ def read_boot_pair(disk, slot, expected_part, other_part=None):
     return backup, primary
 
 
+def describe_slot(copies, number):
+    """Bind retries to both GPT copies, including bytes outside the selected entry."""
+    def fingerprint(pair):
+        return [hashlib.sha256(copy.header + copy.entries).hexdigest() for copy in pair]
+
+    value = copies[0].entries[copies[0].slot_byte_offset(number)]
+    target = compute_marked_slot_byte(value)
+    after = [copy.with_slot_byte(number, target) for copy in copies]
+    return dict(number=number, original=value, wanted=target,
+                before=fingerprint(copies), after=fingerprint(after))
+
+
+def verify_success(copies, number):
+    for copy in copies:
+        value = copy.entries[copy.slot_byte_offset(number)]
+        _need(value == compute_marked_slot_byte(value), "当前启动槽尚未标记成功")
+
+
 def mark_boot_slot(disk, *, slot: str, expected_part: tuple[int, int, int],
                    other_part=None, backup_cb=None) -> bool:
     """True 表示已写入并验证，False 仅表示两表已验证成功且无需修改。"""
@@ -354,6 +373,19 @@ def resolve_sysfs_boot_partition(part_node: Path, *, sys_block_root: Path = Path
     return parent_dev, sector, (part_num, first_lba, first_lba + count_lba - 1)
 
 
+UNDO_DIR = "upgrade-undo"
+UNDO_FILES = ("previous-esp.fat", "previous-guard.img", "previous-boot.img", "install-state.json")
+RELOCK = "disk-writable"
+
+
+def check_restart(root=Path("/run/caihong")):
+    check_hold()
+    if (root / UNDO_DIR).exists():
+        raise BootSlotDamagedError(f"请勿重启，先通过 USB 导出 {root / UNDO_DIR}")
+    if (root / RELOCK).exists():
+        raise BootSlotDamagedError("磁盘只读状态尚未核实，请勿重启或继续写入")
+
+
 def check_hold(hold_path=None):
     path = HOLD_PATH if hold_path is None else Path(hold_path)
     try:
@@ -386,4 +418,7 @@ def hold_during_write(path):
     finally:
         # A full tmpfs must not turn a failed diagnostic write into permission to reboot.
         if release:
-            path.unlink()
+            try:
+                path.unlink()
+            except OSError as exc:
+                raise BootSlotDamagedError(f"无法解除引导盘保护，请勿重启或关机。{exc}") from exc

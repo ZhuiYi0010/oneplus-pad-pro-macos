@@ -18,7 +18,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import baseline
+from installer import baseline, layout
 
 FDT_MAGIC = 0xD00DFEED
 DTBO_MAGIC = 0xD7B7AB1E
@@ -32,8 +32,8 @@ LP_BLOCK_DEVICE_STRUCT = struct.Struct("<QIIQ36sI")
 SUPPORTED_GMU_HFI_VERSION = 0x20060001
 GMU_DTCM_HFI_VERSION_ADDR = 0x10004000 + 0xFFC * 4
 GMU_REGIONS = ((0, 0x4000, 1), (0x4000, 0xFFC000, 2), (0x10004000, 0x4000, 3))
-PAD_ZAP_PHYSICAL_BASE = 0x9B09A000
-PAD_ZAP_PHYSICAL_BYTES = 0x2000
+PAD_ZAP_PHYSICAL_BASE = layout.CFG["zap_base"]
+PAD_ZAP_PHYSICAL_BYTES = layout.CFG["zap_bytes"]
 BT_FIRMWARE_MIN_BYTES = 64
 BT_FIRMWARE_MAX_BYTES = 2 << 20
 NVT_MAX_PARTITIONS = 64
@@ -485,26 +485,40 @@ def validate_bt_firmware_blob(payload: bytes, label: str = "蓝牙固件") -> No
         raise ValueError(f"{label}大小 {size} 字节超出驱动要求的 [{BT_FIRMWARE_MIN_BYTES}, {BT_FIRMWARE_MAX_BYTES}] 范围")
 
 
+class TouchConflict(ValueError):
+    """Ambiguous live evidence must never turn into a fallback."""
+
+
+def _enabled(nodes, path):
+    while True:
+        if nodes.get(path, {}).get("status", b"okay").rstrip(b"\0") not in (b"ok", b"okay"):
+            return False
+        if path == "/":
+            return True
+        path = path.rpartition("/")[0] or "/"
+
+
 def _extract_nt36532_from_fdt(fdt_bytes: bytes) -> bytes | None:
-    fallback: bytes | None = None
-    for node_path, props in _iter_fdt_nodes(fdt_bytes):
-        status = props.get("status")
-        if status is not None and status not in (b"ok\0", b"okay\0"):
-            continue
+    nodes = dict(_iter_fdt_nodes(fdt_bytes))
+    tiers = (set(), set())
+    for path, props in nodes.items():
         payload = props.get("firmware-data-0")
-        if not payload or len(payload) < 65536:
+        if not payload or not _enabled(nodes, path):
             continue
-        raw_compat = props.get("compatible")
-        if raw_compat is not None:
-            if b"novatek,nf_nt36532" in raw_compat.split(b"\0"):
-                validate_nt36532_firmware(payload)
-                return payload
-            continue
-        leaf = node_path.rsplit("/", 1)[-1].lower()
-        if fallback is None and leaf.startswith("nt36532"):
+        compat = props.get("compatible")
+        if compat is not None:
+            if b"novatek,nf_nt36532" in compat.split(b"\0"):
+                tiers[0].add(payload)
+        elif path.rsplit("/", 1)[-1].lower().startswith("nt36532"):
+            tiers[1].add(payload)
+    for tier in tiers:
+        if len(tier) > 1:
+            raise TouchConflict("同一设备树存在多个不同的 NT36532 固件")
+        if tier:
+            payload = next(iter(tier))
             validate_nt36532_firmware(payload)
-            fallback = payload
-    return fallback
+            return payload
+    return None
 
 
 PANEL_NAME = "mdss_dsi_panel_csot_nt36532_2120_3000_dual_dsc_144hz_vid"
@@ -532,16 +546,26 @@ def verify_display_profile(fdt_bytes):
         if path == "/memory" or path.startswith("/memory@"):
             if "ddr_device_type" in props and props["ddr_device_type"] != struct.pack(">I", 8):
                 raise ValueError("本机 DDR 类型不匹配 SM8650 UBWC 配置")
-    mdp = nodes.get("/soc/qcom,mdss_mdp@ae00000", {})
-    for key, expected in (("ubwc-swizzle", 6), ("macrotile-mode", 1), ("ubwc-static", 1),
-                          ("ubwc-version", 0x40030001)):
-        data = mdp.get("qcom,sde-" + key)
-        if data is not None and data != struct.pack(">I", expected):
-            raise ValueError(f"本机 UBWC 配置不匹配 {key}")
-    banks = mdp.get("qcom,sde-highest-bank-bit")
-    if banks is not None and (len(banks) % 8 or
-                              [b for d, b in struct.iter_unpack(">II", banks) if d == 8] != [3]):
-        raise ValueError("本机 UBWC bank 不匹配")
+    for path, mdp in nodes.items():
+        if not _enabled(nodes, path):
+            continue
+        compat = mdp.get("compatible", b"").split(b"\0")
+        display = (re.fullmatch(r"(?:qcom,)?(?:mdss[_-]mdp|display-controller|dpu)@0*ae00000",
+                                path.rsplit("/", 1)[-1].lower()) or
+                   any(c in (b"qcom,sde-kms", b"qcom,mdss_mdp", b"qcom,sm8650-dpu") for c in compat) or
+                   any(k.startswith(("qcom,sde-ubwc-", "qcom,sde-highest-bank-bit", "qcom,sde-macrotile-mode"))
+                       for k in mdp))
+        if not display:
+            continue
+        for key, expected in (("ubwc-swizzle", 6), ("macrotile-mode", 1), ("ubwc-static", 1),
+                              ("ubwc-version", 0x40030001)):
+            data = mdp.get("qcom,sde-" + key)
+            if data is not None and data != struct.pack(">I", expected):
+                raise ValueError(f"本机 UBWC 配置不匹配 {key}")
+        banks = mdp.get("qcom,sde-highest-bank-bit")
+        if banks is not None and (len(banks) % 8 or
+                                  [b for d, b in struct.iter_unpack(">II", banks) if d == 8] != [3]):
+            raise ValueError("本机 UBWC bank 不匹配")
 
 
 def _extract_fdt_board_id_word(fdt_bytes: bytes | None) -> int | None:
@@ -561,10 +585,9 @@ def _extract_fdt_board_id_word(fdt_bytes: bytes | None) -> int | None:
 def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None = None) -> bytes:
     """优先从本机生效 FDT 提取 NT36532 触控固件，缺失时按板号匹配优先遍历单棵 FDT 或 Android DTBO 表。"""
     if live_fdt_bytes:
-        with suppress(ValueError):
-            live_found = _extract_nt36532_from_fdt(live_fdt_bytes)
-            if live_found is not None:
-                return live_found
+        live_found = _extract_nt36532_from_fdt(live_fdt_bytes)
+        if live_found is not None:
+            return live_found
     if len(dtbo_bytes) < 40:
         raise ValueError("DTBO 数据过短")
     magic, = struct.unpack_from(">I", dtbo_bytes, 0)
@@ -609,11 +632,13 @@ def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None
                 continue
             try:
                 found = _extract_nt36532_from_fdt(blob_slice)
+            except TouchConflict:
+                raise
             except ValueError:
                 continue
             if found is not None:
                 if selected is not None and selected != found:
-                    raise ValueError("同优先级的 NT36532 固件不一致，无法确认触控板型")
+                    raise TouchConflict("同优先级的 NT36532 固件不一致，无法确认触控板型")
                 selected = found
         if selected is not None:
             return selected
@@ -889,36 +914,46 @@ def extract_nt36532_from_fwup(data: bytes) -> bytes:
     return data
 
 
+PROJECT_PROPS = ("oplus,project-id", "oplus,prjversion")
+PROJECT_KEYS = ("oplusboot.prjname", "androidboot.project_name", "androidboot.prjname", "pad.project_id")
+
+
+def _project_value(raw):
+    if not raw:
+        return None
+    if re.fullmatch(rb"[0-9]{5,6}\0?", raw):
+        return raw.rstrip(b"\0").decode()
+    if len(raw) == 4:
+        value, = struct.unpack(">I", raw)
+        return str(value) if value else None
+    raise ValueError("设备树项目号编码无效")
+
+
+def resolve_project(text, properties):
+    values = {v for k, _, v in (token.partition("=") for token in text.split()) if k in PROJECT_KEYS and v}
+    for key in PROJECT_PROPS:
+        if key in properties:
+            value = _project_value(properties[key])
+            if value:
+                values.add(value)
+    if len(values) > 1:
+        raise ValueError("Android、启动参数与设备树的项目号相互冲突")
+    return next(iter(values), None)
+
+
 def _read_runtime_board_hints_ex(abl_cmdline_path="/run/caihong/abl-cmdline",
-                                 dt_root="/proc/device-tree") -> tuple[str, bool, str | None]:
-    """从本机启动参数与设备树读取真实项目号、是否显式检出及蓝牙板级扩展标识。"""
-    project_id = baseline.CFG["supported_project_ids"][0]
-    project_explicit = False
-    board_ext: str | None = None
-    with suppress(OSError):
+                                 dt_root="/proc/device-tree") -> tuple[str | None, bool, str | None]:
+    text = ""
+    with suppress(FileNotFoundError):
         text = Path(abl_cmdline_path).read_text(encoding="utf-8", errors="replace")
-        args = dict(item.split("=", 1) for item in text.split() if "=" in item)
-        prj = (args.get("oplusboot.prjname") or args.get("androidboot.project_name") or "").strip()
-        if prj:
-            project_id = prj
-            project_explicit = True
-        bt_hint = (args.get("oplusboot.bt_nvm") or args.get("androidboot.bt_board") or "").strip()
-        if bt_hint:
-            board_ext = bt_hint
+    args = dict(item.split("=", 1) for item in text.split() if "=" in item)
+    board_ext = args.get("oplusboot.bt_nvm") or args.get("androidboot.bt_board") or None
+    properties = {}
     if dt_root:
         dt = Path(dt_root)
-        if not project_explicit:
-            with suppress(OSError):
-                for prj_prop in ("oplus,project-id", "oplus,prjversion"):
-                    p_file = dt / prj_prop
-                    if p_file.is_file():
-                        raw_p = p_file.read_bytes()
-                        if len(raw_p) >= 4:
-                            val = struct.unpack_from(">I", raw_p, 0)[0]
-                            if val > 0:
-                                project_id = str(val)
-                                project_explicit = True
-                                break
+        for key in PROJECT_PROPS:
+            with suppress(FileNotFoundError):
+                properties[key] = (dt / key).read_bytes()
         if board_ext is None:
             with suppress(OSError):
                 bid_path = dt / "qcom,board-id"
@@ -928,11 +963,12 @@ def _read_runtime_board_hints_ex(abl_cmdline_path="/run/caihong/abl-cmdline",
                         bid = struct.unpack_from(">I", raw, 0)[0] & 0xFF
                         if bid:
                             board_ext = f"b{bid:02x}"
-    return project_id, project_explicit, board_ext
+    project_id = resolve_project(text, properties)
+    return project_id, bool(project_id), board_ext
 
 
 def _read_runtime_board_hints(abl_cmdline_path="/run/caihong/abl-cmdline",
-                              dt_root="/proc/device-tree") -> tuple[str, str | None]:
+                              dt_root="/proc/device-tree") -> tuple[str | None, str | None]:
     """兼容二元组返回 (project_id, board_ext)。"""
     project_id, _explicit, board_ext = _read_runtime_board_hints_ex(
         abl_cmdline_path=abl_cmdline_path, dt_root=dt_root
@@ -953,7 +989,7 @@ def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
     # A leading project field followed by the panel vendor is unambiguous.
     # Keep bare version/date suffixes out of board selection.
     ids.update(re.findall(r"^FW_NT36532[_-](\d{5,6})[_-](?:CSOT|HUAXING)(?:[_.-]|$)", filename_upper))
-    if ids - {prj}:
+    if ids and (not project_explicit or ids != {prj}):
         prj_rank = 2
     elif project_explicit and prj and prj in ids:
         prj_rank = 0
@@ -1210,6 +1246,39 @@ def validate_wifi_blob(name: str, data: bytes) -> None:
         raise ValueError(f"WCN7850 {name} ELF 缺少可加载的固件段")
 
 
+VPU_FILE = "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn"
+VPU_ADDON = "firmware/qcom/sm8650/caihong/vpu33_4v.mbn"
+RADIO_DIR = "firmware/ath12k/WCN7850/hw2.0"
+ONLINE_VPU_CANDIDATES = tuple(p.replace("gen70900_zap.mbn", "vpu33_4v.mbn") for p in ONLINE_ZAP_CANDIDATES)
+REQUIRED_ADT = ("opd2404-nt36532-fw", "opd2404-a750-gmu-fw", "opd2404-a750-sqe-fw", "opd2404-a750-zap-fw")
+
+
+def firmware_digest(blobs, wifi, vpu=None):
+    entries = {key: blobs[key] for key in REQUIRED_ADT}
+    probe = "opd2404-nt36532-probe-fw"
+    if probe in blobs:
+        entries[probe] = blobs[probe]
+    entries.update({f"{RADIO_DIR}/{key}": wifi[key] for key in WIFI_FIRMWARE})
+    if vpu:
+        entries[VPU_ADDON] = vpu
+    digest = hashlib.sha256()
+    for name, data in sorted(entries.items()):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def stage_verified_addon(addon, wifi, vpu=None):
+    wifi_digest(wifi)
+    copied = []
+    if vpu:
+        _write_bytes(addon / VPU_ADDON, vpu, copied, addon)
+    for name in WIFI_FIRMWARE:
+        _write_bytes(addon / RADIO_DIR / name, wifi[name], copied, addon)
+    _write_bytes(addon / RADIO_DIR / "join.txt", b"\n\n", copied, addon)
+    require_wifi_firmware(addon)
+    return sorted(copied)
+
+
 def wifi_digest(files):
     hashes = [hashlib.sha256(files[name]).digest() for name in WIFI_FIRMWARE]
     if len(set(hashes)) != len(hashes):
@@ -1351,8 +1420,7 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
         # 1. 从本机生效 FDT 或 dtbo_<slot> 提取 NT36532 触控固件，并记录是否直接来自本机生效 FDT
         live_fdt_touch: bytes | None = None
         if live_fdt:
-            with suppress(ValueError):
-                live_fdt_touch = _extract_nt36532_from_fdt(live_fdt)
+            live_fdt_touch = _extract_nt36532_from_fdt(live_fdt)
         dtbo_dev = labels / f"dtbo_{slot}"
         if dtbo_dev.exists():
             try:
@@ -1362,6 +1430,8 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
                     else extract_nt36532_from_dtbo(dtbo_dev.read_bytes(), live_fdt_bytes=live_fdt)
                 )
                 _write_bytes(dest / "novatek/DT-novatek-nt36532.bin", touch_fw, copied, dest)
+            except TouchConflict:
+                raise
             except (OSError, ValueError) as exc:
                 warnings.append(f"dtbo_{slot}: {exc}")
         elif live_fdt:
@@ -1759,18 +1829,9 @@ def copy_verified_addon(addon: Path, fw: Path, slot: str) -> dict:
     invalid = _missing_wifi_files(fw)
     if invalid:
         raise ValueError("WCN7850 固件缺失或无效 " + ", ".join(invalid))
-    copied: list[str] = []
-    vpu = "firmware/qcom/sm8650/caihong/vpu33_4v.mbn"
-    _copy_if_exists(fw / "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn", addon / vpu, copied, addon)
-    for name in WIFI_FIRMWARE:
-        rel = "ath12k/WCN7850/hw2.0/" + name
-        _copy_if_exists(fw / rel, addon / "firmware" / rel, copied, addon)
-
-    if any(item.startswith("firmware/ath12k/") for item in copied):
-        _write_bytes(addon / "firmware/ath12k/WCN7850/hw2.0/join.txt", b"\n\n", copied, addon)
-
-    require_wifi_firmware(addon)
-    return {"slot": slot, "files": sorted(set(copied))}
+    wifi = {name: (fw / "ath12k/WCN7850/hw2.0" / name).read_bytes() for name in WIFI_FIRMWARE}
+    vpu = (fw / VPU_FILE).read_bytes() if (fw / VPU_FILE).is_file() else None
+    return {"slot": slot, "files": stage_verified_addon(addon, wifi, vpu)}
 
 
 def main(argv=None):

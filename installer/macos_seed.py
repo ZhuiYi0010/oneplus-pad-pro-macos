@@ -33,7 +33,6 @@ RESERVED_USERS = frozenset((
     "ftp jabber lp mailman mcxalr mysql postfix qtss sandbox securityagent spotlight sshd teamsserver "
     "tokend unknown windowserver www"
 ).split())
-SECURETOKEN_DISABLE_DAEMON = "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist"
 SKIP_PANES = (
     "Accessibility AdditionalPrivacySettings Appearance AppleID AppStore Biometric Diagnostics "
     "DisplayTone EnableLockdownMode FileVault iCloudDiagnostics iCloudStorage Intelligence Location "
@@ -159,48 +158,6 @@ def encode_kcpassword(password):
     data = password.encode("utf-8") + b"\0"
     data += bytes(-len(data) % 12)
     return bytes(b ^ KCPASSWORD_KEY[i % len(KCPASSWORD_KEY)] for i, b in enumerate(data))
-
-
-def securetoken_disable_daemon_plist() -> bytes:
-    """生成开机和本地账户变更时运行的幂等任务：
-    1. 通过 Apple 签名的 /usr/bin/dscl 为所有本地账户（uid >= 500）补齐 ;DisabledTags;SecureToken，
-       防止软件密钥袋环境下系统设置修改密码失败（EILSEQ）；
-    2. 为各本地 GUI 账户禁用无法在本硬件安装的 macOS 系统在线更新红点通知。
-    """
-    command = (
-        'DSCL="${UNIXNU_DSCL:-/usr/bin/dscl}"\n'
-        'LAUNCHCTL="${UNIXNU_LAUNCHCTL:-/bin/launchctl}"\n'
-        'SLEEP="${UNIXNU_SLEEP:-/bin/sleep}"\n'
-        'users=""\n'
-        'for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do\n'
-        '    users=$("$DSCL" . -list /Users UniqueID 2>/dev/null) && [ -n "$users" ] && break\n'
-        '    "$SLEEP" 2\n'
-        'done\n'
-        '[ -n "$users" ] || exit 0\n'
-        "printf '%s\\n' \"$users\" | while read -r user uid; do\n"
-        '    case "$user" in ""|_*|root|daemon|nobody) continue ;; esac\n'
-        '    case "$uid" in ""|*[!0-9]*) continue ;; esac\n'
-        '    [ "$uid" -ge 500 ] 2>/dev/null || continue\n'
-        '    "$LAUNCHCTL" disable "gui/$uid/com.apple.SoftwareUpdateNotificationManager" >/dev/null 2>&1 || true\n'
-        '    auth=$("$DSCL" . -read "/Users/$user" AuthenticationAuthority 2>/dev/null) || continue\n'
-        '    case "$auth" in\n'
-        '        *";SecureToken;"*|*";OTI;"*) continue ;;\n'
-        '    esac\n'
-        "    if printf '%s\\n' \"$auth\" | /usr/bin/grep -qE ';DisabledTags;([^[:space:]]*;)?SecureToken(;|$|[[:space:]])'; then\n"
-        '        continue\n'
-        '    fi\n'
-        '    "$DSCL" . -append "/Users/$user" AuthenticationAuthority ";DisabledTags;SecureToken" >/dev/null 2>&1 || true\n'
-        'done\n'
-        'exit 0'
-    )
-    job = dict(
-        Label="org.unixnu.securetoken-disable",
-        RunAtLoad=True,
-        WatchPaths=["/var/db/dslocal/nodes/Default/users"],
-        ThrottleInterval=30,
-        ProgramArguments=["/bin/sh", "-c", command],
-    )
-    return plistlib.dumps(job, fmt=plistlib.FMT_XML)
 
 
 def _binary(value):

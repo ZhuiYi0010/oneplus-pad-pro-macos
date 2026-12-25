@@ -163,29 +163,53 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
             raise PermissionError("接收路径越界")
         return path
 
+    undo = None
+    sent = set()
+
     def dispatch(verb, rest):
+        nonlocal undo
         if verb == "ping" and not rest:
             return "pong"
         if verb == "info" and not rest:
             info = runtime.info() if runtime else {"model": "OPD2404", "soc": "SM8650"}
             return json.dumps(info, separators=(",", ":"))
+        if verb == "undo-index" and runtime and not rest:
+            undo = runtime.undo_index()
+            sent.clear()
+            return json.dumps(undo, separators=(",", ":"))
+        if verb == "undo-saved" and runtime and undo:
+            from installer.tablet_setup import RUN, work_lock
+            expected = {name: entry["sha256"] for name, entry in undo["files"].items()}
+            if sent != set(expected) or json.loads(rest) != expected or undo != runtime.undo_index():
+                raise ValueError("备份尚未完整导出或内容改变")
+            with work_lock(RUN):
+                (RUN / boot_slot.UNDO_DIR).rename(RUN / ("exported-" + os.urandom(8).hex()))
+            undo = None
+            return "saved"
         if verb == "recovery-index" and runtime and not rest:
             index = runtime.recovery_index()
             runtime.stage_sink = stages.append
             runtime.progress_barrier = drain_progress
             return json.dumps(index, separators=(",", ":"))
-        if verb == "recovery-file" and runtime:
-            # 导出限于本次已验证的清单和原厂 GPT/活动槽引导文件。
-            if (not runtime.session or runtime.writable or runtime.assembled
-                    or rest not in runtime.recovery_index()["files"]):
-                raise ValueError("备份文件不在本次只读事务中")
-            path = runtime.backup / rest
+        if verb in ("recovery-file", "undo-file") and runtime:
+            if verb == "undo-file":
+                from installer.tablet_setup import RUN
+                if not undo or rest not in undo["files"] or rest not in boot_slot.UNDO_FILES:
+                    raise ValueError("仅允许导出本次挂起的升级备份")
+                path = RUN / boot_slot.UNDO_DIR / rest
+            else:
+                if (not runtime.session or runtime.writable or runtime.assembled
+                        or rest not in runtime.recovery_index()["files"]):
+                    raise ValueError("备份文件不在本次只读事务中")
+                path = runtime.backup / rest
             with path.open("rb") as source, sending:
                 receiving.set()
                 _write(writer, f"DATA {path.stat().st_size}\n".encode())
                 while block := source.read(CHUNK):
                     _write(writer, block)
                     heartbeat()
+            if verb == "undo-file":
+                sent.add(rest)
             return "sent"
         if verb in ("recv-file", "recv-window"):
             args = shlex.split(rest)
@@ -240,8 +264,8 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                 try:
                     verb, _, rest = match[2].decode().partition(" ")
                     if verb == "reboot" and runtime and rest in ("", "normal", "fastboot"):
-                        boot_slot.check_hold()
                         runtime.close()
+                        boot_slot.check_restart()
                         reboot = rest or "normal"
                     else:
                         receiving.clear()

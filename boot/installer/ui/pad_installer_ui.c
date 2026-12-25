@@ -273,11 +273,13 @@ static void render_welcome(void)
                   L("安装 macOS 双系统", "Install macOS Dual-Boot"),
                   L("与原厂 Android 共存于内置闪存，默认保留原有 Android 数据",
                     "Coexists with stock Android; preserves Android data by default"),
-                  0, 1, COL_ACCENT);
+                  0, strcmp(g_st.layout, "stock") == 0, COL_ACCENT);
 
     draw_card_btn("act_upgrade", 1560, 320, 1280, 340,
                   L("无损升级现有 macOS", "Upgrade Existing macOS"),
-                  L("保留所有个人数据，自动将旧版启动槽备份至回退目录",
+                  g_st.install_unverified
+                      ? L("引导或清理状态未核实，请先导出备份并检查", "Check boot and erase status before upgrading")
+                      : L("保留所有个人数据，自动将旧版启动槽备份至回退目录",
                     "Keeps user data and backs up previous boot slot for rollback"),
                   0, g_st.can_upgrade, COL_ACCENT);
 
@@ -563,9 +565,17 @@ static void render_done(void)
     if (strcmp(g_st.action, "recover-gpt") == 0) {
         draw_header(L("分区表已恢复并核验", "GPT repair verified"));
         draw_text_centered_px(sx(160), sy(640), sx(2680), sy(100),
-            L("引导未改写。请先检查分区与引导，后续可选择升级或恢复原厂。",
-              "Boot image unchanged. Check partitions and boot before upgrading or restoring."), 1, COL_FG, COL_BG);
+            L("仅修复了分区表。清理和引导状态尚未核实，请先备份和检查。",
+              "Only GPT was repaired. Verify erase and boot status before continuing."), 1, COL_FG, COL_BG);
         draw_pill_btn("btn_back", 240, 1880, 520, 108, L("返回菜单", "Back to Home"), 0, 1);
+        return;
+    }
+    if (strcmp(g_st.action, "restore") == 0) {
+        draw_header(L("原厂 Android 恢复完成", "Stock Android restored"));
+        draw_text_centered_px(sx(160), sy(640), sx(2680), sy(100),
+            L("原厂引导和分区表已回读核实", "Stock boot and partition table verified"), 1, COL_FG, COL_BG);
+        draw_pill_btn("act_reboot_android", 960, 1540, 1080, 120,
+                      L("重启进入 Android", "Reboot to Android"), 1, 1);
         return;
     }
     draw_header(L("操作已完成", "Completed"));
@@ -582,6 +592,17 @@ static void render_done(void)
 static void render_error(void)
 {
     draw_header(L("操作已中止", "Operation Stopped"));
+    if (strcmp(g_st.error_code, "recovery_hold") == 0) {
+        draw_text_px(sx(260), sy(480), sx(2720),
+                     L("保护已生效，请勿重启或关机", "Recovery hold active. Do not restart or power off"),
+                     1, COL_DANGER, COL_BG);
+        draw_text_px(sx(260), sy(680), sx(2720), g_st.error_detail, 0, COL_FG, COL_BG);
+        if (strstr(g_st.error_detail, "export-undo"))
+            draw_text_px(sx(260), sy(880), sx(2720),
+                         L("连接电脑通过 USB 导出升级前备份", "Export the upgrade backup over USB"),
+                         1, COL_AMBER, COL_BG);
+        return;
+    }
     draw_round_box_px(sx(240), sy(400), sx(2520), sy(880), COL_SURFACE, COL_DANGER, COL_BG, 1);
     draw_text_px(sx(320), sy(500), sx(2680),
                  strcmp(g_st.error_code, "f2fs_locked") == 0
@@ -590,8 +611,8 @@ static void render_error(void)
                      : (strcmp(g_st.error_code, "ota_snapshot") == 0
                             ? L("检测到未合并完成的系统 OTA 动态快照，请先开机进入原厂桌面等待合并完成",
                                 "Pending Android OTA snapshot merge detected; boot Android desktop to finish merging")
-                            : L("执行已中止，内置闪存写权限已重新锁定为只读",
-                                "Execution stopped; internal storage write access has been re-locked read-only")),
+                            : L("操作中止，请先检查错误详情和磁盘状态",
+                                "Operation stopped. Check the error and disk status")),
                  1, COL_AMBER, COL_SURFACE);
     if (g_st.error_detail[0]) {
         draw_text_px(sx(320), sy(660), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
@@ -1001,6 +1022,7 @@ static int apply_stdin_line(const char *line)
     if (json_get_int(line, "charging", &v)) g_st.charging = v;
     if (json_get_int(line, "unlocked", &v)) g_st.unlocked = v;
     if (json_get_int(line, "ota_snapshot", &v)) g_st.ota_snapshot = v;
+    if (json_get_int(line, "install_unverified", &v)) g_st.install_unverified = v;
     if (json_get_int(line, "can_upgrade", &v)) g_st.can_upgrade = v;
     if (json_get_int(line, "can_restore", &v)) g_st.can_restore = v;
     if (json_get_int(line, "keep_android", &v)) g_st.keep_android = v;

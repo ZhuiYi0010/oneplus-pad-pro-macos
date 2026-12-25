@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 import urllib.request
 from uuid import uuid4
@@ -23,7 +24,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer import baseline, device_firmware, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
+from installer import baseline, boot_slot, device_firmware, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
 from installer.state import file_sha256, save_json
 from scripts import pad_device_identity
 from tools.build_installer_img import clone_with_extra_cmdline, extract_ramdisk_file, inspect_installer_img
@@ -401,7 +402,7 @@ def _run_online_resize(image, blocks, root, push, node):
             root(f"rm -f {remote}")
 
 
-def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, extra_files=None, *, selected=None, sources=None) -> str:
+def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, extra_files=None, *, selected=None, sources=None, evidence=None) -> str:
     """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验本机设备树内存图与全部必需固件。"""
     try:
         part_state = root(f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} && echo OK")
@@ -432,17 +433,18 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
                 last_err = f"{remote_path}: {exc}"
         raise ValueError(f"在线预缩容前固件预检未通过（{label}: {last_err}），已保持原盘不动")
 
-    first_valid(
+    blobs = {}
+    blobs["opd2404-a750-gmu-fw"] = first_valid(
         device_firmware.ONLINE_GMU_CANDIDATES,
         device_firmware.validate_a750_gmu_firmware,
         "Adreno 750 GMU 固件",
     )
-    first_valid(
+    blobs["opd2404-a750-sqe-fw"] = first_valid(
         device_firmware.ONLINE_SQE_CANDIDATES,
         device_firmware.validate_a750_sqe_firmware,
         "Adreno 750 SQE 固件",
     )
-    first_valid(
+    blobs["opd2404-a750-zap-fw"] = first_valid(
         device_firmware.ONLINE_ZAP_CANDIDATES,
         lambda blob: device_firmware.verify_live_fdt_zap_compatibility(live_fdt or None, blob),
         "Adreno 750 ZAP 固件",
@@ -458,13 +460,15 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
     if missing or root(f"test -e /dev/block/by-name/modem_{slot} && echo OK").strip() != "OK":
         raise ValueError("在线预缩容前无法验证当前槽 WCN7850 固件或 modem 分区 " + ", ".join(missing))
 
-    tp_ok = False
+    touch = None
     tp_listing = root(
         "find /odm/firmware/tp /vendor/firmware/tp -type f -name 'FW_NT36532*' 2>/dev/null || true"
     ).splitlines()
-    raw_prj = str(info.get("project_id") or "").strip()
-    prj_explicit = bool(info.get("project_explicit", bool(raw_prj)))
-    prj = raw_prj or layout.CFG["supported_project_ids"][0]
+    prj = device_firmware.resolve_project("pad.project_id=" + str(info.get("project_id") or ""),
+                                          dict(device_firmware._iter_fdt_nodes(live_fdt)).get("/", {}))
+    if prj and prj not in layout.CFG["supported_project_ids"]:
+        raise ValueError("设备树项目号不在支持范围内")
+    prj_explicit = bool(prj)
     tp_candidates = sorted(
         (line.strip() for line in tp_listing if line.strip()),
         key=lambda p: device_firmware.score_nt36532_candidate_path(
@@ -481,24 +485,34 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
         if not blob:
             continue
         with suppress(ValueError):
-            device_firmware.extract_nt36532_from_fwup(blob)
-            tp_ok = True
+            touch = device_firmware.extract_nt36532_from_fwup(blob)
             break
-    if not tp_ok:
-        dtbo_blob = read_remote(f"/dev/block/by-name/dtbo_{slot}", max_bytes=32 << 20)
-        try:
-            if dtbo_blob:
-                device_firmware.extract_nt36532_from_dtbo(dtbo_blob, live_fdt_bytes=live_fdt or None)
-                tp_ok = True
-            elif live_fdt:
-                device_firmware.extract_nt36532_from_dtbo(live_fdt)
-                tp_ok = True
-        except ValueError as exc:
-            raise ValueError(f"在线预缩容前固件预检未通过（NT36532 触控固件: {exc}），已保持原盘不动") from exc
-    if not tp_ok:
-        raise ValueError("在线预缩容前固件预检未通过（未找到可用的 NT36532 触控固件），已保持原盘不动")
+    dtbo_blob = read_remote(f"/dev/block/by-name/dtbo_{slot}", max_bytes=32 << 20)
+    try:
+        probe = device_firmware.extract_nt36532_from_dtbo(dtbo_blob or b"", live_fdt_bytes=live_fdt)
+    except device_firmware.TouchConflict:
+        raise
+    except ValueError as exc:
+        if not touch:
+            raise ValueError(f"在线预缩容前无法核实 NT36532 触控固件 {exc}") from exc
+        probe = None
+    blobs["opd2404-nt36532-fw"] = touch or probe
+    if touch and probe and touch != probe:
+        blobs["opd2404-nt36532-probe-fw"] = probe
+    vpu = None
+    for path in device_firmware.ONLINE_VPU_CANDIDATES:
+        if root(f"test -f {path} && echo OK || true").strip() != "OK":
+            continue
+        vpu = read_remote(path, max_bytes=64 << 20)
+        if not vpu:
+            raise ValueError(f"无法完整读取视频固件 {path}")
+        break
     if selected is not None:
         selected.update(wifi)
+        if vpu:
+            selected[device_firmware.VPU_ADDON] = vpu
+    if evidence is not None:
+        evidence.update(project_id=prj, firmware_sha256=device_firmware.firmware_digest(blobs, wifi, vpu))
     return device_firmware.wifi_digest(wifi)
 
 
@@ -510,6 +524,31 @@ def _new_recovery_dir(plan):
     folder.mkdir(mode=0o700)
     print(f"本次原厂恢复备份目录  {folder.resolve()}")
     return folder
+
+
+def export_undo(channel, directory, serial):
+    record = json.loads(channel.command("undo-index"))
+    if not serial or record.get("serial") != serial or set(record["files"]) != set(boot_slot.UNDO_FILES):
+        raise ValueError("升级备份与所选平板不匹配")
+    baseline.normalize_slot(record["slot"])
+    directory.mkdir(parents=True, exist_ok=False)
+    confirmed = {}
+    for name, entry in record["files"].items():
+        size = entry["size"]
+        if type(size) is not int or not 0 < size <= layout.GIB:
+            raise ValueError(f"升级备份大小异常 {name}")
+        path = directory / name
+        with path.open("xb") as stream:
+            channel.command("undo-file " + name, download=stream, size=size)
+            stream.flush()
+            os.fsync(stream.fileno())
+        confirmed[name] = file_sha256(path)
+        if path.stat().st_size != size or confirmed[name] != entry["sha256"]:
+            raise ValueError(f"升级备份回读失败 {name}")
+    save_json(directory / "undo.json", record, exclusive=True)
+    if channel.command("undo-saved " + json.dumps(confirmed, separators=(",", ":"))) != "saved":
+        raise ValueError("升级备份已导出，平板未确认")
+    print(f"已回读并核对升级备份 {directory}。备份保留限制已解除，仍须核实引导盘和磁盘只读状态。")
 
 
 def _export_recovery(channel, plan, action, serial, slot):
@@ -548,6 +587,25 @@ def _export_recovery(channel, plan, action, serial, slot):
     return stage
 
 
+def _online_boot_snapshot(slot, root, read):
+    """Reuse Recovery's two-slot geometry rules without opening a writer."""
+    class AndroidGeometry:
+        _text = staticmethod(root)
+        _check_target = host.HostTransport._check_target
+        _boot_mapping = host.HostTransport._boot_mapping
+
+    geometry, expected, other = host.HostTransport.boot_geometry(AndroidGeometry(), slot)
+    parent, unit, total = geometry
+
+    class Snapshot:
+        sector, total_sectors = unit, total
+
+        def read(self, lba, count):
+            return read("/dev/block/" + parent, count, lba, unit=unit)
+
+    return geometry, expected, other, boot_slot.read_boot_pair(Snapshot(), slot, expected, other)
+
+
 def _backup_online(plan, info, table, root, read, target):
     slot = baseline.normalize_slot(info["current_slot"])
     block = layout.SECTOR
@@ -574,6 +632,8 @@ def _backup_online(plan, info, table, root, read, target):
     current = dict(info, total_sectors=table.total_sectors, sector_size=block)
     executor._backup(AndroidReader(), folder, current, table, None)
     executor._verify_backup(AndroidReader(), folder, current, table)
+    if target is not None:
+        executor.verify_install_boot(current, (folder / f"boot_{slot}.img").read_bytes())
     record = dict(action="online-shrink" if target is not None else "android-backup",
                   serial=info["serial"], slot=slot, disk_guid=table.disk_guid,
                   wifi=plan.get("wifi_evidence"),
@@ -633,11 +693,11 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     block = f2fs_shrink.F2FS_BLOCK_SIZE
     head_blocks = f2fs_shrink.RAW_SUPER_HEAD_BYTES // block
 
-    def read(node, count, skip=0):
-        command = f"dd if={node} bs={block} skip={skip} count={count} 2>/dev/null"
+    def read(node, count, skip=0, *, unit=block):
+        command = f"dd if={node} bs={unit} skip={skip} count={count} 2>/dev/null"
         result = adb(["adb", "-s", serial, "shell", "-T", host.root_command(su, command)],
                      capture_output=True, check=True, timeout=30)
-        if len(result.stdout) != count * block:
+        if len(result.stdout) != count * unit:
             raise ValueError(f"读取 {node} 的数据不完整")
         return result.stdout
 
@@ -687,15 +747,18 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         raise ValueError("userdata 分区标签不符")
     slot = baseline.normalize_slot(info["current_slot"])
     def verify_firmware(selected=None):
-        sources = {}
+        sources, proof = {}, {}
         digest = _verify_online_required_firmware(slot, info, root, read_remote_file, plan.get("extra_files"),
-                                                 selected=selected, sources=sources)
-        return dict(sha256=digest, sources=sources)
+                                                 selected=selected, sources=sources, evidence=proof)
+        return dict(sha256=digest, sources=sources, **proof)
 
     payloads = {} if args.mode == "host-usb" else None
     plan["wifi_evidence"] = verify_firmware(payloads)
     wifi_id = plan["wifi_evidence"]["sha256"]
-    evidence = "pad.wifi_sha256=" + wifi_id
+    proof = plan["wifi_evidence"]
+    evidence = f"pad.wifi_sha256={wifi_id} pad.firmware_sha256={proof['firmware_sha256']}"
+    if proof.get("project_id") and not info.get("project_id"):
+        evidence += " pad.project_id=" + proof["project_id"]
 
     holders = root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split()
     if len(holders) != 1 or not re.fullmatch(r"dm-[0-9]+", holders[0]):
@@ -744,6 +807,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     target = _online_target_bytes(table, args, minimum)
     blocks = f2fs_shrink.compute_online_resize_blocks(sb, target)
     if blocks is not None:
+        boot_snapshot = _online_boot_snapshot(slot, root, read)
         release = plan["release"]
         if args.mode != "host-usb":
             prebuilt.download_release(release, version=plan["version"],
@@ -775,42 +839,28 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                             stream.seek(0)
                             if stream.read(end) != paths[component + ".header"].read_bytes():
                                 raise ValueError(f"{component} 的 AEA 头与实际归档不一致")
-                # Reconstruct the selected radio payload before applying the
-                # aggregate boot-loader limit. The tablet repeats it with VPU.
-                radio = stage / "vendor/addon/firmware/ath12k/WCN7850/hw2.0"
-                radio.mkdir(parents=True, exist_ok=True)
-                for name, blob in payloads.items():
-                    (radio / name).write_bytes(blob)
+                device_firmware.stage_verified_addon(
+                    stage / "vendor/addon", payloads, payloads.pop(device_firmware.VPU_ADDON, None))
                 payloads.clear()
-                (radio / "join.txt").write_bytes(b"\n\n")
                 assemble._compose_components(paths, stage, install_id="0" * 32)
-                kernel = paths["KernelCache"]
-                packed = kernel.read_bytes()
-                unpacked = apple_inputs.unwrap_im4p(packed)
-                if (unpacked.startswith((b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"))
-                        or shutil.which("lzfse") or sys.platform == "darwin"):
-                    apple_inputs.decode_kernelcache(packed, stage / "kernelcache.decompressed",
-                                                    expected_sha256=layout.BOARD["kernel"]["prelink"]["kernelcache_sha256"])
-                elif not unpacked.startswith((b"bvx1", b"bvx2", b"bvxn", b"bvx-")):
-                    raise ValueError("预缩容前未识别到有效的 KernelCache 容器")
-                del unpacked, packed
+                # Use exactly the release kit and pinned input that will run on the tablet.
+                assemble._prelink(SimpleNamespace(inputs=paths), stage)
+            else:
+                print("已核对离线预链接套件。平板下载模式尚未验证 Apple 输入、实际预链接或最终插件大小。")
             checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
             _preflight_online_boot(plan["image"], plan.get("extra_files"), stage, folder / f"boot_{slot}.img",
                                    (evidence + " " + _version_args(info)).strip())
         if verify_firmware() != plan["wifi_evidence"]:
-            raise ValueError("预缩容前 WCN7850 固件已变化")
+            raise ValueError("预缩容前固件选择或设备项目号已变化")
         # 下载期间可能出现电量下降、槽位切换或新的 OTA 快照，执行首次在线缩容前实时全量复核。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
         live_version = baseline.android_version_fields(props, required=True)
         baseline.check_android_version(live_version)
         if any(info.get(k) and info[k] != live_version[k] for k in live_version):
             raise ValueError("Android 底包版本在预检后改变或丢失")
-        live_model = baseline.android_hardware(props)["model"]
-        if live_model and live_model != info["model"]:
-            raise ValueError("缩容前设备型号已改变")
-        if any(props.get(k) and props[k] not in layout.CFG["supported_project_ids"]
-               for k in ("ro.boot.prjname", "ro.boot.project_name")):
-            raise ValueError("缩容前设备项目号与板级配置不匹配")
+        for key, value in baseline.android_hardware(props).items():
+            if (value or None) != (info.get(key) or None):
+                raise ValueError(f"缩容前硬件信息发生变化 {key}")
         if not baseline.flash_unlocked(props.items()):
             raise ValueError("引导加载程序未处于解锁状态，已中止在线缩容")
         s_suf = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
@@ -852,6 +902,8 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
             raise ValueError("在线缩容前磁盘布局或数据映射已改变")
         if plan.get("image_digest") and file_sha256(plan["image"]) != plan["image_digest"]:
             raise ValueError("预缩容期间安装镜像已改变")
+        if _online_boot_snapshot(slot, root, read) != boot_snapshot:
+            raise ValueError("在线缩容前引导盘映射或 GPT 发生变化")
         checkpoint_stage("shrink_start")
         _run_online_resize(plan["image"], blocks, root, push, node)
         checkpoint_stage("resize_returned")
@@ -874,7 +926,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
 
 
 def _version_args(info):
-    fields = {key: info.get(key) for key in ("android_api", "os_version")}
+    fields = {key: info.get(key) for key in ("android_api", "os_version", "project_id")}
     if info.get("model") in layout.CFG["supported_models"]:
         fields["source_model"] = info["model"]
     return " ".join(f"pad.{key}={value}" for key, value in fields.items() if value)
@@ -1051,6 +1103,10 @@ def parser():
         return sub
 
     _bootstrap_options(command("bootstrap", "临时启动平板安装器"))
+    undo = command("export-undo", "通过 USB 导出挂起事务的升级备份，核实后解除备份保留限制")
+    undo.add_argument("directory", type=Path, help="新的备份目录")
+    undo.add_argument("--transport", choices=("auto", "serial", "adb"), default="auto")
+    undo.add_argument("--port")
     command("inspect", "只读检查设备", ["status"])
     baseline = command("baseline-check", "检查原厂系统基线与降级风险")
     baseline.add_argument("package_path", nargs="?", type=Path, help="官方全量包 payload.bin 或解包镜像目录")
@@ -1094,7 +1150,7 @@ def parser():
     restore.add_argument("--backup", required=True, type=Path, help="含 manifest.json 的原厂备份目录")
     restore.add_argument("--erase-userdata", action="store_true", help="清除 Android 数据")
     restore.add_argument("--allow-mismatched-baseline", action="store_true",
-                         help="当同槽 Android 已更新导致 init_boot/vendor_boot 变化时仍强制写回旧备份引导")
+                         help="仅用于明确核实兼容性的手动恢复，允许引导三件套和版本不匹配，仍严格检查 GPT")
     return root
 
 
@@ -1103,6 +1159,12 @@ def main(argv=None):
     try:
         if args.command == "bootstrap":
             execute_bootstrap(args)
+            return 0
+        if args.command == "export-undo":
+            if not args.serial:
+                raise ValueError("请用 --serial 指定待导出平板的序列号")
+            with usb_transport.open_tablet_transport(args.transport, args.port, args.serial) as channel:
+                export_undo(channel, args.directory, args.serial)
             return 0
         t = executor.HostTransport(args.serial, getattr(args, "f2fs_shrink", None))
         if args.command == "inspect":

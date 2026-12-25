@@ -281,7 +281,14 @@ static int cmd_kick(void)
         fflush(stdout);
     }
 
-    if (check_seed_lifetime(boot, 0) < 0) return 1;
+    // The driver's operation counter and boot record can appear after launchd.
+    // Retry only on this boot, always against operation zero and the original deadline.
+    for (unsigned retry = 0; ; ++retry) {
+        int lifetime = check_seed_lifetime(boot, 1);
+        if (lifetime >= 0) break;
+        if (lifetime != -2 || retry == 60) return 1;
+        sleep(1);
+    }
     struct stat pst;
     if (lstat(OPD2404_WIFI_PROFILE_PATH, &pst) != 0) {
         if (errno != ENOENT) return 1;
@@ -546,16 +553,17 @@ static int check_seed_lifetime(const char *boot, int first_check)
     }
     struct stat st;
     int first = 0, operation = -1;
-    int observed = -1;
-    for (unsigned i = 0; i < 5; ++i) {
-        observed = read_sysctl_int("hw.opd2404_first_darwin", &first);
-        if (!observed || errno != EBUSY) break;
-        usleep(50000);
+    const int observed = read_sysctl_int("hw.opd2404_first_darwin", &first);
+    const int operationStatus = read_sysctl_int("machdep.opd2404_wifi_operation", &operation);
+    // A known later boot or a user operation is conclusive even if the other
+    // sysctl is not ready. Missing evidence never authorizes joining.
+    const int retired = uptime.tv_sec >= 600 || (!observed && first != 1) ||
+                        (!operationStatus && operation != 0);
+    if (!retired && (observed || operationStatus)) {
+        close(fd);
+        return -2;
     }
-    // Operation zero is the initial intent. Never rebase onto a later user
-    // operation, even if kick is restarted before its receipt has been saved.
-    const int bound = !observed && first == 1 && current_install_seed() &&
-        read_sysctl_int("machdep.opd2404_wifi_operation", &operation) == 0 && operation == 0;
+    const int bound = !retired && current_install_seed();
     if (bound && first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
         if (write_boot_receipt(kSeedReceiptPath, boot) != 0) {
             close(fd);

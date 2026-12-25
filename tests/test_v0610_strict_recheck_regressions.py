@@ -74,8 +74,7 @@ class StrictRecheckRegressionTests(unittest.TestCase):
         kernel = self.base / "kernel"
         kit = kernel / "prelink/kits/XnuPrelink"
         profile = kernel / "prelink/profiles/os" / tablet.layout.BOARD["board"]["os_profile"] / "profile.toml"
-        kit.mkdir(parents=True)
-        (kit / "fileset_segmented.py").write_bytes(b"# synthetic")
+        shutil.copytree(assemble.ROOT / "tools/xnuprelink", kit)
         (kernel / "mach.release").write_bytes(wifi_kernel())
         (kernel / "startup.o.json").write_bytes(b"{}")
         profile.parent.mkdir(parents=True)
@@ -147,8 +146,7 @@ class StrictRecheckRegressionTests(unittest.TestCase):
                      "-fptrauth-block-descriptor-pointers", "-DXNU_BOARD_OPD2404=1",
                      "--target=arm64e-apple-ios27.0"]
         (stages["kernel"] / "startup.o.json").write_text(json.dumps({"arguments": arguments}), encoding="utf-8")
-        (stages["kernel"] / "prelink/kits/XnuPrelink").mkdir(parents=True)
-        (stages["kernel"] / "prelink/kits/XnuPrelink/fileset_segmented.py").write_text("# ok\n", encoding="utf-8")
+        shutil.copytree(assemble.ROOT / "tools/xnuprelink", stages["kernel"] / "prelink/kits/XnuPrelink")
         os_prof = tablet.layout.BOARD["board"]["os_profile"]
         (stages["kernel"] / f"prelink/profiles/os/{os_prof}").mkdir(parents=True)
         (stages["kernel"] / f"prelink/profiles/os/{os_prof}/profile.toml").write_text(

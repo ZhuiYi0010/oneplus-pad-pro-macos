@@ -32,7 +32,8 @@ RUNTIME = {
                 "build_pad_osk", "build_pad_wifi_service"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
-HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model"}
+HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model",
+                "pad.project_id", "pad.firmware_sha256"}
 PRIVATE_PARTS = {".git", "__pycache__", "evidence", "private", "device.local.json", "device.json", "local.toml"}
 
 
@@ -152,18 +153,12 @@ def build_overlay(root=ROOT, *, sums=None, extra_bin=(), version=None):
     files = {"init": (0o755, init),
              "etc/udhcpc.script": (0o755, dhcp),
              "usr/share/udhcpc/default.script": (0o755, dhcp),
-             "etc/installer-board": (0o644, b"DISK=/dev/sda\nSESSION_SECONDS=1800\n"),
+             "etc/installer-board": (0o644, BOARD_ENV),
              "opt/caihong/board.toml": (0o644, board),
              "opt/caihong/VERSION": (0o644, version_bytes)}
     for folder, modules in RUNTIME.items():
         for module in modules:
             name = f"{folder}/{module}.py"
-            files["opt/caihong/" + name] = (0o644, read(name))
-    core = root / "sources/UniXNU"
-    profile = core / "profiles/os" / tomllib.loads(board.decode())["board"]["os_profile"] / "profile.toml"
-    for path in [*sorted((core / "kits/XnuPrelink").glob("*.py")), profile]:
-        if path.is_file():
-            name = path.relative_to(root).as_posix()
             files["opt/caihong/" + name] = (0o644, read(name))
     for spec in extra_bin:
         _add_binary(files, spec)
@@ -179,7 +174,7 @@ def build_overlay(root=ROOT, *, sums=None, extra_bin=(), version=None):
     return _newc(files)
 
 
-def _members(data, *, extract=None):
+def _members(data, *, extract=None, links=False):
     """依次读取 Linux initramfs 中串接的原始或 gzip 压缩归档。"""
     pos = 0
     while pos < len(data):
@@ -191,7 +186,7 @@ def _members(data, *, extract=None):
             raw = decoder.decompress(data[pos:])
             if not decoder.eof or not raw:
                 raise ValueError("压缩根文件系统不完整")
-            yield from _members(raw, extract=extract)
+            yield from _members(raw, extract=extract, links=links)
             pos = len(data) - len(decoder.unused_data)
             continue
         start = pos
@@ -212,7 +207,7 @@ def _members(data, *, extract=None):
             if name.is_absolute() or ".." in name.parts or _private(name):
                 raise ValueError(f"根文件系统含私有路径 {name}")
             selected = str(name) in extract if isinstance(extract, set) else str(name) == extract
-            payload = data[pos:pos + size] if selected else size
+            payload = data[pos:pos + size] if selected or (links and stat.S_ISLNK(mode)) else size
             pos = start + _align(pos + size - start, 4)
             if str(name) == "TRAILER!!!":
                 break
@@ -228,13 +223,74 @@ INSTALL_TOOLS = ("bin/pad-f2fs-online-shrink", "bin/mkapfs", "bin/apfsck", "bin/
                  "bin/zstd", "bin/lzfse", "bin/iw", "bin/wpa_supplicant", "bin/e2fsck", "bin/wipefs")
 
 
-def _inspect_members(data):
+BOARD_ENV = b"DISK=/dev/sda\nSESSION_SECONDS=1800\n"
+SHELL_COMMANDS = ("sh mount umount mkdir ln cat sed sleep sync stty watchdog blockdev dd gzip gunzip "
+                  "sha256sum cp mv rm reboot poweroff insmod ip chown chmod env grep kill ps dmesg "
+                  "touch mktemp find sort head tail tr wc cut readlink ls df free date awk stat python3").split()
+INSTALL_COMMANDS = "mkfs.ext4 fsck.ext4 mdel mdeltree udhcpc".split()
+
+
+def _resolve_command(files, links, path):
+    parts = path.split("/")
+    resolved = []
+    followed = 0
+    while parts:
+        item = parts.pop(0)
+        if item in ("", "."):
+            continue
+        if item == "..":
+            if not resolved:
+                raise ValueError(f"命令链接越出根目录 /{path}")
+            resolved.pop()
+            continue
+        resolved.append(item)
+        name = "/".join(resolved)
+        mode, size = files.get(name, (0, 0))
+        if stat.S_ISLNK(mode):
+            followed += 1
+            target = links[name].decode()
+            if followed > 40 or not target or "\0" in target or target.endswith("/"):
+                raise ValueError(f"无效或循环命令链接 /{name}")
+            resolved.pop()
+            if target.startswith("/"):
+                resolved.clear()
+            parts[:0] = target.split("/")
+        elif parts and not (stat.S_ISDIR(mode) and mode & 0o111):
+            return None
+        elif not parts and stat.S_ISREG(mode) and size and mode & 0o111:
+            return name
+    return None
+
+
+def _check_commands(files, links, action):
+    commands = SHELL_COMMANDS + ([] if action == "restore" else INSTALL_COMMANDS)
+    aliases = {"python3": "usr/bin/python3.12", "mdel": "bin/mcopy", "mdeltree": "bin/mcopy",
+               "mkfs.ext4": "bin/mke2fs", "fsck.ext4": "bin/e2fsck"}
+    for command in commands:
+        for folder in (("bin",) if command == "sh" else ("sbin", "bin", "usr/sbin", "usr/bin")):
+            path = folder + "/" + command
+            target = _resolve_command(files, links, path)
+            if target:
+                if target != path and target != aliases.get(command, "bin/busybox"):
+                    raise ValueError(f"安装命令 /{path} 指向不兼容的程序 /{target}")
+                break
+        else:
+            raise ValueError(f"安装镜像中无法执行命令 {command}")
+
+
+def _inspect_members(data, *, action=None):
     modules = {f"opt/caihong/{folder}/{name}.py" for folder, names in RUNTIME.items() for name in names}
     scripts = {"init": "init", "etc/udhcpc.script": "udhcpc.script",
                "usr/share/udhcpc/default.script": "udhcpc.script"}
-    files, contents = {}, {}
+    files, contents, links = {}, {}, {}
+    configs = {"opt/caihong/board.toml": (ROOT / "board.toml").read_bytes(), "etc/installer-board": BOARD_ENV}
     ui = "bin/pad-installer-ui"
-    for name, (mode, value) in _members(data, extract=modules | scripts.keys() | {ui}):
+    for name, (mode, value) in _members(data, extract=modules | scripts.keys() | configs.keys() | {ui}, links=True):
+        if stat.S_ISLNK(mode):
+            links[name] = value
+        if name in configs:
+            contents[name] = value
+            value = len(value)
         if name == ui:
             contents[ui] = b"recover-gpt" in value
             value = len(value)
@@ -269,6 +325,12 @@ def _inspect_members(data):
         if (not stat.S_ISREG(mode) or (name in scripts and not mode & 0o111) or
                 contents.get(name, b"").replace(b"\r\n", b"\n") != path.read_bytes().replace(b"\r\n", b"\n")):
             raise ValueError(f"安装器覆盖层缺少或不匹配当前运行时模块 /{name}，请重建镜像")
+    for name, expected in configs.items():
+        if (not stat.S_ISREG(files.get(name, (0, 0))[0]) or
+                contents.get(name, b"").replace(b"\r\n", b"\n") != expected.replace(b"\r\n", b"\n")):
+            raise ValueError(f"安装镜像板级配置不一致 /{name}")
+    if action is not None:
+        _check_commands(files, links, action)
     return files
 
 
@@ -289,7 +351,7 @@ def inspect_installer_img(path, *, action=None):
             if total_size != offset + _align(ramdisk) + _align(signature):
                 raise ValueError("镜像长度或页对齐错误")
             stream.seek(offset)
-            files = _inspect_members(stream.read(ramdisk))
+            files = _inspect_members(stream.read(ramdisk), action=action)
             result = dict(header_version=version, header_size=length, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, files=sorted(files))
         elif version == 2:
@@ -307,7 +369,7 @@ def inspect_installer_img(path, *, action=None):
             if stream.read(4) != b"\xd0\x0d\xfe\xed":
                 raise ValueError("v2 镜像缺少有效的 FDT 魔数")
             stream.seek(ramdisk_offset)
-            files = _inspect_members(stream.read(ramdisk))
+            files = _inspect_members(stream.read(ramdisk), action=action)
             result = dict(header_version=2, header_size=header_size, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, dtb_size=dtb_size,
                           files=sorted(files))
