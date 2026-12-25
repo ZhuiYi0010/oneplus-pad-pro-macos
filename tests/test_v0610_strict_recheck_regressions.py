@@ -146,7 +146,10 @@ class StrictRecheckRegressionTests(unittest.TestCase):
                      "-fptrauth-block-descriptor-pointers", "-DXNU_BOARD_OPD2404=1",
                      "--target=arm64e-apple-ios27.0"]
         (stages["kernel"] / "startup.o.json").write_text(json.dumps({"arguments": arguments}), encoding="utf-8")
-        shutil.copytree(assemble.ROOT / "tools/xnuprelink", stages["kernel"] / "prelink/kits/XnuPrelink")
+        for rel in assemble.PRELINK_FILES:
+            dest = stages["kernel"] / "prelink/kits/XnuPrelink" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(assemble.ROOT / "tools/xnuprelink" / rel, dest)
         os_prof = tablet.layout.BOARD["board"]["os_profile"]
         (stages["kernel"] / f"prelink/profiles/os/{os_prof}").mkdir(parents=True)
         (stages["kernel"] / f"prelink/profiles/os/{os_prof}/profile.toml").write_text(

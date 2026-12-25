@@ -337,7 +337,7 @@ class BootstrapTests(TemporaryCase):
         names = ["fsck.f2fs", "resize.f2fs", "pad-installer-ui"]
         for name in names:
             source = self.base / name
-            source.write_bytes(b"recover-gpt install_unverified recovery_hold act_reboot_android" if name == "pad-installer-ui" else name.encode())
+            source.write_bytes(b" ".join(builder.UI_CAPABILITIES) if name == "pad-installer-ui" else name.encode())
             argv.extend(["--extra-bin", str(source) + (":/bin/" + name if name == names[-1] else "")])
         private = self.base / "device.local.json"
         private.write_bytes(b"PRIVATE_MARKER")
@@ -360,7 +360,7 @@ class BootstrapTests(TemporaryCase):
 class OnlineBootstrapTests(TemporaryCase):
     def setUp(self):
         super().setUp()
-        self.info = dict(serial="mock-pad", mode="device", model="OPD2404", unlocked=True,
+        self.info = dict(serial="mock-pad", mode="device", model="OPD2404", project_id="23926", unlocked=True,
                          ram_gib=16, current_slot="b", battery_percent=88)
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.kernel = self.base / "kernel"
@@ -379,7 +379,7 @@ class OnlineBootstrapTests(TemporaryCase):
         self.fail = False
         self.su = "/debug_ramdisk/su"
         self.ota = "merge_state:absent\nstate:absent\nprobe_done:1"
-        self.live_props = "[ro.build.version.sdk]: [35]\n[ro.boot.flash.locked]: [0]\n[ro.boot.slot_suffix]: [_b]"
+        self.live_props = "[ro.product.model]: [OPD2404]\n[ro.build.version.sdk]: [35]\n[ro.boot.flash.locked]: [0]\n[ro.boot.slot_suffix]: [_b]\n[ro.boot.prjname]: [23926]"
         self.live_battery = "level: 88\nstatus: 3"
         self.remote_files = {
             "/sys/firmware/fdt": _make_fdt([*zap_nodes(), ("memory@80000000", {
@@ -399,8 +399,24 @@ class OnlineBootstrapTests(TemporaryCase):
         self.enterContext(patch.object(cli.prebuilt, "verify_release_dir", return_value={"version": self.plan["version"]}))
         self.enterContext(patch.object(tablet, "unpack_install_assets"))
         self.enterContext(patch.object(tablet, "_policies"))
+        arm64_kern = bytearray(128)
+        struct.pack_into("<IQQQ", arm64_kern, 4, (0b000101 << 26) | 15, 0, len(arm64_kern), 0)
+        arm64_kern[56:60] = b"ARMd"
+        stock_v4 = bytearray(2 * BLOCK)
+        stock_v4[:8] = b"ANDROID!"
+        struct.pack_into("<4I", stock_v4, 8, len(arm64_kern), 0, 0, 1584)
+        struct.pack_into("<I", stock_v4, 40, 4)
+        stock_v4[BLOCK:BLOCK + len(arm64_kern)] = arm64_kern
+        self.boot_triplet = {
+            "boot_b": bytes(stock_v4),
+            "init_boot_b": b"INITBOOT" + bytes(BLOCK - 8),
+            "vendor_boot_b": b"VENDRBT!" + bytes(BLOCK - 8),
+        }
+        for name, blob in self.boot_triplet.items():
+            (self.base / (name + ".img")).write_bytes(blob)
         self.enterContext(patch.object(cli, "_backup_online", return_value=(Mock(), self.base)))
         self.enterContext(patch.object(cli, "_preflight_online_boot"))
+        self.enterContext(patch.object(cli, "_online_boot_snapshot", return_value=("boot-snap",)))
         self.enterContext(patch.object(cli, "_fetch_upstream_wcn7850", return_value={}))
         self.start_512 = self.table.userdata.first_lba * BLOCK // 512
 
@@ -456,6 +472,9 @@ class OnlineBootstrapTests(TemporaryCase):
                 if start + size == self.total * BLOCK:
                     return self.backup
                 return self.primary[start:start + size]
+            if fields["if"].startswith("/dev/block/by-name/"):
+                part = fields["if"].removeprefix("/dev/block/by-name/")
+                return bytes(self.boot_triplet[part][start:start + size])
             data = {"/dev/block/dm-8": self.dm, "/dev/block/sda14": self.raw}[fields["if"]]
             return bytes(data[start:start + size])
         if "/metadata/ota/state" in cmd:
@@ -481,6 +500,9 @@ class OnlineBootstrapTests(TemporaryCase):
             return "OK"
         if cmd.startswith("test -e /dev/block/by-name/super"):
             return self.part_check_out
+        if cmd.startswith("test -f ") and cmd.endswith(" && echo OK || true"):
+            target_path = cmd.removeprefix("test -f ").removesuffix(" && echo OK || true").strip()
+            return "OK" if target_path in self.remote_files else ""
         if cmd.startswith("find /odm/firmware/tp"):
             return "\n".join(p for p in self.remote_files if "/tp/" in p)
         return {"id -u": "0", "readlink -f /dev/block/by-name/userdata": "/dev/block/sda14",
@@ -526,7 +548,7 @@ class OnlineBootstrapTests(TemporaryCase):
                         return b"!" + blob[1:]
                 return blob
 
-            with patch.object(self, "root", read), self.assertRaisesRegex(ValueError, "WCN7850"):
+            with patch.object(self, "root", read), self.assertRaisesRegex(ValueError, r"WCN7850|固件选择或设备项目号已变化"):
                 self.prepare()
             self.assertNotIn("push", self.events)
 
@@ -553,6 +575,18 @@ class OnlineBootstrapTests(TemporaryCase):
         with self.assertRaisesRegex(ValueError, "设备树"):
             self.prepare()
         self.assertNotIn("push", self.events)
+
+    def test_fdt_project_id_fallback_when_getprop_omits_prjname(self):
+        # 模拟第三方魔改 ColorOS 15 ROM 上 getprop 缺失 ro.boot.prjname，但 /sys/firmware/fdt 根节点携带 oplus,project-id
+        self.info["project_id"] = None
+        self.live_props = "[ro.product.model]: [OPD2404]\n[ro.build.version.sdk]: [35]\n[ro.boot.flash.locked]: [0]\n[ro.boot.slot_suffix]: [_b]"
+        self.remote_files["/sys/firmware/fdt"] = _make_fdt(
+            [*zap_nodes(), ("memory@80000000", {
+                "device_type": b"memory\0", "reg": struct.pack(">QQ", 2 * GIB, 12 * GIB)})],
+            root_props={"oplus,project-id": b"23926\0"},
+        )
+        handoff = self.prepare()
+        self.assertIn("pad.project_id=23926", handoff)
 
     def test_wizard_boot_and_cleanup(self):
         original = self.img.read_bytes()

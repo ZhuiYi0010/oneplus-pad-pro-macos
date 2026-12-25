@@ -120,7 +120,8 @@ class ImageTests(TemporaryCase):
         base = self.base / "base.gz"
         base.write_bytes(gzip.compress(builder._newc({"bin/sh": (0o755, b"\x00shell\xff"),
                                                      "init": (0o755, b"old")})))
-        image = self.image(base_ramdisk=base, cmdline="quiet")
+        image = self.image(base_ramdisk=base, cmdline="quiet",
+                           extra_bin=installer_tools(self.base, omit={"bin/sh"}))
         original = image.read_bytes()
         self.assertEqual(builder.extract_ramdisk_file(image, "/bin/sh"), b"\x00shell\xff")
         self.assertEqual(builder.extract_ramdisk_file(image, "init"), (ROOT / "boot/installer/init").read_bytes())

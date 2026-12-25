@@ -26,7 +26,7 @@ def _fdt_pad4(blob: bytes) -> bytes:
     return blob + bytes(-len(blob) % 4)
 
 
-def _make_fdt(nodes: list[tuple[str, dict[str, bytes]]]) -> bytes:
+def _make_fdt(nodes: list[tuple[str, dict[str, bytes]]], *, root_props: dict[str, bytes] | None = None) -> bytes:
     """构造最小合规扁平设备树（FDT v17）。"""
     strings = bytearray()
     offsets = {}
@@ -39,6 +39,9 @@ def _make_fdt(nodes: list[tuple[str, dict[str, bytes]]]) -> bytes:
 
     body = bytearray()
     body.extend(struct.pack(">I", 1) + _fdt_pad4(b"\0"))
+    for key, value in (root_props or {}).items():
+        body.extend(struct.pack(">III", 3, len(value), str_off(key)))
+        body.extend(_fdt_pad4(value))
     for node_name, props in nodes:
         path = node_name.split("/")
         for part in path:
@@ -454,7 +457,8 @@ class DeviceFirmwareTests(unittest.TestCase):
         (dest / df.STAGED_SLOT_MARKER).write_text('{"slot": "a"}', encoding="utf-8")
         with patch.object(df, "mount_super_partition_ro", side_effect=fake_super), \
              patch.object(df, "mount_vfat_ro", side_effect=fake_vfat), \
-             patch.object(df, "mount_ext4_ro", side_effect=fake_ext4):
+             patch.object(df, "mount_ext4_ro", side_effect=fake_ext4), \
+             patch.object(df, "_read_runtime_board_hints_ex", return_value=("23926", True, None)):
             adt_fw = df.collect_macos_adt_firmware(
                 slot="b", labels_dir=labels, linux_fw_dir=dest,
                 rtc_counter_path=rtc_file, reference_utc=1770012345,
