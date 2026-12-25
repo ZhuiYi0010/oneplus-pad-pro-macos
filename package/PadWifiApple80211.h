@@ -273,9 +273,11 @@ struct opd2404_wifi_chan_record {
     uint32_t flags;
 };
 
-static inline bool opd2404_wifi_is_dfs_freq(uint16_t mhz)
+// Same byte as opd2404_wifi_supported_freqs in build_pad_ath12k.py.
+// Bits 0/1 are 40/80 MHz. Bits 2/3/4 carry RADAR/NO_IR/INDOOR_ONLY.
+static inline bool opd2404_wifi_passive(uint8_t flags)
 {
-    return mhz >= 5250u && mhz <= 5730u;
+    return (flags & (4u | 8u)) != 0;
 }
 
 static inline uint32_t opd2404_wifi_freq_to_channel(uint16_t mhz)
@@ -299,7 +301,8 @@ static inline uint32_t opd2404_wifi_fill_supported_channels(
         const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
         if (ch == 0u) continue;
         const bool is_5g = mhz >= 4900u;
-        const uint32_t band_flag = (is_5g ? 0x10u : 0x8u) | 0x80u;
+        const uint32_t band_flag = (is_5g ? 0x10u : 0x8u) |
+            (widths && !opd2404_wifi_passive(widths[i]) ? 0x80u : 0u);
 
         list[n].version = 1u;
         list[n].channel = ch;
@@ -337,19 +340,19 @@ static inline uint32_t opd2404_wifi_fill_channels_info(
         const uint16_t mhz = freqs[i];
         const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
         const bool is_5g = mhz >= 4900u;
-        const bool is_dfs = is_5g && opd2404_wifi_is_dfs_freq(mhz);
-        const uint8_t allowed = widths ? widths[i] : 0u;
+        const uint8_t allowed = widths ? widths[i] : 8u;
+        const bool passive = opd2404_wifi_passive(allowed);
         const uint16_t spec = (uint16_t)((is_5g ? 0xd000u : 0x1000u) | (ch & 0xffu));
         out[OPD2404_WIFI_CHINFO_SPEC_AT + (uint32_t)i * 2u] = (uint8_t)(spec & 0xffu);
         out[OPD2404_WIFI_CHINFO_SPEC_AT + (uint32_t)i * 2u + 1u] = (uint8_t)(spec >> 8);
         out[OPD2404_WIFI_CHINFO_CHAN_AT + i] = (uint8_t)ch;
-        out[OPD2404_WIFI_CHINFO_INDOOR_AT + i] = (mhz >= 5150u && mhz <= 5250u) ? 1u : 0u;
-        out[OPD2404_WIFI_CHINFO_DFS_AT + i] = is_dfs ? 1u : 0u;
-        out[OPD2404_WIFI_CHINFO_PASSIVE_AT + i] = is_dfs ? 1u : 0u;
+        out[OPD2404_WIFI_CHINFO_INDOOR_AT + i] = (allowed & 16u) != 0;
+        out[OPD2404_WIFI_CHINFO_DFS_AT + i] = (allowed & 4u) != 0;
+        out[OPD2404_WIFI_CHINFO_PASSIVE_AT + i] = passive ? 1u : 0u;
         out[OPD2404_WIFI_CHINFO_BW40_AT + i] = (allowed & 1u) != 0;
         out[OPD2404_WIFI_CHINFO_BW80_AT + i] = (allowed & 2u) != 0;
         uint32_t bitmap = 0x2u | (is_5g ? 0x10u : 0x8u);
-        if (!is_dfs) bitmap |= 0x80u;
+        if (!passive) bitmap |= 0x80u;
         for (unsigned b = 0; b < 4u; ++b) {
             out[OPD2404_WIFI_CHINFO_BITMAP_AT + (uint32_t)i * 4u + b] = (uint8_t)(bitmap >> (8u * b));
         }

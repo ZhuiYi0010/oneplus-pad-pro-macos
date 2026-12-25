@@ -275,7 +275,12 @@ unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, uint8_t *widths, unsign
       // Same snapshot for both Apple80211 channel views. Only advertise
       // wider modes supported by this band and allowed on this frequency.
       uint8_t mask = 0;
-      if (bands[bi] == NL80211_BAND_5GHZ && ch->center_freq != 5825 &&
+      // Keep these flag bits in sync with PadWifiApple80211.h. The live
+      // regulatory domain, not the channel number, determines restrictions.
+      if (ch->flags & IEEE80211_CHAN_RADAR) mask |= 4u;
+      if (ch->flags & IEEE80211_CHAN_NO_IR) mask |= 8u;
+      if (ch->flags & IEEE80211_CHAN_INDOOR_ONLY) mask |= 16u;
+      if (bands[bi] == NL80211_BAND_5GHZ &&
           sb->ht_cap.ht_supported && (sb->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) &&
           (!(ch->flags & IEEE80211_CHAN_NO_HT40PLUS) || !(ch->flags & IEEE80211_CHAN_NO_HT40MINUS))) {
         mask |= 1u;

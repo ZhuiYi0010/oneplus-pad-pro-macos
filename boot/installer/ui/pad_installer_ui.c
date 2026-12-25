@@ -294,7 +294,7 @@ static void render_storage(void)
     draw_header(L("步骤 1 / 3 · 存储分配与 Android 数据策略", "Step 1 / 3 · Storage & Android Data"));
 
     draw_card_btn("mode_keep", 160, 260, 1280, 260,
-                  L("保留原有 Android 数据（无损缩容）", "Keep Android Data (Lossless Shrink)"),
+                  L("保留 Android 数据并缩容", "Keep Android Data and Shrink"),
                   g_st.f2fs_locked
                       ? L("检测到 Android 元数据加密未解锁，为保护数据需先解锁或改选清空",
                           "Android metadata encryption locked; unlock in Recovery or select wipe")
@@ -422,7 +422,10 @@ static void render_network(void)
                   L("等待电脑 USB 推送", "Use PC USB Push"), 0, 1);
 
     if (g_st.wifi_status[0] && strcmp(g_st.wifi_status, "idle") != 0) {
-        draw_text_px(sx(1560), sy(988), sx(2840), g_st.wifi_status, 0, COL_AMBER, COL_BG);
+        const char *status = !strcmp(g_st.wifi_status, "choose_security")
+            ? L("同名网络，请选择 WPA2 或 WPA3", "Select WPA2 or WPA3 for this network")
+            : g_st.wifi_status;
+        draw_text_px(sx(1560), sy(988), sx(2840), status, 0, COL_AMBER, COL_BG);
     }
 
     if (g_st.active_field != FIELD_NONE) {
@@ -446,7 +449,7 @@ static void render_confirm(void)
     draw_text_px(sx(320), sy(290), sx(2680), line, 1, COL_FG, COL_SURFACE);
 
     snprintf(line, sizeof(line), "%s：%s", L("Android 数据", "Android Data"),
-             g_st.keep_android ? L("保留原有数据（无损缩容）", "Keep existing data (lossless shrink)")
+             g_st.keep_android ? L("保留数据并缩容", "Keep data and shrink")
                                : L("清空用户数据重新分盘", "Erase user data"));
     draw_text_px(sx(320), sy(410), sx(2680), line, 0, g_st.keep_android ? COL_SUCCESS : COL_AMBER, COL_SURFACE);
 
@@ -488,8 +491,8 @@ static void render_confirm(void)
         render_virtual_keyboard();
     } else {
         draw_text_px(sx(320), sy(is_install ? 1240 : 940), sx(2680),
-                     L("提示：开始写入前会自动备份原厂分区表与启动分区；过程中请勿断电或拔线。",
-                       "Note: Stock GPT and boot partitions are backed up before any write. Keep power connected."),
+                     L("先另存个人数据和原厂备份。向导的临时记录重启后失效，请勿断电。",
+                       "Back up files and stock images separately. Temporary logs expire on reboot. Keep power connected."),
                      0, COL_AMBER, COL_BG);
 
         draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回修改", "Back"), 0, 1);

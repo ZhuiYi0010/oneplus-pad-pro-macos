@@ -2288,6 +2288,7 @@ int corefp_shim___system_property_get(const char *name, char *value) {
         const char *key;
         const char *val;
     } kProps[] = {
+        // Synthetic compatibility profile only. Never identify a device or its firmware from this table.
         {"ro.serialno", "UXSN00OPD2404"},
         {"ro.boot.serialno", "UXSN00OPD2404"},
         {"ro.product.model", "OPD2404"},

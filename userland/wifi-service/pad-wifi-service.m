@@ -552,6 +552,8 @@ static int check_seed_lifetime(const char *boot, int first_check)
     }
     int result = 0;
     if (!bound || uptime.tv_sec >= 600 || !check_boot_receipt(kSeedReceiptPath, boot)) {
+        if (write_boot_receipt(kMigrationStatusPath, "manual-join-required") != 0)
+            fprintf(stderr, "pad-wifi-service join: cannot save expiry status\n");
         result = consume_and_shred_profile(OPD2404_WIFI_PROFILE_PATH, fd) == 0 ? 1 : -1;
         fprintf(stderr, "pad-wifi-service join: unbound or expired installer seed, retired=%d\n", result > 0);
     }
@@ -855,6 +857,18 @@ static int cmd_join(const char *profile_path)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "status") == 0) {
+        // Never open, reimport or print an installer profile in a status query.
+        const char *states[] = {"saved", "preserved", "manual-join-required"};
+        for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+            if (check_boot_receipt(kMigrationStatusPath, states[i])) {
+                puts(states[i]);
+                return 0;
+            }
+        }
+        puts("unknown");
+        return 1;
+    }
     if (argc >= 2 && strcmp(argv[1], "kick") == 0) {
         return cmd_kick();
     }
@@ -866,6 +880,6 @@ int main(int argc, char **argv)
         const char *path = (argc >= 3) ? argv[2] : OPD2404_WIFI_PROFILE_PATH;
         return cmd_join(path);
     }
-    fprintf(stderr, "usage: pad-wifi-service <kick|controls [--probe]|join [profile]>\n");
+    fprintf(stderr, "usage: pad-wifi-service <status|kick|controls [--probe]|join [profile]>\n");
     return 2;
 }

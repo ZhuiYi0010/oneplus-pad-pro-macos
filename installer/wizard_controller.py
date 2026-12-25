@@ -252,7 +252,11 @@ class WizardController:
             if not psk and any(net["secure"] for net in matching):
                 self.network("join_failed")
                 return
-            sec = next((net.get("security") for net in matching if bool(net["secure"]) == bool(psk)), None)
+            modes = {net.get("security") for net in matching if bool(net["secure"]) == bool(psk)}
+            if len(modes) > 1:
+                self.network("choose_security")
+                return
+            sec = next(iter(modes), None)
         try:
             # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
             tablet_setup.wifi_config(ssid, psk, security=sec)

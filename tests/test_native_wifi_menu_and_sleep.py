@@ -199,11 +199,15 @@ static void test_apple80211_protocol(void)
     static uint8_t chinfo[OPD2404_WIFI_CHANNELS_INFO_BYTES];
     struct opd2404_wifi_chan_record list[32];
     const uint16_t freqs[] = { 2412, 5180, 5260, 5825 };
-    const uint8_t widths[] = { 0, 3, 1, 0 };
+    const uint8_t widths[] = { 8, 3 | 16, 1 | 4, 0 };
     assert(opd2404_wifi_fill_channels_info(chinfo, sizeof(chinfo), freqs, 4u, widths) == 0x2720u);
     const uint32_t list_n = opd2404_wifi_fill_supported_channels(list, 32u, freqs, 4u, widths);
     /* ch1: 20MHz (1), ch36: 20/40/80 (3), ch52: 20/40 (2), ch165: 20MHz ONLY (1) => 7 entries */
     assert(list_n == 7u);
+    assert(chinfo[OPD2404_WIFI_CHINFO_PASSIVE_AT] && !chinfo[OPD2404_WIFI_CHINFO_DFS_AT]);
+    assert(chinfo[OPD2404_WIFI_CHINFO_INDOOR_AT + 1] && !chinfo[OPD2404_WIFI_CHINFO_PASSIVE_AT + 1]);
+    assert(chinfo[OPD2404_WIFI_CHINFO_PASSIVE_AT + 2] && chinfo[OPD2404_WIFI_CHINFO_DFS_AT + 2]);
+    assert(!(list[0].flags & 0x80u) && (list[1].flags & 0x80u) && !(list[4].flags & 0x80u));
     assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 2] == 1u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 2] == 0u);
     assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 1] == 1u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 1] == 1u);
     assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 3] == 0u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 3] == 0u);

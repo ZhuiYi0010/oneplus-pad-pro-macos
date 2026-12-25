@@ -217,6 +217,7 @@ public:
             number("Temperature", static_cast<uint32_t>((v[Temperature] + 27315) / 10));
         else clearReading("Temperature");
         setExternalChargeCapable(online && (valid & (1u << UsbLimit)) && v[UsbLimit] > 0);
+        // IOPM counts the logical power source exposed by this driver.
         number("BatteryPackCount", 1);
         const char *battSerial = padBatterySerial();
         string("Serial", battSerial);
