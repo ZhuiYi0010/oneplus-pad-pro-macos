@@ -84,20 +84,31 @@ int main(void) {
     PadPowerSample warn2 = {9, true, false, false, -600, 215000ULL};
     assert(opd2404_power_step(&g, &warn2) == PAD_PWR_ACTION_NONE);
 
-    /* 4. M2-002 & M2-003: 仅无损联动 GPU 档位且写入失败时不提交状态 */
+    /* 4. M2-002 & M2-003 & R2-01: 仅无损联动 GPU 档位，读取或写入失败时均不提交状态 */
     PadLpmState st;
     opd2404_lpm_init(&st);
+    PadLpmPlan pReadFailIn = opd2404_lpm_plan(&st, true, false, 0);
+    assert(pReadFailIn.defer_commit && !pReadFailIn.write_gpu);
+    opd2404_lpm_commit(&st, &pReadFailIn, true);
+    assert(!st.active && !st.gpu_overridden);
+
     PadLpmPlan p1 = opd2404_lpm_plan(&st, true, true, 0);
-    assert(p1.write_gpu && p1.gpu_max_level == OPD2404_LPM_GPU_MAX_LEVEL);
+    assert(!p1.defer_commit && p1.write_gpu && p1.gpu_max_level == OPD2404_LPM_GPU_MAX_LEVEL);
     opd2404_lpm_commit(&st, &p1, false); /* 模拟写入失败 */
     assert(!st.active && !st.gpu_overridden);
 
     opd2404_lpm_commit(&st, &p1, true); /* 写入成功 */
     assert(st.active && st.gpu_overridden && st.saved_gpu_max_level == 0);
 
+    /* 退出 LPM 时若临时读取失败，必须保留覆盖状态待后续重试 */
+    PadLpmPlan pReadFailOut = opd2404_lpm_plan(&st, false, false, 0);
+    assert(pReadFailOut.defer_commit && !pReadFailOut.write_gpu);
+    opd2404_lpm_commit(&st, &pReadFailOut, true);
+    assert(st.active && st.gpu_overridden && st.saved_gpu_max_level == 0);
+
     /* 退出 LPM 还原失败时保留保存状态以供重试 */
     PadLpmPlan p2 = opd2404_lpm_plan(&st, false, true, OPD2404_LPM_GPU_MAX_LEVEL);
-    assert(p2.write_gpu && p2.gpu_max_level == 0);
+    assert(!p2.defer_commit && p2.write_gpu && p2.gpu_max_level == 0);
     opd2404_lpm_commit(&st, &p2, false);
     assert(st.active && st.gpu_overridden);
     opd2404_lpm_commit(&st, &p2, true);

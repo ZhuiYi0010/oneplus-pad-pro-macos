@@ -57,6 +57,7 @@ typedef struct {
 
 typedef struct {
     bool target_active;
+    bool defer_commit;
     bool write_gpu;
     int gpu_max_level;
     bool next_gpu_overridden;
@@ -184,7 +185,12 @@ static inline PadLpmPlan opd2404_lpm_plan(const PadLpmState *st, bool enable,
             plan.next_applied_gpu_max_level = st->applied_gpu_max_level;
             return plan;
         }
-        if (have_gpu && (cur_gpu_max == 0 || cur_gpu_max > OPD2404_LPM_GPU_MAX_LEVEL)) {
+        if (!have_gpu) {
+            /* 读取 GPU 上限失败时暂缓提交，等待后续通知或重试时再完整探测并限频 */
+            plan.defer_commit = true;
+            return plan;
+        }
+        if (cur_gpu_max == 0 || cur_gpu_max > OPD2404_LPM_GPU_MAX_LEVEL) {
             plan.write_gpu = true;
             plan.gpu_max_level = OPD2404_LPM_GPU_MAX_LEVEL;
             plan.next_gpu_overridden = true;
@@ -195,6 +201,11 @@ static inline PadLpmPlan opd2404_lpm_plan(const PadLpmState *st, bool enable,
     }
 
     if (!st->active) return plan;
+    if (st->gpu_overridden && !have_gpu) {
+        /* 退出低电量模式时若临时读取失败，保留原始覆盖状态避免丢失还原机会 */
+        plan.defer_commit = true;
+        return plan;
+    }
     /* 仅当当前值仍等于 LPM 施加值时才还原，防止覆盖用户在 LPM 期间手动调整的档位 */
     if (st->gpu_overridden && have_gpu && cur_gpu_max == st->applied_gpu_max_level) {
         plan.write_gpu = true;
@@ -205,8 +216,8 @@ static inline PadLpmPlan opd2404_lpm_plan(const PadLpmState *st, bool enable,
 
 static inline void opd2404_lpm_commit(PadLpmState *st, const PadLpmPlan *plan, bool write_ok) {
     if (!st || !plan) return;
-    if (plan->write_gpu && !write_ok) {
-        /* sysctl 写入失败时不提交状态，保留原始保存值以便下次通知或退出时安全重试 */
+    if (plan->defer_commit || (plan->write_gpu && !write_ok)) {
+        /* sysctl 读取或写入失败时不提交状态，保留原始保存值以便下次通知或退出时安全重试 */
         return;
     }
     st->active = plan->target_active;

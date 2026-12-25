@@ -145,6 +145,10 @@ REQUIRED_USERLAND_PACKAGES = (
     ("wifi-service", stage.stage_wifi_service_into_addon),
 )
 
+OPTIONAL_USERLAND_PACKAGES = (
+    ("pad-powerd", stage.stage_powerd_into_addon),
+)
+
 
 def _audit_image(image, *, expected_version=None):
     try:
@@ -197,6 +201,14 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
             report = validate(verified, hashes, folder, required=True)
             if report["cdhash"].lower() not in hash_set:
                 raise ComplianceError(f"发布用户态组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
+        for label, validate in OPTIONAL_USERLAND_PACKAGES:
+            folder = dest / label
+            if not folder.is_dir():
+                continue
+            verified = {}
+            report = validate(verified, hashes, folder, required=True)
+            if report["cdhash"].lower() not in hash_set:
+                raise ComplianceError(f"发布用户态可选组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
 
 
 def verify_release(directory):
