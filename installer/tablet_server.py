@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import subprocess
 import sys
@@ -86,6 +87,34 @@ def receive(reader, path, size, digest, *, offset=None, ready=None):
     return digest
 
 
+class _TtyWriter:
+    """Bound each USB frame, including a stalled host that never reads it."""
+    def __init__(self, fd, timeout=5.0):
+        self.fd, self.timeout = fd, timeout
+        os.set_blocking(fd, False)
+
+    def write(self, data):
+        deadline = time.monotonic() + self.timeout
+        pending = memoryview(data)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [self.fd], [], remaining)[1]:
+                raise BrokenPipeError("USB 发送超时")
+            try:
+                n = os.write(self.fd, pending)
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                raise BrokenPipeError("USB 写入中断") from exc
+            if not n:
+                raise BrokenPipeError("USB 写入中断")
+            pending = pending[n:]
+        return len(data)
+
+    def flush(self):
+        pass  # Unbuffered descriptor.
+
+
 def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands=(), host_marker=None):
     """测试可注入独立目录。设备进程只向事务已开放的输入区写入。"""
     reader = reader if reader is not None else sys.stdin.buffer
@@ -104,7 +133,18 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
 
     def flush_stages():
         while stages:
-            emit("STAGE " + stages.popleft())
+            stage = stages.popleft()
+            if isinstance(stage, threading.Event):
+                stage.set()
+            else:
+                emit("STAGE " + stage)
+
+    def drain_progress():
+        # Called only AFTER both tables and the refreshed mapping are verified.
+        # The writer owns USB. A stalled terminal cannot retain the disk lock.
+        sent = threading.Event()
+        stages.append(sent)
+        return sent.wait(8)
 
     def ready():
         receiving.set()
@@ -131,6 +171,7 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
         if verb == "recovery-index" and runtime and not rest:
             index = runtime.recovery_index()
             runtime.stage_sink = stages.append
+            runtime.progress_barrier = drain_progress
             return json.dumps(index, separators=(",", ":"))
         if verb == "recovery-file" and runtime:
             # 导出限于本次已验证的清单和原厂 GPT/活动槽引导文件。
@@ -202,18 +243,20 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     else:
                         receiving.clear()
                         job = pool.submit(dispatch, verb, rest)
+                        next_busy = time.monotonic() + 10
                         while not job.done():
                             try:
-                                job.result(timeout=10)
+                                job.result(timeout=0.25)
                             except TimeoutError:
                                 if not job.done() and not receiving.is_set():
-                                    heartbeat()
                                     flush_stages()
-                                    emit("BUSY")
+                                    if time.monotonic() >= next_busy:
+                                        heartbeat()
+                                        emit("BUSY")
+                                        next_busy = time.monotonic() + 10
                             finally:
                                 if job.done():
                                     flush_stages()
-                        # Also covers an operation that completed before the loop.
                         flush_stages()
                         emit(job.result())
                     rc = 0
@@ -226,8 +269,9 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     emit("数据传输中断" + note)
                     return
                 except (BrokenPipeError, ConnectionResetError):
-                    if runtime and hasattr(runtime, "_persist_session_journal"):
-                        runtime._persist_session_journal(failed_error="connection_lost")
+                    # The pool waits for disk work before close() touches the journal.
+                    if runtime:
+                        runtime.progress_lost = True
                     return
                 except Exception as exc:
                     note = ""
@@ -261,4 +305,4 @@ if __name__ == "__main__":
     # 子进程继承日志描述符，避免 mkfs 等工具把输出混入协议。
     with os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as channel:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        serve(writer=channel, runtime=TabletRuntime(), host_marker=Path("/run/installer-host"))
+        serve(writer=_TtyWriter(channel.fileno()), runtime=TabletRuntime(), host_marker=Path("/run/installer-host"))

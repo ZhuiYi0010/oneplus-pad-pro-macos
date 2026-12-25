@@ -401,7 +401,7 @@ def _run_online_resize(image, blocks, root, push, node):
             root(f"rm -f {remote}")
 
 
-def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, extra_files=None) -> str:
+def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, extra_files=None, *, selected=None, sources=None) -> str:
     """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验本机设备树内存图与全部必需固件。"""
     try:
         part_state = root(f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} && echo OK")
@@ -451,7 +451,7 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
     wifi = device_firmware.select_wifi_firmware(
         lambda key: read_remote("/vendor/firmware_mnt/image/kiwi/" + key,
                                 max_bytes=device_firmware.WIFI_MAX_BYTES),
-        lambda key: injected.get("opt/caihong/upstream-ath12k/" + key, (None, None))[1],
+        lambda key: injected.get("opt/caihong/upstream-ath12k/" + key, (None, None))[1], sources=sources,
     )
     missing = sorted(set(device_firmware.WIFI_FIRMWARE) - wifi.keys())
     if missing or root(f"test -e /dev/block/by-name/modem_{slot} && echo OK").strip() != "OK":
@@ -496,6 +496,8 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
             raise ValueError(f"在线预缩容前固件预检未通过（NT36532 触控固件: {exc}），已保持原盘不动") from exc
     if not tp_ok:
         raise ValueError("在线预缩容前固件预检未通过（未找到可用的 NT36532 触控固件），已保持原盘不动")
+    if selected is not None:
+        selected.update(wifi)
     return device_firmware.wifi_digest(wifi)
 
 
@@ -571,7 +573,9 @@ def _backup_online(plan, info, table, root, read, target):
     current = dict(info, total_sectors=table.total_sectors, sector_size=block)
     executor._backup(AndroidReader(), folder, current, table, None)
     executor._verify_backup(AndroidReader(), folder, current, table)
-    record = dict(action="online-shrink", serial=info["serial"], slot=slot, disk_guid=table.disk_guid,
+    record = dict(action="online-shrink" if target is not None else "android-backup",
+                  serial=info["serial"], slot=slot, disk_guid=table.disk_guid,
+                  wifi=plan.get("wifi_evidence"),
                   model=info.get("model"), project_id=info.get("project_id"),
                   original_gpt=executor._gpt_hash(table), target_bytes=target,
                   manifest_sha256=file_sha256(folder / "manifest.json"), stages=[])
@@ -582,6 +586,7 @@ def _backup_online(plan, info, table, root, read, target):
         save_json(folder / "transaction.json", record)
 
     stage("backup_verified")
+    plan["android_backup"] = folder
     return stage, folder
 
 
@@ -599,7 +604,8 @@ def _preflight_online_boot(image, extras, stage, stock, evidence):
 
 
 def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -> str | None:
-    if info["mode"] != "device" or args.action != "install" or not plan["keep_android_data"]:
+    standalone = args.mode in ("tablet-wizard", "tablet-wifi")
+    if info["mode"] != "device" or args.action != "install" or (not plan["keep_android_data"] and not standalone):
         return None
     if info.get("ram_gib") is None or info["ram_gib"] < layout.CFG["min_ram_gib"]:
         raise ValueError(f"在线预缩容要求至少 {layout.CFG['min_ram_gib']} GiB 已确认内存，已保持原盘不动")
@@ -610,6 +616,8 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
 
     su = host.detect_android_su(shell)
     if su is None:
+        if not plan["keep_android_data"]:
+            return None
         if args.mode == "tablet-wizard":
             print("未获得 Android Shell Root 权限，无法在线预缩容加密卷。可在平板上选择清空模式并分配容量。")
             return None
@@ -650,21 +658,40 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 return b""
         return data if len(data) <= max_bytes else b""
 
+    total_bytes = int(root(f"blockdev --getsize64 {host.DISK}"))
+    if total_bytes % block or int(root(f"blockdev --getss {host.DISK}")) != block:
+        raise ValueError("UFS 容量或扇区大小无效")
+    total = total_bytes // block
+    first, last = layout.region_sizes(read(host.DISK, 1, 1))
+    table = layout.parse_gpt(read(host.DISK, first), read(host.DISK, last, total - last), total)
+    if not plan["keep_android_data"]:
+        if layout.detect_layout(table) == "stock":
+            _backup_online(plan, info, table, root, read, None)
+        return None
     raw = root("readlink -f /dev/block/by-name/userdata")
     if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", raw):
         raise ValueError("userdata 分区映射不符")
     head = read(raw, head_blocks)
     if any(struct.unpack_from("<I", head, pos)[0] == f2fs_shrink.F2FS_MAGIC
            for pos in (f2fs_shrink.F2FS_SUPER_OFFSET, f2fs_shrink.F2FS_SUPER_BACKUP_OFFSET)):
+        if standalone and layout.detect_layout(table) == "stock":
+            _backup_online(plan, info, table, root, read, None)
         return None
+    if layout.detect_layout(table) != "stock":
+        raise ValueError("在线预缩容仅适用于原厂布局")
     raw_uevent = root(f"cat /sys/class/block/{Path(raw).name}/uevent || true").splitlines()
-    if raw_uevent and "PARTNAME=userdata" not in raw_uevent:
+    if "PARTNAME=userdata" not in raw_uevent:
         raise ValueError("userdata 分区标签不符")
     slot = baseline.normalize_slot(info["current_slot"])
-    def verify_firmware():
-        return _verify_online_required_firmware(slot, info, root, read_remote_file, plan.get("extra_files"))
+    def verify_firmware(selected=None):
+        sources = {}
+        digest = _verify_online_required_firmware(slot, info, root, read_remote_file, plan.get("extra_files"),
+                                                 selected=selected, sources=sources)
+        return dict(sha256=digest, sources=sources)
 
-    wifi_id = verify_firmware()
+    payloads = {} if args.mode == "host-usb" else None
+    plan["wifi_evidence"] = verify_firmware(payloads)
+    wifi_id = plan["wifi_evidence"]["sha256"]
     evidence = "pad.wifi_sha256=" + wifi_id
 
     holders = root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split()
@@ -676,12 +703,6 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     if mounted != node or root(f"ls -1 /sys/class/block/{dm}/slaves") != Path(raw).name:
         raise ValueError("挂载的 /data 与 userdata 明文映射不符")
 
-    total_bytes = int(root(f"blockdev --getsize64 {host.DISK}"))
-    if total_bytes % block or int(root(f"blockdev --getss {host.DISK}")) != block:
-        raise ValueError("UFS 容量或扇区大小无效")
-    total = total_bytes // block
-    first, last = layout.region_sizes(read(host.DISK, 1, 1))
-    table = layout.parse_gpt(read(host.DISK, first), read(host.DISK, last, total - last), total)
     u_part = table.userdata
     original = u_part.size_bytes
     if raw != f"{host.DISK}{u_part.index}":
@@ -751,11 +772,29 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                             stream.seek(0)
                             if stream.read(end) != paths[component + ".header"].read_bytes():
                                 raise ValueError(f"{component} 的 AEA 头与实际归档不一致")
-                assemble._compose_components(paths, stage, install_id="-")
+                # Reconstruct the selected radio payload before applying the
+                # aggregate boot-loader limit. The tablet repeats it with VPU.
+                radio = stage / "vendor/addon/firmware/ath12k/WCN7850/hw2.0"
+                radio.mkdir(parents=True, exist_ok=True)
+                for name, blob in payloads.items():
+                    (radio / name).write_bytes(blob)
+                payloads.clear()
+                (radio / "join.txt").write_bytes(b"\n\n")
+                assemble._compose_components(paths, stage, install_id="0" * 32)
+                kernel = paths["KernelCache"]
+                packed = kernel.read_bytes()
+                unpacked = apple_inputs.unwrap_im4p(packed)
+                if (unpacked.startswith((b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"))
+                        or shutil.which("lzfse") or sys.platform == "darwin"):
+                    apple_inputs.decode_kernelcache(packed, stage / "kernelcache.decompressed",
+                                                    expected_sha256=layout.BOARD["kernel"]["prelink"]["kernelcache_sha256"])
+                elif not unpacked.startswith((b"bvx1", b"bvx2", b"bvxn", b"bvx-")):
+                    raise ValueError("预缩容前未识别到有效的 KernelCache 容器")
+                del unpacked, packed
             checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
             _preflight_online_boot(plan["image"], plan.get("extra_files"), stage, folder / f"boot_{slot}.img",
                                    (evidence + " " + _version_args(info)).strip())
-        if verify_firmware() != wifi_id:
+        if verify_firmware() != plan["wifi_evidence"]:
             raise ValueError("预缩容前 WCN7850 固件已变化")
         # 下载期间可能出现电量下降、槽位切换或新的 OTA 快照，执行首次在线缩容前实时全量复核。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
@@ -813,6 +852,8 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         checkpoint_stage("shrink_start")
         _run_online_resize(plan["image"], blocks, root, push, node)
         checkpoint_stage("resize_returned")
+    elif standalone:
+        _backup_online(plan, info, table, root, read, None)
     root("sync", timeout=120)
     root(f"blockdev --flushbufs {raw}", timeout=120)
     new_sb = _online_superblocks(read(node, head_blocks))
@@ -879,6 +920,12 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                 print("分区容量在平板上选择")
         else:
             print("Data 容量  按磁盘大小分配")
+    if args.action == "install":
+        print("请先独立备份个人文件。原厂 GPT 不变也不能保证数据卷可用。")
+        if plan["keep_android_data"] and info["mode"] == "device":
+            print("如需在线缩容，电脑会在重启平板前修改 /data。")
+        if args.mode == "tablet-wizard" or plan["wifi"]:
+            print("向导和联网交接仅在可读取原厂分区时导出电脑备份，请核对本次打印的目录。")
     for index, step in enumerate(plan["steps"], 1):
         print(f"{index}. {step}")
     if args.dry_run:
@@ -931,6 +978,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     plan.pop("root_uploads", None)
     plan.pop("apple_paths", None)
     extra = " ".join(filter(None, (extra, _version_args(info)))) or None
+    if args.action == "install" and (args.mode == "tablet-wizard" or plan["wifi"]) and not plan.get("android_backup"):
+        print("本次没有电脑端原厂备份。继续前请确认另有独立备份，平板临时日志重启后失效。")
     _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra, extra_files=extra_files)
     if args.mode == "tablet-wizard":
         print("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")

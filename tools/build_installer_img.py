@@ -234,7 +234,12 @@ def _inspect_members(data):
     for name, (mode, value) in _members(data, extract=modules):
         if name in modules:
             try:
-                compile(value, name, "exec", dont_inherit=True)
+                code = compile(value, name, "exec", dont_inherit=True)
+                module = PurePosixPath(name).stem
+                if module != "__init__" and not code.co_names:
+                    raise ValueError("运行时模块没有定义")
+                if module == "build_pad_wifi_service" and not {"BINARY", "IDENT", "RESOURCES"} <= set(code.co_names):
+                    raise ValueError("无线服务缺少组件定义")
             except (SyntaxError, ValueError) as exc:
                 raise ValueError(f"安装器模块无法解析 /{name}") from exc
             value = len(value)

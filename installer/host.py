@@ -54,6 +54,7 @@ def detect_android_su(shell):
 
 _OTA_PROBE = r"""set -e
 # inspect /metadata/ota/state and active Virtual A/B snapshot status
+[ -r /sys/block ] && [ -x /sys/block ] || exit 1
 for dm in /sys/block/dm-*; do
     [ -d "$dm" ] || continue
     name=$(cat "$dm/dm/name")
@@ -237,6 +238,10 @@ def inspect_android_ota_detailed(props, shell, su):
             if match and int(match[1]) <= 128 << 20:
                 if match[2] == _zero_digest(int(match[1])):
                     return False, True, "metadata_blank"
+        # Only the independently checked byte count and zero digest above
+        # may produce the special restore exception. Never echo it from text.
+        if errors[0] in ("metadata_blank", "root_unavailable"):
+            return False, True, "probe_malformed"
         return False, True, errors[0] or "metadata_unreadable"
     fields = {}
     for line in lines[:-1]:
@@ -449,6 +454,9 @@ class HostTransport:
 
         self.su = detect_android_su(shell)
         self.root = self.su == ""
+        projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name") if props.get(k)}
+        if len(projects) > 1:
+            raise ValueError("设备项目号相互冲突")
         model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
         slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
         slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
@@ -477,7 +485,7 @@ class HostTransport:
                     ota_snapshot_pending=pending,
                     ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
                     current_slot=slot, unlocked=flash_unlocked(props.items()),
-                    project_id=props.get("ro.boot.prjname") or props.get("ro.boot.project_name"),
+                    project_id=next(iter(projects), props.get("ro.separate.soft") or None),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
                     **android_version_fields(props),
                     security_patch=props.get("ro.build.version.security_patch"),

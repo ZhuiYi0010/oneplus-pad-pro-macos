@@ -918,6 +918,7 @@ def unpack_install_assets(release, manifest, stage):
 
 class TabletRuntime:
     stage_sink = None
+    progress_barrier = None
 
     def __init__(self):
         self.disk = LocalDisk()
@@ -1156,6 +1157,7 @@ class TabletRuntime:
                 self.session.close()
                 self.session = None
                 self.stage_sink = None
+                self.progress_barrier = None
                 self.params = None
                 self.seed_settings = {}
                 self.prepared = {}
@@ -1679,6 +1681,9 @@ class TabletRuntime:
         self._record_stage("esp_and_nvram_staged")
         tx.partition(self.after, on_gpt_written=lambda: self._record_stage("gpt_written"))
         self._record_stage("gpt_committed")
+        if getattr(self, "progress_lost", False) or (self.progress_barrier and not self.progress_barrier()):
+            self.progress_lost = True
+            raise RuntimeError("GPT 已提交并回读，USB 进度发送中断，已停止后续擦除与引导写入")
         if not self.keep_android_data:
             for name in ("userdata", "metadata"):
                 def _do_erase(target_name=name):

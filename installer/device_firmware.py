@@ -1174,7 +1174,7 @@ def wifi_digest(files):
     return hashlib.sha256(b"".join(hashes)).hexdigest()
 
 
-def select_wifi_firmware(read_stock, read_upstream):
+def select_wifi_firmware(read_stock, read_upstream, *, sources=None):
     """Android 预缩容与平板安装共享候选顺序和格式校验。"""
     selected = {}
     for name, (upstream, stock) in WIFI_SOURCES.items():
@@ -1187,6 +1187,8 @@ def select_wifi_firmware(read_stock, read_upstream):
             except ValueError:
                 continue
             selected[name] = blob
+            if sources is not None:
+                sources[name] = ("upstream/" if key == upstream else "modem/kiwi/") + key
             break
     if set(selected) == set(WIFI_FIRMWARE):
         wifi_digest(selected)
@@ -1454,7 +1456,8 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
         def load(path):
             return path.read_bytes() if path.is_file() and path.stat().st_size <= WIFI_MAX_BYTES else None
 
-        wifi = select_wifi_firmware(stock_wifi.get, lambda name: load(upstream / name))
+        wifi_sources = {}
+        wifi = select_wifi_firmware(stock_wifi.get, lambda name: load(upstream / name), sources=wifi_sources)
         for name, data in wifi.items():
             _write_bytes(ath_root / name, data, copied, dest)
             if name != "board.bin":
@@ -1467,7 +1470,8 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
             "project_explicit": effective_prj_explicit,
             "bt_board_ext": detected_bt_ext,
             "selected_touch_source": selected_tp_source,
-        "wifi_sha256": {name: hashlib.sha256(blob).hexdigest() for name, blob in wifi.items()},
+            "wifi_sources": wifi_sources,
+            "wifi_sha256": {name: hashlib.sha256(blob).hexdigest() for name, blob in wifi.items()},
             "sources": _visible_source_labels(labels, slot),
             "complete": _has_complete_core_files(dest),
             "files": sorted(set(copied)),

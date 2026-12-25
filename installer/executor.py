@@ -306,11 +306,13 @@ def _external_gpt_plan(t, folder, record):
         _need(info.get("ota_unknown_reason") == "metadata_blank" and info.get("ota_snapshot_unknown")
               and not info.get("ota_snapshot_pending"), "恢复的 metadata 尚未确认全零")
     names = ("manifest.json", *GPT_FILES, *slot_boot_files(record["slot"]))
-    _need(set(record["files"]) == set(names) and "backup_verified" in record.get("stages", []),
+    _need(isinstance(record.get("files"), dict) and set(record["files"]) == set(names)
+          and isinstance(record.get("stages"), list) and "backup_verified" in record["stages"],
           "外置事务备份未完成")
     for name in names:
         path, item = folder / name, record["files"][name]
-        _need(0 < path.stat().st_size == item["size"] <= 256 << 20
+        _need(not path.is_symlink() and path.is_file() and isinstance(item, dict)
+              and type(item.get("size")) is int and 0 < path.stat().st_size == item["size"] <= 256 << 20
               and file_sha256(path) == item["sha256"], f"外置备份不完整 {name}")
     stock = _parse(info, tuple((folder / name).read_bytes() for name in GPT_FILES))
     _need(record.get("disk_guid") == stock.disk_guid and detect_layout(stock) == "stock", "外置原厂表不匹配")
@@ -331,13 +333,18 @@ def cmd_recover_gpt(t, opts):
         record = json.loads((folder / "transaction.json").read_bytes())
         _need(isinstance(record, dict), "外置事务格式错误")
         before, target = _external_gpt_plan(t, folder, record)
-        print(f"已核对 {record['action']} 的中间状态，仅完成 GPT 切换到 {detect_layout(target)}，不执行后续安装或清除")
+        print(f"已核对 {record['action']} 的中间状态，目标为 {detect_layout(target)}，不会继续安装或清除")
         if not _opt(opts, "execute", False):
+            print("只读预览，未写入分区表")
             return target
         _need(_external_gpt_plan(t, folder, record) == (before, target), "恢复期间磁盘状态发生变化")
         _apply(t, before, target, mixed_only=True)
         record["stages"].append("gpt_recovered")
-        save_json(folder / "transaction.json", record)
+        try:
+            save_json(folder / "transaction.json", record)
+        except OSError as exc:
+            raise RuntimeError("GPT 已回读并刷新，电脑记录保存失败，请核对双表后再操作") from exc
+        print("已提交并复核两份 GPT，请继续核对分区和引导状态")
         return target
 
 
