@@ -282,6 +282,34 @@ class Transactions(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b'{"serial":"different"}')
         self.assertEqual(self.t.events, [])
 
+    def test_matching_tables_do_not_prove_boot_commit(self):
+        self.install()
+        table = e._parse(self.t.info, self.t.raw)
+        hooked = self.t.parts["boot_a"]
+        manifest = (self.backup / "manifest.json").read_bytes()
+        record = dict(format="opd2404-install-gpt-v2", action="install", serial=self.t.info["serial"],
+                      disk_guid=table.disk_guid, slot="a", planned_gpt=e._gpt_hash(table),
+                      keep_android_data=False, commit_boot_sha256=sha256(hooked),
+                      files={"manifest.json": {"sha256": sha256(manifest)},
+                             "boot_a.img": {"sha256": sha256(self.original)}})
+
+        def copy(args, **kwargs):
+            dest = args[-1]
+            dest.write_bytes(manifest if dest.name == "manifest.json" else json.dumps(record).encode())
+
+        def size(name):
+            return len(hooked) if name == "boot_a" else table.by_name(name).size_bytes
+
+        with patch.object(subprocess, "check_output", return_value=b"manifest.json\ninstall.json\n"), \
+             patch.object(subprocess, "run", side_effect=copy), patch.object(self.t, "partition_size", size):
+            for keep in (True, False):
+                record["keep_android_data"] = keep
+                self.t.parts["boot_a"] = self.original
+                with self.assertRaises(ValueError):
+                    e.require_install_commit(self.base, self.t, table, self.t.info)
+                self.t.parts["boot_a"] = hooked
+                e.require_install_commit(self.base, self.t, table, self.t.info)
+
     def test_reconnected_partial_update_requires_exact_provenance(self):
         part = "macos_nvram"
         sector = layout.SECTOR
