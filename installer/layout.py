@@ -318,6 +318,30 @@ def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
     return plan_at_esp_lba(gpt, start)
 
 
+def interrupted_install_tables(primary, backup, total):
+    """Recognize only a stock primary and the exact deterministic v2 secondary."""
+    _require(len(primary) >= 2 * SECTOR and len(backup) >= SECTOR and
+             backup[-SECTOR:][:8] == b"EFI PART", "缺少有效的两份 GPT 头")
+    header = primary[SECTOR:2 * SECTOR]
+    a, b = region_sizes(header)
+    _require((len(primary), len(backup)) == (a * SECTOR, b * SECTOR), "GPT 区域长度错误")
+    p, _ = _check_header(header, total, True)
+    q, lba = _check_header(backup[-SECTOR:], total, False)
+    _require(p[:-1] == q[:-1] and p[-1] != q[-1], "分区表不属于同一磁盘或未发生切换")
+    count, size = p[3:5]
+    entries = primary[2 * SECTOR:2 * SECTOR + count * size]
+    original = _rebuild(bytearray(primary), bytearray(backup), entries)
+    _require(original[0] == primary, "原厂主表摘要不符")
+    stock = parse_gpt(*original, total)
+    _require(detect_layout(stock) == "stock" and stock.userdata_index < count, "非原厂主表")
+    offset = (lba - total + b) * SECTOR
+    _require(0 <= offset and offset + count * size <= len(backup) - SECTOR, "备表数组越界")
+    esp_lba = _ENTRY.unpack_from(backup, offset + stock.userdata_index * size)[2]
+    target = plan_at_esp_lba(stock, esp_lba).gpt
+    _require(target.backup == backup, "备表与原厂表推导出的安装目标不符")
+    return stock, target
+
+
 def plan_at_esp_lba(gpt, start):
     """Recreate the deterministic v2 entries from a verified stock table."""
     u_idx = gpt.userdata_index

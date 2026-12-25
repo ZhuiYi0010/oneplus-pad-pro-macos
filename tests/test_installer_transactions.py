@@ -70,7 +70,7 @@ class MemoryDevice:
         self.parts[name] = path.read_bytes()
 
     def digest(self, name, size):
-        if name == "boot_a" and self.mismatch:
+        if name == "boot_a" and self.mismatch and self.events[-1:] == [name]:
             self.mismatch = False
             return "corrupt"
         return sha256(self.parts[name][:size])
@@ -126,6 +126,20 @@ class Transactions(unittest.TestCase):
 
     def restore(self, **kwargs):
         return e.cmd_restore_android(self.t, dict(self.opts, backup=self.backup) | kwargs)
+
+    def test_only_exact_stock_to_v2_secondary_can_locate_recovery_esp(self):
+        stock = e._parse(self.t.info, self.raw)
+        self.install()
+        installed = e._parse(self.t.info, self.t.read_gpt())
+        self.assertEqual(layout.interrupted_install_tables(stock.primary, installed.backup,
+                                                          stock.total_sectors), (stock, installed))
+        bad = bytearray(installed.backup)
+        bad[-layout.SECTOR + 16] ^= 1
+        for primary, secondary in (e._raw(stock), e._raw(installed), (stock.primary, bad),
+                                   (installed.primary, stock.backup)):
+            with self.assertRaises(ValueError):
+                layout.interrupted_install_tables(primary, secondary, stock.total_sectors)
+
 
     def test_resume_only_the_recorded_secondary_gpt(self):
         from installer import tablet_setup as setup
@@ -189,7 +203,7 @@ class Transactions(unittest.TestCase):
         self.assertEqual(self.t.events, ["GPT", "unixnu-boot", "macos_nvram", "erase userdata",
                                          "erase metadata", "unixnu-root", "unixnu-data", "trial", "boot_a"])
         self.assertEqual((self.backup / "boot_a.img").read_bytes(), self.original)
-        self.assertFalse(any(self.t.parts["macos_nvram"][:8192]))
+        self.assertEqual(boot_guard.load(self.t.parts["macos_nvram"]), boot_guard.BootGuard(sequence=1, slot=0))
         self.t.events.clear()
         self.restore(execute=False)
         with self.assertRaises(ValueError):
@@ -277,8 +291,9 @@ class Transactions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "回读"):
             e.cmd_update(self.t, opts)
         self.assertEqual(self.t.events, ["backup_esp", "EFI/PREV/", "unixnu-boot", "macos_nvram",
-                                         "boot_a", "boot_a"])
-        self.assertEqual(boot_guard.load(self.t.parts["macos_nvram"]).macos, 0)
+                                         "boot_a", "boot_a", "macos_nvram", "unixnu-boot"])
+        self.assertEqual(self.t.parts["macos_nvram"], before["macos_nvram"])
+        self.assertEqual(self.t.parts["unixnu-boot"], before["unixnu-boot"])
         self.assertEqual(self.t.parts["boot_a"], before["boot_a"])
         e.cmd_update(self.t, opts)
         self.assertNotEqual(self.t.parts["boot_a"], before["boot_a"])

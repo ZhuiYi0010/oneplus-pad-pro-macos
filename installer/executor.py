@@ -524,7 +524,7 @@ def _install(tx):
 
     def init_guard():
         path = work / "guard.img"
-        data = bytes(plan.gpt.by_name("macos_nvram").size_bytes)
+        data = boot_guard.initial_image(plan.gpt.by_name("macos_nvram").size_bytes)
         atomic_write(path, data)
         _write(t, "macos_nvram", path, sha256(data))
 
@@ -578,7 +578,10 @@ def _update(tx):
             paths["boot_image"] = _input(opts, "boot_image")
         else:
             paths.update(stage0=_input(opts, "stage0"), uefi=_input(opts, "uefi"))
-    tx.start(tx.before, None, {key: file_sha256(p) for key, p in paths.items()})
+    inputs = {key: file_sha256(p) for key, p in paths.items()}
+    if _opt(opts, "esp_preassembled", False):
+        inputs["previous_esp"] = _opt(opts, "previous_esp_digest")
+    tx.start(tx.before, None, inputs)
     if "complete" in tx.state.completed_steps:
         return tx.finish()
     t.refresh(tx.before)
@@ -587,9 +590,12 @@ def _update(tx):
         # 平板本地组装已在单次构建中写入 EFI/PREV 与 EFI/CAIHONG/backup，避免在 /run tmpfs 重复导出两份 1 GiB 镜像。
         esp = paths["esp_image"]
         digest = file_sha256(esp)
+        previous = _input(opts, "previous_esp")
+        saved = _opt(opts, "previous_esp_digest")
+        _need(saved and file_sha256(previous) == saved, "升级前 ESP 备份发生变化")
     else:
         previous = work / "previous-esp.img"
-        tx.stage("backup_esp", previous, lambda: t.dump_esp(previous))
+        saved = tx.stage("backup_esp", previous, lambda: t.dump_esp(previous))
         esp = work / "prepared-esp.img"
         digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
         if hasattr(t, "esp_root_policy"):
@@ -615,46 +621,134 @@ def _update(tx):
         updated = tx.stage("prepare_boot", new, build)
         _need(new.stat().st_size == old.stat().st_size, f"{boot_part} 容量不匹配")
 
-    _preflight(t.query(), expected_slot=slot)
-    def write_esp():
-        rollback = _opt(opts, "previous_esp")
-        if not rollback:
-            _write(t, "unixnu-boot", esp, digest)
-            return
-        previous = Path(rollback)
-        saved = _opt(opts, "previous_esp_digest")
-        size = t.partition_size("unixnu-boot")
-        _need(esp.stat().st_size == size and file_sha256(esp) == digest, "待写入的 ESP 已改变")
-        _need(previous.stat().st_size == size and file_sha256(previous) == saved
-              and t.digest("unixnu-boot", size) == saved, "升级前 ESP 或原始备份发生变化")
-        try:
-            _write(t, "unixnu-boot", esp, digest)
-        except Exception as error:
-            try:
-                _need(t.read_gpt() == _raw(tx.before), "回滚前 GPT 发生变化")
-                _write(t, "unixnu-boot", previous, saved)
-            except Exception as rollback_error:
-                raise RuntimeError(f"ESP 写入失败 {error}，原卷回滚失败 {rollback_error}") from error
-            raise
+    before_guard = work / "previous-guard.img"
+    guard_digest = tx.stage("backup_guard", before_guard,
+                            lambda: atomic_write(before_guard, _full_read(t, "macos_nvram")))
+    guard = work / "guard.img"
 
-    tx.step("write_boot_esp", write_esp)
-
-    def reset_guard():
-        data = bytearray(_full_read(t, "macos_nvram"))
+    def prepare_guard():
+        data = bytearray(before_guard.read_bytes())
         state = boot_guard.load(data)
         fresh = boot_guard.clear(state)
-        if fresh == state:
-            return
-        offset = fresh.slot * boot_guard.SLOT_BYTES
-        data[offset:offset + boot_guard.RECORD_BYTES] = boot_guard.encode(fresh)
-        path = work / "guard.img"
-        atomic_write(path, data)
-        _write(t, "macos_nvram", path, sha256(data))
+        if fresh != state:
+            offset = fresh.slot * boot_guard.SLOT_BYTES
+            data[offset:offset + boot_guard.RECORD_BYTES] = boot_guard.encode(fresh)
+        atomic_write(guard, data)
 
-    tx.step("reset_guard", reset_guard)
+    cleared = tx.stage("prepare_guard", guard, prepare_guard)
+    changes = [("write_boot_esp", "unixnu-boot", previous, saved, esp, digest),
+               ("reset_guard", "macos_nvram", before_guard, guard_digest, guard, cleared)]
     if update_boot:
-        tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, new, updated, old, original, slot=slot))
-    return tx.finish()
+        changes.append((f"commit_{boot_part}", boot_part, old, original, new, updated))
+    return _commit_update(tx, changes)
+
+
+class UpdateRollbackError(RuntimeError):
+    """The caller must retain undo files until the incomplete rollback is resolved."""
+
+
+
+def _commit_update(tx, changes):
+    """One undo set for both RAM and host upgrades, including partial writes."""
+    t, state = tx.t, tx.state
+
+    def check_target():
+        live = t.query()
+        _preflight(live, expected_slot=tx.slot)
+        _need(live["serial"] == state.serial and t.read_gpt() == _raw(tx.before),
+              "升级期间设备或 GPT 发生变化")
+        t.require_recovery()
+        if hasattr(t, "check_update_mapping"):
+            t.check_update_mapping(tx.before)
+
+    check_target()
+    # Validate every undo source before the first write. An interrupted
+    # transaction can be ahead of its journal by exactly the in-flight step.
+    done = state.completed_steps
+    details = state.details
+    residue = details.setdefault("rollback_residue", {})
+    sources = {part: saved for _, part, _, saved, _, _ in changes}
+    _need(details.setdefault("rollback_sources", sources) == sources, "恢复来源与原升级事务不符")
+    undo = []
+    for step, part, old, saved, new, wanted in changes:
+        size = t.partition_size(part)
+        _need(size == old.stat().st_size == new.stat().st_size and
+              file_sha256(old) == saved and file_sha256(new) == wanted,
+              f"{part} 镜像、备份或分区容量不匹配")
+        actual = t.digest(part, size)
+        if actual == saved:
+            if step in done and saved != wanted:
+                _need(details.get("rolling_back"), f"{part} 已提交内容发生变化")
+                done.remove(step)
+        else:
+            _need((step in done or details.get("writing_update") == step)
+                  and (actual == wanted or (details.get("rolling_back") and residue.get(part) == actual)),
+                  f"{part} 当前内容与升级事务不匹配")
+            undo.append((step, part, old, saved, wanted))
+            if step not in done and actual == wanted:
+                done.append(step)
+
+    writing = None
+    try:
+        if details.get("rolling_back"):
+            raise RuntimeError("上次升级回滚未完成，先恢复原版本")
+        for step, part, old, saved, new, wanted in changes:
+            if step in done or saved == wanted:
+                tx.step(step, lambda: None)
+                continue
+            check_target()
+            _need(t.digest(part, old.stat().st_size) == saved, f"写入前 {part} 已改变")
+            details["writing_update"] = step
+            state.save(tx.work)
+            undo.append((step, part, old, saved, wanted))
+            writing = step
+            tx.step(step, lambda: _write(t, part, new, wanted))
+            writing = None
+        details.pop("writing_update", None)
+        return tx.finish()
+    except Exception as error:
+        details["rolling_back"] = True
+        if "complete" in done:
+            done.remove("complete")
+        failures = []
+        # Even if the RAM journal is full, do not skip the actual recovery.
+        with suppress(OSError):
+            state.save(tx.work)
+        for step, part, old, saved, wanted in reversed(undo):
+            restoring = False
+            try:
+                check_target()
+                size = t.partition_size(part)
+                _need(size == old.stat().st_size and file_sha256(old) == saved,
+                      f"{part} 备份已改变")
+                actual = t.digest(part, size)
+                if actual != saved:
+                    _need(actual == wanted or step == writing or residue.get(part) == actual,
+                          f"{part} 已被其他操作修改")
+                    restoring = True
+                    _write(t, part, old, saved)
+                residue.pop(part, None)
+                if step in done:
+                    done.remove(step)
+            except Exception as rollback_error:
+                failures.append(f"{part} {rollback_error}")
+                if restoring or step == writing:
+                    with suppress(Exception):
+                        residue[part] = t.digest(part, old.stat().st_size)
+            with suppress(OSError):
+                state.save(tx.work)
+        if not failures:
+            details.pop("writing_update", None)
+            details.pop("rolling_back", None)
+        try:
+            state.save(tx.work)
+        except OSError as save_error:
+            if not failures:
+                raise RuntimeError(f"分区已恢复，写入事务记录失败 {save_error}") from error
+            failures.append(f"写入事务记录失败 {save_error}")
+        if failures:
+            raise UpdateRollbackError(f"升级失败 {error}，回滚未完成 " + "，".join(failures)) from error
+        raise
 
 
 def _restore(tx):

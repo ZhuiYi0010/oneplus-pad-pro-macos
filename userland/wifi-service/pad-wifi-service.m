@@ -38,6 +38,8 @@
 #include <time.h>
 #include <unistd.h>
 
+__attribute__((used)) static const char kWifiServiceABI[] = "opd2404-wifi-v2-service";
+
 extern char **environ;
 
 static const char kMigrationStatusPath[] = "/private/var/db/opd2404-wifi-migration";
@@ -515,7 +517,7 @@ static int consume_and_shred_profile(const char *path, int fd)
 }
 
 // Use boot identity and uptime rather than wall time (unreliable before network time sync).
-// Only the kick job may bind an installer seed to its first observed boot.
+// Firmware, not launchd ordering, determines the eligible boot.
 static int current_install_seed(void)
 {
     // Fresh Data and the boot addon carry the same random identifier.
@@ -543,7 +545,17 @@ static int check_seed_lifetime(const char *boot, int first_check)
         return -1;
     }
     struct stat st;
-    const int bound = current_install_seed();
+    int first = 0, operation = -1;
+    int observed = -1;
+    for (unsigned i = 0; i < 5; ++i) {
+        observed = read_sysctl_int("hw.opd2404_first_darwin", &first);
+        if (!observed || errno != EBUSY) break;
+        usleep(50000);
+    }
+    // Operation zero is the initial intent. Never rebase onto a later user
+    // operation, even if kick is restarted before its receipt has been saved.
+    const int bound = !observed && first == 1 && current_install_seed() &&
+        read_sysctl_int("machdep.opd2404_wifi_operation", &operation) == 0 && operation == 0;
     if (bound && first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
         if (write_boot_receipt(kSeedReceiptPath, boot) != 0) {
             close(fd);
@@ -596,9 +608,30 @@ static CWFKeyValueStore *open_known_store(void)
     return store;
 }
 
+static BOOL migration_allowed(CWInterface *iface, int baseline, int installer)
+{
+    int current = -1;
+    if (!iface || !iface.powerOn || iface.ssidData.length || baseline < 0) return NO;
+    if (installer) {
+        // Forgetting an absent/disconnected network need not cause an ioctl.
+        // Once a desktop can edit profiles, leave the choice to the user.
+        uid_t uid = 0;
+        gid_t gid = 0;
+        CFStringRef user = SCDynamicStoreCopyConsoleUser(NULL, &uid, &gid);
+        BOOL desktop = user && uid >= 501 && !CFEqual(user, CFSTR("loginwindow")) &&
+                       !CFEqual(user, CFSTR("_mbsetupuser"));
+        if (user) CFRelease(user);
+        int handedOff = 0;
+        if (desktop || baseline != 0 ||
+            read_sysctl_int("machdep.opd2404_wifi_power_explicit", &handedOff) != 0 || handedOff) return NO;
+    }
+    return read_sysctl_int("machdep.opd2404_wifi_operation", &current) == 0 && current == baseline;
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ssid, NSData *password)
+static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ssid, NSData *password,
+    CWInterface *iface, int baseline, int installer)
 {
     const char *apps[] = { NULL, "/usr/libexec/airportd" };
     NSMutableArray *trusted = [NSMutableArray array];
@@ -629,6 +662,10 @@ static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ss
         (UInt32)(sizeof(attrs) / sizeof(attrs[0])),
         attrs,
     };
+    if (!migration_allowed(iface, baseline, installer)) {
+        CFRelease(access);
+        return errSecUserCanceled;
+    }
     st = SecKeychainItemCreateFromContent(
         kSecGenericPasswordItemClass, &list,
         (UInt32)password.length, password.bytes,
@@ -637,7 +674,8 @@ static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ss
     return st;
 }
 
-static enum saved_state ensure_system_keychain_password(NSData *ssid, NSString *password)
+static enum saved_state ensure_system_keychain_password(NSData *ssid, NSString *password,
+    CWInterface *iface, int baseline, int installer)
 {
     if (SecKeychainSetUserInteractionAllowed(false) != errSecSuccess) return kSavedUnavailable;
     SecKeychainRef keychain = NULL;
@@ -663,19 +701,23 @@ static enum saved_state ensure_system_keychain_password(NSData *ssid, NSString *
             CFRelease(keychain);
             return kSavedUnavailable;
         }
-        st = create_airport_keychain_item(keychain, ssid, pwData);
+        st = create_airport_keychain_item(keychain, ssid, pwData, iface, baseline, installer);
         if (st == errSecSuccess || st == errSecDuplicateItem) {
             st = CWKeychainFindWiFiPassword(kCWKeychainDomainSystem, ssid, &stored);
         }
     }
     CFRelease(keychain);
+    if (st == errSecUserCanceled) return kSavedPreserved;
     if (st != errSecSuccess) return kSavedUnavailable;
     return [stored isEqualToString:password] ? kSavedReady : kSavedPreserved;
 }
 #pragma clang diagnostic pop
 
-static enum saved_state provision_known_network(const struct opd2404_wifi_profile *p)
+static enum saved_state provision_known_network(const struct opd2404_wifi_profile *p,
+    CWInterface *iface, int baseline, int installer)
 {
+    if (!iface) return kSavedUnavailable;
+    if (!migration_allowed(iface, baseline, installer)) return kSavedPreserved;
     NSData *ssid = [NSData dataWithBytes:p->ssid length:p->ssid_len];
     CWMutableNetworkProfile *mutableProfile = [CWMutableNetworkProfile networkProfile];
     mutableProfile.ssidData = ssid;
@@ -701,11 +743,12 @@ static enum saved_state provision_known_network(const struct opd2404_wifi_profil
     if (p->psk_len > 0) {
         NSString *pw = [[NSString alloc] initWithBytes:p->psk length:p->psk_len encoding:NSUTF8StringEncoding];
         if (!pw) return kSavedUnavailable;
-        enum saved_state cred = ensure_system_keychain_password(ssid, pw);
+        enum saved_state cred = ensure_system_keychain_password(ssid, pw, iface, baseline, installer);
         if (cred != kSavedReady) return cred;
     }
 
     if (known == kKnownMatches) return kSavedReady;
+    if (!migration_allowed(iface, baseline, installer)) return kSavedPreserved;
     if (CWAddNetworkProfile(mutableProfile, nil) != errSecSuccess) return kSavedUnavailable;
 
     store = open_known_store();
@@ -770,18 +813,17 @@ static int cmd_join(const char *profile_path)
     alarm(180);
     @autoreleasepool {
         int initialOperation = 0;
-        const int canObserve = read_sysctl_int("machdep.opd2404_wifi_operation", &initialOperation) == 0;
+        const int canObserve = installer_seed ||
+            read_sysctl_int("machdep.opd2404_wifi_operation", &initialOperation) == 0;
         NSString *bsdName = CFBridgingRelease(copy_wifi_bsd_name());
         CWInterface *iface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:bsdName];
 
-        enum saved_state st = provision_known_network(&prof);
+        enum saved_state st = canObserve ?
+            provision_known_network(&prof, iface, initialOperation, installer_seed) : kSavedPreserved;
         if (st == kSavedUnavailable) {
             // System.keychain may still be initializing on first boot; retry once after 10s.
             sleep(10);
-            int currentOperation = 0;
-            if (canObserve && read_sysctl_int("machdep.opd2404_wifi_operation", &currentOperation) == 0 &&
-                currentOperation == initialOperation && iface && iface.powerOn && !iface.ssidData.length)
-                st = provision_known_network(&prof);
+            st = provision_known_network(&prof, iface, initialOperation, installer_seed);
         }
         fprintf(stdout, "pad-wifi-service join: known-network state=%s\n",
                 st == kSavedReady ? "verified" : (st == kSavedPreserved ? "preserved" : "unavailable"));
@@ -830,11 +872,8 @@ static int cmd_join(const char *profile_path)
                 if (!best || cand.rssiValue > best.rssiValue) best = cand;
             }
             if (best) {
-                int currentOperation = 0;
                 store = open_known_store();
-                if (!iface.powerOn || iface.ssidData.length > 0 ||
-                    read_sysctl_int("machdep.opd2404_wifi_operation", &currentOperation) != 0 ||
-                    currentOperation != initialOperation ||
+                    if (!migration_allowed(iface, initialOperation, installer_seed) ||
                     inspect_known_networks([store dictionaryRepresentation], wantSsid, compat, YES) != kKnownMatches) {
                     opd2404_wifi_profile_wipe(&prof);
                     return 0;

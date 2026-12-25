@@ -77,7 +77,15 @@ def json_line(obj):
 def probe_device():
     info = tablet_setup.device_info()
     disk = tablet_setup.LocalDisk()
-    table, pending = tablet_setup.read_layout_for_restore(disk, info, disk.read_gpt())
+    raw = disk.read_gpt()
+    try:
+        table, pending = tablet_setup.read_layout_for_restore(disk, info, raw)
+    except ValueError:
+        _, table, record = tablet_setup.read_interrupted_install(disk, info, raw)
+        info.update(layout="install_pending", install_receipt=record,
+                    android_gib=table.userdata.size_bytes // GIB,
+                    macos_gib=table.by_name("unixnu-data").size_bytes // GIB)
+        return info
     info["restore_gpt_pending"] = bool(pending)
     u_part = table.userdata
     info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba,
@@ -292,7 +300,7 @@ class WizardController:
         self.review()
 
     def review(self):
-        local = self.action == "restore"
+        local = self.action in ("restore", "recover-gpt")
         self.show("confirm", action=self.action, keep_android=int(self.keep),
                   android_gib=self.android, macos_gib=self.macos, network_mode="local" if local else "wifi",
                   ssid="" if local else self.ssid, proxy="" if local else self.proxy,
@@ -334,6 +342,16 @@ class WizardController:
 
     def apply(self):
         if self._ota_blocked(allow_blank_restore=(self.action == "restore" and self.kind == "installed_v2")):
+            return
+        if self.action == "recover-gpt":
+            if self.kind != "install_pending":
+                raise ValueError("没有待修复的新装 GPT")
+            with self.lock:
+                if self.check_host():
+                    return
+                self.show("progress", action=self.action, percent=10, step_index=4)
+            tablet_setup.recover_install_gpt(self.info["install_receipt"])
+            self.show("done", action=self.action)
             return
         params = dict(action=self.action, confirmed=True, serial=self.info["serial"],
                       version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
@@ -381,7 +399,16 @@ class WizardController:
                 tablet_setup._stop_wifi()
                 self.show("host_usb", status="waiting")
             elif name == "select_action" and self.screen == "welcome":
-                self.action = event["action"]
+                action = event["action"]
+                if self.kind == "install_pending":
+                    if action != "recover-gpt":
+                        raise ValueError("新装分区表写入中断，需先确认并修复 GPT")
+                    self.action = action
+                    self.android, self.macos = self.info["android_gib"], self.info["macos_gib"]
+                    self.keep = self.info["install_receipt"]["keep_android_data"]
+                    self.review()
+                    return
+                self.action = action
                 if self.info.get("restore_gpt_pending") and self.action != "restore":
                     raise ValueError("检测到未完成的原厂 GPT 恢复，只能核实后继续恢复")
                 if self.kind == "installed_legacy":
@@ -415,7 +442,7 @@ class WizardController:
                 else:
                     self.apply()
             elif name == "back":
-                if self.screen == "confirm" and self.action != "restore":
+                if self.screen == "confirm" and self.action not in ("restore", "recover-gpt"):
                     self.network()
                 elif self.screen == "network" and self.action == "install":
                     self.update_storage({})

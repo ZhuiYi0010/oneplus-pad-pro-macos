@@ -538,6 +538,15 @@ class HostTransport:
                     or int(self._text(f"cat /sys/class/block/sda{index}/start")) != p.first_lba * 8):
                 raise RuntimeError(f"{p.name} 映射未刷新，请重新进入 Recovery")
 
+    def check_update_mapping(self, table):
+        for name in ("unixnu-boot", "macos_nvram"):
+            part = table.by_name(name)
+            if (self._check_target(name) != DISK + str(part.index)
+                    or self.partition_size(name) != part.size_bytes
+                    or int(self._text(f"cat /sys/class/block/sda{part.index}/start")) != part.first_lba * 8):
+                raise RuntimeError(f"{name} 升级分区映射已变化")
+
+
     def partition_size(self, name):
         return int(self._text("blockdev --getsize64 " + BY_NAME + name))
 

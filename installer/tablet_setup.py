@@ -19,7 +19,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import apple_inputs, assemble, baseline, device_firmware, executor, f2fs_shrink, layout, macos_seed, prebuilt, root_policy
+from installer import apple_inputs, assemble, baseline, boot_guard, device_firmware, executor, f2fs_shrink, layout, macos_seed, prebuilt, root_policy
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -63,7 +63,7 @@ def wifi_config(ssid, psk=None, *, security=None):
         auth = f'key_mgmt=SAE\n    ieee80211w=2\n    sae_password={raw_pw.hex()}'
     elif re.fullmatch("[0-9a-fA-F]{64}", psk):
         auth = "psk=" + psk
-    elif 8 <= len(psk.encode()) <= 63:
+    elif 8 <= len(psk.encode()) <= 63 and not any(b < 0x20 or b == 0x7f for b in psk.encode()):
         auth = "psk=" + hashlib.pbkdf2_hmac("sha1", psk.encode(), ssid.encode(), 4096, 32).hex()
     else:
         raise ValueError("Wi-Fi 密码长度无效")
@@ -114,7 +114,6 @@ def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interf
     """WCN7850 由基础系统加载。SSID 和密钥不经过 shell 或进程参数。"""
     global _wifi_process, _dhcp_process
     content = wifi_config(ssid, psk, security=security)
-    macos_seed.format_wifi_profile(ssid, psk, security)
     directory.mkdir(parents=True, exist_ok=True)
     with _wifi_lock, tempfile.NamedTemporaryFile(dir=directory) as config:
         config.write(content)
@@ -476,6 +475,64 @@ def read_layout_for_restore(disk, info, raw):
     return before, record
 
 
+INSTALL_RECEIPT_FORMAT = "opd2404-install-gpt-v1"
+INSTALL_RECEIPT = "::/EFI/CAIHONG/backup/install.json"
+
+
+def read_interrupted_install(disk, info, raw):
+    """No new partition labels exist yet. Locate the staged ESP via the old layout."""
+    before, target = layout.interrupted_install_tables(*raw, info["total_sectors"])
+    with tempfile.TemporaryDirectory(dir=RUN) as temp:
+        folder = Path(temp)
+        with _loop(target.by_name("unixnu-boot"), read_only=True) as node:
+            receipt = folder / "install.json"
+            _run("mcopy", "-i", node, INSTALL_RECEIPT, receipt)
+            if not 0 < receipt.stat().st_size <= 16384:
+                raise ValueError("安装检查点长度无效")
+            record = json.loads(receipt.read_bytes())
+            if (not isinstance(record, dict) or record.get("format") != INSTALL_RECEIPT_FORMAT
+                    or record.get("action") != "install" or record.get("serial") != info["serial"]
+                    or record.get("slot") != baseline.normalize_slot(info["current_slot"])
+                    or type(record.get("keep_android_data")) is not bool
+                    or record.get("original_gpt") != executor._gpt_hash(before)
+                    or record.get("planned_gpt") != executor._gpt_hash(target)):
+                raise ValueError("新装检查点与本机、活动槽位或磁盘布局不符")
+            for name in ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(record["slot"])):
+                _run("mcopy", "-i", node, "::/EFI/CAIHONG/backup/" + name, folder / name)
+        if executor._external_gpt_plan(disk, folder, record) != (before, target):
+            raise ValueError("新装检查点与原厂备份不一致")
+    with _loop(target.by_name("macos_nvram"), read_only=True) as guard:
+        size = target.by_name("macos_nvram").size_bytes
+        with guard.open("rb") as source:
+            if source.read(size) != boot_guard.initial_image(size):
+                raise ValueError("新装启动计数区已经变化")
+    return before, target, record
+
+
+def recover_install_gpt(expected):
+    """Explicitly confirmed GPT repair only. Never erase or hook boot here."""
+    disk = LocalDisk()
+    with work_lock(RUN):
+        if _run("blockdev", "--getro", DISK) != "1":
+            raise ValueError("提交前磁盘必须只读")
+        before, target, record = read_interrupted_install(disk, disk.query(), disk.read_gpt())
+        if not expected or record != expected:
+            raise ValueError("确认期间新装检查点发生变化")
+        disk.require_recovery()
+        try:
+            _run("blockdev", "--setrw", DISK)
+            live = disk.query()
+            executor._preflight(live, expected_slot=record["slot"])
+            if live["serial"] != record["serial"]:
+                raise ValueError("提交前设备发生变化")
+            executor._apply(disk, before, target, mixed_only=True)
+        finally:
+            os.sync()
+            _run("blockdev", "--setro", DISK)
+            if _run("blockdev", "--getro", DISK) != "1":
+                raise RuntimeError("修复后磁盘只读锁回读失败")
+
+
 def _verify_esp_backup(node, folder, slot):
     with tempfile.TemporaryDirectory(dir=RUN) as tmp:
         for name in ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(slot)):
@@ -630,6 +687,15 @@ class LocalDisk:
                 if self.readback_progress:
                     self.readback_progress(name, total - size)
         return digest.hexdigest()
+
+    def check_update_mapping(self, table):
+        self.check_esp_mapping(table)
+        part = table.by_name("macos_nvram")
+        node = self.node(part.name)
+        if (node.name != f"sda{part.index}" or self.partition_size(part.name) != part.size_bytes
+                or int(_read(Path("/sys/class/block") / node.name / "start")) * 512 != part.first_lba * layout.SECTOR):
+            raise ValueError("启动计数分区映射已变化")
+
 
     def check_esp_mapping(self, table):
         part = table.by_name("unixnu-boot")
@@ -974,6 +1040,9 @@ class TabletRuntime:
     def recovery_index(self):
         if not self.session or self.writable or self.assembled:
             raise ValueError("仅允许在只读预检后导出本次原厂备份")
+        return self._backup_index()
+
+    def _backup_index(self):
         names = ("manifest.json", *executor.GPT_FILES, *executor.slot_boot_files(self.slot))
         files = {name: {"size": (self.backup / name).stat().st_size,
                         "sha256": file_sha256(self.backup / name)} for name in names}
@@ -1631,6 +1700,16 @@ class TabletRuntime:
         for item in self.backup.iterdir():
             if item.is_file():
                 _run("mcopy", "-o", "-i", esp, item, "::/EFI/CAIHONG/backup/")
+        if self.action == "install" and isinstance(self.disk, LocalDisk):
+            receipt = dict(self._backup_index(), format=INSTALL_RECEIPT_FORMAT,
+                           stages=["backup_verified"], keep_android_data=self.keep_android_data)
+            marker = self.work / "install.json"
+            atomic_write(marker, json.dumps(receipt, sort_keys=True).encode())
+            _run("mcopy", "-o", "-i", esp, marker, INSTALL_RECEIPT)
+            copied = self.work / "install-readback.json"
+            _run("mcopy", "-i", esp, INSTALL_RECEIPT, copied)
+            if copied.read_bytes() != marker.read_bytes():
+                raise ValueError("安装检查点回读不符")
         # A digest of the FAT image alone does not prove the backup is readable.
         if isinstance(self.disk, LocalDisk):
             _verify_esp_backup(esp, self.backup, self.slot)
@@ -1663,9 +1742,21 @@ class TabletRuntime:
         if any(file_sha256(p) != self.hashes[p.name] for p in (esp, boot)):
             raise ValueError("待提交的启动镜像发生变化")
         if self.action == "upgrade":
-            executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True,
-                                                previous_esp=self.previous_esp,
-                                                previous_esp_digest=self.previous_esp_digest))
+            try:
+                executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True,
+                                                    previous_esp=self.previous_esp,
+                                                    previous_esp_digest=self.previous_esp_digest))
+            except executor.UpdateRollbackError as exc:
+                # close() removes the session's TemporaryDirectory. Retain only
+                # recovery material, on the same tmpfs, without duplicating ESP.
+                retained = Path(tempfile.mkdtemp(prefix="upgrade-undo-", dir=RUN))
+                try:
+                    for path in (self.previous_esp, opts["work"] / "previous-guard.img",
+                                 opts["work"] / "previous-boot.img", opts["work"] / "install-state.json"):
+                        os.link(path, retained / path.name)
+                except OSError as preserve_error:
+                    raise RuntimeError(f"{exc}，未完整保留恢复材料 {retained} {preserve_error}") from exc
+                raise RuntimeError(f"{exc}，请勿重启，先导出内存中的升级前备份 {retained}") from exc
             self._record_stage("upgrade_committed")
             return
         tx = executor._Transaction(self.disk, opts, "install", opts["work"])
@@ -1676,7 +1767,7 @@ class TabletRuntime:
         guard = self.work / "guard.img"
         nvram_part = self.after.by_name("macos_nvram")
         boot_esp_part = self.after.by_name("unixnu-boot")
-        atomic_write(guard, bytes(nvram_part.size_bytes))
+        atomic_write(guard, boot_guard.initial_image(nvram_part.size_bytes))
         # 先把含完整原厂备份的启动卷落到目标范围，再发布指向该范围的 GPT。
         tx.step("write_boot_esp", lambda: _stage_partition(boot_esp_part, esp,
                                                           self.hashes[esp.name]))

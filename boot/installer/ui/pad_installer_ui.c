@@ -248,6 +248,15 @@ static void draw_header(const char *subtitle)
 
 static void render_welcome(void)
 {
+    if (strcmp(g_st.layout, "install_pending") == 0) {
+        draw_header(L("新装分区表写入未完成", "Interrupted partition update"));
+        draw_card_btn("act_recover", 160, 320, 1280, 340,
+                      L("恢复分区表", "Repair GPT"),
+                      L("已核验本机原厂备份与新布局", "Stock backup and target layout verified"),
+                      0, 1, COL_ACCENT);
+        draw_pill_btn("btn_reboot_fb", 2240, 1880, 520, 108, L("重启至 Fastboot", "Reboot Fastboot"), 1, 1);
+        return;
+    }
     char sub[256];
     const char *slot_str = (g_st.slot[0] == 'b' || g_st.slot[0] == 'B')
         ? L("B 槽", "Slot B")
@@ -437,6 +446,18 @@ static void render_network(void)
 
 static void render_confirm(void)
 {
+    if (strcmp(g_st.action, "recover-gpt") == 0) {
+        draw_header(L("确认继续写入新装分区表", "Confirm GPT repair"));
+        draw_text_centered_px(sx(160), sy(540), sx(2680), sy(100),
+            L("写入并核验分区表。本次不会清空数据或改写引导。",
+              "Repair and verify GPT only. This step will not erase data or write boot images."), 1, COL_FG, COL_BG);
+        draw_text_centered_px(sx(160), sy(760), sx(2680), sy(100),
+            L("安装可能已改写数据。请先检查引导，暂不能启动 macOS。",
+              "An earlier install may have changed data. Verify boot separately before starting macOS."), 0, COL_AMBER, COL_BG);
+        draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回", "Back"), 0, 1);
+        draw_pill_btn("btn_confirm", 2240, 1880, 520, 108, L("确认恢复 GPT", "Repair GPT"), 1, 1);
+        return;
+    }
     char line[512];
     int is_install = (strcmp(g_st.action, "install") == 0);
     draw_header(L("步骤 3 / 3 · 确认操作摘要", "Step 3 / 3 · Review & Confirm"));
@@ -539,6 +560,14 @@ static void render_progress(void)
 
 static void render_done(void)
 {
+    if (strcmp(g_st.action, "recover-gpt") == 0) {
+        draw_header(L("分区表已恢复并核验", "GPT repair verified"));
+        draw_text_centered_px(sx(160), sy(640), sx(2680), sy(100),
+            L("引导未改写。请先检查分区与引导，后续可选择升级或恢复原厂。",
+              "Boot image unchanged. Check partitions and boot before upgrading or restoring."), 1, COL_FG, COL_BG);
+        draw_pill_btn("btn_back", 240, 1880, 520, 108, L("返回菜单", "Back to Home"), 0, 1);
+        return;
+    }
     draw_header(L("操作已完成", "Completed"));
     draw_round_box_px(sx(400), sy(480), sx(2200), sy(720), COL_SURFACE, COL_SUCCESS, COL_BG, 1);
     draw_text_centered_px(sx(400), sy(600), sx(2200), sy(100),
@@ -696,6 +725,7 @@ static void activate_button(const char *id)
         return;
     }
     if (strcmp(id, "act_install") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"install\"}"); return; }
+    if (strcmp(id, "act_recover") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"recover-gpt\"}"); return; }
     if (strcmp(id, "act_upgrade") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"upgrade\"}"); return; }
     if (strcmp(id, "act_restore") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"restore\"}"); return; }
     if (strcmp(id, "act_reboot_fb") == 0 || strcmp(id, "btn_reboot_fb") == 0) {
