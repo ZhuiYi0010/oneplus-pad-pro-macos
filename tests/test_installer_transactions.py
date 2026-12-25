@@ -36,6 +36,11 @@ class MemoryDevice:
     def query(self):
         return self.info.copy()
 
+    def mark_boot_slot_successful(self, slot, *, backup_dir):
+        if slot != self.info["current_slot"]:
+            raise ValueError("模拟设备槽位已改变")
+        return False  # Synthetic LUN starts in a verified successful state.
+
     def require_recovery(self):
         if self.info["mode"] != "recovery":
             raise ValueError("需要 Recovery")

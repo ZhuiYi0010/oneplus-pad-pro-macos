@@ -106,7 +106,7 @@ class DualSlotDevice(MemoryDevice):
         self.node = Mock()
 
     def digest(self, name, size):
-        if name == "boot_b" and self.mismatch:
+        if name == "boot_b" and self.mismatch and self.events[-1:] == [name]:
             self.mismatch = False
             return "bad"
         return super().digest(name, size)
@@ -184,6 +184,42 @@ class SlotTransactions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "活动槽位已改变"):
             e.cmd_install(self.disk, self.opts)
         self.assertFalse(set(e.ALL_BOOT_PARTITIONS).intersection(self.disk.events))
+
+    def test_slot_mark_failure_never_completes_or_retries_implicitly(self):
+        marker = self.disk.mark_boot_slot_successful = Mock(side_effect=TypeError("marker failed"))
+        with self.assertRaisesRegex(TypeError, "marker failed"):
+            e.cmd_install(self.disk, self.opts)
+        marker.assert_called_once_with("b", backup_dir=self.backup)
+        state = e.InstallState.load(self.opts["work"])
+        self.assertNotIn("mark_boot_b_successful", state.completed_steps)
+        self.assertNotIn("complete", state.completed_steps)
+        marker.side_effect = None
+        marker.return_value = False
+        state = e.cmd_install(self.disk, self.opts)
+        self.assertIn("mark_boot_b_successful", state.completed_steps)
+        self.assertIs(state.details["boot_slot_changed"], False)
+
+    def test_upgrade_rolls_back_on_marker_error_but_freezes_on_gpt_damage(self):
+        e.cmd_install(self.disk, self.opts)
+        before = self.disk.parts.copy()
+        stage = self.opts["stage0"]
+        stage.write_bytes(b"ABCD" + stage.read_bytes()[4:])
+        self.opts["esp_image"].write_bytes(b"new!")
+        marker = self.disk.mark_boot_slot_successful = Mock(side_effect=ValueError("invalid map"))
+        opts = dict(self.opts, update_boot=True)
+        with self.assertRaisesRegex(ValueError, "invalid map"):
+            e.cmd_update(self.disk, opts)
+        self.assertEqual(self.disk.parts, before)
+        marker.assert_called_once_with("b", backup_dir=self.backup)
+        marker.side_effect = e.boot_slot.BootSlotDamagedError("hold")
+        self.disk.events.clear()
+        with self.assertRaises(e.boot_slot.BootSlotDamagedError):
+            e.cmd_update(self.disk, opts)
+        self.assertEqual(self.disk.events.count("boot_b"), 1)
+        self.assertEqual(self.disk.parts["unixnu-boot"], b"new!")
+        state = e.InstallState.load(self.opts["work"])
+        self.assertNotIn("mark_boot_b_successful", state.completed_steps)
+        self.assertNotIn("complete", state.completed_steps)
 
     def test_update_rollback_and_retry(self):
         e.cmd_install(self.disk, self.opts)
@@ -301,12 +337,15 @@ class SlotTransactions(unittest.TestCase):
             if step == "hook_boot_a":
                 e._hook(self.opts, plan.firmware_dir / "boot_b.img", plan.work_dir / "boot_b.img")
             if step == "build_boot_fat":
-                plan.boot_device.write_bytes(b"new!")
+                # Match _LocalRunner.publish: replace the inode, never modify the undo dump.
+                (plan.work_dir / "prepared.fat").write_bytes(b"new!")
 
         release = dict(version=params["version"], archives=dict(boot={}, kernel={}, userland={}))
+        local = Mock(side_effect=build)
+        local.publish.side_effect = lambda: (runtime.work / "prepared.fat").replace(runtime.work / "boot.fat")
         with (patch.object(assemble, "verify_release_dir", return_value=release),
               patch.object(assemble, "_apple_files", return_value={}),
-              patch.object(assemble, "_LocalRunner", return_value=Mock(side_effect=build)),
+              patch.object(assemble, "_LocalRunner", return_value=local),
               patch.object(tablet.subprocess, "run", return_value=subprocess.CompletedProcess([], 0))):
             runtime.execute("run-assemble", params)
         runtime.execute("run-apply", params)
@@ -329,7 +368,7 @@ class SlotTransactions(unittest.TestCase):
         def erase_making_metadata_unmountable(name):
             orig_erase(name)
             if name == "metadata":
-                self.disk.info["ota_snapshot_unknown"] = True
+                self.disk.info.update(ota_snapshot_unknown=True, ota_unknown_reason="metadata_blank")
 
         self.disk.erase = erase_making_metadata_unmountable
         runtime = self.runtime()
@@ -471,6 +510,8 @@ class EntryPoints(unittest.TestCase):
         self.assertTrue(tablet.detect_tablet_ota_snapshot(mapper_dir=mapper))
         holders = self.base / "sys/dm-42/holders"
         holders.mkdir(parents=True)
+        (holders.parent / "dm").mkdir()
+        (holders.parent / "dm/name").write_text("vendor_b-cow")
         with (patch.object(Path, "is_symlink", return_value=True),
               patch.object(Path, "resolve", return_value=self.base / "dm-42")):
             opts = dict(mapper_dir=mapper, sys_block=self.base / "sys")
@@ -554,7 +595,8 @@ class EntryPoints(unittest.TestCase):
         transport = host.HostTransport("mock-pad")
         fields = {"getprop": "[ro.bootmode]: [recovery]\n[ro.boot.slot_suffix]: [_b]\n"
                              "[ro.virtual_ab.merge_state]: [none]\n[sys.snapshot.merge_state]: [merging]",
-                  "id -u": "0", "getprop ro.boot.slot_suffix": "_b", "getprop ro.bootmode": "recovery",
+                  "id -u": "0", "getprop ro.boot.slot_suffix": "_b", "getprop ro.boot.slot": "",
+                  "getprop ro.bootmode": "recovery",
                   "getprop sys.boot_completed": "0", "cat /sys/class/block/sda/queue/logical_block_size": "4096",
                   "cat /sys/class/block/sda/size": "800", "blockdev --getss /dev/block/sda": "4096",
                   "blockdev --getsize64 /dev/block/sda": "409600",
@@ -622,7 +664,8 @@ class EntryPoints(unittest.TestCase):
         channel = Mock()
         channel.command.side_effect = lambda cmd: {"ping": "pong", "info": json.dumps(
             dict(serial="mock-pad", current_slot="b"))}.get(cmd, "{}")
-        with (patch.object(cli, "inspect_installer_img"), patch.object(cli, "_cache_inputs",
+        with (patch.object(cli, "inspect_installer_img"), patch.object(cli, "clone_with_extra_cmdline", return_value=image),
+              patch.object(cli, "_export_recovery"), patch.object(cli, "_cache_inputs",
               return_value=(e.file_sha256(image), [])), redirect_stdout(io.StringIO()) as output):
             factory.return_value = nullcontext(channel)
             plan = cli.execute_bootstrap(args, adb=tool, fastboot=tool, transport_factory=factory)

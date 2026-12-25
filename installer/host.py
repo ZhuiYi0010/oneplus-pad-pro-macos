@@ -15,7 +15,8 @@ from uuid import uuid4
 
 from scripts import pad_device_identity
 from . import boot_guard, boot_slot
-from .baseline import android_version_fields, android_ota_snapshot_pending, flash_unlocked, inspect_android_ota_snapshot, normalize_slot, ram_class
+from .baseline import (android_hardware, android_version_fields, android_ota_snapshot_pending, flash_unlocked,
+                       inspect_android_ota_snapshot, normalize_slot, ram_class)
 from .layout import GIB, SECTOR, START, region_sizes
 from .state import atomic_write, file_sha256
 
@@ -32,6 +33,7 @@ def _zero_digest(length):
 
 DISK = "/dev/block/sda"
 REMOTE_HOLD = "/tmp/opd2404-boot-lun-hold"
+HOLD_STATUS = f"if [ -e {REMOTE_HOLD} ]; then echo 1; else echo 0; fi"
 BY_NAME = "/dev/block/by-name/"
 SWITCH = Path(__file__).resolve().parents[1] / "userland/boot-switch/android/pad-boot-switch.sh"
 
@@ -455,10 +457,7 @@ class HostTransport:
 
         self.su = detect_android_su(shell)
         self.root = self.su == ""
-        projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name") if props.get(k)}
-        if len(projects) > 1:
-            raise ValueError("设备项目号相互冲突")
-        model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
+        hardware = android_hardware(props)
         slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
         slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
         if slot_suffix and slot_plain and slot_suffix != slot_plain:
@@ -481,20 +480,18 @@ class HostTransport:
             blocks = int(self._text(f"blockdev --getsz {DISK}"))
         self.total = blocks * 512 // sector
         self.active_slot = slot
-        return dict(mode=self.mode, serial=self.serial, model=model, ram_gib=gib, ram_bytes=ram,
+        return dict(mode=self.mode, serial=self.serial, **hardware, ram_gib=gib, ram_bytes=ram,
                     storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
                     ota_snapshot_pending=pending,
                     ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
                     current_slot=slot, unlocked=flash_unlocked(props.items()),
-                    project_id=next(iter(projects), props.get("ro.separate.soft") or None),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
                     **android_version_fields(props),
                     security_patch=props.get("ro.build.version.security_patch"),
                     rollback_index=_integer(props.get("ro.boot.rollback_index", "")))
 
     def _check_boot_hold(self):
-        if getattr(self, "_boot_hold", False) or self._text(
-                f"if [ -e {REMOTE_HOLD} ]; then echo 1; else echo 0; fi") != "0":
+        if getattr(self, "_boot_hold", False) or self._text(HOLD_STATUS) != "0":
             raise boot_slot.BootSlotDamagedError("Recovery 引导盘事务挂起，禁止写入，请勿重启或关机")
 
     def require_recovery(self):
@@ -730,10 +727,7 @@ class HostTransport:
         start = sectors(part, "start")
         return (parent, sector, sectors(parent, "size")), (int(number), start, start + sectors(part, "size") - 1)
 
-    def mark_boot_slot_successful(self, slot: str, *, backup_dir: Path) -> bool:
-        dst = Path(backup_dir) / "boot-lun-gpt"
-        hold = dst / "installer-hold"
-        boot_slot.check_hold(hold)
+    def _boot_lun(self, slot):
         self.require_recovery()
         slot = normalize_slot(slot)
         if slot != self.active_slot:
@@ -743,6 +737,21 @@ class HostTransport:
         if other_geometry != geometry:
             raise ValueError("两个引导分区必须位于同一 UFS LUN")
         disk = _AdbSectorDisk(self, *geometry)
+
+        return disk, expected, other
+
+    def preflight_boot_slot(self, slot):
+        disk, expected, other = self._boot_lun(slot)
+        _, primary = boot_slot.read_boot_pair(disk, slot, expected, other)
+        value = primary.entries[primary.slot_byte_offset(expected[0])]
+        if value != boot_slot.compute_marked_slot_byte(value):
+            disk.probe_write()
+
+    def mark_boot_slot_successful(self, slot: str, *, backup_dir: Path) -> bool:
+        dst = Path(backup_dir) / "boot-lun-gpt"
+        hold = dst / "installer-hold"
+        boot_slot.check_hold(hold)
+        disk, expected, other = self._boot_lun(slot)
 
         def save(copies):
             for lba, blob in (run for copy in copies for run in copy.runs()):

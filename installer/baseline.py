@@ -499,6 +499,25 @@ def _patch(value):
     return date.fromisoformat(value + "-01" if len(value) == 7 else value)
 
 
+def supported_soc(value):
+    return not value or bool(re.fullmatch(r"SM8650(?:-[A-Z]{2})?", str(value).strip().upper()))
+
+
+def android_hardware(props):
+    """Reject conflicting identifiers before selecting a firmware or storage profile."""
+    models = [props[k].strip() for k in ("ro.product.model", "ro.product.vendor.model") if props.get(k)]
+    if len(set(models)) > 1:
+        raise ValueError("Android 产品与厂商机型不一致")
+    projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name", "ro.separate.soft")
+                if props.get(k)}
+    if len(projects) > 1:
+        raise ValueError("设备项目号相互冲突")
+    soc = props.get("ro.soc.model")
+    if not supported_soc(soc):
+        raise ValueError("仅支持 SM8650 平板")
+    return dict(model=models[0] if models else None, soc=soc, project_id=next(iter(projects), None))
+
+
 def evaluate_baseline_and_downgrade(device_state, package_info=None):
     def get(key, default=None):
         return _get(device_state, key, default)
@@ -507,6 +526,8 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
     storage = get("storage_gib", (get("storage_bytes") or
                                   (get("total_sectors") or 0) * 4096) / GIB)
     if (get("model") not in CFG["supported_models"] or (ram or 0) < CFG["min_ram_gib"]
+            or not supported_soc(get("soc"))
+            or (get("source_model") and get("model") != get("source_model"))
             or (get("project_id") and get("project_id") not in CFG["supported_project_ids"])
             or (storage or 0) < 200):
         return BaselineResult("BLOCKED_UNSUPPORTED_HW", "需要 OPD2404/OPD2403、12 GiB 内存和 200 GiB 存储")

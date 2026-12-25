@@ -318,7 +318,8 @@ class BootstrapTests(TemporaryCase):
             channel = factory.return_value.__enter__.return_value
             channel.command.side_effect = lambda cmd: {"ping": "pong", "info": json.dumps(info)}.get(cmd)
             with (patch.object(cli, "_cache_inputs", return_value=("digest", [])),
-                  patch.object(cli, "_boot"), redirect_stdout(io.StringIO())):
+                  patch.object(cli, "_boot"), patch.object(cli, "_export_recovery"),
+                  redirect_stdout(io.StringIO())):
                 cli.execute_bootstrap(args, plan, transport_factory=factory)
             params = json.loads(channel.command.call_args_list[2].args[0].split(" ", 1)[1])
             self.assertEqual((params["keep_android_data"], params["erase_userdata"],
@@ -336,7 +337,7 @@ class BootstrapTests(TemporaryCase):
         names = ["fsck.f2fs", "resize.f2fs", "pad-installer-ui"]
         for name in names:
             source = self.base / name
-            source.write_bytes(name.encode())
+            source.write_bytes(b"recover-gpt" if name == "pad-installer-ui" else name.encode())
             argv.extend(["--extra-bin", str(source) + (":/bin/" + name if name == names[-1] else "")])
         private = self.base / "device.local.json"
         private.write_bytes(b"PRIVATE_MARKER")
@@ -346,7 +347,7 @@ class BootstrapTests(TemporaryCase):
         members = dict(builder._members(raw[2 * builder.PAGE:]))
         for name in names:
             mode, length = members["bin/" + name]
-            self.assertEqual((stat.S_IMODE(mode), length), (0o755, len(name)))
+            self.assertEqual((stat.S_IMODE(mode), length), (0o755, (self.base / name).stat().st_size))
         self.assertIn("opt/caihong/installer/f2fs_shrink.py", members)
         self.assertNotIn(str(self.base).encode(), raw)
         self.assertNotIn(b"PRIVATE_MARKER", raw)
@@ -569,7 +570,7 @@ class OnlineBootstrapTests(TemporaryCase):
                 self.assertEqual(fs.parse_pre_shrunk_cmdline(text),
                                  (minimum, 48 * GIB, hashlib.sha256(b"y" * 8192).hexdigest()))
                 return subprocess.CompletedProcess(argv, 0, "", "")
-            reply = {"current-slot": "b", "unlocked": "yes"}[argv[-1]]
+            reply = {"current-slot": "b", "unlocked": "yes", "product": "OPD2404"}[argv[-1]]
             return subprocess.CompletedProcess(argv, 0, "", f"{argv[-1]}: {reply}")
 
         factory = Mock(side_effect=AssertionError)
@@ -785,6 +786,11 @@ class RuntimeTests(TemporaryCase):
                 raise fs.F2fsShrinkError("模拟缩容失败")
             return replace(info, total_bytes=target, block_count=target // BLOCK)
 
+        # Prepare the signed policy against exactly the images used later in this transaction.
+        hashes = {name.lower() + "_image_sha256": hashlib.sha256(name.encode().ljust(BLOCK, b"\0")).hexdigest()
+                  for name in tablet.apple_inputs.ROOT_COMPONENTS}
+        self.enterContext(patch.dict(layout.BOARD["root"], hashes))
+
         def unpack(release, manifest, stage):
             directory = stage / "boot"
             directory.mkdir()
@@ -849,14 +855,11 @@ class RuntimeTests(TemporaryCase):
 
     def assemble_and_apply(self, corrupt=False):
         runtime = self.runtime
-        hashes = {}
         for name in tablet.apple_inputs.ROOT_COMPONENTS:
             data = name.encode().ljust(BLOCK, b"\0")
             (runtime.cache / (name + ".raw.dmg")).write_bytes(data)
-            hashes[name.lower() + "_image_sha256"] = hashlib.sha256(data).hexdigest()
         for name in assemble.BOOT_INPUTS:
             (runtime.cache / name).write_bytes(b"input")
-        self.enterContext(patch.dict(layout.BOARD["root"], hashes))
 
         def stage(name, plan):
             if name == "stage_root_windows":
@@ -933,7 +936,9 @@ class RuntimeTests(TemporaryCase):
         self.assemble_and_apply()
         self.check_storage()
         self.assertNotIn("shrink", self.events)
-        self.assertEqual(self.events[-4:-1], ["erase userdata", "erase metadata", "boot_a"])
+        self.assertEqual([ev for ev in self.events if isinstance(ev, str)][-3:],
+                         ["erase userdata", "erase metadata", "boot_a"])
+        self.assertEqual(self.events[-2][1], "--setro")
 
 
 if __name__ == "__main__":

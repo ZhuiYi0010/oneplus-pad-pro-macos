@@ -162,7 +162,7 @@ def encode_kcpassword(password):
 
 
 def securetoken_disable_daemon_plist() -> bytes:
-    """生成 SIP 安全的一次性开机守护任务：
+    """生成开机和本地账户变更时运行的幂等任务：
     1. 通过 Apple 签名的 /usr/bin/dscl 为所有本地账户（uid >= 500）补齐 ;DisabledTags;SecureToken，
        防止软件密钥袋环境下系统设置修改密码失败（EILSEQ）；
     2. 为各本地 GUI 账户禁用无法在本硬件安装的 macOS 系统在线更新红点通知。
@@ -196,6 +196,8 @@ def securetoken_disable_daemon_plist() -> bytes:
     job = dict(
         Label="org.unixnu.securetoken-disable",
         RunAtLoad=True,
+        WatchPaths=["/var/db/dslocal/nodes/Default/users"],
+        ThrottleInterval=30,
         ProgramArguments=["/bin/sh", "-c", command],
     )
     return plistlib.dumps(job, fmt=plistlib.FMT_XML)

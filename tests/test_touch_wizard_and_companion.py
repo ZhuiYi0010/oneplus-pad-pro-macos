@@ -65,7 +65,11 @@ class TouchWizardTests(unittest.TestCase):
     def transaction(self, params, *, connected, progress):
         self.assertTrue(connected)
         self.assertTrue(params["confirmed"])
-        self.assertNotIn("wifi_psk", params)
+        if params["action"] == "restore":
+            self.assertNotIn("wifi_psk", params)
+        else:
+            self.assertEqual(params["wifi_ssid"], self.controller.ssid)
+            self.assertNotIn("wifi_psk", self.output.getvalue())
         progress(1)
         progress(2, 25_000_000, 100_000_000)
         progress(3)
@@ -177,7 +181,8 @@ class TouchWizardTests(unittest.TestCase):
             for i in range(9)
         )
         parsed = wizard.parse_scan(many_bss)
-        self.assertEqual(len(parsed), 9)
+        self.assertEqual([net["ssid"] for net in parsed], [f"Net_{i}" for i in range(8)])
+        self.assertEqual(len(wizard.parse_scan(many_bss, limit=9)), 9)
         self.start()
         self.send("next_storage")
         self.assertEqual(self.send("join_wifi", ssid="", psk="12345678")["wifi_status"], "ssid_unavailable")
@@ -217,7 +222,8 @@ class TouchWizardTests(unittest.TestCase):
             progress_cb("kernel", 200, 900)
             progress_cb("kernel", 900, 900)
 
-        def fetch(*args, progress):
+        def fetch(*args, progress, before_roots):
+            self.assertIs(before_roots(), runtime.cache)
             progress(250, 2000)
             raise OSError("interrupted")
 

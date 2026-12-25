@@ -319,23 +319,21 @@ def device_info(*, allow_erased_metadata: bool = False):
         slot = baseline.parse_active_slot_from_cmdline(cmdline_text, strict=True)
     except ValueError:
         slot = ""
-    project = args.get("oplusboot.prjname", args.get("androidboot.project_name"))
-    for token in cmdline_text.split():
-        name, _, value = token.partition("=")
-        if (name in ("oplusboot.prjname", "androidboot.project_name") and value
-                and value not in layout.CFG["supported_project_ids"]):
-            raise ValueError("设备项目号与板级配置不匹配")
-    model = args.get("androidboot.model", "")
-    inferred = False
-    if not model:
-        dt = _read(Path("/proc/device-tree/model")).strip("\0")
-        compat = _read(Path("/proc/device-tree/compatible")).replace("\0", " ").lower()
-        if "opd2403" in dt.lower() or "opd2403" in compat:
-            model = "OPD2403"
-        elif (project in layout.CFG["supported_project_ids"] or "OnePlus Pad Pro" in dt
-              or "opd2404" in compat or "oneplus,caihong" in compat):
-            model = "OPD2404"
-            inferred = "opd2404" not in (dt + " " + compat).lower()
+    device_firmware.verify_panel_selection(cmdline_text)
+    fields = [token.split("=", 1) for token in cmdline_text.split() if "=" in token]
+    projects = {v for k, v in fields if k in ("oplusboot.prjname", "androidboot.project_name") and v}
+    if len(projects) > 1 or not projects.issubset(layout.CFG["supported_project_ids"]):
+        raise ValueError("设备项目号与板级配置不匹配")
+    project = next(iter(projects), None)
+    models = {v for k, v in fields if k == "androidboot.model" and v}
+    socs = {v for k, v in fields if k in ("androidboot.soc_model", "oplusboot.soc_model") and v}
+    # The installer's own DT describes the target, not the physical SKU.
+    # Use it to reject a contradiction, never to manufacture an OPD2404 identity.
+    dt = (_read(Path("/proc/device-tree/model")) + " " + _read(Path("/proc/device-tree/compatible"))).upper()
+    dt_models = set(re.findall(r"OPD[0-9]{4}", dt))
+    dt_socs = set(re.findall(r"QCOM,(SM[0-9]{4})", dt))
+    if any(not baseline.supported_soc(soc) for soc in socs | dt_socs):
+        raise ValueError("平板 SoC 与 SM8650 配置不一致")
     battery = Path("/sys/class/power_supply/battery")
     capacity = _read(battery / "capacity")
     disk = Path("/sys/class/block/sda")
@@ -357,10 +355,13 @@ def device_info(*, allow_erased_metadata: bool = False):
                 handed_off[key] = values[0]
     source = handed_off.get("source_model")
     if source:
-        if source not in layout.CFG["supported_models"] or (not inferred and model != source):
-            raise ValueError("启动参数中的机型与本机识别结果不一致")
-        model = source
-        inferred = False
+        models.add(source)
+    if len(models) > 1 or (models and (not models.issubset(layout.CFG["supported_models"])
+                                      or (dt_models and models != dt_models))):
+        raise ValueError("启动参数中的机型与本机识别结果不一致")
+    model = next(iter(models), "")
+    if is_live_tablet and not model:
+        raise ValueError("缺少本机型号或电脑端已核验的机型交接记录")
     version = baseline.android_version_fields({
         "ro.build.version.sdk": args.get("androidboot.build.version.sdk") or args.get("oplusboot.build.version.sdk"),
         "ro.build.version.release": args.get("androidboot.build.version.release") or args.get("oplusboot.build.version.release"),
@@ -372,8 +373,8 @@ def device_info(*, allow_erased_metadata: bool = False):
             if version.get(key) and version[key] != value:
                 raise ValueError("Android 基线与安装器交接记录冲突")
             version[key] = value
-    return dict(serial=serial, model=model, current_slot=slot, soc="SM8650", project_id=project, **version,
-                source_model=None if inferred else model, wifi_sha256=handed_off.get("wifi_sha256"),
+    return dict(serial=serial, model=model, current_slot=slot, soc=next(iter(socs), None), project_id=project, **version,
+                source_model=model or None, wifi_sha256=handed_off.get("wifi_sha256"),
                 ota_snapshot_pending=ota_pending,
                 ota_snapshot_unknown=ota_unknown,
                 ota_unknown_reason=ota_reason,
@@ -777,11 +778,13 @@ class LocalDisk:
             raise ValueError("两槽引导盘映射不一致")
         return parent, sector, expected, inactive
 
-    def stage_boot_backup(self, slot, esp):
+    def preflight_boot_slot(self, slot):
         parent, sector, expected, other = self._boot_mapping(slot)
         with closing(boot_slot.DirectSectorDisk(parent, sector, read_only=True)) as disk:
-            copies = boot_slot.read_boot_pair(disk, slot, expected, other)
-        boot_slot.save_copies_to_esp_image(esp, copies)
+            return boot_slot.read_boot_pair(disk, slot, expected, other)
+
+    def stage_boot_backup(self, slot, esp):
+        boot_slot.save_copies_to_esp_image(esp, self.preflight_boot_slot(slot))
 
     def mark_boot_slot_successful(self, slot: str, *, backup_dir=None) -> bool:
         parent, sector, expected, other = self._boot_mapping(slot)
@@ -1411,6 +1414,8 @@ class TabletRuntime:
                     self._verify_restore_commit()
                 if isinstance(self.disk, LocalDisk) and not self.resume_receipt and not shutil.which("blkdiscard"):
                     raise ValueError("恢复前缺少 blkdiscard")
+        if action != "restore" and isinstance(self.disk, LocalDisk):
+            self.disk.preflight_boot_slot(self.slot)
         if action != "restore" and self._needs_hardware():
             fw = self.work / "firmware"
             self.fw_blobs = device_firmware.verify_required_firmware(
@@ -1853,8 +1858,8 @@ class TabletRuntime:
                                                           self.backup / boot.name, original[boot.name],
                                                           slot=self.slot))
         self._record_stage("boot_committed")
-        if executor.mark_transaction_slot(tx, self.backup):
-            self._record_stage("boot_slot_marked")
+        executor.mark_transaction_slot(tx, self.backup)
+        self._record_stage("boot_slot_marked")
         tx.finish()
 
     def _same_transaction_params(self, incoming: dict) -> bool:

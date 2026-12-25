@@ -113,7 +113,10 @@ def _fastboot_info(serial, runner, model=None):
     with suppress(Exception):
         ram_raw = variable("ram-size")
     ram_gib = host.parse_fastboot_ram_gib(ram_raw)
-    return dict(serial=serial, mode="fastboot", model=model or variable("product"),
+    product = variable("product")
+    if model and product and re.fullmatch(r"OPD[0-9]+", product) and product != model:
+        raise ValueError("引导加载程序报告的机型与预检不一致")
+    return dict(serial=serial, mode="fastboot", model=model or product,
                 current_slot=variable("current-slot").lstrip("_").lower(),
                 unlocked=variable("unlocked").lower() in ("yes", "true", "1"),
                 ram_gib=ram_gib,
@@ -124,6 +127,8 @@ def _check_device(info, *, action=None):
     baseline.check_android_version(info)
     if info.get("project_id") and str(info["project_id"]).strip() not in layout.CFG["supported_project_ids"]:
         raise ValueError("设备项目号与板级配置不匹配")
+    if not baseline.supported_soc(info.get("soc")):
+        raise ValueError("仅支持 SM8650 平板")
     if info["model"] not in layout.CFG["supported_models"]:
         raise ValueError("仅支持 OPD2404 和 OPD2403")
     if info.get("mode") in ("device", "recovery") and info.get("ram_gib") is None:
@@ -208,18 +213,13 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     current_slot = "" if (slot_suffix and slot_plain and slot_suffix != slot_plain) else (slot_suffix or slot_plain)
     ota_pending, ota_unknown, ota_reason = host.inspect_android_ota_detailed(
         props, shell, host.detect_android_su(shell))
-    projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name") if props.get(k)}
-    if len(projects) > 1:
-        raise ValueError("Android 的设备项目号相互冲突")
-    project_raw = next(iter(projects), props.get("ro.separate.soft") or "")
+    hardware = baseline.android_hardware(props)
     version = baseline.android_version_fields(props, required=mode == "device" and args.action != "restore")
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked, **version,
                               ram_gib=ram_gib,
                               ota_snapshot_pending=ota_pending,
                               ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
-                              project_id=project_raw,
-                              project_explicit=bool(project_raw.strip()),
-                              model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
+                              **hardware, project_explicit=bool(hardware["project_id"]),
                               current_slot=current_slot,
                               battery_percent=percent, charging=charging), action=args.action)
 
@@ -414,6 +414,7 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
     if not live_fdt:
         raise ValueError("在线预缩容前无法读取本机设备树，已保持原盘不动")
     try:
+        device_firmware.verify_display_profile(live_fdt)
         device_firmware.memory_envelope(device_firmware.parse_fdt_memory_banks(live_fdt))
     except ValueError as exc:
         raise ValueError(f"在线预缩容前设备树内存核验未通过（{exc}），已保持原盘不动") from exc
@@ -804,7 +805,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         baseline.check_android_version(live_version)
         if any(info.get(k) and info[k] != live_version[k] for k in live_version):
             raise ValueError("Android 底包版本在预检后改变或丢失")
-        live_model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
+        live_model = baseline.android_hardware(props)["model"]
         if live_model and live_model != info["model"]:
             raise ValueError("缩容前设备型号已改变")
         if any(props.get(k) and props[k] not in layout.CFG["supported_project_ids"]
@@ -892,6 +893,8 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
                 image, Path(folder) / "installer-boot.img",
                 extra_cmdline or "", extra_files=extra_files)
         if info["mode"] != "fastboot":
+            if info["mode"] == "recovery" and _tool("adb", adb, serial, "shell", host.HOLD_STATUS) != "0":
+                raise RuntimeError("Recovery 引导盘事务挂起或状态未知，请勿重启或关机")
             _tool("adb", adb, serial, "reboot", "bootloader")
         live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
         if live["current_slot"] != info["current_slot"]:
@@ -991,6 +994,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         if channel.command("ping") != "pong":
             raise ValueError("无法连接平板安装器")
         live = json.loads(channel.command("info"))
+        if (live.get("model") and live["model"] != plan["info"]["model"]) or not baseline.supported_soc(live.get("soc")):
+            raise ValueError("平板型号或 SoC 与预检不一致")
         if live.get("serial") != serial:
             raise ValueError("连接的平板与预检设备不一致")
         if "current_slot" in live and baseline.normalize_slot(live["current_slot"]) != slot:

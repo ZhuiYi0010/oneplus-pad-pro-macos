@@ -55,6 +55,7 @@ def _check_manifest_slot(manifest, info):
 class DeviceTransport(Protocol):
     def query(self) -> dict: ...
     def require_recovery(self) -> None: ...
+    def mark_boot_slot_successful(self, slot: str, *, backup_dir: Path) -> bool: ...
     def read_gpt(self) -> tuple[bytes, bytes]: ...
     def write_gpt(self, primary: bytes, backup: bytes) -> None: ...
     def refresh(self, gpt: GPT) -> None: ...
@@ -385,7 +386,8 @@ class _Transaction:
         if self.execute:
             for directory in (work / "backup", _opt(opts, "backup")):
                 if directory:
-                    boot_slot.check_hold(Path(directory) / "boot-lun-gpt/installer-hold")
+                    folder = Path(directory)
+                    boot_slot.check_hold((folder.parent if folder.is_file() else folder) / "boot-lun-gpt/installer-hold")
             t.require_recovery()
         self.live = t.read_gpt()
         if self.state:
@@ -490,6 +492,9 @@ def _install(tx):
         t.check_metadata_target()
     paths = {k: _input(opts, k) for k in ("root_image", "data_image", "esp_image")}
     if mode == "stage0":
+        _need(callable(getattr(t, "mark_boot_slot_successful", None)), "缺少启动槽标记能力")
+        if hasattr(t, "preflight_boot_slot"):
+            t.preflight_boot_slot(slot)
         paths.update(stage0=_input(opts, "stage0"), uefi=_input(opts, "uefi"))
     if _opt(opts, "stock_boot_backup"):
         paths["stock_boot_backup"] = _input(opts, "stock_boot_backup")
@@ -563,8 +568,7 @@ def _install(tx):
 
 def mark_transaction_slot(tx, backup_dir):
     marker = getattr(tx.t, "mark_boot_slot_successful", None)
-    if marker is None:
-        return False
+    _need(callable(marker), "当前传输未提供启动槽双表验证")
 
     def mark():
         changed = marker(tx.slot, backup_dir=backup_dir)
@@ -572,7 +576,6 @@ def mark_transaction_slot(tx, backup_dir):
         tx.state.details["boot_slot_changed"] = changed
 
     tx.step(f"mark_{slot_boot_partition(tx.slot)}_successful", mark)
-    return True
 
 
 def _update(tx):
@@ -592,6 +595,9 @@ def _update(tx):
         return tx.before
     paths = {"esp_image": _input(opts, "esp_image")}
     if update_boot:
+        _need(callable(getattr(t, "mark_boot_slot_successful", None)), "缺少启动槽标记能力")
+        if hasattr(t, "preflight_boot_slot"):
+            t.preflight_boot_slot(slot)
         if _opt(opts, "boot_image"):
             paths["boot_image"] = _input(opts, "boot_image")
         else:

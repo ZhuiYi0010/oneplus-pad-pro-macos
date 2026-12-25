@@ -335,11 +335,13 @@ def resolve_sysfs_boot_partition(part_node: Path, *, sys_block_root: Path = Path
     _need(m is not None, f"无法从分区设备名 {dev_name} 解析整盘名称")
     parent_name = m[1]
     part_num = int(uevent.get("PARTN") or m[2])
+    _need(dev_name == real_part.name and part_num == int(m[2]), "引导盘节点与内核分区号不符")
     parent_sys = sys_block_root / parent_name
     if not parent_sys.is_dir() and (part_sys.parent / "queue/logical_block_size").is_file():
         parent_sys = part_sys.parent
         parent_name = parent_sys.name
     sector = int((parent_sys / "queue/logical_block_size").read_text(encoding="utf-8").strip())
+    _need(sector in (512, 4096), "不支持的引导盘扇区大小")
     start_512 = int((part_sys / "start").read_text(encoding="utf-8").strip())
     size_512 = int((part_sys / "size").read_text(encoding="utf-8").strip())
     _need(start_512 > 0 and size_512 > 0 and (start_512 * 512) % sector == 0 and (size_512 * 512) % sector == 0,

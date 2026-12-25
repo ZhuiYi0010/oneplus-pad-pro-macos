@@ -507,6 +507,43 @@ def _extract_nt36532_from_fdt(fdt_bytes: bytes) -> bytes | None:
     return fallback
 
 
+PANEL_NAME = "mdss_dsi_panel_csot_nt36532_2120_3000_dual_dsc_144hz_vid"
+
+
+def verify_panel_selection(command_line):
+    # Stock FDT contains dozens of candidate panels. Its default phandle
+    # differs from the one actually selected by ABL on the CSOT tablet.
+    for token in command_line.split():
+        key, _, value = token.partition("=")
+        if key in ("msm_drm.dsi_display0", "oplus_bsp_tp_custom.dsi_display0") and value:
+            if value.split(":", 1)[0].removeprefix("qcom,") != PANEL_NAME:
+                raise ValueError("本机所选内屏不匹配 CSOT NT36532")
+
+
+def verify_display_profile(fdt_bytes):
+    """Reject contradictory live evidence without inferring a SKU from the installer DT."""
+    if not fdt_bytes:
+        return
+    nodes = dict(_iter_fdt_nodes(fdt_bytes))
+    chosen = nodes.get("/chosen", {})
+    for prop in ("bootargs", "caihong,abl-bootargs"):
+        verify_panel_selection(chosen.get(prop, b"").replace(b"\0", b" ").decode("ascii", "replace"))
+    for path, props in nodes.items():
+        if path == "/memory" or path.startswith("/memory@"):
+            if "ddr_device_type" in props and props["ddr_device_type"] != struct.pack(">I", 8):
+                raise ValueError("本机 DDR 类型不匹配 SM8650 UBWC 配置")
+    mdp = nodes.get("/soc/qcom,mdss_mdp@ae00000", {})
+    for key, expected in (("ubwc-swizzle", 6), ("macrotile-mode", 1), ("ubwc-static", 1),
+                          ("ubwc-version", 0x40030001)):
+        data = mdp.get("qcom,sde-" + key)
+        if data is not None and data != struct.pack(">I", expected):
+            raise ValueError(f"本机 UBWC 配置不匹配 {key}")
+    banks = mdp.get("qcom,sde-highest-bank-bit")
+    if banks is not None and (len(banks) % 8 or
+                              [b for d, b in struct.iter_unpack(">II", banks) if d == 8] != [3]):
+        raise ValueError("本机 UBWC bank 不匹配")
+
+
 def _extract_fdt_board_id_word(fdt_bytes: bytes | None) -> int | None:
     if not fdt_bytes:
         return None
@@ -1291,6 +1328,8 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
     upstream = _resolve_upstream_dir(upstream_dir)
     slot = baseline.normalize_slot(slot) if slot else detect_active_slot()
     detected_prj, prj_explicit, detected_bt_ext = _read_runtime_board_hints_ex()
+    if prj_explicit and project_id and detected_prj != project_id:
+        raise ValueError("固件项目号与本机不一致")
     effective_prj = project_id or detected_prj
     effective_prj_explicit = True if project_id else prj_explicit
     if effective_prj_explicit and effective_prj not in baseline.CFG["supported_project_ids"]:
@@ -1308,6 +1347,7 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
                 if fdt_p.is_file():
                     live_fdt = fdt_p.read_bytes()
 
+        verify_display_profile(live_fdt)
         # 1. 从本机生效 FDT 或 dtbo_<slot> 提取 NT36532 触控固件，并记录是否直接来自本机生效 FDT
         live_fdt_touch: bytes | None = None
         if live_fdt:
@@ -1600,6 +1640,7 @@ def collect_macos_adt_firmware(*, slot=None, labels_dir="/dev/disk/by-partlabel"
             lp = Path(live_fdt_path)
             if lp.is_file():
                 live_fdt = lp.read_bytes()
+    verify_display_profile(live_fdt)
 
     def _read_first(*candidates: Path) -> bytes | None:
         for path in candidates:

@@ -66,8 +66,32 @@ def audit_member_name(rel_posix_path):
         raise ComplianceError(f"禁止发布 {name}")
 
 
+# The pinned 10eccf9 OS profile contains the name of a required prelink root.
+# Only this exact text object is metadata. All executable inputs remain subject
+# to the full marker scan, even when renamed or embedded in an archive.
+PRELINK_PROFILE = "prelink/profiles/os/macos-27.3-26C5035r/profile.toml"
+PROFILE_SHA256 = "944e77e4b207151ab4b6a20fb174f8d537178eada54884378ace39bc01da2225"
+
+
 def _scan(stream, name, kind):
     if kind != "kernel" and not any(s in name.casefold() for s in ("mach.", "kernel")):
+        return
+    if kind == "kernel" and name == PRELINK_PROFILE:
+        raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise ComplianceError("预链接配置过大")
+        try:
+            roots = tomllib.loads(raw.decode("utf-8"))["kernel"]["prelink"]["roots"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ComplianceError("预链接配置无效") from exc
+        if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
+            raise ComplianceError("预链接根列表无效")
+        if "com.apple.kec.corecrypto" in roots:
+            if hashlib.sha256(raw).hexdigest() != PROFILE_SHA256:
+                raise ComplianceError("预链接配置与已核对的 UniXNU 配置不一致")
+            return
+        if any(marker in raw for marker in FORBIDDEN_KERNEL_MARKERS):
+            raise ComplianceError("预链接配置包含受限标记")
         return
     tail = b""
     overlap = max(map(len, FORBIDDEN_KERNEL_MARKERS)) - 1
