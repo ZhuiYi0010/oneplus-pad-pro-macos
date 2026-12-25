@@ -112,8 +112,8 @@ def make_valid_gmu_fw(*, hfi_version: int = device_firmware.SUPPORTED_GMU_HFI_VE
     return blob
 
 
-def make_valid_sqe_fw(*, header_word: int = 0x17090001, body_bytes: int = 4096) -> bytes:
-    """构造满足 PadA750GpuDma 4 字节对齐与微码范围约束的合规 Adreno 750 SQE 固件。"""
+def make_valid_sqe_fw(*, header_word: int = 0, body_bytes: int = 4096) -> bytes:
+    """构造满足 PadA750GpuDma 4 字节对齐与微码范围约束的合规 Adreno 750 SQE 固件（真机前 4 字节前导字为 0）。"""
     blob = struct.pack("<I", header_word) + (b"\x5a\xa5\x12\x34" * (body_bytes // 4))
     device_firmware.validate_a750_sqe_firmware(blob)
     return blob

@@ -245,15 +245,15 @@ def validate_a750_gmu_firmware(payload: bytes) -> None:
 
 
 def validate_a750_sqe_firmware(payload: bytes) -> None:
-    """按内核 PadA750GpuDma padA750LoadSqeBytes 校验 SQE 微码对齐与长度范围。"""
+    """按内核 PadA750GpuDma padA750LoadSqeBytes 校验 SQE 4 字节前导头、4 字节对齐与微码体范围。"""
     size = len(payload)
     if size <= 4 or (size & 3) != 0:
         raise ValueError(f"Adreno 750 SQE 固件长度无效或未按 4 字节对齐: {size}")
     body = size - 4
     if not (4096 <= body <= 0x20000):
         raise ValueError(f"Adreno 750 SQE 固件微码载荷大小超出合法范围: {body}")
-    if struct.unpack_from("<I", payload, 0)[0] == 0 or not any(payload[4:4 + min(body, 4096)]):
-        raise ValueError("Adreno 750 SQE 固件头部或微码体为空")
+    if not any(payload[4:4 + min(body, 4096)]):
+        raise ValueError("Adreno 750 SQE 固件微码体为空")
 
 
 def validate_a750_zap_firmware(payload: bytes) -> None:
