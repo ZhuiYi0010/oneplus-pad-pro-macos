@@ -625,8 +625,7 @@ class HostTransport:
         part_dev = Path(node).name
         m = re.fullmatch(r"(sd[a-z]+)(\d+)", part_dev)
         if not m:
-            print(f"WARNING: 跳过 {boot_name} 启动成功标记（非标准 UFS 分区节点 {node}）", flush=True)
-            return False
+            raise RuntimeError(f"无法验证 {boot_name} 的 UFS 分区映射 {node}")
         parent_name, fallback_partn = m[1], int(m[2])
         parent_dev = f"/dev/block/{parent_name}"
 
@@ -692,6 +691,4 @@ class HostTransport:
         except boot_slot.BootSlotDamagedError:
             raise
         except Exception as exc:
-            print(f"WARNING: 未能将 {boot_name} 标记为启动成功（{exc}）；安装已完成，若连续启动 7 次后停在 Fastboot，"
-                  f"请运行 fastboot --set-active={norm_slot} && fastboot reboot", flush=True)
-            return False
+            raise RuntimeError(f"{boot_name} 启动成功标记未完成，保留原事务以便重试") from exc

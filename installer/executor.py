@@ -364,6 +364,33 @@ class _Transaction:
     def step(self, name, action):
         self.state.step(self.work, name, action)
 
+    def mark_slot(self, slot, backup_dir=None):
+        # False is reserved for a read-back verified, already marked GPT.
+        # Old journals could contain a false positive. Verify again unless
+        # the transaction contains an explicit, confirmed outcome.
+        name = f"mark_{slot_boot_partition(slot)}_successful"
+        state = self.state
+        if name in state.completed_steps:
+            if state.details.get(name) in ("marked", "already_marked"):
+                return state.details[name]
+            state.completed_steps.remove(name)
+        if not hasattr(self.t, "mark_boot_slot_successful"):
+            state.details[name] = "skipped"
+            state.save(self.work)
+            return "skipped"
+        try:
+            changed = self.t.mark_boot_slot_successful(slot, backup_dir=backup_dir)
+            if type(changed) is not bool:
+                raise RuntimeError("启动槽标记未确认")
+        except Exception:
+            state.details[name] = "failed"
+            state.save(self.work)
+            raise
+        state.details[name] = "marked" if changed else "already_marked"
+        state.completed_steps.append(name)
+        state.save(self.work)
+        return state.details[name]
+
     def partition(self, target, *, on_gpt_written=None):
         def apply():
             self.state.details["writing_gpt"] = True
@@ -482,13 +509,7 @@ def _install(tx):
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
                                                            original[stock.name], slot=slot))
-        if hasattr(t, "mark_boot_slot_successful"):
-            def _mark_install_slot():
-                try:
-                    t.mark_boot_slot_successful(slot, backup_dir=folder)
-                except TypeError:
-                    t.mark_boot_slot_successful(slot)
-            tx.step(f"mark_{boot_part}_successful", _mark_install_slot)
+        tx.mark_slot(slot, folder)
     return tx.finish()
 
 
@@ -565,13 +586,7 @@ def _update(tx):
     tx.step("reset_guard", reset_guard)
     if update_boot:
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, new, updated, old, original, slot=slot))
-    if hasattr(t, "mark_boot_slot_successful"):
-        def _mark_update_slot():
-            try:
-                t.mark_boot_slot_successful(slot, backup_dir=work / "backup")
-            except TypeError:
-                t.mark_boot_slot_successful(slot)
-        tx.step(f"mark_{boot_part}_successful", _mark_update_slot)
+    tx.mark_slot(slot, work / "backup")
     return tx.finish()
 
 

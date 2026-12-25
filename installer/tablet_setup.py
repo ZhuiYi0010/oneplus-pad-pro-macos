@@ -2,7 +2,7 @@
 """OPD2404 内存安装器的本地事务和 Wi-Fi 下载入口。"""
 
 import argparse
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 import hashlib
 import json
 import os
@@ -491,18 +491,18 @@ class LocalDisk:
             raise ValueError("禁止清除该分区")
         _run("blkdiscard", self.node(name))
 
-    def mark_boot_slot_successful(self, slot: str) -> bool:
+    def mark_boot_slot_successful(self, slot: str, *, backup_dir=None) -> bool:
         if not (DISK.is_block_device() and (RUN / "abl-cmdline").is_file()):
-            return False
+            raise RuntimeError("缺少真实引导盘或 ABL 交接记录，无法验证启动槽")
         norm_slot = baseline.normalize_slot(slot)
         boot_name = f"boot_{norm_slot}"
         part_node = self.node(boot_name)
         esp_node = self.node("unixnu-boot")
         parent_dev, sector, expected_part = boot_slot.resolve_sysfs_boot_partition(part_node)
         was_ro = (_run("blockdev", "--getro", parent_dev) == "1")
-        if was_ro:
-            _run("blockdev", "--setrw", parent_dev)
         try:
+            if was_ro:
+                _run("blockdev", "--setrw", parent_dev)
             with closing(boot_slot.DirectSectorDisk(parent_dev, sector)) as lun_disk:
                 return boot_slot.mark_boot_slot(
                     lun_disk,
@@ -513,10 +513,6 @@ class LocalDisk:
         except boot_slot.BootSlotDamagedError as exc:
             boot_slot.record_hold_on_damage(exc)
             raise
-        except Exception as exc:
-            print(f"WARNING: 未能将 {boot_name} 标记为启动成功（{exc}）；安装已完成，若连续启动 7 次后停在 Fastboot，"
-                  f"请运行 fastboot --set-active={norm_slot} && fastboot reboot", flush=True)
-            return False
         finally:
             os.sync()
             if was_ro:
@@ -1293,10 +1289,8 @@ class TabletRuntime:
                                                           self.backup / boot.name, original[boot.name],
                                                           slot=self.slot))
         self._record_stage("boot_committed")
-        if hasattr(self.disk, "mark_boot_slot_successful"):
-            tx.step(f"mark_{boot_part}_successful",
-                    lambda: self.disk.mark_boot_slot_successful(self.slot))
-            self._record_stage("boot_slot_marked")
+        outcome = tx.mark_slot(self.slot)
+        self._record_stage("boot_slot_" + outcome)
         tx.finish()
 
     def _same_transaction_params(self, incoming: dict) -> bool:
