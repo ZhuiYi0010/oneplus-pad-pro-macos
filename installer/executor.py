@@ -374,11 +374,18 @@ class _Transaction:
             if state.details.get(name) in ("marked", "already_marked"):
                 return state.details[name]
             state.completed_steps.remove(name)
+        if "complete" in state.completed_steps:
+            state.completed_steps.remove("complete")
+            state.save(self.work)
         if not hasattr(self.t, "mark_boot_slot_successful"):
             state.details[name] = "skipped"
             state.save(self.work)
             return "skipped"
         try:
+            part = slot_boot_partition(slot)
+            if "prepare_boot" in state.details:
+                _need(self.t.digest(part, self.t.partition_size(part)) == state.details["prepare_boot"],
+                      "当前引导分区与已提交镜像不符，无法补记启动成功")
             changed = self.t.mark_boot_slot_successful(slot, backup_dir=backup_dir)
             if type(changed) is not bool:
                 raise RuntimeError("启动槽标记未确认")
@@ -455,6 +462,8 @@ def _install(tx):
     folder = work / "backup"
     tx.start(plan.gpt, folder, dict(hashes, erase=erase, boot_mode=mode))
     if "complete" in tx.state.completed_steps:
+        if mode == "stage0":
+            tx.mark_slot(slot, folder)
         return tx.finish()
     tx.step("backup", lambda: _backup(t, folder, tx.info, tx.before, paths.get("stock_boot_backup")))
     table, original = _verify_backup(t, folder, tx.info, tx.before)
@@ -536,6 +545,7 @@ def _update(tx):
             paths.update(stage0=_input(opts, "stage0"), uefi=_input(opts, "uefi"))
     tx.start(tx.before, None, {key: file_sha256(p) for key, p in paths.items()})
     if "complete" in tx.state.completed_steps:
+        tx.mark_slot(slot, work / "backup")
         return tx.finish()
     t.refresh(tx.before)
     _need(t.read_gpt() == _raw(tx.before), "更新前 GPT 不匹配")

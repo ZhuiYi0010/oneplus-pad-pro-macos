@@ -499,7 +499,10 @@ class LocalDisk:
         part_node = self.node(boot_name)
         esp_node = self.node("unixnu-boot")
         parent_dev, sector, expected_part = boot_slot.resolve_sysfs_boot_partition(part_node)
-        was_ro = (_run("blockdev", "--getro", parent_dev) == "1")
+        initial = _run("blockdev", "--getro", parent_dev)
+        if initial not in ("0", "1"):
+            raise RuntimeError(f"无法确认引导盘 {parent_dev} 只读状态")
+        was_ro = initial == "1"
         try:
             if was_ro:
                 _run("blockdev", "--setrw", parent_dev)
@@ -514,11 +517,13 @@ class LocalDisk:
             boot_slot.record_hold_on_damage(exc)
             raise
         finally:
-            os.sync()
-            if was_ro:
-                _run("blockdev", "--setro", parent_dev)
-                if _run("blockdev", "--getro", parent_dev) != "1":
-                    raise RuntimeError(f"引导盘 {parent_dev} 只读锁恢复失败")
+            try:
+                os.sync()
+            finally:
+                if was_ro:
+                    _run("blockdev", "--setro", parent_dev)
+                    if _run("blockdev", "--getro", parent_dev) != "1":
+                        raise RuntimeError(f"引导盘 {parent_dev} 只读锁恢复失败")
 
 
 @contextmanager
