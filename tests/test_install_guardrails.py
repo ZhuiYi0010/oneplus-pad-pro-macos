@@ -20,7 +20,18 @@ class InstallGuardrails(unittest.TestCase):
             policy = Path(tmp) / "root-policies.bin"
             valid = fixtures.make_root_policy(external_dir=policy.parent)
             policy.write_bytes(valid)
-            self.assertEqual(len(root_policy.load(policy)), 6)
+            kernel = policy.parent / "mach.native"
+            kernel.write_bytes(bytes(root_policy.MIB - 2) + fixtures.make_policy_anchor())
+            self.assertEqual(len(root_policy.load(policy, kernel=kernel)), 6)
+            corrupted = bytearray(valid)
+            corrupted[80 + 160] ^= 1
+            policy.write_bytes(corrupted)
+            with self.assertRaisesRegex(ValueError, "签名"):
+                root_policy.load(policy, kernel=kernel)
+            policy.write_bytes(valid)
+            kernel.write_bytes(b"different kernel")
+            with self.assertRaisesRegex(ValueError, "公钥"):
+                root_policy.load(policy, kernel=kernel)
             for pos in (8, 16, 24, 32, 40, 80, 88, 92, 104, 120, 136):
                 changed = bytearray(valid)
                 changed[pos] ^= 1

@@ -21,7 +21,7 @@ from installer import assemble, f2fs_shrink as fs, layout, tablet_setup as table
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
 from tests.synthetic_fixtures import zap_nodes
-from tests.synthetic_fixtures import installer_tools
+from tests.synthetic_fixtures import installer_tools, make_policy_anchor, make_root_policy
 from tests.synthetic_fixtures import (
     make_valid_adt_template,
     make_valid_gmu_fw,
@@ -790,6 +790,7 @@ class RuntimeTests(TemporaryCase):
             directory.mkdir()
             adt_bytes, adt_offsets = make_valid_adt_template()
             (directory / "kernel.macho.adt").write_bytes(adt_bytes)
+            (directory / "root-policies.bin").write_bytes(make_root_policy())
             (directory / "identity-offsets.json").write_text(json.dumps(adt_offsets), encoding="utf-8")
 
         def compose(plan, stage):
@@ -797,7 +798,7 @@ class RuntimeTests(TemporaryCase):
             (stage / "addon.bin").write_bytes(b"addon")
 
         def prelink(plan, stage):
-            (stage / "kernel.macho").write_bytes(b"kernel")
+            (stage / "kernel.macho").write_bytes(make_policy_anchor())
 
         manifest = dict(version="0.4.0", archives={"boot": {"filename": "boot"}, "kernel": {}, "userland": {}})
         self.enterContext(patch.object(tablet.prebuilt, "verify_release_dir", return_value=manifest))
@@ -806,7 +807,6 @@ class RuntimeTests(TemporaryCase):
         self.enterContext(patch.object(assemble, "_compose", compose))
         self.enterContext(patch.object(assemble, "_prelink", prelink))
         self.enterContext(patch("tools.boot_hook.hook_boot_image", side_effect=lambda **kw: kw["android_path"].read_bytes()))
-        self.enterContext(patch.object(tablet, "_policies"))
         def which(tool):
             if encrypted:
                 self.assertNotIn(tool, ("fsck.f2fs", "resize.f2fs", "blkdiscard"))

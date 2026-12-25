@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """符合内核驱动与发布审计真实二进制协议的最小合成测试夹具。"""
 
+from functools import cache
 import json
 import plistlib
 import struct
@@ -28,8 +29,21 @@ def installer_tools(directory, *, omit=()):
     return [f"{tool}:{name}" for name in (*COMMON_TOOLS, *INSTALL_TOOLS) if name not in omit]
 
 
+@cache
+def _fixture_signer():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    return rsa.generate_private_key(public_exponent=65537, key_size=3072)
+
+
+def make_policy_anchor():
+    public = _fixture_signer().public_key().public_numbers()
+    return b"VROOTKEY" + public.n.to_bytes(384, "big") + public.e.to_bytes(3, "big")
+
+
 def make_root_policy(*, external_dir=None, image_size=4096):
-    """Wire-format fixture only. Does not contain a usable signature."""
+    """Ephemeral, process-local fixture. Only the synthetic kernel trusts it."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
     import hashlib
     from uuid import UUID
     from installer import root_policy
@@ -41,7 +55,8 @@ def make_root_policy(*, external_dir=None, image_size=4096):
         entry = struct.pack("<8s4I2Q16s32s32s32sQ", b"VROOT01", 1, 160, 4096, 0, image_size, blocks,
                             UUID(root[name.lower() + "_volume_uuid"]).bytes,
                             bytes.fromhex(root[name.lower() + "_image_sha256"]),
-                            hashlib.sha256(table).digest(), b"K" * 32, 1) + b"S" * 384
+                            hashlib.sha256(table).digest(), hashlib.sha256(make_policy_anchor()).digest(), 1)
+        entry += _fixture_signer().sign(entry, padding.PKCS1v15(), hashes.SHA256())
         if external_dir is None:
             entry += table
         else:

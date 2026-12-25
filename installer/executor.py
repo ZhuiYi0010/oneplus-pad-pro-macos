@@ -592,6 +592,9 @@ def _update(tx):
         tx.stage("backup_esp", previous, lambda: t.dump_esp(previous))
         esp = work / "prepared-esp.img"
         digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
+        if hasattr(t, "esp_root_policy"):
+            _need(t.esp_root_policy(esp) == t.esp_root_policy(previous),
+                  "升级镜像的根窗口与现有系统不一致")
     if update_boot:
         old = work / "previous-boot.img"
         original = tx.stage("backup_boot", old, lambda: atomic_write(old, _full_read(t, boot_part)))

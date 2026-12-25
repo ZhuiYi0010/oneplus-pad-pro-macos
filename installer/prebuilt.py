@@ -611,6 +611,7 @@ def verify_release_dir(release_dir, *, audit=True):
         if (path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]
                 or file_sha256(path) != sums[name]):
             raise ValueError(f"{name} SHA-256 校验失败")
+    headers = []
     if audit:
         for kind, entry in manifest["archives"].items():
             archive_file = root / entry["filename"]
@@ -629,7 +630,7 @@ def verify_release_dir(release_dir, *, audit=True):
                     if not policy or not 32 <= policy.size <= root_policy.MAX_POLICY:
                         raise ComplianceError("启动包缺少有效根策略")
                     try:
-                        objects = root_policy.inspect_bundle(archive.extractfile(policy).read())
+                        objects = root_policy.inspect_bundle(archive.extractfile(policy).read(), signed_headers=headers)
                     except ValueError as exc:
                         raise ComplianceError(str(exc)) from exc
                     for name in root_policy.NAMES:
@@ -661,8 +662,20 @@ def verify_release_dir(release_dir, *, audit=True):
                         if os.name != "nt":
                             dest.chmod(member.mode & 0o755)
                     require_board_userland(tmp)
-            else:
+            elif kind != "kernel" or "boot" not in manifest["archives"]:
                 audit_prebuilt_archive(archive_file, kind=kind)
+        if headers and "kernel" in manifest["archives"]:
+            # Keep only the three signed headers while switching archives.
+            kernel_file = root / manifest["archives"]["kernel"]["filename"]
+            with _audited(kernel_file, "kernel") as (archive, members):
+                native = [m for m in members if m.isfile() and PurePosixPath(m.name).name.startswith("mach.")]
+                if len(native) != 1:
+                    raise ComplianceError("归档需要唯一的 mach.* 目标内核")
+                try:
+                    with archive.extractfile(native[0]) as stream:
+                        root_policy.verify_kernel(headers, stream)
+                except ValueError as exc:
+                    raise ComplianceError(str(exc)) from exc
     return manifest
 
 

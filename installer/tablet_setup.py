@@ -1420,6 +1420,8 @@ class TabletRuntime:
                     shutil.copytree(self.backup / "addon", stage / "vendor/addon", symlinks=True)
                 assemble._compose(inputs, stage)
                 assemble._prelink(inputs, stage)
+                if self.action == "install":
+                    root_policy.load(self.cache / "root-policies.bin", kernel=stage / "kernel.macho")
                 filename = f"boot_{self.slot}.img"
                 stock = self.backup / filename
                 image = hook_boot_image(stage0_path=stage / "boot/stage0.bin",

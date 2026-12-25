@@ -22,7 +22,7 @@ from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
 from tests.synthetic_fixtures import zap_nodes
-from tests.synthetic_fixtures import make_root_policy
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
     make_board_userland,
@@ -220,7 +220,7 @@ class AppleTests(unittest.TestCase):
         stage.mkdir()
         boot_stage.mkdir()
         cache.mkdir()
-        (stage / "test").write_bytes(b"stage")
+        (stage / "mach.native").write_bytes(make_policy_anchor())
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
@@ -313,7 +313,7 @@ class AppleTests(unittest.TestCase):
         (boot / "identity-offsets.json").write_text(json.dumps(slots))
         (boot / "unixnu.toml").write_bytes(BOOT_TOML)
         (boot / "root-policies.bin").write_bytes(make_root_policy())
-        (dirs["kernel"] / "mach.native").write_bytes(b"native")
+        (dirs["kernel"] / "mach.native").write_bytes(make_policy_anchor())
         (userland / "addon").mkdir()
         (userland / "addon/app").write_bytes(b"app")
         make_board_userland(userland)
@@ -357,7 +357,7 @@ class AppleTests(unittest.TestCase):
                 (previous / "kernel.macho.adt").write_bytes(old_installed_adt)
 
         def prelink(_, stage):
-            (stage / "kernel.macho").write_bytes(b"kernel")
+            (stage / "kernel.macho").write_bytes(make_policy_anchor())
 
         empty_fw = self.base / "empty-fw"
         empty_fw.mkdir()
@@ -384,6 +384,7 @@ class AppleTests(unittest.TestCase):
         cache.mkdir()
         policy = make_root_policy()
         (cache / "root-policies.bin").write_bytes(policy)
+        (stage / "kernel.macho").write_bytes(make_policy_anchor())
 
         touch_payload = make_valid_nt36532_fw(seed=3)
         gmu_payload = make_valid_gmu_fw()

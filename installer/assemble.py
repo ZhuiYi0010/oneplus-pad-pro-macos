@@ -780,7 +780,8 @@ def _stamp(plan, stage, *, verified_fw=None):
         # 升级不改根窗口，保留与当前窗口匹配的策略。
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
     (stage / "board.adt").write_bytes(adt)
-    objects = root_policy.load(policy, check_tables=not plan.preserve_previous_efi)
+    objects = root_policy.load(policy, check_tables=not plan.preserve_previous_efi,
+                               kernel=stage / "kernel.macho")
     if not plan.preserve_previous_efi:
         for window in getattr(plan, "windows", ()):
             if objects[window.name][0] != window.size:

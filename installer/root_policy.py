@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Shared structural checks for this board's VerifiedRoot and SHNGROOT inputs.
+"""Shared VerifiedRoot and SHNGROOT checks for this board.
 
 Wire format: VerifiedRoot 974f043d, SourceRootPolicies.cpp and _stage_windows.
-Signature authentication remains with the native verifier and its pinned key.
+The kernel still authenticates the policy independently at boot.
 """
 import hashlib
 from pathlib import Path
@@ -32,7 +32,7 @@ def window_end(sizes):
     return cursor
 
 
-def inspect_bundle(data):
+def inspect_bundle(data, *, signed_headers=None):
     """Return name -> (length, SHA-256) for required root objects."""
     _need(32 <= len(data) <= MAX_POLICY, "根策略长度无效")
     magic, version, count, total = struct.unpack_from("<8sQQQ", data)
@@ -42,6 +42,7 @@ def inspect_bundle(data):
     expected = {bytes.fromhex(BOARD["root"][name.lower() + "_image_sha256"]): name for name in NAMES}
     objects, tables = {}, {}
     key_id = None
+    signed = []
     for i in range(count):
         offset, size = struct.unpack_from("<QQ", data, 32 + 16 * i)
         _need(offset == cursor and SIGNED <= size <= total - offset, "根策略条目偏移或长度错误")
@@ -61,6 +62,7 @@ def inspect_bundle(data):
         _need(any(owner) and key_id in (None, owner) and any(entry[160:SIGNED]),
               "根策略签名缺失或所有者不一致")
         key_id = owner
+        signed.append(bytes(entry[:SIGNED]))
         objects[name] = length, digest
         hashes = blocks * 32, bytes(entry[88:120])
         if size == SIGNED:
@@ -71,14 +73,58 @@ def inspect_bundle(data):
     _need(cursor == total and not expected and len(tables) in (0, len(NAMES)), "根策略尾部或哈希表组合错误")
     objects.update(tables)
     window_end(size for size, _ in objects.values())
+    if signed_headers is not None:
+        signed_headers.extend(signed)
     return objects
 
 
-def load(path, *, check_tables=True):
+def verify_kernel(headers, stream):
+    """Pair the three headers with the public anchor linked into this kernel.
+
+    The native verifier uses verified_root_key from SourceRootPolicies.cpp.
+    This extra compatibility check does not authenticate the release itself.
+    """
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    except ImportError as exc:
+        raise ValueError("校验根策略签名需要 Python cryptography") from exc
+    _need(len(headers) == len(NAMES), "根策略签名头不完整")
+    owner = headers[0][120:152]
+    prefix = b"VROOTKEY"
+    key_size = len(prefix) + 384 + 3
+    overlap = b""
+    while block := stream.read(MIB):
+        data = overlap + block
+        position = data.find(prefix)
+        while position >= 0:
+            anchor = data[position:position + key_size]
+            if len(anchor) == key_size and hashlib.sha256(anchor).digest() == owner:
+                _need(anchor[8] & 128 and anchor[-4] & 1 and anchor[-3:] == b"\x01\x00\x01",
+                      "内核根策略公钥格式错误")
+                key = rsa.RSAPublicNumbers(65537, int.from_bytes(anchor[8:-3], "big")).public_key()
+                for header in headers:
+                    _need(header[120:152] == owner, "根策略所有者不一致")
+                    try:
+                        key.verify(header[160:], header[:160], padding.PKCS1v15(), hashes.SHA256())
+                    except InvalidSignature as exc:
+                        raise ValueError("根策略签名与目标内核不匹配") from exc
+                return
+            position = data.find(prefix, position + 1)
+        overlap = data[1 - key_size:]
+    raise ValueError("目标内核缺少与根策略配套的公钥")
+
+
+def load(path, *, check_tables=True, kernel=None):
     path = Path(path)
     _need(path.is_file() and not path.is_symlink() and 32 <= path.stat().st_size <= MAX_POLICY,
           "缺少有效的根策略文件")
-    objects = inspect_bundle(path.read_bytes())
+    headers = []
+    objects = inspect_bundle(path.read_bytes(), signed_headers=headers)
+    if kernel is not None:
+        with Path(kernel).open("rb") as stream:
+            verify_kernel(headers, stream)
     if check_tables:
         for name in NAMES:
             table = path.with_name(name + ".vroot")

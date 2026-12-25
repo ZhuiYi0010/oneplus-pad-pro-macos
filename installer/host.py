@@ -608,6 +608,18 @@ class HostTransport:
                                    or self.digest(name, size) != _zero_digest(size)):
             raise RuntimeError("metadata 清空回读失败")
 
+    @staticmethod
+    def esp_root_policy(esp):
+        from . import root_policy
+        _fat32(esp)
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel = Path(tmp) / "kernel.macho"
+            policy = Path(tmp) / "kernel.macho.vroot"
+            for target in (kernel, policy):
+                subprocess.run(["mcopy", "-i", esp, "::/EFI/UniXNU/Payloads/" + target.name, target],
+                               check=True, capture_output=True)
+            return root_policy.load(policy, check_tables=False, kernel=kernel)
+
     def validate_install_images(self, root, data, esp):
         from . import root_policy
         with data.open("rb") as source:
@@ -617,13 +629,7 @@ class HostTransport:
         block, count = struct.unpack_from("<IQ", head, 36)
         if block not in (4096, 8192, 16384, 32768, 65536) or not 0 < count * block <= data.stat().st_size:
             raise ValueError("Data 容器容量不符")
-        _fat32(esp)
-        with tempfile.TemporaryDirectory() as tmp:
-            policy = Path(tmp) / "kernel.macho.vroot"
-            subprocess.run(["mcopy", "-i", esp, "::/EFI/UniXNU/Payloads/kernel.macho.vroot", policy],
-                           check=True, capture_output=True)
-            objects = root_policy.load(policy, check_tables=False)
-            root_policy.check_windows(root, objects, verify_images=True)
+        root_policy.check_windows(root, self.esp_root_policy(esp), verify_images=True)
 
     def shrink(self, before, new_size):
         self.require_recovery()

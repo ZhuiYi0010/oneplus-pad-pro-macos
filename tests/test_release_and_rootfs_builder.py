@@ -20,7 +20,7 @@ from installer import prebuilt
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import build_pad_osk as osk, build_pad_release as release, build_pad_wifi_service as wifi_svc
 from tests.synthetic_fixtures import installer_tools
-from tests.synthetic_fixtures import make_root_policy
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import make_supplicant, make_valid_adt_template, pack_adt_prop
 from tests.test_osk_and_bare_tablet_seed import signed_package
@@ -309,7 +309,7 @@ class ReleaseTests(TempCase):
                          identity_offsets=self.put("identity-offsets.json", json.dumps(slots).encode()),
                          unixnu_toml=self.put("unixnu.toml", BOOT_TOML),
                          root_policies=self.put("boot/root-policies.bin", make_root_policy(external_dir=self.root / "boot")),
-                         kernel=self.put("mach.release"), startup_json=self.put("startup.o.json", b"{}"),
+                         kernel=self.put("mach.release", make_policy_anchor()), startup_json=self.put("startup.o.json", b"{}"),
                          unixnu_root=self.root / "core", userland_addon=self.root / "addon",
                          cdhashes=self.put("cdhashes.json", json.dumps(sorted(set(cd_list))).encode()),
                          boot_switch=self.root / "boot-switch", companion=self.root / "pad-companion",

@@ -25,7 +25,7 @@ from installer import (
 )
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
-from tests.synthetic_fixtures import make_root_policy
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
     make_board_userland,
@@ -142,7 +142,7 @@ class StrictRecheckRegressionTests(unittest.TestCase):
         (stages["boot"] / "kernel.macho.adt").write_bytes(adt_bytes)
         (stages["boot"] / "identity-offsets.json").write_text(json.dumps(adt_slots), encoding="utf-8")
         (stages["boot"] / "root-policies.bin").write_bytes(make_root_policy())
-        (stages["kernel"] / "mach.development").write_bytes(b"native-kernel")
+        (stages["kernel"] / "mach.development").write_bytes(make_policy_anchor())
         arguments = ["-mkernel", "-fptrauth-function-pointer-type-discrimination",
                      "-fptrauth-block-descriptor-pointers", "-DXNU_BOARD_OPD2404=1",
                      "--target=arm64e-apple-ios27.0"]
