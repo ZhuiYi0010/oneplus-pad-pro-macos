@@ -1465,9 +1465,10 @@ class TabletRuntime:
         if isinstance(self.disk, LocalDisk):
             self.disk.gpt_progress = self._record_stage
             self.disk.step_progress = self._record_stage
-        self.session = ExitStack()
+        session = ExitStack()
         self.windows = ExitStack()
-        self.session.enter_context(work_lock(RUN))
+        session.enter_context(work_lock(RUN))
+        self.session = session
         boot_slot.check_restart(RUN)
         if undo_directory():
             raise RuntimeError("存在未结束的升级事务，请先用 export-undo 导出备份并核实磁盘")

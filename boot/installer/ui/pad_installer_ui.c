@@ -1112,6 +1112,73 @@ static int init_display(int headless, int req_w, int req_h)
     return g_cv.pixels != NULL ? 0 : -1;
 }
 
+#if defined(__linux__)
+enum { MAX_EV_DEVS = 16, MAX_MT_SLOTS = 10 };
+
+struct ev_dev {
+    int fd;
+    int idx;
+    int min_x, max_x, min_y, max_y;
+    int cur_slot;
+    int primary_slot;
+    int active_mask;
+    int multi_cancel;
+    int last_x, last_y, touch_down;
+};
+
+static void scan_input_devices(struct ev_dev *devs, int *ev_cnt)
+{
+    for (int i = 0; i < 32 && *ev_cnt < MAX_EV_DEVS; ++i) {
+        int already = 0;
+        for (int k = 0; k < *ev_cnt; ++k) {
+            if (devs[k].idx == i) { already = 1; break; }
+        }
+        if (already) continue;
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct input_absinfo ax = {0}, ay = {0};
+        struct ev_dev d;
+        memset(&d, 0, sizeof(d));
+        d.fd = fd;
+        d.idx = i;
+        d.primary_slot = -1;
+        d.last_x = d.last_y = -1;
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ax.maximum > ax.minimum &&
+            ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 && ay.maximum > ay.minimum) {
+            d.min_x = ax.minimum; d.max_x = ax.maximum;
+            d.min_y = ay.minimum; d.max_y = ay.maximum;
+            devs[(*ev_cnt)++] = d;
+        } else if (ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0 && ax.maximum > ax.minimum &&
+                   ioctl(fd, EVIOCGABS(ABS_Y), &ay) == 0 && ay.maximum > ay.minimum) {
+            d.min_x = ax.minimum; d.max_x = ax.maximum;
+            d.min_y = ay.minimum; d.max_y = ay.maximum;
+            devs[(*ev_cnt)++] = d;
+        } else {
+            unsigned long keybits[(KEY_MAX + 1) / (8 * sizeof(long)) + 1] = {0};
+            const int bpw = (int)(8 * sizeof(long));
+            if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0 &&
+                (((keybits[KEY_VOLUMEUP / bpw] >> (KEY_VOLUMEUP % bpw)) & 1UL) ||
+                 ((keybits[KEY_VOLUMEDOWN / bpw] >> (KEY_VOLUMEDOWN % bpw)) & 1UL) ||
+                 ((keybits[KEY_POWER / bpw] >> (KEY_POWER % bpw)) & 1UL))) {
+                devs[(*ev_cnt)++] = d;
+            } else {
+                close(fd);
+            }
+        }
+    }
+}
+
+static void reset_touch_state(struct ev_dev *d)
+{
+    d->active_mask = 0;
+    d->primary_slot = -1;
+    d->multi_cancel = 0;
+    d->touch_down = 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int headless = 0;
@@ -1152,63 +1219,10 @@ int main(int argc, char **argv)
         }
     } else {
 #if defined(__linux__)
-        enum { MAX_EV_DEVS = 16, MAX_MT_SLOTS = 10 };
-        struct ev_dev {
-            int fd;
-            int idx;
-            int min_x, max_x, min_y, max_y;
-            int cur_slot;
-            int primary_slot;
-            int active_mask;
-            int multi_cancel;
-            int last_x, last_y, touch_down;
-        } devs[MAX_EV_DEVS];
+        struct ev_dev devs[MAX_EV_DEVS];
         int ev_cnt = 0;
-        int scan_ticks = 0;
-
-        /* 启动与运行期间按需扫描输入节点，覆盖独立 VolDown/Power 节点及晚于 fb0 就绪的触摸屏 */
-        auto_scan_begin:;
-        for (int i = 0; i < 32 && ev_cnt < MAX_EV_DEVS; ++i) {
-            int already = 0;
-            for (int k = 0; k < ev_cnt; ++k) {
-                if (devs[k].idx == i) { already = 1; break; }
-            }
-            if (already) continue;
-            char path[32];
-            snprintf(path, sizeof(path), "/dev/input/event%d", i);
-            int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-            if (fd < 0) continue;
-            struct input_absinfo ax = {0}, ay = {0};
-            struct ev_dev d;
-            memset(&d, 0, sizeof(d));
-            d.fd = fd;
-            d.idx = i;
-            d.primary_slot = -1;
-            d.last_x = d.last_y = -1;
-            if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ax.maximum > ax.minimum &&
-                ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 && ay.maximum > ay.minimum) {
-                d.min_x = ax.minimum; d.max_x = ax.maximum;
-                d.min_y = ay.minimum; d.max_y = ay.maximum;
-                devs[ev_cnt++] = d;
-            } else if (ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0 && ax.maximum > ax.minimum &&
-                       ioctl(fd, EVIOCGABS(ABS_Y), &ay) == 0 && ay.maximum > ay.minimum) {
-                d.min_x = ax.minimum; d.max_x = ax.maximum;
-                d.min_y = ay.minimum; d.max_y = ay.maximum;
-                devs[ev_cnt++] = d;
-            } else {
-                unsigned long keybits[(KEY_MAX + 1) / (8 * sizeof(long)) + 1] = {0};
-                const int bpw = (int)(8 * sizeof(long));
-                if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0 &&
-                    (((keybits[KEY_VOLUMEUP / bpw] >> (KEY_VOLUMEUP % bpw)) & 1UL) ||
-                     ((keybits[KEY_VOLUMEDOWN / bpw] >> (KEY_VOLUMEDOWN % bpw)) & 1UL) ||
-                     ((keybits[KEY_POWER / bpw] >> (KEY_POWER % bpw)) & 1UL))) {
-                    devs[ev_cnt++] = d;
-                } else {
-                    close(fd);
-                }
-            }
-        }
-        if (scan_ticks > 0) goto after_rescan;
+        int idle_ticks = 0;
+        scan_input_devices(devs, &ev_cnt);
 
         struct pollfd pfds[MAX_EV_DEVS + 1];
         char inbuf[4096];
@@ -1216,6 +1230,7 @@ int main(int argc, char **argv)
         fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
 
         for (;;) {
+            memset(pfds, 0, sizeof(pfds));
             pfds[0].fd = STDIN_FILENO;
             pfds[0].events = POLLIN;
             for (int i = 0; i < ev_cnt; ++i) {
@@ -1227,12 +1242,15 @@ int main(int argc, char **argv)
                 if (errno == EINTR) continue;
                 break;
             }
-            if (++scan_ticks >= 4) {
-                scan_ticks = 1;
-                goto auto_scan_begin;
+            if (pr == 0) {
+                /* 仅在空闲超时节拍增量扫描晚就绪设备，避免高频触摸重扫与 pfds 越界读取 */
+                if (++idle_ticks >= 4) {
+                    idle_ticks = 0;
+                    scan_input_devices(devs, &ev_cnt);
+                }
+                continue;
             }
-            after_rescan:;
-            if (pr == 0) continue;
+            idle_ticks = 0;
             if (pfds[0].revents & POLLIN) {
                 ssize_t n = read(STDIN_FILENO, inbuf + inlen, sizeof(inbuf) - 1 - inlen);
                 if (n <= 0) break;
@@ -1255,7 +1273,9 @@ int main(int argc, char **argv)
                 struct ev_dev *d = &devs[i];
                 struct input_event ev;
                 while (read(d->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                    if (ev.type == EV_ABS && d->max_x > d->min_x) {
+                    if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                        reset_touch_state(d);
+                    } else if (ev.type == EV_ABS && d->max_x > d->min_x) {
                         if (ev.code == ABS_MT_SLOT) {
                             d->cur_slot = (ev.value >= 0 && ev.value < MAX_MT_SLOTS) ? ev.value : 0;
                         } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
@@ -1281,18 +1301,18 @@ int main(int argc, char **argv)
                                 d->active_mask &= ~bit;
                                 if (d->active_mask == 0) {
                                     int fire = d->touch_down && !d->multi_cancel && d->last_x >= 0 && d->last_y >= 0;
-                                    d->touch_down = 0;
-                                    d->primary_slot = -1;
-                                    d->multi_cancel = 0;
+                                    reset_touch_state(d);
                                     if (fire) handle_tap_px(d->last_x, d->last_y);
                                 }
                             }
                         }
                     } else if (ev.type == EV_KEY && ev.value == 0) {
-                        if (ev.code == BTN_TOUCH && d->active_mask == 0 && d->touch_down && !d->multi_cancel &&
-                            d->last_x >= 0 && d->last_y >= 0) {
-                            d->touch_down = 0;
-                            handle_tap_px(d->last_x, d->last_y);
+                        if (ev.code == BTN_TOUCH) {
+                            int fire = d->active_mask == 0 && d->touch_down && !d->multi_cancel &&
+                                       d->last_x >= 0 && d->last_y >= 0;
+                            /* 全部触点抬起时强制复位多点状态，防止偶发丢包后触控锁死 */
+                            reset_touch_state(d);
+                            if (fire) handle_tap_px(d->last_x, d->last_y);
                         } else if (ev.code == KEY_VOLUMEUP && g_btn_count > 0) {
                             g_st.focus_idx = (g_st.focus_idx + g_btn_count - 1) % g_btn_count;
                             render_all();

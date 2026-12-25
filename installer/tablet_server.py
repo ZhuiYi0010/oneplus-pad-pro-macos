@@ -60,7 +60,24 @@ RECEIVE_IDLE_TIMEOUT = 300.0
 
 
 def _read_with_idle_timeout(reader, n, timeout=RECEIVE_IDLE_TIMEOUT):
-    """在 POSIX 真实文件描述符上启用无进展空闲超时，防止主机停发导致事务锁长期挂起。"""
+    """在 POSIX 真实文件描述符上启用无进展空闲超时，使用 read1 避免凑满大块缓冲绕过超时。"""
+    if hasattr(reader, "peek") and hasattr(reader, "read1"):
+        # 若 BufferedReader 内部缓冲区已有预读数据，直接非阻塞读出避免 select 误判超时
+        buf_size = getattr(reader, "_read_buf_len", None)
+        if buf_size is None:
+            raw_obj = getattr(reader, "raw", None)
+            if raw_obj is not None and os.name == "posix" and timeout and timeout > 0 and hasattr(reader, "fileno"):
+                try:
+                    fd = reader.fileno()
+                except (OSError, ValueError, AttributeError):
+                    fd = None
+                if isinstance(fd, int) and fd >= 0:
+                    ready, _, _ = select.select([fd], [], [], 0)
+                    if not ready:
+                        ready, _, _ = select.select([fd], [], [], timeout)
+                        if not ready:
+                            raise TimeoutError("USB 接收数据空闲超时")
+                return reader.read1(n)
     if os.name == "posix" and timeout and timeout > 0 and hasattr(reader, "fileno"):
         try:
             fd = reader.fileno()
@@ -70,6 +87,8 @@ def _read_with_idle_timeout(reader, n, timeout=RECEIVE_IDLE_TIMEOUT):
             ready, _, _ = select.select([fd], [], [], timeout)
             if not ready:
                 raise TimeoutError("USB 接收数据空闲超时")
+        if hasattr(reader, "read1"):
+            return reader.read1(n)
     return reader.read(n)
 
 

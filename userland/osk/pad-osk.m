@@ -271,6 +271,7 @@ int main(int argc, char **argv) {
         if (!once) CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &gPolicy,
                                                   uaChanged, UA_CHANGED, NULL,
                                                   CFNotificationSuspensionBehaviorDeliverImmediately);
+        setManualHiddenPref(false);
         gRunning = true;
         reconcile();
         if (!once) CFRunLoopRun();

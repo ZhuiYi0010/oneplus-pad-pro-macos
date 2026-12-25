@@ -48,6 +48,14 @@ def apply_package(source, dest, patches):
             shutil.copytree(package, dest / source.name, dirs_exist_ok=True)
 
 
+def _say(message):
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(message.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def verify_patches():
     patches = list_firmware_patches()
     for patch in patches:
@@ -58,13 +66,13 @@ def verify_patches():
         stats = subprocess.check_output(["git", "apply", "--numstat", str(patch)], cwd=ROOT)
         if not stats.strip() or b"--- a/" not in data or b"+++ b/" not in data:
             raise ValueError(f"{patch.name} 缺少统一差异头")
-    print(f"已校验 {len(patches)} 个补丁的格式和 LF 换行")
+    _say(f"已校验 {len(patches)} 个补丁的格式和 LF 换行")
     for source, series in package_series():
         if source.is_dir():
             apply_package(source, None, series)
-            print(f"{source.name} 已完整应用 {len(series)} 个补丁")
+            _say(f"{source.name} 已完整应用 {len(series)} 个补丁")
         else:
-            print(f"{source.name} 未检出，仅检查补丁格式")
+            _say(f"{source.name} 未检出，仅检查补丁格式")
 
 
 def package_series():
