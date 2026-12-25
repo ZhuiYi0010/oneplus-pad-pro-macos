@@ -68,14 +68,23 @@ def main():
     mapper = root_read(f'readlink -f {shlex.quote(path)}').decode().strip()
     if not re.fullmatch(r'/dev/block/dm-\d+', mapper):
         raise SystemExit('The Android userdata mapper is unavailable')
+    userdata_dev = root_read('readlink -f /dev/block/by-name/userdata').decode().strip()
+    if not re.fullmatch(r'/dev/block/sda[1-9][0-9]*', userdata_dev):
+        raise SystemExit('The Android userdata partition is not mapped to LUN0 /dev/block/sda*')
+    userdata_name = Path(userdata_dev).name
+    uevent = root_read(f'cat /sys/class/block/{userdata_name}/uevent').decode().splitlines()
+    if 'PARTNAME=userdata' not in uevent:
+        raise SystemExit('The resolved userdata block device lacks PARTNAME=userdata')
     sysfs = '/sys/class/block/' + Path(mapper).name
-    if root_read(f'ls -1 {sysfs}/slaves').decode().splitlines() != ['sda14']:
+    if root_read(f'ls -1 {sysfs}/slaves').decode().splitlines() != [userdata_name]:
         raise SystemExit('The mapper does not directly cover the planned userdata partition')
 
     logical, size = map(int, root_read(f'blockdev --getss {mapper}; blockdev --getsize64 {mapper}').split())
     if logical != plan['logical_block_bytes'] or logical != BLOCK:
         raise SystemExit('The actual mapper sector size differs from the reviewed UFS geometry')
-    start_512, length_512 = map(int, root_read('cat /sys/class/block/sda14/start /sys/class/block/sda14/size').split())
+    start_512, length_512 = map(int, root_read(
+        f'cat /sys/class/block/{userdata_name}/start /sys/class/block/{userdata_name}/size'
+    ).split())
     original_bytes = (userdata['current_last_lba'] - userdata['first_lba'] + 1) * logical
     new_bytes = (userdata['planned_last_lba'] - userdata['first_lba'] + 1) * logical
     if start_512 * 512 != userdata['first_lba'] * logical or length_512 * 512 != size:

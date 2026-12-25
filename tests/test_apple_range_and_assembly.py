@@ -212,12 +212,16 @@ class AppleTests(unittest.TestCase):
             self.assertEqual((len(address), address[0] & 3), (6, 2))
 
     def test_install_upgrade_and_ram_guard(self):
-        stage, cache, work = (self.base / name for name in ("stage", "cache", "work"))
+        stage, boot_stage, cache, work = (self.base / name for name in ("stage", "boot_stage", "cache", "work"))
         stage.mkdir()
+        boot_stage.mkdir()
         cache.mkdir()
         (stage / "test").write_bytes(b"stage")
+        adt_tpl, slots = make_valid_adt_template()
+        (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
+        (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
         release = self.base / "release"
-        pack_release({k: stage for k in ("boot", "kernel", "userland")}, release)
+        pack_release({"boot": boot_stage, "kernel": stage, "userland": stage}, release)
         for key, data in inputs().items():
             (cache / key).write_bytes(data)
 

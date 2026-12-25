@@ -99,6 +99,8 @@ class WizardController:
         self.host_connected = False
         self.networks = []
         self.ssid = self.proxy = ""
+        self._connected_psk = None
+        self._connected_sec = None
         self.account_user = macos_seed.DEFAULT_USER
         self.account_password = macos_seed.DEFAULT_PASSWORD
         self.auto_login = True
@@ -131,22 +133,29 @@ class WizardController:
         self.info = info = self.device_info()
         self.kind = info["layout"]
         installed = self.kind == "installed_v2"
+        ota_blocked_welcome = bool(
+            info.get("ota_snapshot_pending")
+            or (info.get("ota_snapshot_unknown") and not (installed and info.get("ota_unknown_reason") == "metadata_blank"))
+        )
         self.show("welcome", model=info["model"], ram_gb=info["ram_gib"],
                   disk_gb=round(info["total_sectors"] * layout.SECTOR / 10**9),
                   battery=info.get("battery_percent") or 0, charging=int(info["charging"]),
                   unlocked=int(info["unlocked"]), layout=self.kind,
                   slot=info.get("current_slot") or "",
-                  ota_snapshot=int(bool(info.get("ota_snapshot_pending") or info.get("ota_snapshot_unknown"))),
-                  can_upgrade=int(installed), can_restore=int(installed))
+                  ota_snapshot=int(ota_blocked_welcome),
+                  can_upgrade=int(installed and not info.get("ota_snapshot_unknown")),
+                  can_restore=int(installed))
 
-    def _ota_blocked(self):
+    def _ota_blocked(self, *, allow_blank_restore: bool = False):
+        if self.info.get("ota_snapshot_pending"):
+            self.show("error", code="ota_snapshot", detail=baseline.OTA_SNAPSHOT_MESSAGE)
+            return True
         if self.info.get("ota_snapshot_unknown"):
+            if allow_blank_restore and self.info.get("ota_unknown_reason") == "metadata_blank":
+                return False
             self.show("error", code="ota_snapshot", detail=baseline.OTA_UNKNOWN_MESSAGE)
             return True
-        if not self.info.get("ota_snapshot_pending"):
-            return False
-        self.show("error", code="ota_snapshot", detail=baseline.OTA_SNAPSHOT_MESSAGE)
-        return True
+        return False
 
     def storage(self):
         if self._ota_blocked():
@@ -243,13 +252,18 @@ class WizardController:
             return
         self.network("connecting")
         try:
-            if ssid != self.ssid:
+            if ssid != self.ssid or psk != self._connected_psk or sec != self._connected_sec:
                 if sec == "wpa3-sae":
                     self.connect(ssid, psk, security=sec)
                 else:
                     self.connect(ssid, psk)
                 self.ssid = ssid
+                self._connected_psk = psk
+                self._connected_sec = sec
         except (OSError, ValueError, subprocess.SubprocessError):
+            self.ssid = ""
+            self._connected_psk = None
+            self._connected_sec = None
             self.network("join_failed")
             return
         try:
@@ -301,7 +315,7 @@ class WizardController:
                   rate_mbps=round(rate / 10**6))
 
     def apply(self):
-        if self._ota_blocked():
+        if self._ota_blocked(allow_blank_restore=(self.action == "restore" and self.kind == "installed_v2")):
             return
         params = dict(action=self.action, confirmed=True, serial=self.info["serial"],
                       version=(tablet_setup.ROOT / "VERSION").read_text().strip(),
@@ -343,10 +357,14 @@ class WizardController:
                 self.show("host_usb", status="waiting")
             elif name == "select_action" and self.screen == "welcome":
                 self.action = event["action"]
+                if self.kind == "installed_legacy":
+                    raise ValueError(
+                        "检测到旧版三分区双系统布局（缺少 macos_nvram 启动守卫分区），请连接电脑备份数据并先恢复原厂布局后再重新安装"
+                    )
                 if self.action == "install" and self.kind == "stock":
                     self.storage()
                 elif self.kind == "installed_v2" and self.action in ("upgrade", "restore"):
-                    if self._ota_blocked():
+                    if self._ota_blocked(allow_blank_restore=(self.action == "restore")):
                         return
                     self.android, self.macos = self.info["android_gib"], self.info["macos_gib"]
                     self.keep = self.action == "upgrade"
@@ -403,7 +421,16 @@ class WizardController:
         watcher.start()
         try:
             for line in stream:
-                self.handle(json.loads(line))
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    payload = json.loads(stripped)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                self.handle(payload)
         finally:
             stop.set()
             watcher.join()

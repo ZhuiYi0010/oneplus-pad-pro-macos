@@ -591,7 +591,7 @@ class EntryPoints(unittest.TestCase):
             if "/metadata/ota/state" in cmd:
                 self.assertTrue(cmd.startswith("/debug_ramdisk/su -c "))
                 self.assertIn("$dm/holders", cmd)
-                return b"file:product_b\nstate:"
+                return b"file:product_b\nstate:absent\nprobe_done:1"
             if cmd == "getprop":
                 return b"[ro.boot.slot_suffix]: [_a]"
             return b"4096"
@@ -639,9 +639,13 @@ class EntryPoints(unittest.TestCase):
         self.assertFalse(cli.preflight_bootstrap(args, adb=tool)["ota_snapshot_pending"])
         replies["/debug_ramdisk/su -c 'id -u'"] = "0"
         probe = host.root_command("/debug_ramdisk/su", host._OTA_PROBE)
-        replies[probe] = "state:"
+        replies[probe] = "state:absent\nprobe_done:1"
         self.assertFalse(cli.preflight_bootstrap(args, adb=tool)["ota_snapshot_pending"])
-        replies[probe] = "cow:system_b-cow\nstate:"
+        # 裸空 state:（未证明读取成功）必须按未知阻断
+        replies[probe] = "state:"
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            cli.preflight_bootstrap(args, adb=tool)
+        replies[probe] = "cow:system_b-cow\nstate:absent\nprobe_done:1"
         with self.assertRaisesRegex(ValueError, "OTA"):
             cli.preflight_bootstrap(args, adb=tool)
         # Protobuf 二进制 Merging 状态（08 03）与 metadata 不可读均必须在电脑端预检阶段阻断

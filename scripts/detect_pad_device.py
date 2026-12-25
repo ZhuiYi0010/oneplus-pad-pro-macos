@@ -177,13 +177,18 @@ def main():
         warnings.append("Bootloader appears locked (ro.boot.flash.locked != 0)")
     if slot and slot.strip().lower().removeprefix("_") not in ("a", "b"):
         warnings.append(f"Unexpected active slot '{slot}' (expected slot A or B)")
-    if storage_info and board_ud:
-        if (
+    if storage_info:
+        if storage_info.get("lba_bytes") != 4096:
+            warnings.append(f"Unexpected UFS logical block size {storage_info.get('lba_bytes')} (expected 4096)")
+        elif storage_info.get("total_gib", 0) < 100:
+            warnings.append(f"Total UFS storage {storage_info.get('total_gib')} GiB is below dual-boot minimum")
+        elif board_ud and (
             storage_info["userdata_first_lba"] != board_ud.get("first_lba")
             or storage_info["userdata_last_lba"] != board_ud.get("last_lba")
         ):
-            warnings.append(
-                "Live userdata LBA range differs from board.toml; update board.toml before partitioning"
+            storage_info["note"] = (
+                "Live userdata range differs from the 512 GB reference in board.toml; "
+                "dynamic GPT planner adapts automatically"
             )
     if fdt_info and not fdt_info["markers"].get("nt36532_touch"):
         warnings.append("NT36532 touchscreen node was not detected in live FDT (check panel second-source)")

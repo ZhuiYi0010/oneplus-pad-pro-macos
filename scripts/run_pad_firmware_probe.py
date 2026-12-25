@@ -27,13 +27,15 @@ FASTBOOT_DISCOVERY_SECONDS = 300
 def read_handoff_log(adb, serial, path):
     command = f"""set -e
     [ "$(getprop ro.serialno)" = {shlex.quote(serial)} ]
-    [ "$(readlink -f /dev/block/by-name/unixnu-boot)" = /dev/block/sda15 ]
-    [ "$(blockdev --getsize64 /dev/block/sda15)" = 1073741824 ]
+    boot_dev=$(readlink -f /dev/block/by-name/unixnu-boot)
+    case "$boot_dev" in /dev/block/sda[1-9]*) ;; *) exit 1 ;; esac
+    grep -qx 'PARTNAME=unixnu-boot' "/sys/class/block/${{boot_dev##*/}}/uevent"
+    [ "$(blockdev --getsize64 "$boot_dev")" = 1073741824 ]
     point=$(mktemp -d /dev/pad-esp.XXXXXXXX)
     trap 'rmdir "$point"' EXIT
 # Keep the diagnostic volume out of Android's shared mount tree.
 toybox mount -o rprivate none /
-    mount -t vfat -o ro,nosuid,nodev,noexec /dev/block/sda15 "$point"
+    mount -t vfat -o ro,nosuid,nodev,noexec "$boot_dev" "$point"
     trap 'umount "$point"; rmdir "$point"' EXIT
     cat "$point/EFI/UniXNU/opd2404-uefi.log"
     """

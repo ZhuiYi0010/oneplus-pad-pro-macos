@@ -1558,11 +1558,17 @@ def main():
         written = json.loads((run / "boot-update.json").read_text())
         boot = json.loads((run / "xnu/boot-trace.json").read_text())
         expected = saved["kernel_sha256"]
+        target_dev = str(written.get("target") or "")
+        target_label = written.get("target_partlabel")
+        valid_boot_target = (
+            (target_label is None or target_label == "unixnu-boot")
+            and (target_dev == "/dev/block/by-name/unixnu-boot" or bool(re.fullmatch(r"/dev/block/sda[1-9][0-9]*", target_dev)))
+        )
         if not (saved["mapping_complete"] and not saved["missing"] and not saved["stubbed"] and
                 saved["mode"] == "direct-ufs" and saved["selected_page_size"] == 16384 and
                 payload_record["base_kernel_sha256"] == expected == payload_record["payload"]["payload_kernel_sha256"] and
                 saved["data_volume_uuid"].upper() == ctx.config["XNU_OWNER_DATA_VOLUME_UUID"].upper() and
-                written["readback_verified"] and written["target"] == "/dev/block/sda15" and
+                written["readback_verified"] and valid_boot_target and
                 written["serial"] == boot["serial"] and bool(written["serial"]) and
                 written["sha256"] == payload_record["payload"]["payload_sha256"] and
                 boot["kernel_sha256"] == expected and boot.get("desktop_scanout", {}).get("presented_after_unlock") and

@@ -374,7 +374,7 @@ class OnlineBootstrapTests(TemporaryCase):
         self.events = []
         self.fail = False
         self.su = "/debug_ramdisk/su"
-        self.ota = "state:"
+        self.ota = "state:absent\nprobe_done:1"
         self.remote_files = {
             "/vendor/firmware/gmu_gen70900.bin": make_valid_gmu_fw(),
             "/vendor/firmware/gen70900_sqe.fw": make_valid_sqe_fw(),
@@ -435,10 +435,10 @@ class OnlineBootstrapTests(TemporaryCase):
                 return self.primary[start:start + size]
             data = {"/dev/block/dm-8": self.dm, "/dev/block/sda14": self.raw}[fields["if"]]
             return bytes(data[start:start + size])
-        if "/proc/mounts" in cmd:
-            return "/dev/block/dm-8"
         if "/metadata/ota/state" in cmd:
             return self.ota
+        if "/proc/mounts" in cmd:
+            return "/dev/block/dm-8"
         if cmd.startswith("sha256sum "):
             return hashlib.sha256(self.tool.read_bytes()).hexdigest() + "  " + self.remote
         if cmd.startswith("/data/local/tmp/"):
@@ -526,15 +526,15 @@ class OnlineBootstrapTests(TemporaryCase):
             self.prepare()
         self.assertNotIn("push", self.events)
         self.remote_files["/vendor/firmware/gmu_gen70900.bin"] = saved_gmu
-        self.ota = "file:vendor_b\nstate:"
+        self.ota = "file:vendor_b\nstate:absent\nprobe_done:1"
         with self.assertRaisesRegex(ValueError, "OTA"):
             self.prepare()
         self.assertNotIn("push", self.events)
-        self.ota = "state:hex:0803"
+        self.ota = "state:ok:2:0803\nprobe_done:1"
         with self.assertRaisesRegex(ValueError, "OTA"):
             self.prepare()
         self.assertNotIn("push", self.events)
-        self.ota = "state:"
+        self.ota = "state:absent\nprobe_done:1"
         self.fail = True
         with self.assertRaisesRegex(ValueError, "内核在线缩容失败"):
             self.prepare()

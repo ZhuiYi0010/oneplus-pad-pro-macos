@@ -88,15 +88,27 @@ for pattern in '/sys/class/block/sda*/uevent' '/sys/class/block/*/uevent'; do
         ln -s "/dev/$dev" "/dev/disk/by-partlabel/$name"
     done
 done
-# 先加载基础文件系统与映射模块，再从本机只读分区提取触控、显卡与无线固件至 /run/fw，最后补齐依赖固件的外设模块。
+# 先加载基础存储、映射与文件系统模块，待从本机只读分区提取触控、显卡与无线固件至 /run/fw 后，再加载依赖固件的外设驱动模块。
 mkdir -p /run/fw
 printf '%s' /run/fw >/sys/module/firmware_class/parameters/path 2>/dev/null || :
+is_firmware_dependent_ko() {
+    case "${1##*/}" in
+        ath12k*|mac80211*|cfg80211*|rfkill*|qrtr*|mhi*|bluetooth*|btqca*|hci_uart*|novatek*|nt36532*|goodix*|focaltech*|hid-multitouch*|msm*|drm*|gpu*|qcom_q6v5*|qcom_pil*|qcom_sysmon*|rproc*|snd*|soundcore*)
+            return 0 ;;
+        *)
+            return 1 ;;
+    esac
+}
 load_modules() {
+    stage_mode="${1:-all}"
     pass=0
     while [ "$pass" -lt 5 ]; do
         loaded=0
         for ko in /lib/modules/*.ko; do
             [ -f "$ko" ] || continue
+            if [ "$stage_mode" = "storage" ] && is_firmware_dependent_ko "$ko"; then
+                continue
+            fi
             if insmod "$ko" 2>/dev/null; then
                 loaded=$((loaded+1))
             fi
@@ -105,9 +117,9 @@ load_modules() {
         pass=$((pass+1))
     done
 }
-load_modules
+load_modules storage
 PYTHONPATH=/opt/caihong python3 -m installer.device_firmware --stage-linux /run/fw --upstream-dir /opt/caihong/upstream-ath12k >/run/caihong/firmware.log 2>&1 || :
-load_modules
+load_modules all
 if [ -x /bin/pad-installer-ui ]; then
     i=0
     until [ -e /dev/fb0 ] || [ "$i" -ge 5 ]; do

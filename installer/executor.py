@@ -146,7 +146,10 @@ def _preflight(info, *, expected_slot=None, allow_erased_metadata=False):
     checked = dict(info) if isinstance(info, dict) else info
     if (allow_erased_metadata and isinstance(checked, dict)
             and checked.get("ota_snapshot_unknown") and not checked.get("ota_snapshot_pending")):
-        checked["ota_snapshot_unknown"] = False
+        # 仅豁免因本次已核实擦除（或全零空白）导致 metadata 分区无文件系统的单一未知来源，保留其他探测异常阻断
+        unknown_reason = checked.get("ota_unknown_reason")
+        if unknown_reason in (None, "", "metadata_unmountable", "metadata_blank", "metadata_erased", "metadata_missing"):
+            checked["ota_snapshot_unknown"] = False
     result = evaluate_baseline_and_downgrade(checked)
     _need(result.ready, f"{result.status} {result.message}")
     if expected_slot is not None:
@@ -274,12 +277,14 @@ def _gpt_hash(table):
     return sha256(table.primary + table.backup)
 
 
-def _apply(t, before, after):
+def _apply(t, before, after, *, on_gpt_written=None):
     raw = t.read_gpt()
     if raw != _raw(after):
         _need(raw in (_raw(before), (before.primary, after.backup)), "GPT 在执行期间变化")
         t.write_gpt(*_raw(after))
     _need(t.read_gpt() == _raw(after), "主备 GPT 回读不符")
+    if on_gpt_written is not None:
+        on_gpt_written()
     t.refresh(after)
     _need(t.read_gpt() == _raw(after), "刷新后的 GPT 不匹配")
 
@@ -314,6 +319,9 @@ class _Transaction:
             and self.state.serial == self.info.get("serial")
             and "erase_metadata" in self.state.completed_steps
         )
+        if resuming_erased and isinstance(self.info, dict) and not self.info.get("ota_unknown_reason"):
+            if self.info.get("ota_snapshot_unknown") and not self.info.get("ota_snapshot_pending"):
+                self.info = dict(self.info, ota_unknown_reason="metadata_erased")
         _preflight(self.info, allow_erased_metadata=resuming_erased)
         self.slot = normalize_slot(self.info["current_slot"])
         if self.execute:
@@ -356,11 +364,16 @@ class _Transaction:
     def step(self, name, action):
         self.state.step(self.work, name, action)
 
-    def partition(self, target):
+    def partition(self, target, *, on_gpt_written=None):
         def apply():
             self.state.details["writing_gpt"] = True
             self.state.save(self.work)
-            _apply(self.t, self.before, target)
+            def _mark_written():
+                self.state.details["gpt_written"] = True
+                self.state.save(self.work)
+                if on_gpt_written is not None:
+                    on_gpt_written()
+            _apply(self.t, self.before, target, on_gpt_written=_mark_written)
         self.step("partition", apply)
 
     def stage(self, key, path, action):
@@ -430,7 +443,12 @@ def _install(tx):
     esp_hash = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, backup=folder))
 
     _need(t.read_gpt() == tx.live, "准备期间 GPT 已变化")
-    _preflight(t.query(), expected_slot=slot)
+    erased_before_shrink = (not keep) and ("erase_metadata" in tx.state.completed_steps)
+    live_before_shrink = t.query()
+    if erased_before_shrink and isinstance(live_before_shrink, dict) and not live_before_shrink.get("ota_unknown_reason"):
+        if live_before_shrink.get("ota_snapshot_unknown") and not live_before_shrink.get("ota_snapshot_pending"):
+            live_before_shrink = dict(live_before_shrink, ota_unknown_reason="metadata_erased")
+    _preflight(live_before_shrink, expected_slot=slot, allow_erased_metadata=erased_before_shrink)
     if keep:
         tx.step("shrink", lambda: t.shrink(tx.before.userdata.size_bytes,
                                            plan.gpt.userdata.size_bytes))
@@ -456,7 +474,11 @@ def _install(tx):
             _need(t.read_gpt() == _raw(plan.gpt), "试启动后 GPT 不匹配")
         tx.step("trial_boot", trial)
         erased_meta = (not keep) and ("erase_metadata" in tx.state.completed_steps)
-        _preflight(t.query(), expected_slot=slot, allow_erased_metadata=erased_meta)
+        live_before_commit = t.query()
+        if erased_meta and isinstance(live_before_commit, dict) and not live_before_commit.get("ota_unknown_reason"):
+            if live_before_commit.get("ota_snapshot_unknown") and not live_before_commit.get("ota_snapshot_pending"):
+                live_before_commit = dict(live_before_commit, ota_unknown_reason="metadata_erased")
+        _preflight(live_before_commit, expected_slot=slot, allow_erased_metadata=erased_meta)
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
                                                            original[stock.name], slot=slot))
@@ -554,7 +576,11 @@ def _restore(tx):
     if "complete" in tx.state.completed_steps:
         return tx.finish()
     erased_meta = "erase_metadata" in tx.state.completed_steps
-    _preflight(t.query(), expected_slot=target_slot, allow_erased_metadata=erased_meta)
+    live_restore = t.query()
+    if erased_meta and isinstance(live_restore, dict) and not live_restore.get("ota_unknown_reason"):
+        if live_restore.get("ota_snapshot_unknown") and not live_restore.get("ota_snapshot_pending"):
+            live_restore = dict(live_restore, ota_unknown_reason="metadata_erased")
+    _preflight(live_restore, expected_slot=target_slot, allow_erased_metadata=erased_meta)
     if not bool(_opt(opts, "allow_mismatched_baseline")):
         for companion_part in triplet[:2]:
             if "restore_" + companion_part in tx.state.completed_steps:
@@ -563,7 +589,8 @@ def _restore(tx):
             _need(
                 live_digest == hashes[companion_part + ".img"],
                 f"当前槽位的 {companion_part} 在安装后已被系统更新改写，旧备份与现有 Android 底包不配套；"
-                "为防止混刷无法启动已中止恢复（若确认强制回写旧引导请附加 --allow-mismatched-baseline）",
+                "为防止混刷无法启动已中止恢复（请先刷回配套原厂引导，或在电脑端命令行使用 "
+                "restore-android --allow-mismatched-baseline 强制写回旧备份引导）",
             )
     for name in triplet:
         filename = name + ".img"

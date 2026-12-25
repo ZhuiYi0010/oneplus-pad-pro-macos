@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import struct
 import subprocess
@@ -62,18 +63,37 @@ ROOT_READS = {
     "root-input-devices": "/proc/bus/input/devices",
     "root-cmdline": "/proc/cmdline",
     "root-bootconfig": "/proc/bootconfig",
-    "userdata-start": "/sys/class/block/sda14/start",
-    "userdata-size": "/sys/class/block/sda14/size",
+    "ufs-size": "/sys/class/block/sda/size",
     "ufs-logical-block-size": "/sys/class/block/sda/queue/logical_block_size",
 }
 
 
-def root_queries():
+def parse_userdata_block_name(partition_links_text: str) -> str | None:
+    """Resolve the live LUN0 block name (e.g. sda14 or sda15) from ls -l /dev/block/by-name."""
+    for line in (partition_links_text or "").splitlines():
+        if "userdata" not in line or "->" not in line:
+            continue
+        left, _, target = line.partition("->")
+        if left.split()[-1] != "userdata":
+            continue
+        leaf = Path(target.strip()).name
+        if re.fullmatch(r"sda[1-9][0-9]*", leaf):
+            return leaf
+    return None
+
+
+def root_queries(userdata_block: str | None = None):
     """Fixed, reviewed reads; the flag never accepts arbitrary root commands."""
     # Give adb shell one fully quoted command. The shell v2 protocol also
     # preserves the remote exit status, unlike exec-out on this Android build.
+    reads = dict(ROOT_READS)
+    if userdata_block is not None:
+        if not re.fullmatch(r"sda[1-9][0-9]*", userdata_block):
+            raise ValueError(f"invalid LUN0 userdata block device: {userdata_block!r}")
+        reads["userdata-start"] = f"/sys/class/block/{userdata_block}/start"
+        reads["userdata-size"] = f"/sys/class/block/{userdata_block}/size"
     return {name: ["shell", "-T", shlex.join(["su", "-c", shlex.join(["cat", path])])]
-            for name, path in ROOT_READS.items()}
+            for name, path in reads.items()}
 
 
 def invoke(serial, arguments, lock, timeout=30):
@@ -106,7 +126,7 @@ def capture_problem(name, data, output):
     elif name == "device-tree":
         if not any(path.is_file() for path in (output / "device-tree").rglob("*")):
             return "no device-tree property files pulled"
-    elif name in ("page-size", "userdata-start", "userdata-size", "ufs-logical-block-size"):
+    elif name in ("page-size", "ufs-size", "userdata-start", "userdata-size", "ufs-logical-block-size"):
         if not data.strip().isdigit() or int(data.strip()) <= 0:
             return "no positive numeric value returned"
     elif name == "android-features" and not any(line.startswith(b"feature:") for line in data.splitlines()):
@@ -151,7 +171,9 @@ def survey(output, lock, root_read_only=False):
     queries = dict(QUERIES)
     queries["device-tree"] = ["pull", "/sys/firmware/devicetree/base", str(output / "device-tree")]
     if root_read_only:
-        queries.update(root_queries())
+        links_res = invoke(serial, QUERIES["partition-links"], lock)
+        ud_block = parse_userdata_block_name(links_res.stdout.decode(errors="replace")) if links_res.returncode == 0 else None
+        queries.update(root_queries(userdata_block=ud_block))
     for name, arguments in queries.items():
         record = {"name": name, "argv": ["adb", "-s", serial, *arguments]}
         try:

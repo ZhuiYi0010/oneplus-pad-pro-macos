@@ -410,11 +410,14 @@ class DeviceFirmwareTests(unittest.TestCase):
         (odm_mnt / "firmware/tp/23926").mkdir(parents=True)
         (odm_mnt / "firmware/tp/23926/FW_NT36532_HUAXING.img").write_bytes(fwup_blob)
 
+        bt_tlv = b"BT_TLV_RAMPATCH_" * 8
+        bt_nvm_b0a = b"BT_NVM_B0A_DATA_" * 8
+        bt_nvm_generic = b"BT_NVM_GENERIC__" * 8
         bt_mnt = self.root / "bt_mnt_adt"
         (bt_mnt / "image").mkdir(parents=True)
-        (bt_mnt / "image/hmtbtfw20.tlv").write_bytes(b"BT_TLV")
-        (bt_mnt / "image/hmtnv20.b0a").write_bytes(b"BT_NVM_B0A")
-        (bt_mnt / "image/hmtnv20.bin").write_bytes(b"BT_NVM_GENERIC")
+        (bt_mnt / "image/hmtbtfw20.tlv").write_bytes(bt_tlv)
+        (bt_mnt / "image/hmtnv20.b0a").write_bytes(bt_nvm_b0a)
+        (bt_mnt / "image/hmtnv20.bin").write_bytes(bt_nvm_generic)
 
         persist_mnt = self.root / "persist_mnt_adt"
         (persist_mnt / "sensors/registry/registry").mkdir(parents=True)
@@ -460,8 +463,8 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertEqual(adt_fw["opd2404-a750-gmu-fw"], gmu_valid)
         self.assertEqual(adt_fw["opd2404-a750-sqe-fw"], sqe_valid)
         self.assertEqual(adt_fw["opd2404-a750-zap-fw"], zap_valid)
-        self.assertEqual(adt_fw["opd2404-bt-rampatch"], b"BT_TLV")
-        self.assertEqual(adt_fw["opd2404-bt-nvm"], b"BT_NVM_GENERIC")
+        self.assertEqual(adt_fw["opd2404-bt-rampatch"], bt_tlv)
+        self.assertEqual(adt_fw["opd2404-bt-nvm"], bt_nvm_generic)
         self.assertTrue(adt_fw["opd2404-sensor-registry"].startswith(b"PSNSREG1"))
         self.assertEqual(adt_fw["opd2404-rtc-calibration"], struct.pack("<II", 12345, 1770000000))
 

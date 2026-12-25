@@ -63,6 +63,7 @@ class AssemblyPlan:
     slot: str = "a"
     require_device_inputs: bool = False
     reference_utc: int | None = None
+    reference_utc_anchor: tuple[float, float] | None = None
 
     @property
     def preserve_previous_efi(self):
@@ -270,7 +271,8 @@ def _apple_files(cache, mode):
 def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", serial=None,
                   firmware_dir=None, root_device=None, data_device=None, boot_device=None,
                   dry_run=False, seed_settings=None, slot="a",
-                  require_device_inputs=False, reference_utc=None):
+                  require_device_inputs=False, reference_utc=None,
+                  reference_utc_anchor=None):
     slot = normalize_slot(slot)
     if mode not in ("install", "upgrade"):
         raise ValueError("仅支持 install 或 upgrade")
@@ -321,7 +323,7 @@ def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", se
     return AssemblyPlan(release, cache, work, mode, identity, manifest, inputs, steps + FINAL_STEPS,
                         tuple(windows), Path(firmware_dir) if firmware_dir else None,
                         root, data, boot, dry_run, settings, slot,
-                        bool(require_device_inputs), reference_utc)
+                        bool(require_device_inputs), reference_utc, reference_utc_anchor)
 
 
 def _stage_windows(plan, target, policy_dir):
@@ -478,7 +480,7 @@ def _compose(plan, stage):
 
 
 def _walk_adt(data, start, path=(), nodes=None):
-    """遍历扁平 Apple Device Tree，返回节点结束位置、属性数、属性区终点及属性偏移表。"""
+    """遍历扁平 Apple Device Tree，强制拒绝同节点重名属性、空属性名及同父节点重名子节点。"""
     if start + 8 > len(data):
         raise ValueError("ADT 节点头截断")
     count, children = struct.unpack_from("<II", data, start)
@@ -487,20 +489,52 @@ def _walk_adt(data, start, path=(), nodes=None):
     for _ in range(count):
         if pos + 36 > len(data):
             raise ValueError("ADT 属性头截断")
-        key, length = struct.unpack_from("<32sI", data, pos)
+        raw_key, length = struct.unpack_from("<32sI", data, pos)
         length &= 0x7FFFFFFF
         pos += 36
         if pos + length > len(data):
             raise ValueError("ADT 属性内容越界")
-        properties[key.rstrip(b"\0").decode("ascii")] = (pos, length)
+        nul = raw_key.find(b"\0")
+        key_bytes = raw_key if nul < 0 else raw_key[:nul]
+        if nul >= 0 and any(raw_key[nul:]):
+            raise ValueError("ADT 属性名尾部包含非零填充字节")
+        try:
+            prop_name = key_bytes.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("ADT 属性名包含非 ASCII 字符") from exc
+        if not prop_name or any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in prop_name):
+            raise ValueError(f"ADT 属性名非法: {prop_name!r}")
+        if prop_name in properties:
+            raise ValueError(f"ADT 节点 {('/' + '/'.join(path)) if path else '/'} 包含重复属性 {prop_name}")
+        properties[prop_name] = (pos, length)
         pos += (length + 3) & ~3
     props_end = pos
     name_prop = properties.get("name")
-    name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0").decode("ascii") if name_prop else ""
-    cur_path = (*path, name) if path or name != "device-tree" else ()
+    if not name_prop:
+        raise ValueError("ADT 节点缺少 name 属性")
+    raw_node_name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0")
+    try:
+        name = raw_node_name.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("ADT 节点名包含非 ASCII 字符") from exc
+    if not name or "/" in name:
+        raise ValueError(f"ADT 节点名非法: {name!r}")
+    if start == 0:
+        cur_path = () if name == "device-tree" else (name,)
+    else:
+        cur_path = (*path, name)
+    seen_children = set()
     for _ in range(children):
-        pos = _walk_adt(data, pos, cur_path, nodes)[0]
-    if nodes is not None and len(cur_path) <= 2:
+        child_end, _cc, _cpe, child_props = _walk_adt(data, pos, cur_path, nodes)
+        c_np = child_props["name"]
+        child_name = bytes(data[c_np[0]:c_np[0] + c_np[1]]).rstrip(b"\0").decode("ascii")
+        if child_name in seen_children:
+            raise ValueError(f"ADT 节点 {('/' + '/'.join(cur_path)) if cur_path else '/'} 包含重复的同名子节点 {child_name}")
+        seen_children.add(child_name)
+        pos = child_end
+    if nodes is not None:
+        if cur_path in nodes:
+            raise ValueError(f"ADT 包含重复节点路径 {cur_path!r}")
         nodes[cur_path] = (start, count, props_end, properties)
     return pos, count, props_end, properties
 
@@ -551,19 +585,25 @@ def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict, *, require_h
         if require_hw:
             raise ValueError(f"解析本机设备树物理内存布局失败: {exc}") from exc
         return
-    # 支持跨 4 GiB 边界的单个连续大内存段及非连续多高段
+    # 支持跨 4 GiB 边界的单个连续大内存段及非连续多高段，拒绝重叠段与巨型未映射空洞
     upper_segments = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
     if not upper_segments:
         if require_hw:
             raise ValueError("本机设备树未报告 4 GiB 以上的高地址物理内存段")
         return
     total_ram = sum(s for _b, s in banks)
-    if require_hw and total_ram < (10 << 30):
+    upper_ram = sum(end - start for start, end in upper_segments)
+    if require_hw and (total_ram < (10 << 30) or upper_ram < (8 << 30)):
         raise ValueError(f"本机设备树可用物理内存总量不足 12 GiB 档位要求: {total_ram / (1 << 30):.2f} GiB")
     low = min(b for b, _s in banks)
     upper_start = min(seg[0] for seg in upper_segments)
     high = max(seg[1] for seg in upper_segments)
     window = high - upper_start
+    if window < upper_ram or (window - upper_ram) > (2 << 30):
+        raise ValueError(
+            f"本机高地址物理内存窗口跨度 ({window / (1 << 30):.2f} GiB) 与实际物理容量 "
+            f"({upper_ram / (1 << 30):.2f} GiB) 存在异常空洞，无法安全生成连续 DarwinBoot 窗口"
+        )
     if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
         raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
     mem_targets = (
@@ -580,25 +620,34 @@ def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict, *, require_h
         struct.pack_into("<Q", adt, chosen_props[key][0], val)
 
 
-def _read_existing_adt_chip_id(previous_adt_path: Path) -> str | None:
-    """从旧版已安装 ESP 的 kernel.macho.adt 中读取既有非零 unique-chip-id，确保升级前后芯片身份连续。"""
+def _inspect_existing_adt_chip_id(previous_adt_path: Path) -> tuple[str | None, str]:
+    """核查旧版已安装 ESP 的 kernel.macho.adt，返回 (ecid_hex, status)。
+    status 取值: 'inherited' | 'absent_file' | 'absent_prop' | 'invalid'。"""
     if not previous_adt_path.is_file():
-        return None
+        return None, "absent_file"
     try:
         old_data = previous_adt_path.read_bytes()
         old_nodes = {}
         if _walk_adt(old_data, 0, (), old_nodes)[0] != len(old_data) or ("chosen",) not in old_nodes:
-            return None
+            return None, "invalid"
         chosen_props = old_nodes[("chosen",)][3]
         if "unique-chip-id" not in chosen_props:
-            return None
+            return None, "absent_prop"
         off, length = chosen_props["unique-chip-id"]
         if length != 8:
-            return None
+            return None, "invalid"
         raw = bytes(old_data[off:off + 8])
-        return raw.hex().upper() if any(raw) else None
+        if not any(raw):
+            return None, "invalid"
+        return raw.hex().upper(), "inherited"
     except (OSError, ValueError, UnicodeDecodeError):
-        return None
+        return None, "invalid"
+
+
+def _read_existing_adt_chip_id(previous_adt_path: Path) -> str | None:
+    """兼容查询接口：返回合法非零 unique-chip-id 十六进制字符串，否则返回 None。"""
+    ecid, _status = _inspect_existing_adt_chip_id(previous_adt_path)
+    return ecid
 
 
 def _stamp(plan, stage):
@@ -650,6 +699,8 @@ def _stamp(plan, stage):
             labels_dir=os.environ.get("CAIHONG_PARTLABELS_DIR", "/dev/disk/by-partlabel"),
             linux_fw_dir=os.environ.get("CAIHONG_LINUX_FW_DIR", "/run/fw"),
             reference_utc=plan.reference_utc,
+            reference_utc_anchor=plan.reference_utc_anchor,
+            live_fdt_path=os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"),
         )
         for prop_name, blob in sorted(fw_blobs.items()):
             _set_adt_property(adt, ("chosen",), prop_name, blob)
@@ -669,9 +720,14 @@ def _stamp(plan, stage):
         previous = stage / "previous"
         previous.mkdir()
         subprocess.run(["mcopy", "-s", "-i", plan.boot_device, "::/EFI/UniXNU", previous], check=True)
-        existing_ecid = _read_existing_adt_chip_id(previous / "UniXNU/Payloads/kernel.macho.adt")
-        if existing_ecid and valid_adt:
+        prev_adt_file = previous / "UniXNU/Payloads/kernel.macho.adt"
+        existing_ecid, ecid_status = _inspect_existing_adt_chip_id(prev_adt_file)
+        if ecid_status == "inherited" and existing_ecid and valid_adt:
             _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(existing_ecid))
+        elif ecid_status == "invalid":
+            raise ValueError("已安装的旧版 EFI/UniXNU/Payloads/kernel.macho.adt 损坏或芯片标识全零，已中止升级以防止静默变更设备身份")
+        elif ecid_status == "absent_file" and require_hw:
+            raise ValueError("已安装的旧版 EFI 缺少 UniXNU/Payloads/kernel.macho.adt，无法核实既有设备身份")
         # 升级不改根窗口，保留与当前窗口匹配的策略。
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
     (stage / "board.adt").write_bytes(adt)

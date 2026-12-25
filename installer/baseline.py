@@ -118,32 +118,38 @@ def parse_ota_state_bytes(raw: bytes | str | None) -> tuple[bool, bool]:
     if raw is None:
         return False, False
     data = raw.encode("utf-8", errors="surrogateescape") if isinstance(raw, str) else bytes(raw)
-    if not data or not data.strip():
+    if len(data) > 4096:
+        # 超出状态文件单次完整读取上限，按截断/未知状态阻断
+        return False, True
+    if not data:
         return False, False
-    # 先尝试无二进制控制字符的纯文本格式（兼容旧版文本状态与键值行）
+    if b"\x00" not in data and not data.strip():
+        return False, False
+    # 先尝试无二进制控制字符的纯文本格式（兼容旧版文本状态与带尾随 NUL 的键值行；拒绝全零二进制伪装为空文本）
     trimmed = data.rstrip(b"\x00")
-    try:
-        text = trimmed.decode("utf-8")
-    except UnicodeDecodeError:
-        text = None
-    if text is not None and not any(ord(ch) < 0x20 and ch not in "\r\n\t" for ch in text):
-        cleaned = text.strip()
-        if not cleaned:
-            return False, False
-        lowered = cleaned.lower()
-        for prefix in ("state=", "merge_state=", "status="):
-            if lowered.startswith(prefix):
-                lowered = lowered[len(prefix):].strip()
-                break
-        if lowered in _SAFE_OTA_WORDS:
-            return False, False
-        if _ACTIVE_OTA_RE.search(cleaned):
-            return True, False
-    # 再按 AOSP libsnapshot Protobuf SnapshotUpdateStatus wire-format 解析
-    proto_res = _parse_proto_snapshot_status(data)
-    if proto_res is not None:
-        return proto_res
-    # 非空但既不是已知安全/活跃文本，也不是合法 SnapshotUpdateStatus 消息：按未知阻断
+    if trimmed:
+        try:
+            text = trimmed.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is not None and not any(ord(ch) < 0x20 and ch not in "\r\n\t" for ch in text):
+            cleaned = text.strip()
+            if cleaned:
+                lowered = cleaned.lower()
+                for prefix in ("state=", "merge_state=", "status="):
+                    if lowered.startswith(prefix):
+                        lowered = lowered[len(prefix):].strip()
+                        break
+                if lowered in _SAFE_OTA_WORDS:
+                    return False, False
+                if _ACTIVE_OTA_RE.search(cleaned):
+                    return True, False
+    # 再按 AOSP libsnapshot Protobuf SnapshotUpdateStatus wire-format 解析（非空全零字节无合法 tag，不会误判为空）
+    if any(data):
+        proto_res = _parse_proto_snapshot_status(data)
+        if proto_res is not None:
+            return proto_res
+    # 非空但既不是已知安全/活跃文本，也不是合法非空 SnapshotUpdateStatus 消息（含全零字节）：按未知阻断
     return False, True
 
 

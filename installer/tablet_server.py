@@ -184,18 +184,33 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                                     emit("BUSY")
                         emit(job.result())
                     rc = 0
-                except EOFError:
-                    emit("数据传输中断")
+                except EOFError as exc:
+                    note = runtime.format_stage_note() if (runtime and hasattr(runtime, "format_stage_note")) else ""
+                    if runtime and hasattr(runtime, "_persist_session_journal"):
+                        runtime._persist_session_journal(failed_error=str(exc))
+                    if runtime:
+                        runtime.close()
+                    emit("数据传输中断" + note)
                     return
                 except (BrokenPipeError, ConnectionResetError):
+                    if runtime and hasattr(runtime, "_persist_session_journal"):
+                        runtime._persist_session_journal(failed_error="connection_lost")
                     return
                 except Exception as exc:
+                    note = ""
                     if runtime and verb in ("recv-window", "recv-file", "accept-push"):
+                        if hasattr(runtime, "format_stage_note"):
+                            note = runtime.format_stage_note()
+                        if hasattr(runtime, "_persist_session_journal"):
+                            runtime._persist_session_journal(failed_error=str(exc))
                         runtime.close()
                     if isinstance(exc, subprocess.SubprocessError):
-                        emit("平板工具执行失败")
+                        emit("平板工具执行失败" + note)
                     else:
-                        emit("错误 " + " ".join(str(exc).splitlines())[:2048])
+                        msg = " ".join(str(exc).splitlines())
+                        if note and note not in msg:
+                            msg = msg + note
+                        emit("错误 " + msg[:2048])
                 finally:
                     heartbeat()
                     emit(f"END {tag} {rc}")

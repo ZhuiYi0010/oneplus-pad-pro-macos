@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from installer import layout, prebuilt, tablet_server, tablet_setup, usb_transport
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import make_valid_adt_template
 from tools import build_installer_img as builder
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -227,7 +228,7 @@ class BootstrapTests(TemporaryCase):
         elif tail == ["shell", "id -u"]:
             out = "0"
         elif tail[0] == "shell" and "/metadata/ota/state" in tail[-1]:
-            out = "state:"
+            out = "state:absent\nprobe_done:1"
         elif tail == ["shell", "readlink -f /dev/block/by-name/userdata"]:
             out = "/dev/block/sda14"
         elif tail[:2] == ["shell", "-T"] and "dd if=/dev/block/sda14" in tail[-1]:
@@ -282,9 +283,14 @@ class BootstrapTests(TemporaryCase):
         folder.mkdir(parents=True)
         image = self.image()
         stage = self.base / "stage"
+        boot_stage = self.base / "boot_stage"
         stage.mkdir()
+        boot_stage.mkdir()
         (stage / "component").write_bytes(b"payload")
-        return prebuilt.pack_release({k: stage for k in ("boot", "kernel", "userland")}, folder,
+        adt_tpl, slots = make_valid_adt_template()
+        (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
+        (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
+        return prebuilt.pack_release({"boot": boot_stage, "kernel": stage, "userland": stage}, folder,
                                      version=kwargs["version"], installer_img=image)
 
     def test_host_usb(self):

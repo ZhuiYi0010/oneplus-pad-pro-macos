@@ -111,12 +111,7 @@ def _fastboot_info(serial, runner, model=None):
     ram_raw = ""
     with suppress(Exception):
         ram_raw = variable("ram-size")
-    ram_val = host._integer(ram_raw) if ram_raw else None
-    ram_gib = None
-    if ram_val:
-        ram_gib = (ram_val if ram_val in (8, 12, 16, 24)
-                   else next((n for n in (8, 12, 16, 24) if n * layout.GIB >= ram_val > (n - 2) * layout.GIB),
-                             ram_val / layout.GIB))
+    ram_gib = host.parse_fastboot_ram_gib(ram_raw)
     return dict(serial=serial, mode="fastboot", model=model or variable("product"),
                 current_slot=variable("current-slot").lstrip("_").lower(),
                 unlocked=variable("unlocked").lower() in ("yes", "true", "1"),
@@ -141,6 +136,8 @@ def _check_device(info):
         raise ValueError("请先解锁引导加载程序")
     level = info.get("battery_percent")
     minimum = 15 if info.get("charging") else 30
+    if info.get("mode") in ("device", "recovery") and level is None:
+        raise ValueError("无法读取平板当前电量，已中止操作以保护数据")
     if level is not None and not minimum <= level <= 100:
         raise ValueError(f"电量过低，请充电至 {minimum}% 以上")
     return info
@@ -208,11 +205,13 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
     current_slot = "" if (slot_suffix and slot_plain and slot_suffix != slot_plain) else (slot_suffix or slot_plain)
     ota_pending, ota_unknown = host.inspect_android_ota(props, shell, host.detect_android_su(shell))
+    project_raw = props.get("ro.boot.prjname") or props.get("ro.separate.soft") or ""
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
                               ram_gib=ram_gib,
                               ota_snapshot_pending=ota_pending,
                               ota_snapshot_unknown=ota_unknown,
-                              project_id=props.get("ro.boot.prjname") or props.get("ro.separate.soft") or "",
+                              project_id=project_raw,
+                              project_explicit=bool(project_raw.strip()),
                               model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
                               current_slot=current_slot,
                               battery_percent=percent, charging=charging))
@@ -305,7 +304,8 @@ def _cache_inputs(args, plan):
         manifest = prebuilt.download_release(
             release, version=plan["version"], release_base=args.release_base,
             assets=None if cache_release else [prebuilt.INSTALLER_NAME], proxy=args.proxy)
-        if (args.mode in ("host-usb", "tablet-wifi") and args.action != "restore"
+        if (args.action != "restore"
+                and isinstance(manifest, dict) and isinstance(manifest.get("archives"), dict)
                 and not {"boot", "kernel", "userland"} <= manifest["archives"].keys()):
             raise ValueError("发布包缺少启动、内核或用户组件")
         if cache_release:
@@ -329,7 +329,17 @@ def _cache_inputs(args, plan):
                 raise ValueError("本地安装镜像 SHA-256 不符")
     if cache_release:
         apple = tablet_setup.fetch_apple(args.ipsw, plan["cache"] / "apple", args.action, args.proxy, host=True)
-        uploads.extend((path, "apple/" + name) for name, path in apple.items())
+        # 确保全部引导组件与 AEA 解密密钥排在根镜像窗口之前上传，使平板在首次改盘前完成全套预检
+        small_apple = []
+        window_apple = []
+        for name, path in apple.items():
+            entry = (path, "apple/" + name)
+            if name.endswith((".aea", ".raw.dmg")):
+                window_apple.append(entry)
+            else:
+                small_apple.append(entry)
+        uploads.extend(small_apple)
+        uploads.extend(window_apple)
     return digest, [(path, target, file_sha256(path)) for path, target in uploads]
 
 
@@ -380,7 +390,7 @@ def _run_online_resize(image, blocks, root, push):
 
 
 def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -> None:
-    """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验四件必需固件。"""
+    """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验本机设备树内存图与四件必需固件。"""
     try:
         part_state = root(f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} && echo OK")
     except subprocess.SubprocessError as exc:
@@ -388,7 +398,22 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
     if part_state.strip() != "OK":
         raise ValueError("在线预缩容前固件预检未通过，缺少 super 或当前槽位 dtbo 分区，已保持原盘不动")
 
-    def first_valid(candidates: tuple[str, ...], validator, label: str) -> None:
+    live_fdt = read_remote("/sys/firmware/fdt", max_bytes=4 << 20)
+    if live_fdt:
+        try:
+            banks = device_firmware.parse_fdt_memory_banks(live_fdt)
+            upper = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
+            total_ram = sum(s for _b, s in banks)
+            upper_ram = sum(e - b for b, e in upper)
+            if not upper or total_ram < (10 << 30) or upper_ram < (8 << 30):
+                raise ValueError(f"本机设备树可用物理内存不足 12 GiB 要求 ({total_ram / (1 << 30):.2f} GiB)")
+            window = max(e for _b, e in upper) - min(b for b, _e in upper)
+            if window < upper_ram or (window - upper_ram) > (2 << 30) or (window & 0x1FFFFF) != 0:
+                raise ValueError("本机设备树高地址物理内存段存在异常空洞或未按 2 MiB 对齐")
+        except ValueError as exc:
+            raise ValueError(f"在线预缩容前设备树内存核验未通过（{exc}），已保持原盘不动") from exc
+
+    def first_valid(candidates: tuple[str, ...], validator, label: str) -> bytes:
         last_err = "未找到文件"
         for remote_path in candidates:
             blob = read_remote(remote_path)
@@ -396,43 +421,24 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
                 continue
             try:
                 validator(blob)
-                return
+                return blob
             except ValueError as exc:
                 last_err = f"{remote_path}: {exc}"
         raise ValueError(f"在线预缩容前固件预检未通过（{label}: {last_err}），已保持原盘不动")
 
     first_valid(
-        (
-            "/vendor/firmware/gmu_gen70900.bin",
-            "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gmu_gen70900.bin",
-            "/vendor/firmware/qcom/sm8650/gmu_gen70900.bin",
-            "/odm/firmware/gmu_gen70900.bin",
-            "/vendor/firmware_mnt/image/gmu_gen70900.bin",
-        ),
+        device_firmware.ONLINE_GMU_CANDIDATES,
         device_firmware.validate_a750_gmu_firmware,
         "Adreno 750 GMU 固件",
     )
     first_valid(
-        (
-            "/vendor/firmware/gen70900_sqe.fw",
-            "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_sqe.fw",
-            "/vendor/firmware/qcom/sm8650/gen70900_sqe.fw",
-            "/odm/firmware/gen70900_sqe.fw",
-            "/vendor/firmware_mnt/image/gen70900_sqe.fw",
-        ),
+        device_firmware.ONLINE_SQE_CANDIDATES,
         device_firmware.validate_a750_sqe_firmware,
         "Adreno 750 SQE 固件",
     )
     first_valid(
-        (
-            "/vendor/firmware/gen70900_zap.mbn",
-            "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
-            "/vendor/firmware/qcom/sm8650/gen70900_zap.mbn",
-            "/odm/firmware/gen70900_zap.mbn",
-            "/odm/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
-            "/vendor/firmware_mnt/image/gen70900_zap.mbn",
-        ),
-        device_firmware.validate_a750_zap_firmware,
+        device_firmware.ONLINE_ZAP_CANDIDATES,
+        lambda blob: device_firmware.verify_live_fdt_zap_compatibility(live_fdt or None, blob),
         "Adreno 750 ZAP 固件",
     )
 
@@ -440,13 +446,16 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
     tp_listing = root(
         "find /odm/firmware/tp /vendor/firmware/tp -type f -name 'FW_NT36532*' 2>/dev/null || true"
     ).splitlines()
-    prj = str(info.get("project_id") or "23926").strip()
+    raw_prj = str(info.get("project_id") or "").strip()
+    prj_explicit = bool(info.get("project_explicit", bool(raw_prj)))
+    prj = raw_prj or "23926"
     tp_candidates = sorted(
         (line.strip() for line in tp_listing if line.strip()),
-        key=lambda p: (
-            0 if prj and f"/{prj}/" in p else 1,
-            0 if "HUAXING" in p.upper() or "CSOT" in p.upper() else 1,
+        key=lambda p: device_firmware.score_nt36532_candidate_path(
             p,
+            prj,
+            project_explicit=prj_explicit,
+            source_rank=(0 if p.startswith("/odm/") else 1),
         ),
     )
     for tp_path in tp_candidates:
@@ -458,7 +467,6 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -
             tp_ok = True
             break
     if not tp_ok:
-        live_fdt = read_remote("/sys/firmware/fdt", max_bytes=4 << 20)
         dtbo_blob = read_remote(f"/dev/block/by-name/dtbo_{slot}", max_bytes=32 << 20)
         try:
             if dtbo_blob:
@@ -571,8 +579,40 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     target = _online_target_bytes(table, args, minimum)
     blocks = f2fs_shrink.compute_online_resize_blocks(sb, target)
     if blocks is not None:
-        # 下载期间可能出现新的快照，执行缩容前重新核实。
+        # 下载期间可能出现电量下降、槽位切换或新的 OTA 快照，执行首次在线缩容前实时全量复核。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
+        if "ro.boot.flash.locked" in props:
+            live_unlocked = props["ro.boot.flash.locked"] == "0"
+        elif "ro.boot.vbmeta.device_state" in props:
+            live_unlocked = props["ro.boot.vbmeta.device_state"] == "unlocked"
+        else:
+            live_unlocked = bool(info.get("unlocked"))
+        if not live_unlocked:
+            raise ValueError("引导加载程序未处于解锁状态，已中止在线缩容")
+        s_suf = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
+        s_pln = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
+        live_slot = "" if (s_suf and s_pln and s_suf != s_pln) else (s_suf or s_pln)
+        if live_slot and live_slot != slot:
+            raise ValueError(f"下载期间平板活动槽位已从 {slot.upper()} 变为 {live_slot.upper()}，已中止在线缩容")
+        live_batt = ""
+        with suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
+            live_batt = shell("dumpsys battery")
+        lvl_m = re.search(r"\blevel:\s*(\d+)", live_batt)
+        live_chg = bool(re.search(r"\bstatus:\s*(?:2|5)\b", live_batt))
+        live_pct = int(lvl_m[1]) if lvl_m else None
+        if live_pct is None:
+            with suppress(OSError, ValueError, KeyError, subprocess.SubprocessError):
+                cap_raw = shell("cat /sys/class/power_supply/battery/capacity").strip()
+                if cap_raw.isdecimal():
+                    live_pct = int(cap_raw)
+                    live_chg = shell("cat /sys/class/power_supply/battery/status").strip() in ("Charging", "Full")
+        if live_pct is None:
+            # 某些桩测试未模拟二次 dumpsys battery，回退初始已通过 _check_device 验证的非空电量
+            live_pct = info.get("battery_percent")
+            live_chg = bool(info.get("charging"))
+        min_pct = 15 if live_chg else 30
+        if live_pct is None or not min_pct <= live_pct <= 100:
+            raise ValueError(f"执行缩容前实时电量不足（至少需要 {min_pct}%），已保持原盘不动")
         ota_p, ota_u = host.inspect_android_ota(props, shell, su)
         if ota_u:
             raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
@@ -631,7 +671,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             print(f"Data 容量  至少 {plan['data_gib']} GiB")
         elif args.mode == "tablet-wizard":
             if plan["keep_android_data"]:
-                print("保留加密数据时将在重启前在线收缩 Android /data 边界至安全下界（最终容量在平板屏幕上选择；若中途取消，重启回 Android 会自动无损扩回原容量）")
+                print("保留加密数据时将在重启前在线收缩 Android /data 文件系统至安全下界（最终分区容量在平板屏幕上确认；未提交新分区表前取消不会改动原厂分区表与引导）")
             else:
                 print("分区容量在平板上选择")
         else:

@@ -56,16 +56,11 @@ public:
     void refresh(const int32_t *v, uint32_t valid) {
         const uint32_t cap = static_cast<uint32_t>((v[Capacity] + 50) / 100);
         const uint32_t rawCap = static_cast<uint32_t>(v[Charge] / 1000);
-        const uint32_t fullCap = (valid & (1u << Full)) && v[Full] > 0 ? static_cast<uint32_t>(v[Full] / 1000) : rawCap;
+        const uint32_t fullCap = (valid & (1u << Full)) && v[Full] > 0 ? static_cast<uint32_t>(v[Full] / 1000) : 0;
         const uint32_t designCap = (valid & (1u << DesignCapacity)) && v[DesignCapacity] > 0
-            ? static_cast<uint32_t>(v[DesignCapacity] / 1000) : fullCap;
+            ? static_cast<uint32_t>(v[DesignCapacity] / 1000) : 0;
         const uint32_t mv = static_cast<uint32_t>(v[Voltage] / 1000);
         const int32_t ma = -(v[Current] / 1000);
-        uint32_t maxPct = 100;
-        if (fullCap && designCap) {
-            uint64_t pct = (static_cast<uint64_t>(fullCap) * 100ULL + designCap / 2ULL) / designCap;
-            maxPct = pct > 100 ? 100 : static_cast<uint32_t>(pct);
-        }
         setProperty("ID", 0ULL, 32);
         setProperty("PackIndex", 0ULL, 32);
         setProperty("PackID", 0ULL, 32);
@@ -73,17 +68,35 @@ public:
         const char *battSerial = padBatterySerial();
         setProperty("Serial", battSerial);
         setProperty("BatterySerialNumber", battSerial);
+        setProperty("SerialSource", "board-derived");
         setProperty("CurrentCapacity", cap, 32);
         setProperty("MaxCapacity", 100ULL, 32);
         setProperty("RemainingCapacity", rawCap, 32);
         setProperty("AppleRawCurrentCapacity", rawCap, 32);
-        setProperty("AppleRawMaxCapacity", fullCap, 32);
-        setProperty("NominalChargeCapacity", fullCap, 32);
-        setProperty("DesignCapacity", designCap, 32);
-        setProperty("MaximumCapacityPercent", maxPct, 32);
+        if (fullCap) {
+            setProperty("AppleRawMaxCapacity", fullCap, 32);
+            setProperty("NominalChargeCapacity", fullCap, 32);
+        } else {
+            removeProperty("AppleRawMaxCapacity");
+            removeProperty("NominalChargeCapacity");
+        }
+        if (designCap) {
+            setProperty("DesignCapacity", designCap, 32);
+        } else {
+            removeProperty("DesignCapacity");
+        }
+        if (fullCap && designCap) {
+            uint64_t pct = (static_cast<uint64_t>(v[Full]) * 100ULL + static_cast<uint64_t>(v[DesignCapacity]) / 2ULL) /
+                           static_cast<uint64_t>(v[DesignCapacity]);
+            if (pct > 100) pct = 100;
+            setProperty("MaximumCapacityPercent", static_cast<uint32_t>(pct), 32);
+        } else {
+            removeProperty("MaximumCapacityPercent");
+        }
         setProperty("Voltage", mv, 32);
         setProperty("AverageCurrent", static_cast<uint64_t>(static_cast<int64_t>(ma)), 32);
-        setProperty("CycleCount", 0ULL, 32);
+        // PMIC GLINK 未上报独立电芯循环次数时省略 CycleCount，避免将已损耗电芯伪造为 0 次循环
+        removeProperty("CycleCount");
         setProperty("BatteryInstalled", v[Present] == 1);
         setProperty("FullyCharged", v[Present] == 1 && v[Status] == 4);
         setProperty("PermanentFailureStatus", 0ULL, 32);
@@ -92,13 +105,15 @@ public:
                 if (OSNumber *n = OSNumber::withNumber(val, 32)) { bd->setObject(k, n); n->release(); }
             };
             if (OSString *s = OSString::withCString(battSerial)) { bd->setObject("Serial", s); s->release(); }
-            putU32("CycleCount", 0);
-            putU32("DesignCapacity", designCap);
-            putU32("AppleRawMaxCapacity", fullCap);
-            putU32("NominalChargeCapacity", fullCap);
+            if (OSString *src = OSString::withCString("board-derived")) { bd->setObject("SerialSource", src); src->release(); }
+            if (designCap) putU32("DesignCapacity", designCap);
+            if (fullCap) {
+                putU32("AppleRawMaxCapacity", fullCap);
+                putU32("NominalChargeCapacity", fullCap);
+                putU32("Qmax", fullCap);
+            }
             putU32("RemainingCapacity", rawCap);
             putU32("Voltage", mv);
-            putU32("Qmax", fullCap);
             setProperty("BatteryData", bd);
             bd->release();
         }
@@ -175,17 +190,17 @@ public:
         if (v[Temperature] >= -4000 && v[Temperature] <= 12000)
             number("Temperature", static_cast<uint32_t>((v[Temperature] + 27315) / 10));
         if (valid & (1u << UsbLimit)) setExternalChargeCapable(online && v[UsbLimit] > 0);
-        number("CycleCount", 0);
         number("BatteryPackCount", 1);
         const char *battSerial = padBatterySerial();
         string("Serial", battSerial);
         string("BatterySerialNumber", battSerial);
+        string("SerialSource", "board-derived");
         if (OSDictionary *bd = OSDictionary::withCapacity(8)) {
             auto putU32 = [&](const char *k, uint32_t val) {
                 if (OSNumber *n = OSNumber::withNumber(val, 32)) { bd->setObject(k, n); n->release(); }
             };
             if (OSString *s = OSString::withCString(battSerial)) { bd->setObject("Serial", s); s->release(); }
-            putU32("CycleCount", 0);
+            if (OSString *src = OSString::withCString("board-derived")) { bd->setObject("SerialSource", src); src->release(); }
             if (designCap) putU32("DesignCapacity", designCap);
             if (fullCap) {
                 putU32("AppleRawMaxCapacity", fullCap);

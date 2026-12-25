@@ -41,6 +41,7 @@ def detect_android_su(shell):
 
 
 _OTA_PROBE = r"""set -e
+# inspect /metadata/ota/state and active Virtual A/B snapshot status
 for dm in /sys/block/dm-*; do
     [ -d "$dm" ] || continue
     name=$(cat "$dm/dm/name")
@@ -49,46 +50,138 @@ for dm in /sys/block/dm-*; do
                if [ -n "$holders" ]; then printf 'cow:%s\n' "$name"; fi ;;
     esac
 done
-if [ -e /dev/block/by-name/metadata ]; then
-    if [ ! -d /metadata ] || ! ls /metadata >/dev/null 2>&1; then
-        printf 'meta_err:metadata_unreadable\n'
+meta_root=""
+temp_mnt=""
+cleanup_ota_probe() {
+    if [ -n "$temp_mnt" ]; then
+        umount "$temp_mnt" >/dev/null 2>&1 || true
+        rmdir "$temp_mnt" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup_ota_probe EXIT
+if [ ! -e /dev/block/by-name/metadata ]; then
+    printf 'meta_err:metadata_missing\n'
+else
+    meta_dev=$(readlink -f /dev/block/by-name/metadata 2>/dev/null || true)
+    if [ -z "$meta_dev" ] || [ ! -b "$meta_dev" ]; then
+        printf 'meta_err:metadata_not_block\n'
+    else
+        mounted_src=$(awk '$2=="/metadata" {print $1; exit}' /proc/mounts 2>/dev/null || true)
+        mounted_real=""
+        if [ -n "$mounted_src" ]; then
+            mounted_real=$(readlink -f "$mounted_src" 2>/dev/null || printf '%s' "$mounted_src")
+        fi
+        if [ "$mounted_real" = "$meta_dev" ] && [ -d /metadata ] && ls /metadata >/dev/null 2>&1; then
+            meta_root="/metadata"
+        else
+            temp_mnt=$(mktemp -d /dev/caihong-meta.XXXXXX 2>/dev/null || mktemp -d 2>/dev/null || true)
+            if [ -n "$temp_mnt" ] && (mount -t ext4 -o ro,noload "$meta_dev" "$temp_mnt" >/dev/null 2>&1 || mount -t f2fs -o ro,norecovery "$meta_dev" "$temp_mnt" >/dev/null 2>&1); then
+                if ls "$temp_mnt" >/dev/null 2>&1; then
+                    meta_root="$temp_mnt"
+                else
+                    printf 'meta_err:metadata_unreadable\n'
+                fi
+            else
+                printf 'meta_err:metadata_unmounted\n'
+            fi
+        fi
     fi
 fi
-if [ -d /metadata/ota/snapshots ]; then
-    if ! ls /metadata/ota/snapshots >/dev/null 2>&1; then
-        printf 'meta_err:snapshots_unreadable\n'
+emit_ota_file() {
+    tag="$1"
+    target="$2"
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        printf '%s:absent\n' "$tag"
+        return 0
+    fi
+    if [ -L "$target" ] || [ ! -f "$target" ] || [ ! -r "$target" ]; then
+        printf 'meta_err:%s_unreadable\n' "$tag"
+        return 0
+    fi
+    tmp_buf=$(mktemp /dev/caihong-ota.XXXXXX 2>/dev/null || mktemp 2>/dev/null || true)
+    if [ -z "$tmp_buf" ]; then
+        printf 'meta_err:%s_tmp_failed\n' "$tag"
+        return 0
+    fi
+    if ! dd if="$target" of="$tmp_buf" bs=4097 count=1 >/dev/null 2>&1; then
+        rm -f "$tmp_buf"
+        printf 'meta_err:%s_read_failed\n' "$tag"
+        return 0
+    fi
+    byte_len=$(wc -c <"$tmp_buf" | tr -d ' \t\r\n')
+    if [ -z "$byte_len" ]; then
+        rm -f "$tmp_buf"
+        printf 'meta_err:%s_stat_failed\n' "$tag"
+        return 0
+    fi
+    if [ "$byte_len" -gt 4096 ]; then
+        rm -f "$tmp_buf"
+        printf 'meta_err:%s_truncated\n' "$tag"
+        return 0
+    fi
+    if [ "$byte_len" -eq 0 ]; then
+        rm -f "$tmp_buf"
+        printf '%s:empty\n' "$tag"
+        return 0
+    fi
+    hex_payload=$(od -An -tx1 -v "$tmp_buf" 2>/dev/null | tr -d ' \t\r\n' || true)
+    rm -f "$tmp_buf"
+    if [ -z "$hex_payload" ]; then
+        printf 'meta_err:%s_encode_failed\n' "$tag"
+        return 0
+    fi
+    printf '%s:ok:%s:%s\n' "$tag" "$byte_len" "$hex_payload"
+}
+if [ -n "$meta_root" ]; then
+    if [ -L "$meta_root/ota" ] || { [ -e "$meta_root/ota" ] && [ ! -d "$meta_root/ota" ]; }; then
+        printf 'meta_err:ota_not_dir\n'
+    elif [ -d "$meta_root/ota" ]; then
+        if [ -L "$meta_root/ota/snapshots" ] || { [ -e "$meta_root/ota/snapshots" ] && [ ! -d "$meta_root/ota/snapshots" ]; }; then
+            printf 'meta_err:snapshots_not_dir\n'
+        elif [ -d "$meta_root/ota/snapshots" ]; then
+            if ! ls "$meta_root/ota/snapshots" >/dev/null 2>&1; then
+                printf 'meta_err:snapshots_unreadable\n'
+            else
+                for file in "$meta_root"/ota/snapshots/*; do
+                    [ -e "$file" ] || [ -L "$file" ] || continue
+                    printf 'file:%s\n' "$(basename "$file")"
+                done
+            fi
+        fi
+        emit_ota_file merge_state "$meta_root/ota/merge_state"
+        emit_ota_file state "$meta_root/ota/state"
     else
-        for file in /metadata/ota/snapshots/*; do
-            [ -e "$file" ] || continue
-            printf 'file:%s\n' "$(basename "$file")"
-        done
+        printf 'merge_state:absent\nstate:absent\n'
     fi
 fi
-if [ -e /metadata/ota/merge_state ]; then
-    if [ ! -r /metadata/ota/merge_state ]; then
-        printf 'meta_err:merge_state_unreadable\n'
-    else
-        printf 'merge_hex:%s\n' "$(dd if=/metadata/ota/merge_state bs=4096 count=1 2>/dev/null | od -An -tx1 -v | tr -d ' \t\r\n')"
-    fi
-fi
-printf 'state:'
-if [ -e /metadata/ota/state ]; then
-    if [ ! -r /metadata/ota/state ]; then
-        printf '\nmeta_err:state_unreadable\n'
-    else
-        printf 'hex:%s' "$(dd if=/metadata/ota/state bs=4096 count=1 2>/dev/null | od -An -tx1 -v | tr -d ' \t\r\n')"
-    fi
-fi"""
+printf 'probe_done:1\n'"""
 
 
 def _decode_ota_field(raw_text: str) -> tuple[bytes, bool]:
     text = raw_text.strip()
-    if not text:
+    if text in ("absent", "empty"):
         return b"", False
+    if text.startswith("ok:"):
+        parts = text.split(":", 2)
+        if len(parts) != 3 or not parts[1].isdecimal():
+            return b"", True
+        expected_len = int(parts[1])
+        if not 0 < expected_len <= 4096:
+            return b"", True
+        try:
+            decoded = bytes.fromhex(parts[2].strip())
+        except ValueError:
+            return b"", True
+        if len(decoded) != expected_len:
+            return b"", True
+        return decoded, False
+    # 兼容旧版探测桩格式，但将模糊空输出或无字节计数的裸空 hex 标记为未证实读取，防止掩盖探测失败
+    if not text:
+        return b"", True
     if text.startswith("hex:"):
         hex_body = text[4:].strip()
         if not hex_body:
-            return b"", False
+            return b"", True
         try:
             return bytes.fromhex(hex_body), False
         except ValueError:
@@ -105,23 +198,40 @@ def inspect_android_ota(props, shell, su) -> tuple[bool, bool]:
         report = shell(root_command(su, _OTA_PROBE))
     except (OSError, subprocess.SubprocessError):
         return False, True
-    entries, marker, state_tail = report.partition("state:")
-    if not marker:
+    lines = [line.strip() for line in report.splitlines() if line.strip()]
+    has_done = "probe_done:1" in lines
+    has_legacy_marker = any(line.startswith("state:") for line in lines)
+    if not has_done and not has_legacy_marker:
         return False, True
-    lines = entries.splitlines()
-    meta_err = any(line.startswith("meta_err:") for line in lines) or "meta_err:" in state_tail
-    state_clean = state_tail.split("meta_err:", 1)[0]
-    state_bytes, bad_hex = _decode_ota_field(state_clean)
-    if bad_hex:
-        meta_err = True
+    meta_err = any(line.startswith("meta_err:") for line in lines)
+    state_bytes = b""
+    saw_state = False
     merge_bytes = b""
     for line in lines:
-        if line.startswith("merge_hex:"):
+        if line.startswith("state:"):
+            saw_state = True
+            tail = line[6:].split("meta_err:", 1)[0]
+            if "meta_err:" in line[6:]:
+                meta_err = True
+            decoded, bad = _decode_ota_field(tail)
+            if bad:
+                meta_err = True
+            else:
+                state_bytes = decoded
+        elif line.startswith("merge_state:"):
+            decoded, bad = _decode_ota_field(line[12:])
+            if bad:
+                meta_err = True
+            else:
+                merge_bytes = decoded
+        elif line.startswith("merge_hex:"):
             decoded, bad = _decode_ota_field("hex:" + line[10:])
             if bad:
                 meta_err = True
             else:
                 merge_bytes = decoded
+    if not saw_state and not meta_err:
+        meta_err = True
     return inspect_android_ota_snapshot(
         props,
         "",
@@ -143,6 +253,42 @@ def query_android_ota(props, shell, su):
 
 def _integer(text):
     return int(text, 16 if text.startswith("0x") else 10) if re.fullmatch(r"(0x[0-9a-fA-F]+|[0-9]+)", text) else None
+
+
+def parse_fastboot_ram_gib(raw_text: str | None) -> int | float | None:
+    """解析不同版本 Bootloader 返回的 ram-size（兼容 GiB/MiB/KiB/Bytes 带单位及裸 MiB/字节数值）。"""
+    if not raw_text:
+        return None
+    cleaned = str(raw_text).strip()
+    if not cleaned:
+        return None
+    match = re.fullmatch(r"(0x[0-9a-fA-F]+|[0-9]+)\s*([A-Za-z]*)", cleaned)
+    if not match:
+        return None
+    num_text, unit_raw = match[1], match[2].lower()
+    val = int(num_text, 16 if num_text.lower().startswith("0x") else 10)
+    if val <= 0:
+        return None
+    if unit_raw in ("g", "gb", "gib"):
+        ram_bytes = val * GIB
+    elif unit_raw in ("m", "mb", "mib"):
+        ram_bytes = val << 20
+    elif unit_raw in ("k", "kb", "kib"):
+        ram_bytes = val << 10
+    elif unit_raw in ("b", "byte", "bytes"):
+        ram_bytes = val
+    elif unit_raw == "":
+        if val <= 128:
+            ram_bytes = val * GIB
+        elif 1024 <= val <= 131072:
+            ram_bytes = val << 20
+        elif (1 << 20) <= val < GIB:
+            ram_bytes = val << 10
+        else:
+            ram_bytes = val
+    else:
+        return None
+    return next((n for n in (8, 12, 16, 24) if n * GIB >= ram_bytes > (n - 2) * GIB), ram_bytes / GIB)
 
 
 def _fat32(path):
@@ -247,9 +393,9 @@ class HostTransport:
         self.mode = "fastboot"
         raw_slot = fields.get("current-slot", "")
         self.active_slot = raw_slot.strip().lower().removeprefix("_") if raw_slot else None
-        ram_bytes = _integer(fields.get("ram-size", ""))
-        ram_gib = (next((n for n in (8, 12, 16, 24) if n * GIB >= ram_bytes > (n - 2) * GIB), ram_bytes / GIB)
-                   if ram_bytes else None)
+        raw_ram = fields.get("ram-size", "")
+        ram_bytes = _integer(raw_ram)
+        ram_gib = parse_fastboot_ram_gib(raw_ram)
         return dict(serial=self.serial, mode=self.mode, model=fields.get("model") or fields.get("product"),
                     ram_bytes=ram_bytes, ram_gib=ram_gib, layout=layout,
                     storage_bytes=_integer(fields.get("storage-size", "")),

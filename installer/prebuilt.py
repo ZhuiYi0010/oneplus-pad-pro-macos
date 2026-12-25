@@ -505,12 +505,11 @@ def verify_release_dir(release_dir, *, audit=True):
             if kind == "boot":
                 with _audited(archive_file, kind) as (archive, members):
                     by_name = {m.name: m for m in members if m.isfile()}
-                    if "kernel.macho.adt" in by_name or "identity-offsets.json" in by_name:
-                        if "kernel.macho.adt" not in by_name or "identity-offsets.json" not in by_name:
-                            raise ComplianceError("启动包必须同时包含 kernel.macho.adt 与 identity-offsets.json")
-                        adt_bytes = archive.extractfile(by_name["kernel.macho.adt"]).read()
-                        offsets = json.loads(archive.extractfile(by_name["identity-offsets.json"]).read())
-                        audit_adt_template(adt_bytes, offsets)
+                    if "kernel.macho.adt" not in by_name or "identity-offsets.json" not in by_name:
+                        raise ComplianceError("启动包必须同时包含 kernel.macho.adt 与 identity-offsets.json")
+                    adt_bytes = archive.extractfile(by_name["kernel.macho.adt"]).read()
+                    offsets = json.loads(archive.extractfile(by_name["identity-offsets.json"]).read())
+                    audit_adt_template(adt_bytes, offsets)
             else:
                 audit_prebuilt_archive(archive_file, kind=kind)
     return manifest

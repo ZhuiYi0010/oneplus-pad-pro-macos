@@ -811,7 +811,12 @@ static void activate_button(const char *id)
         } else if (strcmp(id, "kb_space") == 0 && g_st.active_field != FIELD_USER && len + 1 < cap) {
             dst[len] = ' '; dst[len + 1] = '\0';
         } else if (strcmp(id, "kb_bksp") == 0 && len > 0) {
-            dst[len - 1] = '\0';
+            /* 按 UTF-8 码点边界回退整个字符，防止删除多字节中文 SSID 后残留半截非法 UTF-8 字节 */
+            size_t cut = len - 1;
+            while (cut > 0 && (((unsigned char)dst[cut] & 0xC0U) == 0x80U)) {
+                --cut;
+            }
+            dst[cut] = '\0';
         } else if (strcmp(id, "kb_clear") == 0) {
             dst[0] = '\0';
         } else if (strcmp(id, "kb_done") == 0) {

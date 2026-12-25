@@ -32,7 +32,13 @@ def adb_present():
 
 def receipt_matches(folder, receipt):
     record = read(receipt)
-    return (record['serial'] == SERIAL and record['target'] == '/dev/block/sda15' and record['readback_verified']
+    target = str(record.get('target') or '')
+    label = record.get('target_partlabel')
+    valid_target = (
+        (label is None or label == 'unixnu-boot')
+        and (target == '/dev/block/by-name/unixnu-boot' or bool(re.fullmatch(r'/dev/block/sda[1-9][0-9]*', target)))
+    )
+    return (record['serial'] == SERIAL and valid_target and record['readback_verified']
             and record['sha256'] == read(folder / 'payload-build.json')['payload']['payload_sha256'])
 
 

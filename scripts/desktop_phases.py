@@ -2,7 +2,16 @@
 import argparse
 import json
 from pathlib import Path
+import re
 from read_pad_boot_trace import desktop_charging_intervals
+
+
+def _is_valid_boot_esp_target(record: dict) -> bool:
+    target = str(record.get("target") or "")
+    label = record.get("target_partlabel")
+    if label is not None and label != "unixnu-boot":
+        return False
+    return target == "/dev/block/by-name/unixnu-boot" or bool(re.fullmatch(r"/dev/block/sda[1-9][0-9]*", target))
 
 
 def records(rows):
@@ -22,7 +31,7 @@ def phase_report(run):
     written = json.loads((run / "boot-update.json").read_text())
     payload = json.loads((run / "payload-build.json").read_text())
     if (len({item.get("serial") for item in (boot, app, written)}) != 1 or not boot.get("serial")
-            or not written["readback_verified"] or written["target"] != "/dev/block/sda15"
+            or not written["readback_verified"] or not _is_valid_boot_esp_target(written)
             or written["sha256"] != payload["payload"]["payload_sha256"]
             or boot["kernel_sha256"] != written["kernel_sha256"]
             or boot["kernel_sha256"] != payload["payload"]["payload_kernel_sha256"]

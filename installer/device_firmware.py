@@ -32,6 +32,10 @@ LP_BLOCK_DEVICE_STRUCT = struct.Struct("<QIIQ36sI")
 SUPPORTED_GMU_HFI_VERSION = 0x20060001
 GMU_DTCM_HFI_VERSION_ADDR = 0x10004000 + 0xFFC * 4
 GMU_REGIONS = ((0, 0x4000, 1), (0x4000, 0xFFC000, 2), (0x10004000, 0x4000, 3))
+PAD_ZAP_PHYSICAL_BASE = 0x9B09A000
+PAD_ZAP_PHYSICAL_BYTES = 0x2000
+BT_FIRMWARE_MIN_BYTES = 64
+BT_FIRMWARE_MAX_BYTES = 2 << 20
 NVT_MAX_PARTITIONS = 64
 SENSOR_REGISTRY_MAGIC = b"PSNSREG1"
 MAX_SENSOR_REGISTRY_BYTES = 2 << 20
@@ -41,6 +45,34 @@ LEGACY_UPSTREAM_ATH12K_DIR = "/run/upstream-ath12k"
 STAGED_SLOT_MARKER = ".staged-slot.json"
 EARLIEST_VALID_UTC = 1735689600  # 2025-01-01T00:00:00Z
 MAX_RAW_PMIC_COUNTER = 10 * 365 * 86400  # 原始 PMIC 秒计数器上限（排除已叠加 Epoch 偏移的日历秒数）
+
+ONLINE_GMU_CANDIDATES = (
+    "/vendor/firmware/gmu_gen70900.bin",
+    "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gmu_gen70900.bin",
+    "/vendor/firmware/qcom/sm8650/gmu_gen70900.bin",
+    "/odm/firmware/gmu_gen70900.bin",
+    "/odm/firmware/qcom/sm8650/Oneplus/caihong/gmu_gen70900.bin",
+    "/odm/firmware/qcom/sm8650/gmu_gen70900.bin",
+    "/vendor/firmware_mnt/image/gmu_gen70900.bin",
+)
+ONLINE_SQE_CANDIDATES = (
+    "/vendor/firmware/gen70900_sqe.fw",
+    "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_sqe.fw",
+    "/vendor/firmware/qcom/sm8650/gen70900_sqe.fw",
+    "/odm/firmware/gen70900_sqe.fw",
+    "/odm/firmware/qcom/sm8650/Oneplus/caihong/gen70900_sqe.fw",
+    "/odm/firmware/qcom/sm8650/gen70900_sqe.fw",
+    "/vendor/firmware_mnt/image/gen70900_sqe.fw",
+)
+ONLINE_ZAP_CANDIDATES = (
+    "/vendor/firmware/gen70900_zap.mbn",
+    "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+    "/vendor/firmware/qcom/sm8650/gen70900_zap.mbn",
+    "/odm/firmware/gen70900_zap.mbn",
+    "/odm/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+    "/odm/firmware/qcom/sm8650/gen70900_zap.mbn",
+    "/vendor/firmware_mnt/image/gen70900_zap.mbn",
+)
 
 
 def detect_active_slot(abl_cmdline_path="/run/caihong/abl-cmdline",
@@ -129,7 +161,7 @@ def parse_fdt_memory_banks(fdt_bytes: bytes) -> list[tuple[int, int]]:
     banks: list[tuple[int, int]] = []
     for reg in mem_regs:
         if len(reg) < stride or len(reg) % stride:
-            continue
+            raise ValueError("FDT memory 节点 reg 属性长度未按地址与大小单元对齐")
         for pos in range(0, len(reg), stride):
             if addr_cells == 2:
                 base = struct.unpack_from(">Q", reg, pos)[0]
@@ -140,10 +172,20 @@ def parse_fdt_memory_banks(fdt_bytes: bytes) -> list[tuple[int, int]]:
             else:
                 size = struct.unpack_from(">I", reg, pos + addr_cells * 4)[0]
             if size > 0:
+                if base + size > (1 << 64):
+                    raise ValueError("FDT 物理内存段地址溢出 64 位范围")
                 banks.append((base, size))
     if not banks:
         raise ValueError("FDT 中未找到有效的物理内存段")
-    return sorted(banks)
+    ordered = sorted(banks)
+    for idx in range(1, len(ordered)):
+        prev_base, prev_size = ordered[idx - 1]
+        cur_base, _cur_size = ordered[idx]
+        if cur_base < prev_base + prev_size:
+            raise ValueError(
+                f"FDT 物理内存段存在地址重叠: [{prev_base:#x}, {prev_base + prev_size:#x}) 与 {cur_base:#x}"
+            )
+    return ordered
 
 
 def validate_nt36532_firmware(payload: bytes) -> None:
@@ -256,8 +298,9 @@ def validate_a750_sqe_firmware(payload: bytes) -> None:
         raise ValueError("Adreno 750 SQE 固件微码体为空")
 
 
-def validate_a750_zap_firmware(payload: bytes) -> None:
-    """按内核 PadA750Zap padLoadA750Zap 校验小端 ELF32 MBN 头部、哈希段与重定位加载段。"""
+def validate_a750_zap_firmware(payload: bytes, *,
+                               max_relocated_bytes: int | None = PAD_ZAP_PHYSICAL_BYTES) -> None:
+    """按内核 PadA750Zap padLoadA750Zap 校验小端 ELF32 MBN 头部、哈希段、重定位加载段及物理预留区上限。"""
     zap_size = len(payload)
     if zap_size < 52 or payload[:7] != b"\x7fELF\x01\x01\x01":
         raise ValueError("Adreno 750 ZAP 固件不是有效的小端 ELF32 MBN")
@@ -294,12 +337,81 @@ def validate_a750_zap_firmware(payload: bytes) -> None:
     load_off, load_paddr, load_filesz, load_memsz, load_flags = (
         load_ph[1], load_ph[3], load_ph[4], load_ph[5], load_ph[6]
     )
+    load_end_aligned = (load_paddr + load_memsz + 4095) & ~4095
     if (metadata_bytes == 0 or metadata_bytes > 16384
             or hash_off > zap_size or hash_bytes > zap_size - hash_off
             or load_off > zap_size or load_filesz == 0 or load_filesz > zap_size - load_off
             or load_filesz > load_memsz or not (load_flags & (1 << 27))
-            or (load_paddr & 4095) != 0):
+            or (load_paddr & 4095) != 0 or load_end_aligned < load_paddr
+            or load_end_aligned > (1 << 64)):
         raise ValueError("Adreno 750 ZAP 固件段边界、重定位属性或物理页对齐无效")
+    relocated_bytes = load_end_aligned - load_paddr
+    if relocated_bytes == 0 or (max_relocated_bytes is not None and relocated_bytes > max_relocated_bytes):
+        raise ValueError(
+            f"Adreno 750 ZAP 固件重定位段大小 {relocated_bytes:#x} 超出板级物理预留区上限 {max_relocated_bytes:#x}"
+        )
+
+
+def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int] | None:
+    """若本机设备树含有 GPU zap-shader 节点及关联 reserved-memory，提取其 (physical_base, physical_bytes)。"""
+    nodes = dict(_iter_fdt_nodes(fdt_bytes))
+    root_props = nodes.get("/", {})
+    addr_cells = struct.unpack(">I", root_props["#address-cells"])[0] if len(root_props.get("#address-cells", b"")) == 4 else 2
+    size_cells = struct.unpack(">I", root_props["#size-cells"])[0] if len(root_props.get("#size-cells", b"")) == 4 else 2
+    rmem_props = nodes.get("reserved-memory", {})
+    if len(rmem_props.get("#address-cells", b"")) == 4:
+        addr_cells = struct.unpack(">I", rmem_props["#address-cells"])[0]
+    if len(rmem_props.get("#size-cells", b"")) == 4:
+        size_cells = struct.unpack(">I", rmem_props["#size-cells"])[0]
+    if addr_cells not in (1, 2) or size_cells not in (1, 2):
+        return None
+    phandles = {
+        struct.unpack(">I", props["phandle"])[0]: path
+        for path, props in nodes.items()
+        if len(props.get("phandle", b"")) == 4
+    }
+    zap_node = next(
+        (props for path, props in nodes.items()
+         if path.rsplit("/", 1)[-1].startswith("zap-shader") and len(props.get("memory-region", b"")) >= 4),
+        None,
+    )
+    if zap_node is None:
+        return None
+    region_phandle = struct.unpack_from(">I", zap_node["memory-region"], 0)[0]
+    region_path = phandles.get(region_phandle)
+    if not region_path or not region_path.startswith("reserved-memory/"):
+        return None
+    reg = nodes.get(region_path, {}).get("reg")
+    stride = (addr_cells + size_cells) * 4
+    if not reg or len(reg) != stride:
+        raise ValueError("本机设备树 zap-shader reserved-memory reg 属性无效")
+    base = struct.unpack_from(">Q" if addr_cells == 2 else ">I", reg, 0)[0]
+    size = struct.unpack_from(">Q" if size_cells == 2 else ">I", reg, addr_cells * 4)[0]
+    return base, size
+
+
+def verify_live_fdt_zap_compatibility(fdt_bytes: bytes | None, zap_payload: bytes) -> None:
+    """结合本机运行设备树 reserved-memory、内核编译常量与当前 ZAP 固件载荷核对三方一致性。"""
+    validate_a750_zap_firmware(zap_payload, max_relocated_bytes=PAD_ZAP_PHYSICAL_BYTES)
+    if not fdt_bytes:
+        return
+    res = parse_fdt_zap_reservation(fdt_bytes)
+    if res is None:
+        return
+    fdt_base, fdt_bytes_len = res
+    if fdt_base != PAD_ZAP_PHYSICAL_BASE or fdt_bytes_len < PAD_ZAP_PHYSICAL_BYTES:
+        raise ValueError(
+            f"本机设备树 ZAP 物理预留区 ({fdt_base:#x}+{fdt_bytes_len:#x}) 与当前内核驱动构建配置 "
+            f"({PAD_ZAP_PHYSICAL_BASE:#x}+{PAD_ZAP_PHYSICAL_BYTES:#x}) 不兼容"
+        )
+    validate_a750_zap_firmware(zap_payload, max_relocated_bytes=min(PAD_ZAP_PHYSICAL_BYTES, fdt_bytes_len))
+
+
+def validate_bt_firmware_blob(payload: bytes, label: str = "蓝牙固件") -> None:
+    """对齐内核 PadBluetooth getFirmware 的 64 字节至 2 MiB 有效范围约束。"""
+    size = len(payload)
+    if not (BT_FIRMWARE_MIN_BYTES <= size <= BT_FIRMWARE_MAX_BYTES):
+        raise ValueError(f"{label}大小 {size} 字节超出驱动要求的 [{BT_FIRMWARE_MIN_BYTES}, {BT_FIRMWARE_MAX_BYTES}] 范围")
 
 
 def _extract_nt36532_from_fdt(fdt_bytes: bytes) -> bytes | None:
@@ -324,8 +436,21 @@ def _extract_nt36532_from_fdt(fdt_bytes: bytes) -> bytes | None:
     return fallback
 
 
+def _extract_fdt_board_id_word(fdt_bytes: bytes | None) -> int | None:
+    if not fdt_bytes:
+        return None
+    with suppress(ValueError):
+        for node_path, props in _iter_fdt_nodes(fdt_bytes):
+            if node_path == "/":
+                raw = props.get("qcom,board-id")
+                if raw and len(raw) >= 4:
+                    return struct.unpack_from(">I", raw, 0)[0]
+                break
+    return None
+
+
 def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None = None) -> bytes:
-    """优先从本机生效 FDT 提取 NT36532 触控固件，缺失时再遍历单棵 FDT 或 Android DTBO 表。"""
+    """优先从本机生效 FDT 提取 NT36532 触控固件，缺失时按板号匹配优先遍历单棵 FDT 或 Android DTBO 表。"""
     if live_fdt_bytes:
         with suppress(ValueError):
             live_found = _extract_nt36532_from_fdt(live_fdt_bytes)
@@ -346,12 +471,25 @@ def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None
         raise ValueError("Android DTBO 表头无效")
     if entries_off + count * entry_size > total:
         raise ValueError("Android DTBO 条目表越界")
+    live_bid = _extract_fdt_board_id_word(live_fdt_bytes)
+    scored_entries: list[tuple[int, int, bytes]] = []
     for idx in range(count):
-        length, offset = struct.unpack_from(">II", dtbo_bytes, entries_off + idx * entry_size)
+        e_pos = entries_off + idx * entry_size
+        length, offset, entry_id, entry_rev = struct.unpack_from(">IIII", dtbo_bytes, e_pos)
         if not length or offset + length > total:
             continue
+        blob_slice = dtbo_bytes[offset:offset + length]
+        rank = 1
+        if live_bid is not None:
+            fdt_bid = _extract_fdt_board_id_word(blob_slice)
+            if entry_id == live_bid or entry_rev == live_bid or fdt_bid == live_bid:
+                rank = 0
+            elif (entry_id and entry_id != live_bid) or (fdt_bid and fdt_bid != live_bid):
+                rank = 2
+        scored_entries.append((rank, idx, blob_slice))
+    for _rank, _idx, blob_slice in sorted(scored_entries, key=lambda row: (row[0], row[1])):
         try:
-            found = _extract_nt36532_from_fdt(dtbo_bytes[offset:offset + length])
+            found = _extract_nt36532_from_fdt(blob_slice)
         except ValueError:
             continue
         if found is not None:
@@ -628,10 +766,11 @@ def extract_nt36532_from_fwup(data: bytes) -> bytes:
     return data
 
 
-def _read_runtime_board_hints(abl_cmdline_path="/run/caihong/abl-cmdline",
-                              dt_root="/proc/device-tree") -> tuple[str, str | None]:
-    """从本机启动参数与设备树读取真实项目号与蓝牙板级扩展标识。"""
+def _read_runtime_board_hints_ex(abl_cmdline_path="/run/caihong/abl-cmdline",
+                                 dt_root="/proc/device-tree") -> tuple[str, bool, str | None]:
+    """从本机启动参数与设备树读取真实项目号、是否显式检出及蓝牙板级扩展标识。"""
     project_id = "23926"
+    project_explicit = False
     board_ext: str | None = None
     with suppress(OSError):
         text = Path(abl_cmdline_path).read_text(encoding="utf-8", errors="replace")
@@ -639,33 +778,103 @@ def _read_runtime_board_hints(abl_cmdline_path="/run/caihong/abl-cmdline",
         prj = (args.get("oplusboot.prjname") or args.get("androidboot.project_name") or "").strip()
         if prj:
             project_id = prj
+            project_explicit = True
         bt_hint = (args.get("oplusboot.bt_nvm") or args.get("androidboot.bt_board") or "").strip()
         if bt_hint:
             board_ext = bt_hint
-    if board_ext is None and dt_root:
+    if dt_root:
         dt = Path(dt_root)
-        with suppress(OSError):
-            bid_path = dt / "qcom,board-id"
-            if bid_path.is_file():
-                raw = bid_path.read_bytes()
-                if len(raw) >= 4:
-                    bid = struct.unpack_from(">I", raw, 0)[0] & 0xFF
-                    if bid:
-                        board_ext = f"b{bid:02x}"
+        if not project_explicit:
+            with suppress(OSError):
+                for prj_prop in ("oplus,project-id", "oplus,prjversion"):
+                    p_file = dt / prj_prop
+                    if p_file.is_file():
+                        raw_p = p_file.read_bytes()
+                        if len(raw_p) >= 4:
+                            val = struct.unpack_from(">I", raw_p, 0)[0]
+                            if val > 0:
+                                project_id = str(val)
+                                project_explicit = True
+                                break
+        if board_ext is None:
+            with suppress(OSError):
+                bid_path = dt / "qcom,board-id"
+                if bid_path.is_file():
+                    raw = bid_path.read_bytes()
+                    if len(raw) >= 4:
+                        bid = struct.unpack_from(">I", raw, 0)[0] & 0xFF
+                        if bid:
+                            board_ext = f"b{bid:02x}"
+    return project_id, project_explicit, board_ext
+
+
+def _read_runtime_board_hints(abl_cmdline_path="/run/caihong/abl-cmdline",
+                              dt_root="/proc/device-tree") -> tuple[str, str | None]:
+    """兼容二元组返回 (project_id, board_ext)。"""
+    project_id, _explicit, board_ext = _read_runtime_board_hints_ex(
+        abl_cmdline_path=abl_cmdline_path, dt_root=dt_root
+    )
     return project_id, board_ext
 
 
-def _copy_first_existing(candidates: tuple[Path, ...], dst: Path, copied: list[str], root: Path) -> bool:
+def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
+                                 project_explicit: bool = True,
+                                 source_rank: int = 1) -> tuple[int, int, int, str]:
+    """统一为电脑端与平板端的 NT36532 触控固件路径打分：项目号精确匹配 > 面板厂标识 > ODM 定制层 > 字典序。"""
+    parts = [seg for seg in posix_path.replace("\\", "/").split("/") if seg]
+    filename_upper = parts[-1].upper() if parts else ""
+    prj = (project_id or "").strip()
+    dir_parts = parts[:-1]
+    explicit_other_prj = any(re.fullmatch(r"\d{5}", seg) and seg != prj for seg in dir_parts)
+    if prj and prj in dir_parts:
+        prj_rank = 0
+    elif project_explicit and explicit_other_prj:
+        prj_rank = 2
+    else:
+        prj_rank = 1
+    panel_rank = 0 if ("HUAXING" in filename_upper or "CSOT" in filename_upper) else 1
+    return (prj_rank, panel_rank, source_rank, posix_path)
+
+
+def _copy_first_valid(candidates: tuple[Path, ...], dst: Path, copied: list[str], root: Path, *,
+                      validator=None, warnings: list[str] | None = None) -> bool:
     if dst.is_file():
-        return True
-    for src in candidates:
-        if _copy_if_exists(src, dst, copied, root):
+        if validator is None:
             return True
+        try:
+            validator(dst.read_bytes())
+            return True
+        except (OSError, ValueError):
+            dst.unlink(missing_ok=True)
+    for src in candidates:
+        if not src.is_file():
+            continue
+        try:
+            blob = src.read_bytes()
+            if not blob:
+                continue
+            if validator is not None:
+                validator(blob)
+        except (OSError, ValueError) as exc:
+            if warnings is not None:
+                warnings.append(f"跳过无效固件候选 {src}: {exc}")
+            continue
+        _write_bytes(dst, blob, copied, root)
+        return True
     return False
 
 
+def _copy_first_existing(candidates: tuple[Path, ...], dst: Path, copied: list[str], root: Path) -> bool:
+    return _copy_first_valid(candidates, dst, copied, root, validator=None)
+
+
 def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
-                              project_id: str = "23926") -> None:
+                              project_id: str = "23926",
+                              project_explicit: bool = True,
+                              source_name: str = "vendor",
+                              tp_pool: list[tuple[tuple[int, int, int, str], bytes, str]] | None = None,
+                              live_fdt: bytes | None = None,
+                              warnings: list[str] | None = None) -> None:
     fw = mnt / "firmware"
     search_roots = (
         fw,
@@ -673,40 +882,79 @@ def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
         fw / "qcom/sm8650",
         mnt / "firmware_mnt/image",
     )
-    for name in ("gen70900_sqe.fw", "gen70900_aqe.fw", "gmu_gen70900.bin"):
-        _copy_first_existing(tuple(r / name for r in search_roots), dest / "qcom" / name, copied, dest)
-    for name in ("gen70900_zap.mbn", "vpu33_4v.mbn"):
-        _copy_first_existing(
+    validated_map = {
+        "gen70900_sqe.fw": validate_a750_sqe_firmware,
+        "gen70900_aqe.fw": None,
+        "gmu_gen70900.bin": validate_a750_gmu_firmware,
+    }
+    for name, validator in validated_map.items():
+        _copy_first_valid(
             tuple(r / name for r in search_roots),
-            dest / "qcom/sm8650/Oneplus/caihong" / name,
+            dest / "qcom" / name,
             copied,
             dest,
+            validator=validator,
+            warnings=warnings,
         )
+    _copy_first_valid(
+        tuple(r / "gen70900_zap.mbn" for r in search_roots),
+        dest / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+        copied,
+        dest,
+        validator=lambda blob: verify_live_fdt_zap_compatibility(live_fdt, blob),
+        warnings=warnings,
+    )
+    _copy_first_valid(
+        tuple(r / "vpu33_4v.mbn" for r in search_roots),
+        dest / "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn",
+        copied,
+        dest,
+        validator=None,
+    )
     tp_dir = fw / "tp"
     if tp_dir.is_dir():
-        # 优先选择匹配本机项目号目录与华星屏标识的固件，再回退其它合法 NT36532 固件。
-        candidates = sorted(
-            (p for p in tp_dir.rglob("FW_NT36532*") if p.is_file()),
-            key=lambda p: (
-                0 if project_id and project_id in p.parts else 1,
-                0 if "HUAXING" in p.name.upper() or "CSOT" in p.name.upper() else 1,
-                p.as_posix(),
-            ),
-        )
-        for item in candidates:
+        src_rank = 0 if source_name.startswith("odm") else 1
+        local_candidates: list[tuple[tuple[int, int, int, str], bytes, str]] = []
+        for item in tp_dir.rglob("FW_NT36532*"):
+            if not item.is_file():
+                continue
+            rel = f"{source_name}/{item.relative_to(mnt).as_posix()}"
+            score = score_nt36532_candidate_path(
+                rel, project_id, project_explicit=project_explicit, source_rank=src_rank
+            )
             try:
                 payload = extract_nt36532_from_fwup(item.read_bytes())
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                if warnings is not None:
+                    warnings.append(f"跳过无效触控固件 {rel}: {exc}")
                 continue
-            _write_bytes(dest / "novatek/odm-nt36532.bin", payload, copied, dest)
-            break
+            local_candidates.append((score, payload, rel))
+        if tp_pool is not None:
+            tp_pool.extend(local_candidates)
+        elif local_candidates:
+            best_score, best_payload, _best_rel = min(local_candidates, key=lambda row: row[0])
+            _write_bytes(dest / "novatek/odm-nt36532.bin", best_payload, copied, dest)
     for bt_dir in (fw, mnt / "bt_firmware", mnt / "bt_firmware/image"):
         if not bt_dir.is_dir():
             continue
-        _copy_if_exists(bt_dir / "hmtbtfw20.tlv", dest / "qca/hmtbtfw20.tlv", copied, dest)
+        _copy_first_valid(
+            (bt_dir / "hmtbtfw20.tlv",),
+            dest / "qca/hmtbtfw20.tlv",
+            copied,
+            dest,
+            validator=lambda b: validate_bt_firmware_blob(b, "蓝牙 Rampatch 固件"),
+            warnings=warnings,
+        )
         for item in sorted(bt_dir.glob("hmtnv20*")):
             if item.is_file():
-                _copy_if_exists(item, dest / "qca" / item.name, copied, dest)
+                _copy_first_valid(
+                    (item,),
+                    dest / "qca" / item.name,
+                    copied,
+                    dest,
+                    validator=lambda b: validate_bt_firmware_blob(b, f"蓝牙 NVM ({item.name})"),
+                    warnings=warnings,
+                )
 
 
 def pack_sensor_registry_blob(entries: dict[str, bytes]) -> bytes:
@@ -730,10 +978,12 @@ def _extract_persist_sensors(labels: Path, dest: Path, copied: list[str], warnin
                              runner=subprocess.run) -> None:
     persist_dev = labels / "persist"
     if not persist_dev.exists():
+        warnings.append("persist: 未找到本机 persist 分区，传感器将回退型号级默认零偏置表")
         return
     with mount_ext4_ro(persist_dev, runner=runner) as mnt:
         reg_dir = mnt / "sensors/registry/registry"
         if not reg_dir.is_dir():
+            warnings.append("persist: 未找到 sensors/registry/registry 目录，传感器将回退型号级默认零偏置表")
             return
         entries: dict[str, bytes] = {}
         encoded_bytes = 12  # PSNSREG1 (8) + uint32 count (4)
@@ -759,6 +1009,8 @@ def _extract_persist_sensors(labels: Path, dest: Path, copied: list[str], warnin
             warnings.append(f"persist: 传感器注册表有 {truncated} 个超大或超预算条目被跳过（已控制在 2 MiB/2048 项以内）")
         if entries:
             _write_bytes(dest / "sensors/persist-registry.bin", pack_sensor_registry_blob(entries), copied, dest)
+        else:
+            warnings.append("persist: 本机传感器注册表为空，传感器将回退型号级默认零偏置表")
 
 
 def _resolve_upstream_dir(upstream_dir: str | Path | None) -> Path:
@@ -781,16 +1033,34 @@ def _visible_source_labels(labels: Path, slot: str) -> list[str]:
 
 
 def _has_complete_core_files(fw_dir: Path) -> bool:
-    has_tp = (fw_dir / "novatek/odm-nt36532.bin").is_file() or (fw_dir / "novatek/DT-novatek-nt36532.bin").is_file()
-    has_gpu = all(
-        (fw_dir / rel).is_file()
-        for rel in ("qcom/gmu_gen70900.bin", "qcom/gen70900_sqe.fw", "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn")
-    )
-    return has_tp and has_gpu
+    tp_valid = False
+    for tp_rel in ("novatek/odm-nt36532.bin", "novatek/DT-novatek-nt36532.bin"):
+        tp_path = fw_dir / tp_rel
+        if tp_path.is_file():
+            try:
+                validate_nt36532_firmware(tp_path.read_bytes())
+                tp_valid = True
+            except (OSError, ValueError):
+                return False
+    if not tp_valid:
+        return False
+    for rel, validator in (
+        ("qcom/gmu_gen70900.bin", validate_a750_gmu_firmware),
+        ("qcom/gen70900_sqe.fw", validate_a750_sqe_firmware),
+        ("qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn", validate_a750_zap_firmware),
+    ):
+        p = fw_dir / rel
+        if not p.is_file():
+            return False
+        try:
+            validator(p.read_bytes())
+        except (OSError, ValueError):
+            return False
+    return True
 
 
 def _staged_slot_matches(fw_dir: Path, slot: str, labels: Path | None = None) -> tuple[bool, bool]:
-    """返回 (same_slot, reusable_without_restage)。同槽但半成品时保留已有文件并补提缺失项；跨槽时清空。"""
+    """返回 (same_slot, reusable_without_restage)。核心文件缺失或校验不通过时强制全量重提。"""
     marker = fw_dir / STAGED_SLOT_MARKER
     if not marker.is_file():
         return False, False
@@ -806,13 +1076,37 @@ def _staged_slot_matches(fw_dir: Path, slot: str, labels: Path | None = None) ->
     if not visible:
         return True, True
     if "complete" not in meta and "sources" not in meta:
-        # 兼容手工预置的单测标记
+        # 兼容手工预置的单测标记，但若已有核心文件损坏仍触发重提
+        for rel, validator in (
+            ("novatek/odm-nt36532.bin", validate_nt36532_firmware),
+            ("novatek/DT-novatek-nt36532.bin", validate_nt36532_firmware),
+            ("qcom/gmu_gen70900.bin", validate_a750_gmu_firmware),
+            ("qcom/gen70900_sqe.fw", validate_a750_sqe_firmware),
+            ("qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn", validate_a750_zap_firmware),
+        ):
+            p = fw_dir / rel
+            if p.is_file():
+                try:
+                    validator(p.read_bytes())
+                except (OSError, ValueError):
+                    return True, False
         return True, True
     prev_sources = set(meta.get("sources") or ())
     complete = bool(meta.get("complete")) and _has_complete_core_files(fw_dir)
-    no_new_sources = set(visible) <= prev_sources
-    no_warnings = not meta.get("warnings")
-    return True, (complete and no_new_sources and no_warnings)
+    same_sources = set(visible) == prev_sources
+    return True, (complete and same_sources)
+
+
+def _replace_directory_contents(staging: Path, dest: Path) -> None:
+    """将完整提取并校验完毕的临时固件树原子替换至目标目录，防止残留旧槽或上次重试失败的过期文件。"""
+    dest.mkdir(parents=True, exist_ok=True)
+    for child in list(dest.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+    for child in list(staging.iterdir()):
+        shutil.move(str(child), str(dest / child.name))
 
 
 def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk/by-partlabel",
@@ -820,149 +1114,219 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
                          live_fdt_path="/sys/firmware/fdt",
                          project_id: str | None = None,
                          runner=subprocess.run) -> dict:
-    """在内存中组装主线 Linux 安装器与 macOS 运行时所需的动态固件目录，严格按活动槽隔离。"""
-    dest = Path(dest_dir)
+    """在独立暂存树中完整提取并校验本机当前活动槽固件，完成后原子替换目标目录。"""
+    final_dest = Path(dest_dir)
+    final_dest.parent.mkdir(parents=True, exist_ok=True)
     labels = Path(labels_dir)
     upstream = _resolve_upstream_dir(upstream_dir)
     slot = baseline.normalize_slot(slot) if slot else detect_active_slot()
-    detected_prj, detected_bt_ext = _read_runtime_board_hints()
+    detected_prj, prj_explicit, detected_bt_ext = _read_runtime_board_hints_ex()
     effective_prj = project_id or detected_prj
-    same_slot, _ = _staged_slot_matches(dest, slot, labels)
-    if dest.exists() and not same_slot:
-        # 切换槽位或存在未标记旧缓存时彻底清空，严禁跨槽混用旧固件。
-        for child in list(dest.iterdir()):
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child)
-            else:
-                child.unlink(missing_ok=True)
-    dest.mkdir(parents=True, exist_ok=True)
-    copied: list[str] = []
-    warnings: list[str] = []
+    effective_prj_explicit = True if project_id else prj_explicit
 
-    live_fdt: bytes | None = None
-    if live_fdt_path:
-        with suppress(OSError):
-            fdt_p = Path(live_fdt_path)
-            if fdt_p.is_file():
-                live_fdt = fdt_p.read_bytes()
+    with tempfile.TemporaryDirectory(dir=final_dest.parent, prefix=".fw-stage-") as tmp_root:
+        dest = Path(tmp_root)
+        copied: list[str] = []
+        warnings: list[str] = []
 
-    # 1. 从本机 FDT 或 dtbo_<slot> 提取 NT36532 触控固件
-    dtbo_dev = labels / f"dtbo_{slot}"
-    if dtbo_dev.exists():
-        try:
-            touch_fw = extract_nt36532_from_dtbo(dtbo_dev.read_bytes(), live_fdt_bytes=live_fdt)
-            _write_bytes(dest / "novatek/DT-novatek-nt36532.bin", touch_fw, copied, dest)
-        except (OSError, ValueError) as exc:
-            warnings.append(f"dtbo_{slot}: {exc}")
-    elif live_fdt:
-        try:
-            touch_fw = extract_nt36532_from_dtbo(live_fdt)
-            _write_bytes(dest / "novatek/DT-novatek-nt36532.bin", touch_fw, copied, dest)
-        except ValueError as exc:
-            warnings.append(f"live_fdt: {exc}")
-    else:
-        warnings.append(f"缺少分区 dtbo_{slot}")
+        live_fdt: bytes | None = None
+        if live_fdt_path:
+            with suppress(OSError):
+                fdt_p = Path(live_fdt_path)
+                if fdt_p.is_file():
+                    live_fdt = fdt_p.read_bytes()
 
-    # 2. 只读挂载 super 中的 vendor_<slot> 与 odm_<slot> 提取 GPU/VPU/蓝牙/触控固件
-    super_dev = labels / "super"
-    if super_dev.exists():
-        for part_prefix in ("vendor", "odm"):
-            part_name = f"{part_prefix}_{slot}"
+        # 1. 从本机生效 FDT 或 dtbo_<slot> 提取 NT36532 触控固件，并记录是否直接来自本机生效 FDT
+        live_fdt_touch: bytes | None = None
+        if live_fdt:
+            with suppress(ValueError):
+                live_fdt_touch = _extract_nt36532_from_fdt(live_fdt)
+        dtbo_dev = labels / f"dtbo_{slot}"
+        if dtbo_dev.exists():
             try:
-                with mount_super_partition_ro(super_dev, part_name, slot=slot, runner=runner) as mnt:
-                    _extract_from_vendor_tree(mnt, dest, copied, project_id=effective_prj)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                warnings.append(f"{part_name}: {exc}")
-    else:
-        warnings.append("缺少分区 super")
+                touch_fw = (
+                    live_fdt_touch
+                    if live_fdt_touch is not None
+                    else extract_nt36532_from_dtbo(dtbo_dev.read_bytes(), live_fdt_bytes=live_fdt)
+                )
+                _write_bytes(dest / "novatek/DT-novatek-nt36532.bin", touch_fw, copied, dest)
+            except (OSError, ValueError) as exc:
+                warnings.append(f"dtbo_{slot}: {exc}")
+        elif live_fdt:
+            if live_fdt_touch is not None:
+                _write_bytes(dest / "novatek/DT-novatek-nt36532.bin", live_fdt_touch, copied, dest)
+            else:
+                warnings.append("live_fdt: FDT 中未找到有效的 NT36532 触控固件")
+        else:
+            warnings.append(f"缺少分区 dtbo_{slot}")
 
-    # 3. 只读挂载 modem_<slot> 提取 WCN7850 板级配置、监管库、DSP、兜底 PIL 镜像与备用无线固件
-    modem_dev = labels / f"modem_{slot}"
-    ath_root = dest / "ath12k/WCN7850/hw2.0"
-    ath_board = ath_root / "caihong"
-    if modem_dev.exists():
-        try:
-            with mount_vfat_ro(modem_dev, runner=runner) as mnt:
-                image_dir = mnt / "image"
-                kiwi = image_dir / "kiwi"
-                _copy_if_exists(kiwi / "bdwlan.elf", ath_root / "board.bin", copied, dest)
-                _copy_if_exists(kiwi / "regdb.bin", ath_root / "regdb.bin", copied, dest)
-                _copy_if_exists(kiwi / "regdb.bin", ath_board / "regdb.bin", copied, dest)
-                _copy_if_exists(kiwi / "amss20.bin", dest / ".stock/amss20.bin", copied, dest)
-                _copy_if_exists(kiwi / "amss.bin", dest / ".stock/amss.bin", copied, dest)
-                _copy_if_exists(kiwi / "phy_ucode.elf", dest / ".stock/phy_ucode.elf", copied, dest)
-                if image_dir.is_dir():
-                    for name in ("gen70900_sqe.fw", "gen70900_aqe.fw", "gmu_gen70900.bin"):
-                        _copy_first_existing((image_dir / name,), dest / "qcom" / name, copied, dest)
-                    for name in ("gen70900_zap.mbn", "vpu33_4v.mbn"):
-                        _copy_first_existing(
-                            (image_dir / name,), dest / "qcom/sm8650/Oneplus/caihong" / name, copied, dest
+        # 2. 只读挂载 super 中的 vendor_<slot> 与 odm_<slot>，汇集全部分区候选后按板级优先级择优
+        tp_pool: list[tuple[tuple[int, int, int, str], bytes, str]] = []
+        super_dev = labels / "super"
+        if super_dev.exists():
+            for part_prefix in ("vendor", "odm"):
+                part_name = f"{part_prefix}_{slot}"
+                try:
+                    with mount_super_partition_ro(super_dev, part_name, slot=slot, runner=runner) as mnt:
+                        _extract_from_vendor_tree(
+                            mnt,
+                            dest,
+                            copied,
+                            project_id=effective_prj,
+                            project_explicit=effective_prj_explicit,
+                            source_name=part_name,
+                            tp_pool=tp_pool,
+                            live_fdt=live_fdt,
+                            warnings=warnings,
                         )
-                    for item in sorted(image_dir.glob("adsp.*")):
-                        if item.is_file():
-                            _copy_if_exists(item, dest / "qcom/sm8650/Oneplus/caihong" / item.name, copied, dest)
-                    for item in sorted(image_dir.glob("cdsp.*")):
-                        if item.is_file():
-                            _copy_if_exists(item, dest / "qcom/sm8650/Oneplus/caihong" / item.name, copied, dest)
-        except (OSError, subprocess.SubprocessError) as exc:
-            warnings.append(f"modem_{slot}: {exc}")
-    else:
-        warnings.append(f"缺少分区 modem_{slot}")
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    warnings.append(f"{part_name}: {exc}")
+        else:
+            warnings.append("缺少分区 super")
 
-    # 3.5 只读挂载独立蓝牙固件分区 bluetooth_<slot> / bt_firmware_<slot>（若存在）
-    for bt_label in (f"bluetooth_{slot}", f"bt_firmware_{slot}"):
-        bt_dev = labels / bt_label
-        if not bt_dev.exists():
-            continue
+        selected_tp_source: str | None = None
+        if tp_pool:
+            best_score, best_tp_payload, best_tp_rel = min(tp_pool, key=lambda row: row[0])
+            # 若文件树中没有任何匹配本机项目号的固件（仅命中其他项目的回退固件），且本机生效 FDT 已携带有效触控固件，禁止用异项目文件降级覆盖
+            if best_score[0] >= 2 and live_fdt_touch is not None:
+                warnings.append(
+                    f"tp: 忽略与本机项目号 {effective_prj} 冲突的触控固件 {best_tp_rel}，保留本机生效 FDT 固件"
+                )
+                selected_tp_source = "live_fdt"
+            else:
+                _write_bytes(dest / "novatek/odm-nt36532.bin", best_tp_payload, copied, dest)
+                selected_tp_source = best_tp_rel
+        elif live_fdt_touch is not None:
+            selected_tp_source = "live_fdt"
+        elif (dest / "novatek/DT-novatek-nt36532.bin").is_file():
+            selected_tp_source = f"dtbo_{slot}"
+
+        # 3. 只读挂载 modem_<slot> 提取 WCN7850 板级配置、监管库、DSP、兜底 PIL 镜像与备用无线固件
+        modem_dev = labels / f"modem_{slot}"
+        ath_root = dest / "ath12k/WCN7850/hw2.0"
+        ath_board = ath_root / "caihong"
+        if modem_dev.exists():
+            try:
+                with mount_vfat_ro(modem_dev, runner=runner) as mnt:
+                    image_dir = mnt / "image"
+                    kiwi = image_dir / "kiwi"
+                    _copy_if_exists(kiwi / "bdwlan.elf", ath_root / "board.bin", copied, dest)
+                    _copy_if_exists(kiwi / "regdb.bin", ath_root / "regdb.bin", copied, dest)
+                    _copy_if_exists(kiwi / "regdb.bin", ath_board / "regdb.bin", copied, dest)
+                    _copy_if_exists(kiwi / "amss20.bin", dest / ".stock/amss20.bin", copied, dest)
+                    _copy_if_exists(kiwi / "amss.bin", dest / ".stock/amss.bin", copied, dest)
+                    _copy_if_exists(kiwi / "phy_ucode.elf", dest / ".stock/phy_ucode.elf", copied, dest)
+                    if image_dir.is_dir():
+                        for name, validator in (
+                            ("gen70900_sqe.fw", validate_a750_sqe_firmware),
+                            ("gen70900_aqe.fw", None),
+                            ("gmu_gen70900.bin", validate_a750_gmu_firmware),
+                        ):
+                            _copy_first_valid(
+                                (image_dir / name,),
+                                dest / "qcom" / name,
+                                copied,
+                                dest,
+                                validator=validator,
+                                warnings=warnings,
+                            )
+                        _copy_first_valid(
+                            (image_dir / "gen70900_zap.mbn",),
+                            dest / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+                            copied,
+                            dest,
+                            validator=lambda blob: verify_live_fdt_zap_compatibility(live_fdt, blob),
+                            warnings=warnings,
+                        )
+                        _copy_first_valid(
+                            (image_dir / "vpu33_4v.mbn",),
+                            dest / "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn",
+                            copied,
+                            dest,
+                            validator=None,
+                        )
+                        for item in sorted(image_dir.glob("adsp.*")):
+                            if item.is_file():
+                                _copy_if_exists(item, dest / "qcom/sm8650/Oneplus/caihong" / item.name, copied, dest)
+                        for item in sorted(image_dir.glob("cdsp.*")):
+                            if item.is_file():
+                                _copy_if_exists(item, dest / "qcom/sm8650/Oneplus/caihong" / item.name, copied, dest)
+            except (OSError, subprocess.SubprocessError) as exc:
+                warnings.append(f"modem_{slot}: {exc}")
+        else:
+            warnings.append(f"缺少分区 modem_{slot}")
+
+        # 3.5 只读挂载独立蓝牙固件分区 bluetooth_<slot> / bt_firmware_<slot>（若存在）
+        for bt_label in (f"bluetooth_{slot}", f"bt_firmware_{slot}"):
+            bt_dev = labels / bt_label
+            if not bt_dev.exists():
+                continue
+            try:
+                with mount_vfat_ro(bt_dev, runner=runner) as mnt:
+                    for bt_dir in (mnt, mnt / "image"):
+                        if not bt_dir.is_dir():
+                            continue
+                        _copy_first_valid(
+                            (bt_dir / "hmtbtfw20.tlv",),
+                            dest / "qca/hmtbtfw20.tlv",
+                            copied,
+                            dest,
+                            validator=lambda b: validate_bt_firmware_blob(b, "蓝牙 Rampatch 固件"),
+                            warnings=warnings,
+                        )
+                        for item in sorted(bt_dir.glob("hmtnv20*")):
+                            if item.is_file():
+                                _copy_first_valid(
+                                    (item,),
+                                    dest / "qca" / item.name,
+                                    copied,
+                                    dest,
+                                    validator=lambda b: validate_bt_firmware_blob(b, f"蓝牙 NVM ({item.name})"),
+                                    warnings=warnings,
+                                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                warnings.append(f"{bt_label}: {exc}")
+
+        # 3.6 只读提取本机 persist 分区的出厂传感器校准注册表（缺失或为空时明示诊断原因）
         try:
-            with mount_vfat_ro(bt_dev, runner=runner) as mnt:
-                for bt_dir in (mnt, mnt / "image"):
-                    if not bt_dir.is_dir():
-                        continue
-                    _copy_if_exists(bt_dir / "hmtbtfw20.tlv", dest / "qca/hmtbtfw20.tlv", copied, dest)
-                    for item in sorted(bt_dir.glob("hmtnv20*")):
-                        if item.is_file():
-                            _copy_if_exists(item, dest / "qca" / item.name, copied, dest)
-        except (OSError, subprocess.SubprocessError) as exc:
-            warnings.append(f"{bt_label}: {exc}")
+            _extract_persist_sensors(labels, dest, copied, warnings, runner=runner)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            warnings.append(f"persist: {exc}")
 
-    # 3.6 只读提取本机 persist 分区的出厂传感器校准注册表（失败时记入诊断警告，回退中性零偏置表）
-    try:
-        _extract_persist_sensors(labels, dest, copied, warnings, runner=runner)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        warnings.append(f"persist: {exc}")
+        # 4. 合并主机端按需注入的 kernel.org 上游 WCN7850 固件（缺失时统一回退 amss.bin / amss20.bin）
+        up_amss = upstream / "fw_amss"
+        up_m3 = upstream / "fw_m3"
+        up_b2 = upstream / "fw_b2"
+        if up_amss.is_file():
+            _copy_if_exists(up_amss, ath_root / "amss.bin", copied, dest)
+            _copy_if_exists(up_amss, ath_board / "amss.bin", copied, dest)
+        else:
+            for stock_amss in (dest / ".stock/amss.bin", dest / ".stock/amss20.bin"):
+                if stock_amss.is_file():
+                    _copy_if_exists(stock_amss, ath_root / "amss.bin", copied, dest)
+                    _copy_if_exists(stock_amss, ath_board / "amss.bin", copied, dest)
+                    break
+        if up_m3.is_file():
+            _copy_if_exists(up_m3, ath_root / "m3.bin", copied, dest)
+            _copy_if_exists(up_m3, ath_board / "m3.bin", copied, dest)
+        else:
+            _copy_if_exists(dest / ".stock/phy_ucode.elf", ath_root / "m3.bin", copied, dest)
+            _copy_if_exists(dest / ".stock/phy_ucode.elf", ath_board / "m3.bin", copied, dest)
+        _copy_if_exists(up_b2, ath_root / "board-2.bin", copied, dest)
 
-    # 4. 合并主机端按需注入的 kernel.org 上游 WCN7850 固件（缺失时统一回退 amss.bin / amss20.bin）
-    up_amss = upstream / "fw_amss"
-    up_m3 = upstream / "fw_m3"
-    up_b2 = upstream / "fw_b2"
-    if up_amss.is_file():
-        _copy_if_exists(up_amss, ath_root / "amss.bin", copied, dest)
-        _copy_if_exists(up_amss, ath_board / "amss.bin", copied, dest)
-    else:
-        for stock_amss in (dest / ".stock/amss.bin", dest / ".stock/amss20.bin"):
-            if stock_amss.is_file():
-                _copy_if_exists(stock_amss, ath_root / "amss.bin", copied, dest)
-                _copy_if_exists(stock_amss, ath_board / "amss.bin", copied, dest)
-                break
-    if up_m3.is_file():
-        _copy_if_exists(up_m3, ath_root / "m3.bin", copied, dest)
-        _copy_if_exists(up_m3, ath_board / "m3.bin", copied, dest)
-    else:
-        _copy_if_exists(dest / ".stock/phy_ucode.elf", ath_root / "m3.bin", copied, dest)
-        _copy_if_exists(dest / ".stock/phy_ucode.elf", ath_board / "m3.bin", copied, dest)
-    _copy_if_exists(up_b2, ath_root / "board-2.bin", copied, dest)
-
-    report = {
-        "slot": slot,
-        "project_id": effective_prj,
-        "bt_board_ext": detected_bt_ext,
-        "sources": _visible_source_labels(labels, slot),
-        "complete": _has_complete_core_files(dest),
-        "files": sorted(set(copied)),
-        "warnings": warnings,
-    }
-    (dest / STAGED_SLOT_MARKER).write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        report = {
+            "slot": slot,
+            "project_id": effective_prj,
+            "project_explicit": effective_prj_explicit,
+            "bt_board_ext": detected_bt_ext,
+            "selected_touch_source": selected_tp_source,
+            "sources": _visible_source_labels(labels, slot),
+            "complete": _has_complete_core_files(dest),
+            "files": sorted(set(copied)),
+            "warnings": warnings,
+        }
+        (dest / STAGED_SLOT_MARKER).write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+        _replace_directory_contents(dest, final_dest)
     return report
 
 
@@ -974,34 +1338,67 @@ def _ensure_slot_staged(fw: Path, slot: str, labels: Path, *,
         stage_linux_firmware(fw, slot=slot, labels_dir=labels, upstream_dir=upstream_dir, runner=runner)
 
 
-def _select_bluetooth_nvm(qca_dir: Path, board_ext: str | None = None) -> bytes | None:
+def _select_bluetooth_nvm(qca_dir: Path, board_ext: str | None = None, *,
+                          warnings: list[str] | None = None) -> bytes | None:
+    """按本机板级标识选择精确匹配或通用 hmtnv20.bin；未知板号且仅有其他板专用 NVM 时停用并告警。"""
     if not qca_dir.is_dir():
         return None
     candidates: list[Path] = []
     if board_ext:
-        ext = board_ext if board_ext.startswith(".") else "." + board_ext
-        candidates.append(qca_dir / f"hmtnv20{ext}")
+        clean_ext = board_ext.lstrip(".")
+        candidates.append(qca_dir / f"hmtnv20.{clean_ext}")
+        # 兼容 b0f <-> bf 的板级十六进制扩展变体
+        if re.fullmatch(r"b0[0-9a-fA-F]", clean_ext):
+            candidates.append(qca_dir / f"hmtnv20.b{clean_ext[2:].lower()}")
+        elif re.fullmatch(r"b[0-9a-fA-F]", clean_ext):
+            candidates.append(qca_dir / f"hmtnv20.b0{clean_ext[1:].lower()}")
     candidates.append(qca_dir / "hmtnv20.bin")
-    candidates.extend(sorted(p for p in qca_dir.glob("hmtnv20*") if p not in candidates))
     for path in candidates:
-        if path.is_file():
+        if not path.is_file():
+            continue
+        try:
             data = path.read_bytes()
-            if data:
-                return data
+            validate_bt_firmware_blob(data, f"蓝牙 NVM ({path.name})")
+            return data
+        except (OSError, ValueError) as exc:
+            if warnings is not None:
+                warnings.append(f"跳过无效蓝牙 NVM {path.name}: {exc}")
+    other_specific = sorted(p.name for p in qca_dir.glob("hmtnv20*") if p.is_file() and p.name != "hmtnv20.bin")
+    if other_specific and warnings is not None:
+        warnings.append(
+            f"bt: 未找到与本机板号 {board_ext or '未知'} 匹配的蓝牙 NVM 或通用 hmtnv20.bin，"
+            f"已拒绝混用异板专用射频参数 ({', '.join(other_specific)})"
+        )
     return None
 
 
 def collect_rtc_calibration_blob(*, rtc_counter_path="/sys/class/rtc/rtc0/since_epoch",
-                                 reference_utc: int | None = None) -> bytes | None:
-    """采集本机 PMK8550 原始 32 位秒计数器与当前真实 UTC 的差值，编码为 <uint32 counter, uint32 offset>。"""
+                                 reference_utc: int | None = None,
+                                 reference_utc_anchor: tuple[float, float] | None = None,
+                                 diagnostics: list[str] | None = None) -> bytes | None:
+    """在同一时刻采样本机 PMK8550 原始 32 位秒计数器并推算当下精确 UTC，避免组装耗时引入分钟级慢偏。"""
     try:
         raw_text = Path(rtc_counter_path).read_text(encoding="utf-8").strip()
         counter = int(raw_text)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if diagnostics is not None:
+            diagnostics.append(f"rtc: 未读取到 {rtc_counter_path} ({exc})")
         return None
-    utc = int(time.time()) if reference_utc is None else int(reference_utc)
+    if reference_utc_anchor is not None:
+        base_utc, base_mono = reference_utc_anchor
+        utc = int(base_utc + max(0.0, time.monotonic() - base_mono))
+    elif reference_utc is not None:
+        utc = int(reference_utc)
+    else:
+        utc = int(time.time())
     # 仅接受未叠加现代 Epoch 偏移的硬件原始单调秒计数器（< 10 年），防止 Linux 驱动已加偏移导致双重校正或极小差值污染。
-    if not (0 < counter < MAX_RAW_PMIC_COUNTER and EARLIEST_VALID_UTC <= utc <= 0xFFFFFFFF and utc > counter):
+    if not (0 < counter < MAX_RAW_PMIC_COUNTER):
+        if diagnostics is not None:
+            diagnostics.append(f"rtc: 计数器值 {counter} 超出原始 PMIC 单调计数范围，已跳过偏移注入")
+        return None
+    if not (EARLIEST_VALID_UTC <= utc <= 0xFFFFFFFF and utc > counter):
+        if diagnostics is not None:
+            diagnostics.append(f"rtc: 基准 UTC {utc} 无效，已跳过偏移注入")
         return None
     offset = utc - counter
     if not (0 < offset < 0xFFFFFFFF):
@@ -1014,12 +1411,21 @@ def collect_macos_adt_firmware(*, slot=None, labels_dir="/dev/disk/by-partlabel"
                                upstream_dir=DEFAULT_UPSTREAM_ATH12K_DIR,
                                rtc_counter_path="/sys/class/rtc/rtc0/since_epoch",
                                reference_utc: int | None = None,
+                               reference_utc_anchor: tuple[float, float] | None = None,
+                               live_fdt_path="/sys/firmware/fdt",
                                runner=subprocess.run) -> dict[str, bytes]:
     """收集需在平板本地注入 macOS board.adt /chosen 节点的本机专有固件、传感器校准与 RTC 校准。"""
     fw = Path(linux_fw_dir)
     labels = Path(labels_dir)
     slot = baseline.normalize_slot(slot) if slot else detect_active_slot(strict=True)
     _ensure_slot_staged(fw, slot, labels, upstream_dir=upstream_dir, runner=runner)
+
+    live_fdt: bytes | None = None
+    if live_fdt_path:
+        with suppress(OSError):
+            lp = Path(live_fdt_path)
+            if lp.is_file():
+                live_fdt = lp.read_bytes()
 
     def _read_first(*candidates: Path) -> bytes | None:
         for path in candidates:
@@ -1045,8 +1451,16 @@ def collect_macos_adt_firmware(*, slot=None, labels_dir="/dev/disk/by-partlabel"
     for prop, path, validator in (
         ("opd2404-a750-gmu-fw", fw / "qcom/gmu_gen70900.bin", validate_a750_gmu_firmware),
         ("opd2404-a750-sqe-fw", fw / "qcom/gen70900_sqe.fw", validate_a750_sqe_firmware),
-        ("opd2404-a750-zap-fw", fw / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn", validate_a750_zap_firmware),
-        ("opd2404-bt-rampatch", fw / "qca/hmtbtfw20.tlv", None),
+        (
+            "opd2404-a750-zap-fw",
+            fw / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+            lambda b: verify_live_fdt_zap_compatibility(live_fdt, b),
+        ),
+        (
+            "opd2404-bt-rampatch",
+            fw / "qca/hmtbtfw20.tlv",
+            lambda b: validate_bt_firmware_blob(b, "蓝牙 Rampatch 固件"),
+        ),
         ("opd2404-sensor-registry", fw / "sensors/persist-registry.bin", None),
     ):
         blob = _read_first(path)
@@ -1060,7 +1474,11 @@ def collect_macos_adt_firmware(*, slot=None, labels_dir="/dev/disk/by-partlabel"
     if bt_nvm:
         result["opd2404-bt-nvm"] = bt_nvm
 
-    rtc_blob = collect_rtc_calibration_blob(rtc_counter_path=rtc_counter_path, reference_utc=reference_utc)
+    rtc_blob = collect_rtc_calibration_blob(
+        rtc_counter_path=rtc_counter_path,
+        reference_utc=reference_utc,
+        reference_utc_anchor=reference_utc_anchor,
+    )
     if rtc_blob:
         result["opd2404-rtc-calibration"] = rtc_blob
     return result
