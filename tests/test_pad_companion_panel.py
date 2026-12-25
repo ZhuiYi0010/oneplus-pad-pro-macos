@@ -87,12 +87,20 @@ int main(void) {
     assert(opd2404_parse_pencil_summary(penDetached, &ps));
     assert(ps.present && !ps.attached && ps.soc_percent == -1);
 
-    /* 7. 语义化版本号安全比较 */
+    /* 7. 语义化版本号安全比较与官方 Release URL 白名单 */
     assert(opd2404_compare_semver("0.6.25", "v0.6.26") == -1);
     assert(opd2404_compare_semver("0.6.25", "v0.6.25") == 0);
     assert(opd2404_compare_semver("0.7.0", "v0.6.99") == 1);
     assert(opd2404_compare_semver("0.6.25", "latest") == -2);
     assert(opd2404_compare_semver("0.6", "0.6.25") == -2);
+    assert(opd2404_compare_semver("0.6.25", "v0.6.26-") == -2);
+    assert(opd2404_compare_semver("0.6.25", "v0.6.25-rc1") == -2);
+
+    assert(!opd2404_parse_pencil_summary("notpresent=1 pen=1 soc=85abc", &ps));
+    assert(!opd2404_parse_pencil_summary("present=2 pen=1 soc=85", &ps));
+    assert(opd2404_is_safe_release_url("https://github.com/xin1104/oneplus-pad-pro-macos/releases/tag/v0.6.25"));
+    assert(!opd2404_is_safe_release_url("https://evil.example.com/releases/tag/v0.6.25"));
+    assert(!opd2404_is_safe_release_url("https://github.com/xin1104/oneplus-pad-pro-macos/releases.evil.com"));
     return 0;
 }
 '''

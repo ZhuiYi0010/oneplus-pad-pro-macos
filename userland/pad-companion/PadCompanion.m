@@ -84,15 +84,13 @@ static BOOL PadReadSysctlInt(const char *name, int *outVal) {
 
 static NSString *PadReadSysctlString(const char *name, size_t maxBytes) {
     if (!name || maxBytes < 2) return nil;
-    size_t len = 0;
-    if (sysctlbyname(name, NULL, &len, NULL, 0) != 0 || len == 0) return nil;
-    if (len > maxBytes) len = maxBytes;
-    char *buf = (char *)calloc(1, len + 1);
+    /* 直接按上限一次性分配并读取，避免两次 sysctl 之间动态重采样导致长度竞争 ENOMEM */
+    char *buf = (char *)calloc(1, maxBytes + 1);
     if (!buf) return nil;
-    size_t outLen = len;
+    size_t outLen = maxBytes;
     NSString *result = nil;
-    if (sysctlbyname(name, buf, &outLen, NULL, 0) == 0) {
-        if (outLen > len) outLen = len;
+    if (sysctlbyname(name, buf, &outLen, NULL, 0) == 0 && outLen > 0) {
+        if (outLen > maxBytes) outLen = maxBytes;
         buf[outLen] = '\0';
         result = [NSString stringWithUTF8String:buf];
     }
@@ -996,9 +994,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
     NSData *bytes = [out dataUsingEncoding:NSUTF8StringEncoding];
     BOOL ok = (bytes != nil) && [bytes writeToFile:filePath options:NSDataWritingAtomic error:&writeErr];
     if (ok) {
-        [[NSFileManager defaultManager] setAttributes:@{ NSFilePosixPermissions: @(0600) }
-                                         ofItemAtPath:filePath
-                                                error:nil];
+        ok = [[NSFileManager defaultManager] setAttributes:@{ NSFilePosixPermissions: @(0600) }
+                                              ofItemAtPath:filePath
+                                                     error:&writeErr];
     }
 
     [NSApp activateIgnoringOtherApps:YES];
@@ -1074,8 +1072,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
                 [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
                 [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
                 if ([alert runModal] == NSAlertFirstButtonReturn) {
-                    NSURL *target = [NSURL URLWithString:htmlUrl ?: @"https://github.com/xin1104/oneplus-pad-pro-macos/releases"];
-                    if (target && ([target.scheme isEqualToString:@"https"])) {
+                    NSString *fallback = @"https://github.com/xin1104/oneplus-pad-pro-macos/releases";
+                    NSString *chosen = (htmlUrl && opd2404_is_safe_release_url(htmlUrl.UTF8String)) ? htmlUrl : fallback;
+                    NSURL *target = [NSURL URLWithString:chosen];
+                    if (target) {
                         [[NSWorkspace sharedWorkspace] openURL:target];
                     }
                 }

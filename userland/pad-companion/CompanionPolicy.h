@@ -208,6 +208,34 @@ static inline bool opd2404_parse_thermal_summary(const char *report, PadThermalS
     return out->has_cpu || out->has_gpu;
 }
 
+static inline bool opd2404_find_int_field(const char *report, const char *key, long *out_val) {
+    if (!report || !key || !out_val) return false;
+    size_t klen = strlen(key);
+    const char *p = report;
+    while ((p = strstr(p, key)) != NULL) {
+        if ((p == report || p[-1] == ' ' || p[-1] == '\n') && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            int sign = 1;
+            if (*v == '-') {
+                sign = -1;
+                ++v;
+            }
+            if (*v < '0' || *v > '9') return false;
+            long val = 0;
+            while (*v >= '0' && *v <= '9') {
+                val = val * 10 + (*v - '0');
+                if (val > 1000000L) return false;
+                ++v;
+            }
+            if (*v != ' ' && *v != '\n' && *v != '\0' && *v != '\r') return false;
+            *out_val = val * sign;
+            return true;
+        }
+        p += klen;
+    }
+    return false;
+}
+
 /* 解析 hw.opd2404_pencil_status（如 present=1 ... pen=1 soc=85） */
 static inline bool opd2404_parse_pencil_summary(const char *report, PadPencilSummary *out) {
     if (!out) return false;
@@ -216,21 +244,16 @@ static inline bool opd2404_parse_pencil_summary(const char *report, PadPencilSum
     out->soc_percent = -1;
     if (!report) return false;
 
-    const char *pres_p = strstr(report, "present=");
-    const char *pen_p = strstr(report, "pen=");
-    const char *soc_p = strstr(report, "soc=");
-    if (!pres_p || !pen_p || !soc_p) return false;
+    long pres = 0, pen = 0, soc = -1;
+    if (!opd2404_find_int_field(report, "present", &pres) ||
+        !opd2404_find_int_field(report, "pen", &pen) ||
+        !opd2404_find_int_field(report, "soc", &soc)) {
+        return false;
+    }
+    if ((pres != 0 && pres != 1) || (pen != 0 && pen != 1)) return false;
 
-    char *end = NULL;
-    long pres = strtol(pres_p + 8, &end, 10);
-    if (end == pres_p + 8) return false;
-    long pen = strtol(pen_p + 4, &end, 10);
-    if (end == pen_p + 4) return false;
-    long soc = strtol(soc_p + 4, &end, 10);
-    if (end == soc_p + 4) return false;
-
-    out->present = (pres != 0);
-    out->attached = (out->present && pen != 0);
+    out->present = (pres == 1);
+    out->attached = (out->present && pen == 1);
     out->soc_percent = (soc >= 0 && soc <= 100) ? (int)soc : -1;
     return out->present;
 }
@@ -250,11 +273,20 @@ static inline bool opd2404_parse_semver3(const char *s, int out[3]) {
         if (i < 2) {
             if (*s != '.') return false;
             ++s;
-        } else {
-            if (*s != '\0' && *s != '-' && *s != '+') return false;
+        } else if (*s != '\0') {
+            return false;
         }
     }
     return true;
+}
+
+/* 仅放行本项目官方 GitHub Releases 链接，防止异常响应跳转到非预期域名 */
+static inline bool opd2404_is_safe_release_url(const char *url) {
+    static const char prefix[] = "https://github.com/xin1104/oneplus-pad-pro-macos/releases";
+    const size_t plen = sizeof(prefix) - 1;
+    if (!url || strncmp(url, prefix, plen) != 0) return false;
+    char next = url[plen];
+    return next == '\0' || next == '/';
 }
 
 /* 比较语义化版本号：a < b 返回 -1，a == b 返回 0，a > b 返回 1；格式无效返回 -2 */
