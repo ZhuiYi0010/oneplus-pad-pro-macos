@@ -80,10 +80,11 @@ static inline PadBatteryDerived opd2404_derive_battery(const PadBatteryMetrics *
     return out;
 }
 
-/* PadBattery.cpp 按 IOPMPowerSource 规范上报 deci-Kelvin（如 2962 = 23.0°C），转换为十分之一摄氏度 */
+/* PadBattery.cpp 按 IOPMPowerSource 规范上报 deci-Kelvin: (centi_c + 27315) / 10 */
 static inline int opd2404_normalize_battery_temp_deci_c(int raw_deci_k) {
-    if (raw_deci_k < 2332 || raw_deci_k > 3932) return INT32_MIN;
-    return raw_deci_k - 2732;
+    if (raw_deci_k < 2331 || raw_deci_k > 3932) return INT32_MIN;
+    int centi_c = raw_deci_k * 10 - 27315;
+    return (centi_c >= 0) ? ((centi_c + 5) / 10) : ((centi_c - 5) / 10);
 }
 
 /* 返回 0..100 的 CPU 占用百分比，样本无效或增量归零时返回 -1 */
@@ -93,16 +94,17 @@ static inline int opd2404_cpu_usage_percent(const PadCpuTicks *prev, const PadCp
         curr->idle < prev->idle || curr->nice < prev->nice) {
         return -1;
     }
-    uint64_t du = curr->user - prev->user;
-    uint64_t ds = curr->system - prev->system;
-    uint64_t di = curr->idle - prev->idle;
-    uint64_t dn = curr->nice - prev->nice;
-    uint64_t total = du + ds + di + dn;
-    if (total == 0) return -1;
-    uint64_t busy = du + ds + dn;
-    uint64_t pct = (busy * 100ULL + total / 2ULL) / total;
-    if (pct > 100ULL) pct = 100ULL;
-    return (int)pct;
+    double du = (double)(curr->user - prev->user);
+    double ds = (double)(curr->system - prev->system);
+    double di = (double)(curr->idle - prev->idle);
+    double dn = (double)(curr->nice - prev->nice);
+    double total = du + ds + di + dn;
+    if (total <= 0.0) return -1;
+    double busy = du + ds + dn;
+    int pct = (int)((busy * 100.0 / total) + 0.5);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
 }
 
 /* 根据发送者设备特征判断是否应反转当前滚轮事件 */

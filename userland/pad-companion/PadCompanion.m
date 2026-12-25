@@ -196,13 +196,15 @@ static PadCpuTicks PadReadCpuTicks(void) {
     memset(&ticks, 0, sizeof(ticks));
     host_cpu_load_info_data_t info;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) == KERN_SUCCESS) {
+    mach_port_t host = mach_host_self();
+    if (host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) == KERN_SUCCESS) {
         ticks.user = info.cpu_ticks[CPU_STATE_USER];
         ticks.system = info.cpu_ticks[CPU_STATE_SYSTEM];
         ticks.idle = info.cpu_ticks[CPU_STATE_IDLE];
         ticks.nice = info.cpu_ticks[CPU_STATE_NICE];
         ticks.valid = true;
     }
+    mach_port_deallocate(mach_task_self(), host);
     return ticks;
 }
 
@@ -215,8 +217,11 @@ static NSString *PadMemorySummary(void) {
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     vm_size_t pageSize = 16384;
-    host_page_size(mach_host_self(), &pageSize);
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
+    mach_port_t host = mach_host_self();
+    host_page_size(host, &pageSize);
+    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr == KERN_SUCCESS) {
         uint64_t usedBytes = ((uint64_t)vm.active_count + (uint64_t)vm.wire_count +
                               (uint64_t)vm.compressor_page_count) * (uint64_t)pageSize;
         double usedGiB = (double)usedBytes / (1024.0 * 1024.0 * 1024.0);
@@ -434,15 +439,17 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) BOOL showLiveTelemetry;
 @property (nonatomic, assign) PadCpuTicks lastCpuTicks;
 @property (nonatomic, assign) int lastCpuPercent;
-@property (nonatomic, assign) PadScrollTapContext scrollCtx;
 @property (nonatomic, assign) CFRunLoopSourceRef scrollRunLoopSource;
 @end
 
-@implementation PadCompanionController
+@implementation PadCompanionController {
+    PadScrollTapContext _scrollCtx;
+}
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     PadLoadDynamicSymbols();
+    memset(&_scrollCtx, 0, sizeof(_scrollCtx));
     self.lastCpuPercent = -1;
     self.lastCpuTicks = PadReadCpuTicks();
 
@@ -460,10 +467,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [self setKeepAwakeEnabled:YES persist:NO];
     }
     self.showLiveTelemetry = [defaults boolForKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
-    self.scrollCtx.reverseMouse = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
-    self.scrollCtx.reverseTrackpad = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
-    if (self.scrollCtx.reverseMouse || self.scrollCtx.reverseTrackpad) {
-        [self syncScrollTapWithPrompt:NO];
+    _scrollCtx.reverseMouse = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
+    _scrollCtx.reverseTrackpad = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
+    if ((_scrollCtx.reverseMouse || _scrollCtx.reverseTrackpad) && ![self syncScrollTapWithPrompt:NO]) {
+        _scrollCtx.reverseMouse = NO;
+        _scrollCtx.reverseTrackpad = NO;
     }
 
     [self updateLiveTimer];
@@ -499,10 +507,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
         }
     } else {
         if (self.keepAwakeAssertion != kIOPMNullAssertionID) {
-            IOPMAssertionRelease(self.keepAwakeAssertion);
-            self.keepAwakeAssertion = kIOPMNullAssertionID;
+            if (IOPMAssertionRelease(self.keepAwakeAssertion) == kIOReturnSuccess) {
+                self.keepAwakeAssertion = kIOPMNullAssertionID;
+                self.keepAwakeActive = NO;
+            }
+        } else {
+            self.keepAwakeActive = NO;
         }
-        self.keepAwakeActive = NO;
     }
     if (persist) {
         [[NSUserDefaults standardUserDefaults] setBool:self.keepAwakeActive forKey:@OPD2404_COMPANION_PREF_KEEP_AWAKE];
@@ -515,22 +526,22 @@ static NSImage *PadCreateMenuBarIcon(void) {
         CFRelease(self.scrollRunLoopSource);
         self.scrollRunLoopSource = NULL;
     }
-    if (self.scrollCtx.tapPort) {
-        CGEventTapEnable(self.scrollCtx.tapPort, false);
-        CFMachPortInvalidate(self.scrollCtx.tapPort);
-        CFRelease(self.scrollCtx.tapPort);
-        self.scrollCtx.tapPort = NULL;
+    if (_scrollCtx.tapPort) {
+        CGEventTapEnable(_scrollCtx.tapPort, false);
+        CFMachPortInvalidate(_scrollCtx.tapPort);
+        CFRelease(_scrollCtx.tapPort);
+        _scrollCtx.tapPort = NULL;
     }
 }
 
 - (BOOL)syncScrollTapWithPrompt:(BOOL)promptUser {
-    BOOL needTap = self.scrollCtx.reverseMouse || self.scrollCtx.reverseTrackpad;
+    BOOL needTap = _scrollCtx.reverseMouse || _scrollCtx.reverseTrackpad;
     if (!needTap) {
         [self teardownScrollTap];
         return YES;
     }
-    if (self.scrollCtx.tapPort) {
-        CGEventTapEnable(self.scrollCtx.tapPort, true);
+    if (_scrollCtx.tapPort) {
+        CGEventTapEnable(_scrollCtx.tapPort, true);
         return YES;
     }
     if (gAxTrusted && !gAxTrusted()) {
@@ -567,7 +578,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         CFRelease(tap);
         return NO;
     }
-    self.scrollCtx.tapPort = tap;
+    _scrollCtx.tapPort = tap;
     self.scrollRunLoopSource = source;
     CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
     CGEventTapEnable(tap, true);
@@ -717,11 +728,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
     [self.menu addItem:[self toggleItem:PadL(@"反转鼠标滚动方向", @"Reverse Mouse Scroll")
                                  action:@selector(actionToggleReverseMouse:)
-                                checked:self.scrollCtx.reverseMouse]];
+                                checked:_scrollCtx.reverseMouse]];
 
     [self.menu addItem:[self toggleItem:PadL(@"反转触控板滚动方向", @"Reverse Trackpad Scroll")
                                  action:@selector(actionToggleReverseTrackpad:)
-                                checked:self.scrollCtx.reverseTrackpad]];
+                                checked:_scrollCtx.reverseTrackpad]];
 
     [self.menu addItem:[self toggleItem:PadL(@"在状态栏显示实时功耗与 CPU", @"Show Live Power & CPU in Menu Bar")
                                  action:@selector(actionToggleLiveTelemetry:)
@@ -785,28 +796,28 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)actionToggleReverseMouse:(id)sender {
     (void)sender;
-    BOOL next = !self.scrollCtx.reverseMouse;
-    self.scrollCtx.reverseMouse = next;
+    BOOL next = !_scrollCtx.reverseMouse;
+    _scrollCtx.reverseMouse = next;
     if (next && ![self syncScrollTapWithPrompt:YES]) {
-        self.scrollCtx.reverseMouse = NO;
+        _scrollCtx.reverseMouse = NO;
     } else if (!next) {
         [self syncScrollTapWithPrompt:NO];
     }
-    [[NSUserDefaults standardUserDefaults] setBool:self.scrollCtx.reverseMouse
+    [[NSUserDefaults standardUserDefaults] setBool:_scrollCtx.reverseMouse
                                             forKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
     [self rebuildMenu];
 }
 
 - (void)actionToggleReverseTrackpad:(id)sender {
     (void)sender;
-    BOOL next = !self.scrollCtx.reverseTrackpad;
-    self.scrollCtx.reverseTrackpad = next;
+    BOOL next = !_scrollCtx.reverseTrackpad;
+    _scrollCtx.reverseTrackpad = next;
     if (next && ![self syncScrollTapWithPrompt:YES]) {
-        self.scrollCtx.reverseTrackpad = NO;
+        _scrollCtx.reverseTrackpad = NO;
     } else if (!next) {
         [self syncScrollTapWithPrompt:NO];
     }
-    [[NSUserDefaults standardUserDefaults] setBool:self.scrollCtx.reverseTrackpad
+    [[NSUserDefaults standardUserDefaults] setBool:_scrollCtx.reverseTrackpad
                                             forKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
     [self rebuildMenu];
 }

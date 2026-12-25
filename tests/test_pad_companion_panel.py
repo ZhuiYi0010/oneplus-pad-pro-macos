@@ -38,9 +38,10 @@ int main(void) {
     assert(dd.fast_charge == false);
     assert(dd.valid_temp == false);
 
-    /* 温度单位归一化：IOPMPowerSource 标准 deci-Kelvin */
-    assert(opd2404_normalize_battery_temp_deci_c(2982) == 250);
-    assert(opd2404_normalize_battery_temp_deci_c(3044) == 312);
+    /* 温度单位归一化：IOPMPowerSource 标准 deci-Kelvin，对齐 PadBattery.cpp (v + 27315) / 10 */
+    assert(opd2404_normalize_battery_temp_deci_c(2961) == 230);
+    assert(opd2404_normalize_battery_temp_deci_c(2982) == 251);
+    assert(opd2404_normalize_battery_temp_deci_c(3044) == 313);
     assert(opd2404_normalize_battery_temp_deci_c(0) == INT32_MIN);
     assert(opd2404_normalize_battery_temp_deci_c(5000) == INT32_MIN);
 
@@ -97,8 +98,11 @@ class PadCompanionPanelTests(unittest.TestCase):
             "lowPowerModeEnabled",
             "PAD_OSK_BIN_PATH",
             "/private/var/run/opd2404-boot.sock",
+            "mach_port_deallocate",
         ):
             self.assertIn(token, src)
+        # 禁止 Objective-C 结构体属性左值赋值编译错误
+        self.assertNotIn("self.scrollCtx.", src)
 
 
 if __name__ == "__main__":
