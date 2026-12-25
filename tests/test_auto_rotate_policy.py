@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from installer import assemble
+from scripts import build_pad_boot_switch as switch
+from scripts import build_pad_release, build_pad_rotated, stage_pad_dualmode as stage
+from tests.test_touch_wizard_and_companion import signed_fixture
+from tools import build_installer_img
+
+ROOT = Path(__file__).resolve().parents[1]
+CC = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+
+
+HARNESS = r'''
+#include <assert.h>
+#include <stdio.h>
+#include "package/PadTouchRotation.h"
+#include "userland/rotate/AutoRotatePolicy.h"
+
+int main(void) {
+    /* 1. 触控坐标四向旋转与逆变换严格可逆 */
+    const uint32_t angles[4] = {0u, 90u, 180u, 270u};
+    const int32_t pts[4][2] = {{0, 0}, {29999, 0}, {0, 21199}, {12345, 6789}};
+    for (int a = 0; a < 4; ++a) {
+        for (int p = 0; p < 4; ++p) {
+            PadRotatedPoint r = opd2404_touch_rotate(angles[a], pts[p][0], pts[p][1],
+                                                     OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H);
+            PadRotatedPoint u = opd2404_touch_unrotate(angles[a], r.x, r.y,
+                                                       OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H);
+            assert(u.x == pts[p][0] && u.y == pts[p][1]);
+        }
+    }
+
+    /* 2. 90° 左边朝上映射四角验证 + 拖拽期间锁存不跳变 */
+    uint32_t mx = 0, my = 0;
+    opd2404_touch_map_scaled(90u, 0, 21199, 30000, 21200, 32767u, 32767u, &mx, &my);
+    assert(mx == 0u && my == 0u);
+    opd2404_touch_map_scaled(90u, 29999, 0, 30000, 21200, 32767u, 32767u, &mx, &my);
+    assert(mx == 32767u && my == 32767u);
+
+    PadTouchRotationState rst;
+    opd2404_touch_rot_init(&rst);
+    assert(opd2404_touch_rot_request(&rst, 90u) == 1);
+    assert(opd2404_touch_rot_request(&rst, 45u) == 0); /* 非法角度被拒 */
+    assert(opd2404_touch_rot_latch(&rst, 0) == 0u);    /* 拖拽中不切换 */
+    assert(opd2404_touch_rot_latch(&rst, 1) == 90u);   /* 松手/新按下锁存生效 */
+    assert(rst.changes == 1u);
+
+    int tx = 0, ty = 0;
+    opd2404_pen_rotate_tilt(90u, 15, -20, &tx, &ty);
+    assert(tx == 20 && ty == 15);
+
+    /* 3. sensors_status 文本解析（加速度计 + ALS HID） */
+    const char *sample =
+        "OPD2404 sensors: stage=3 hall_gpio66=(cfg=0x1)\n"
+        "  als(tcs3701): suid=1 ev=12 mlux=240000 raw=120 st=0\n"
+        "  accel(icm4x607): suid=1 ev=88 m_s2_milli=(-9600,120,450) st=0\n"
+        "  als_hid: started=1 reports=12 errors=0 feat_get=2 feat_set=1 last_mlux=240000\n";
+    PadAccelReading ar;
+    assert(opd2404_parse_accel_status(sample, &ar));
+    assert(ar.events == 88u && ar.x_milli == -9600 && ar.y_milli == 120 && ar.z_milli == 450);
+    assert(opd2404_classify_gravity_edge(ar.x_milli, ar.y_milli, ar.z_milli) == PAD_EDGE_LEFT);
+
+    PadAlsReading als;
+    assert(opd2404_parse_als_hid_status(sample, &als));
+    assert(als.started == 1u && als.reports == 12u && als.last_mlux == 240000u);
+
+    /* 4. 平放、对角死区、防抖、冷却、磁吸键盘回 0° 与拆下 1.5s 防抖 */
+    assert(opd2404_classify_gravity_edge(300, -200, 9800) == PAD_EDGE_NONE);
+    assert(opd2404_classify_gravity_edge(6800, 6800, 500) == PAD_EDGE_NONE);
+    assert(opd2404_classify_gravity_edge(100, 9700, 200) == PAD_EDGE_TOP);
+    assert(opd2404_classify_gravity_edge(100, -9700, 200) == PAD_EDGE_BOTTOM);
+    assert(opd2404_classify_gravity_edge(9700, 100, 200) == PAD_EDGE_RIGHT);
+
+    PadRotateConfig cfg;
+    opd2404_rotate_default_config(&cfg);
+    PadRotateState st;
+    opd2404_rotate_init(&st);
+    opd2404_rotate_note_shown(&st, 0);
+
+    /* 600ms 驻留防抖 */
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1000ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1500ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1600ULL) == 90);
+    opd2404_rotate_note_shown(&st, 90);
+
+    /* 1000ms 冷却期内不立刻反转 */
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 1700ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2400ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2600ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
+
+    /* 吸上键盘强制归 0° */
+    opd2404_rotate_set_cover(&st, true, &cfg, 3000ULL);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 3000ULL) == 0);
+    opd2404_rotate_note_shown(&st, 0);
+
+    /* 拆下键盘后 1500ms 内防误转，之后恢复 */
+    opd2404_rotate_set_cover(&st, false, &cfg, 4000ULL);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 5400ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 5600ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6200ULL) == 90);
+    opd2404_rotate_note_shown(&st, 90);
+
+    /* 旋转锁开启后忽略重力变化 */
+    opd2404_rotate_set_locked(&st, true);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 8000ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 9000ULL) == -1);
+
+    /* 自定义角度映射解析 */
+    uint16_t mapped[4];
+    assert(opd2404_rotate_parse_map("0,270,180,90", mapped));
+    assert(mapped[1] == 270u && mapped[3] == 90u);
+    assert(!opd2404_rotate_parse_map("0,45,180,90", mapped));
+    assert(!opd2404_rotate_parse_map("0,90,180", mapped));
+    return 0;
+}
+'''
+
+
+class AutoRotatePolicyTests(unittest.TestCase):
+    @unittest.skipUnless(CC, "PATH 中没有 C 编译器")
+    def test_auto_rotate_and_touch_rotation_c_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "test_auto_rotate.c"
+            exe = Path(tmp) / "test_auto_rotate"
+            src.write_text(HARNESS, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_rotated_build_stage_compose_and_kernel_contracts(self):
+        self.assertIn("build_pad_rotated", build_installer_img.RUNTIME["scripts"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "userland/pad-rotated"
+            with patch.object(switch, "IDENT", build_pad_rotated.IDENT):
+                data, cdhash = signed_fixture()
+
+            def tool(cmd, *, env, check):
+                if Path(cmd[0]).name == "ldid-metal":
+                    Path(cmd[-1]).write_bytes(data)
+
+            with patch.object(sys, "argv", ["build", "--output", str(out)]), \
+                    patch.object(subprocess, "run", tool), patch("builtins.print"):
+                build_pad_rotated.main()
+
+            files, hashes = {}, []
+            report = stage.stage_rotated_into_addon(files, hashes, out, required=True)
+            self.assertEqual(report["cdhash"], cdhash)
+            self.assertEqual(files[build_pad_rotated.BINARY][0], 0o755)
+            job = plistlib.loads(files[build_pad_rotated.PLIST][1])
+            self.assertEqual(job["Label"], "org.opd2404.rotated")
+            self.assertEqual(job["LimitLoadToSessionType"], ["Aqua", "LoginWindow"])
+            self.assertEqual(job["ProgramArguments"], ["/private/var/ngpu/bin/pad-rotated"])
+            self.assertTrue(job["RunAtLoad"])
+
+            (root / "userland/cdhashes.json").write_text(json.dumps(hashes), encoding="utf-8")
+            base = struct.pack("<I16sI", 2, bytes(16), 0)
+            assemble._compose_components(dict.fromkeys(assemble.TRUST, base), root)
+            addon = (root / "addon.bin").read_bytes()
+            self.assertIn(b"bin/pad-rotated", addon)
+            self.assertIn(b"Library/LaunchAgents/org.opd2404.rotated.plist", addon)
+            cache = (root / "trustcache").read_bytes()
+            count, _, _, _, offset = struct.unpack_from("<5I", cache)
+            self.assertEqual(count, 4)
+            self.assertIn(cdhash, [cache[i:i + 20].hex() for i in range(offset + 24, len(cache), 24)])
+
+            opt_labels = {label for label, _ in build_pad_release.OPTIONAL_USERLAND_PACKAGES}
+            self.assertIn("pad-rotated", opt_labels)
+
+        # 验证内核触控/手写笔旋转属性、sysctl 与旧内核防错位安全门禁
+        digitizer_inc = (ROOT / "package/PadTouchDigitizer.inc").read_text(encoding="utf-8")
+        self.assertIn("OPD2404_TOUCH_ROTATION_PROPERTY", digitizer_inc)
+        self.assertIn("setProperties(", digitizer_inc)
+        touch_cpp = (ROOT / "package/PadTouchHid.cpp").read_text(encoding="utf-8")
+        self.assertIn("opd2404_touch_set_rotation", touch_cpp)
+        pen_inc = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
+        self.assertIn("opd2404_touch_map_scaled", pen_inc)
+        kernel_c = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
+        self.assertIn("opd2404_touch_rotation", kernel_c)
+        rotated_m = (ROOT / "userland/rotate/pad-rotated.m").read_text(encoding="utf-8")
+        self.assertIn("OPD2404_TOUCH_ROTATION_PROPERTY", rotated_m)
+        self.assertIn("gTouchSyncReady", rotated_m)
+        self.assertIn("org.opd2404.rotated", (ROOT / "userland/pad-companion/CompanionPolicy.h").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

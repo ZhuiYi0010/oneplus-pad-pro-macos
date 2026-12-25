@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The integrated NT36532 digitizer has its own pen transducer beside the fingers.
+#include "PadTouchRotation.h"
+extern "C" int opd2404_touch_get_rotation(void) __attribute__((weak_import));
+
 class PadPanelPen : public PadTouchPointer {
     OSDeclareDefaultStructors(PadPanelPen)
     uint8_t last[10] = {1};
@@ -51,6 +54,8 @@ public:
 OSDefineMetaClassAndStructors(PadPanelPen, PadTouchPointer)
 
 static PadPanelPen *panelPen;
+static PadTouchRotationState panelPenRot = {0u, 0u, 0u};
+static bool panelPenActive = false;
 
 extern "C" void opd2404_pen_start(IOService *provider)
 {
@@ -67,6 +72,7 @@ extern "C" void opd2404_pen_start(IOService *provider)
 
 extern "C" void opd2404_pen_reset()
 {
+    panelPenActive = false;
     if (panelPen) panelPen->leaveRange();
 }
 
@@ -78,6 +84,7 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
     if (sum) return;
     const unsigned pressure = (unsigned(p[5]) << 8) | p[6];
     if (p[0] == 0xff || (!pressure && !p[9] && !p[10])) {
+        panelPenActive = false;
         panelPen->leaveRange();
         return;
     }
@@ -85,10 +92,25 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
     const int tiltX = int8_t(p[7]), tiltY = int8_t(p[8]);
     if (x >= 21200 || y >= 30000 || pressure >= 16384 ||
         tiltX < -60 || tiltX > 60 || tiltY < -60 || tiltY > 60) return;
-    const unsigned desktopY = 21199 - x;
+    if (&opd2404_touch_get_rotation) {
+        const int reqDeg = opd2404_touch_get_rotation();
+        if (reqDeg >= 0) (void)opd2404_touch_rot_request(&panelPenRot, static_cast<uint32_t>(reqDeg));
+    }
+    const uint32_t rot = opd2404_touch_rot_latch(&panelPenRot, panelPenActive ? 0 : 1);
+    panelPenActive = true;
+    uint32_t outX = y;
+    uint32_t outY = 21199u - x;
+    int outTiltX = tiltY;
+    int outTiltY = -tiltX;
+    if (rot != 0u) {
+        opd2404_touch_map_scaled(rot, static_cast<int32_t>(outX), static_cast<int32_t>(outY),
+                                 OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H,
+                                 29999u, 21199u, &outX, &outY);
+        opd2404_pen_rotate_tilt(rot, outTiltX, outTiltY, &outTiltX, &outTiltY);
+    }
     const uint8_t flags = uint8_t(2 | (pressure != 0) | ((p[11] & 3) << 2));
-    const uint8_t report[] = {1, flags, uint8_t(y), uint8_t(y >> 8),
-        uint8_t(desktopY), uint8_t(desktopY >> 8), p[6], p[5], uint8_t(tiltY), uint8_t(-tiltX)};
+    const uint8_t report[] = {1, flags, uint8_t(outX), uint8_t(outX >> 8),
+        uint8_t(outY), uint8_t(outY >> 8), p[6], p[5], uint8_t(outTiltX), uint8_t(outTiltY)};
     panelPen->publish(report);
 }
 

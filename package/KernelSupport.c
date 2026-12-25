@@ -105,6 +105,8 @@ extern unsigned opd2404_backlight_report(char *, size_t) __attribute__((weak_imp
 extern int opd2404_backlight_get_level(int32_t *) __attribute__((weak_import));
 extern int opd2404_backlight_set_level(uint32_t) __attribute__((weak_import));
 extern unsigned opd2404_touch_report(char *, size_t, bool) __attribute__((weak_import));
+extern int opd2404_touch_get_rotation(void) __attribute__((weak_import));
+extern int opd2404_touch_set_rotation(int) __attribute__((weak_import));
 extern unsigned opd2404_pogo_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_display_power_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_cover_wireless_cmd(const uint8_t *, size_t) __attribute__((weak_import));
@@ -430,6 +432,25 @@ pad_hall_sleep SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_hall_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_hall_sleep, "I", "OPD2404 Hall magnetic cover auto display sleep/wake (0/1)");
+
+static int
+pad_touch_rotation SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_touch_get_rotation || !opd2404_touch_set_rotation) {
+        return ENODEV;
+    }
+    int deg = opd2404_touch_get_rotation();
+    int error = sysctl_handle_int(oidp, &deg, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    return opd2404_touch_set_rotation(deg);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_touch_rotation, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_touch_rotation, "I", "OPD2404 touch/pen coordinate rotation in degrees (0/90/180/270)");
 
 static int
 pad_haptics_status SYSCTL_HANDLER_ARGS

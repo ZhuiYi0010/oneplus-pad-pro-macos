@@ -100,6 +100,11 @@ def stage_torch_into_addon(files, extra_cdhashes, torch_dir, required=False):
     return _stage_signed(files, extra_cdhashes, torch_dir, required, torch, ())
 
 
+def stage_rotated_into_addon(files, extra_cdhashes, rotated_dir, required=False):
+    import build_pad_rotated as rotated
+    return _stage_signed(files, extra_cdhashes, rotated_dir, required, rotated, (rotated.PLIST,))
+
+
 def upgrade_nvram_proxy(data):
     """Expand volatile CHRP NVRAM bank to 32 KiB with both common and system partitions.
 
@@ -214,6 +219,8 @@ def main() -> None:
     ap.add_argument("--require-powerd", action="store_true")
     ap.add_argument("--torch", type=Path, default=ROOT / "out/power-caihong/pad-torch")
     ap.add_argument("--require-torch", action="store_true")
+    ap.add_argument("--rotated", type=Path, default=ROOT / "out/power-caihong/pad-rotated")
+    ap.add_argument("--require-rotated", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
@@ -390,6 +397,9 @@ def main() -> None:
         torch = stage_torch_into_addon(files, extra_cdhashes, args.torch, args.require_torch)
         if torch:
             payload.update(torch_sha256=torch["sha256"], torch_cdhash=torch["cdhash"])
+        rotated = stage_rotated_into_addon(files, extra_cdhashes, args.rotated, args.require_rotated)
+        if rotated:
+            payload.update(rotated_sha256=rotated["sha256"], rotated_cdhash=rotated["cdhash"])
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")

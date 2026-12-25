@@ -7,6 +7,8 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <sys/errno.h>
+#include "PadTouchRotation.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void padHidClassInit(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
@@ -46,6 +48,20 @@ uint32_t touchWakes, wakeReleases, touchResets;
 unsigned stationaryFrames;
 uint64_t heldReportDeadline;
 int32_t startResult;
+PadTouchRotationState touchRot = {0u, 0u, 0u};
+}
+
+extern "C" int opd2404_touch_get_rotation(void)
+{
+    return static_cast<int>(__atomic_load_n(&touchRot.requested, __ATOMIC_ACQUIRE));
+}
+
+extern "C" int opd2404_touch_set_rotation(int degrees)
+{
+    if (degrees < 0 || !opd2404_touch_rot_request(&touchRot, static_cast<uint32_t>(degrees))) {
+        return EINVAL;
+    }
+    return 0;
 }
 
 extern "C" void native_touch_set_sink(void (*notify)(void *), void *context)
@@ -285,6 +301,16 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
     }
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&lastValidFrame, now, __ATOMIC_RELAXED);
+    const uint32_t rot = opd2404_touch_rot_latch(&touchRot, (!pointerId && !native_touch_count) ? 1 : 0);
+    if (rot != 0u) {
+        for (unsigned i = 0; i < count; ++i) {
+            uint32_t rx = 0u, ry = 0u;
+            opd2404_touch_map_scaled(rot, xs[i], ys[i], OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H,
+                                     29999u, 21199u, &rx, &ry);
+            xs[i] = static_cast<int>(rx);
+            ys[i] = static_cast<int>(ry);
+        }
+    }
     if (count) {
         __atomic_store_n(&lastContact, now, __ATOMIC_RELAXED);
         if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 0);

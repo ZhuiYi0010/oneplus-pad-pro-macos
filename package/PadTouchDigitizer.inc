@@ -8,9 +8,11 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSData.h>
+#include "PadTouchRotation.h"
 
 extern "C" {
 extern volatile int native_touch_ws[12];
+extern int opd2404_touch_set_rotation(int degrees) __attribute__((weak_import));
 }
 
 static bool opd2404_builtin_display_uuid(char out[37])
@@ -258,6 +260,7 @@ public:
         if (opd2404_builtin_display_uuid(uuid)) {
             setProperty("displayUUID", uuid);
         }
+        setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, 0ULL, 32u);
         if (!IOHIDDevice::start(provider)) return false;
         timer = IOTimerEventSource::timerEventSource(this, tick);
         if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
@@ -270,6 +273,22 @@ public:
         native_hid_input_observed(2, 0);
         timer->setTimeoutMS(1000);
         return true;
+    }
+
+    IOReturn setProperties(OSObject *properties) override {
+        auto *dict = OSDynamicCast(OSDictionary, properties);
+        if (!dict) return kIOReturnBadArgument;
+        OSObject *val = dict->getObject(OPD2404_TOUCH_ROTATION_PROPERTY);
+        if (!val) return kIOReturnUnsupported;
+        auto *num = OSDynamicCast(OSNumber, val);
+        if (!num) return kIOReturnBadArgument;
+        const uint32_t deg = num->unsigned32BitValue();
+        if (!opd2404_touch_rot_valid(deg)) return kIOReturnBadArgument;
+        if (&opd2404_touch_set_rotation && opd2404_touch_set_rotation(static_cast<int>(deg)) != 0) {
+            return kIOReturnBadArgument;
+        }
+        setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, static_cast<unsigned long long>(deg), 32u);
+        return kIOReturnSuccess;
     }
 
     void stop(IOService *provider) override {
