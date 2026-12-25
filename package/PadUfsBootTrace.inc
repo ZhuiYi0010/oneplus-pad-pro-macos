@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <arm/pmap_public.h>
 #include <kern/backtrace.h>
+#include <kern/thread_call.h>
 #include <sys/msgbuf.h>
 #include "PadGunyahWatchdog.h"
 #include "PadQualcommScm.h"
@@ -2415,6 +2416,38 @@ static bool padStartBoardWorker(thread_continue_t entry, const char *name)
     return false;
 }
 
+// The initial launch is serialized by padBoardDevicesStarted. Keep only failed
+// workers on this single, statically allocated retry call. No allocator or
+// successful thread launch is needed to schedule recovery from low memory.
+static thread_call_t padWorkerRetry;
+static constexpr unsigned kRetryA750 = 1u, kRetryWifi = 2u;
+static unsigned padPendingWorkers;
+
+static void padRetryBoardWorkers(thread_call_param_t, thread_call_param_t)
+{
+    unsigned pending = padPendingWorkers;
+    if (pending & kRetryA750) {
+        __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
+        if (padStartBoardWorker(padObserveA750Clocks, "A750"))
+            pending &= ~kRetryA750;
+        else
+            __atomic_store_n(&padA750Clocks.status, -3, __ATOMIC_RELEASE);
+    }
+    if ((pending & kRetryWifi) && padStartBoardWorker(padWifiPowerThread, "WiFi"))
+        pending &= ~kRetryWifi;
+    padPendingWorkers = pending;
+    if (pending) {
+        uint64_t deadline;
+        clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
+        if (!padWorkerRetry)
+            padWorkerRetry = thread_call_allocate(padRetryBoardWorkers, nullptr);
+        if (padWorkerRetry)
+            thread_call_enter_delayed(padWorkerRetry, deadline);
+        else
+            printf("OPD2404: unable to allocate board retry call (pending %u)\n", pending);
+    }
+}
+
 static void padEnsureBoardDevicesStarted(void)
 {
     if (__atomic_exchange_n(&padBoardDevicesStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
@@ -2428,9 +2461,7 @@ static void padEnsureBoardDevicesStarted(void)
     // A750 startup shares RPMh with Wi-Fi and is independent of storage tracing.
     unsigned gpuClocks = 0;
     if (PE_parse_boot_argn("opd2404-a750-clock-observe", &gpuClocks, sizeof(gpuClocks)) && gpuClocks == 1) {
-        __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
-        if (!padStartBoardWorker(padObserveA750Clocks, "A750"))
-            __atomic_store_n(&padA750Clocks.status, -3, __ATOMIC_RELEASE);
+        padPendingWorkers |= kRetryA750;
     }
     unsigned wifi = 0;
     if ((PE_get_default("opd2404-wifi-pcie", &wifi, sizeof(wifi)) ||
@@ -2442,8 +2473,9 @@ static void padEnsureBoardDevicesStarted(void)
 #endif
             padObserveWifiPcie();
     }
-    if (wifi >= 2 && wifi <= 4) {
-        (void)padStartBoardWorker(padWifiPowerThread, "WiFi");
+    if (wifi >= 2 && wifi <= 4) padPendingWorkers |= kRetryWifi;
+    if (padPendingWorkers) {
+        padRetryBoardWorkers(nullptr, nullptr);
     }
     opd2404_touch_start();
 #ifdef XNU_PAD_IRIS33

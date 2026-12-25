@@ -158,7 +158,10 @@ public:
         if (pack0) pack0->setProperty("PMICSampleValid", current);
         if (!current) {
             const char *const fields[] = {"Voltage", "Amperage", "InstantAmperage", "AverageCurrent",
-                                          "Temperature", "AdapterDetails", "BatteryData", "CaihongCharger"};
+                "Temperature", "AdapterDetails", "BatteryData", "CaihongCharger",
+                "CurrentCapacity", "AppleRawCurrentCapacity", "RemainingCapacity", "AppleRawMaxCapacity",
+                "NominalChargeCapacity", "DesignCapacity", "MaximumCapacityPercent", "ExternalConnected",
+                "ExternalChargeCapable", "AppleRawExternalConnected", "IsCharging", "FullyCharged"};
             for (const char *field : fields) {
                 clearReading(field);
                 if (pack0) pack0->removeProperty(field);
@@ -367,10 +370,12 @@ extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
         unsigned(v[Online]) > 1 || unsigned(v[Present]) > 1 || unsigned(v[Status]) > 4 ||
         v[Voltage] <= 0 || v[Charge] < 0) {
         publishPowerSample(0, 0);
+        opd2404_smc_update(PadBatteryReading{});
         if (battery) battery->markSample(false);
         return false;
     }
     publishPowerSample(v[Voltage], v[Current]);
+    opd2404_smc_update(*r);
     if (opd2404_touch_power_connected) opd2404_touch_power_connected(v[Online] != 0);
     static bool registeredClass;
     static bool failedRegistration;
@@ -385,7 +390,6 @@ extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
         }
         registeredClass = true;
     }
-    opd2404_smc_update(*r);
     if (battery) { battery->refresh(v, r->valid); return true; }
     CaihongBattery *source = new CaihongBattery;
     if (!source) return false;

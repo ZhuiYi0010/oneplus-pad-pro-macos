@@ -292,6 +292,24 @@ unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, uint8_t *widths, unsign
   }
   return n;
 }
+void opd2404_wifi_phy_reset(void) {
+  __atomic_store_n(&opd2404_phy_flags, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_bw, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_nss, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_mcs, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_gi, 0u, __ATOMIC_RELAXED);
+}
+void opd2404_wifi_country(char cc[3]) {
+  cc[0] = cc[1] = 'X'; cc[2] = 0;
+  if (!g_hw || !g_hw->wiphy) return;
+  rcu_read_lock();
+  const struct ieee80211_regdomain *regd = rcu_dereference(g_hw->wiphy->regd);
+  if (regd && regd->alpha2[0] >= 'A' && regd->alpha2[0] <= 'Z' &&
+              regd->alpha2[1] >= 'A' && regd->alpha2[1] <= 'Z') {
+    cc[0] = regd->alpha2[0]; cc[1] = regd->alpha2[1];
+  }
+  rcu_read_unlock();
+}
 int opd2404_wifi_set_country(const char cc[2]) {
   if (!g_hw || !g_hw->wiphy || !cc) return -ENODEV;
   if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return -EINVAL;
@@ -348,7 +366,7 @@ overrides = (
 source = source.replace(job, overrides + job)
 source = source.replace(
     "keep.add('_nw_wifi_set_platform')",
-    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled', '_opd2404_wifi_join', '_opd2404_wifi_scan', '_opd2404_wifi_abort_scan', '_opd2404_wifi_observe_requests'})",
+    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled', '_opd2404_wifi_join', '_opd2404_wifi_scan', '_opd2404_wifi_abort_scan', '_opd2404_wifi_observe_requests', '_opd2404_wifi_control_ready', '_opd2404_wifi_adopt_control', '_opd2404_wifi_observe_output', '_opd2404_wifi_clear_cache', '_opd2404_wifi_bss_page', '_opd2404_wifi_phy_reset', '_opd2404_wifi_country'})",
 )
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))
 sys.path.insert(0, str(root / "sources/UniXNU/scripts"))

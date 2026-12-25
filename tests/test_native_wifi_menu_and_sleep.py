@@ -308,6 +308,14 @@ static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
     assert(!pending.valid);
     assert(verified.valid && verified.ssid_len == 4u && memcmp(verified.ssid, "NetA", 4u) == 0);
 
+    /* Same SSID with another credential or AKM is a different attempt. */
+    opd2404_wifi_session_save(&pending, (const uint8_t *)"NetA", 4u, bssid_a, true, "wrongPassA", 10u, 0x08u);
+    opd2404_wifi_session_on_connect_fail(&verified, &pending, true);
+    assert(verified.valid && !pending.valid);
+    opd2404_wifi_session_save(&pending, (const uint8_t *)"NetA", 4u, bssid_a, true, "passA_1234", 10u, 0x1000u);
+    opd2404_wifi_session_on_connect_fail(&verified, &pending, true);
+    assert(verified.valid && !pending.valid);
+
     /* If NetA itself later fails with BAD_KEY (router password changed), verified is wiped */
     opd2404_wifi_session_save(&pending, (const uint8_t *)"NetA", 4u, bssid_a, true, "passA_1234", 10u, 0x08u);
     opd2404_wifi_session_on_connect_fail(&verified, &pending, true);

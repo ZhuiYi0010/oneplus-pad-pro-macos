@@ -239,17 +239,22 @@ static inline void opd2404_wifi_session_commit(
     opd2404_wifi_session_wipe(pending);
 }
 
-// Handle a failed join candidate without clobbering a previously verified network A
-// when a switch to network B fails; only invalidate `verified` if the same SSID
-// failed with NW_RES_BAD_KEY (passphrase changed on the router).
+// A failure only invalidates the exact credential which was tried.
+static inline bool opd2404_wifi_same_profile(const struct opd2404_wifi_saved_session *s,
+    const uint8_t *ssid, uint32_t ssid_len, uint32_t auth, const char *pass, uint32_t length)
+{
+    return s && s->valid && ssid && s->ssid_len == ssid_len &&
+           s->auth_upper == auth && s->pass_len == length &&
+           !memcmp(s->ssid, ssid, ssid_len) && (!length || (pass && !memcmp(s->pass, pass, length)));
+}
 static inline void opd2404_wifi_session_on_connect_fail(
     struct opd2404_wifi_saved_session *verified,
     struct opd2404_wifi_saved_session *pending,
     bool is_bad_key)
 {
-    if (is_bad_key && verified && verified->valid && pending && pending->valid &&
-        verified->ssid_len == pending->ssid_len &&
-        memcmp(verified->ssid, pending->ssid, verified->ssid_len) == 0) {
+    if (is_bad_key && pending && pending->valid && opd2404_wifi_same_profile(
+            verified, pending->ssid, pending->ssid_len, pending->auth_upper,
+            pending->pass, pending->pass_len)) {
         opd2404_wifi_session_wipe(verified);
     }
     if (pending) {

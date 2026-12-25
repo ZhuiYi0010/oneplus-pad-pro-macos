@@ -29,6 +29,8 @@ extern "C" void nwk_nw_wifi_rx_state(char *, int);
 extern "C" void nwk_nw_wifi_ring_state(char *, int);
 extern "C" int opd2404_wifi_get_ready(void) __attribute__((weak_import));
 extern "C" bool opd2404_wifi_stall_power(bool, uint32_t *);
+extern "C" uint64_t opd2404_wifi_control_ready(void);
+extern "C" void opd2404_wifi_net_service(void);
 extern "C" bool opd2404_wifi_wake_cancelled(void);
 extern "C" void opd2404_wifi_net_set_online(bool) __attribute__((weak_import));
 extern "C" void opd2404_wifi_net_will_sleep(void) __attribute__((weak_import));
@@ -89,6 +91,10 @@ static bool sleepRequested() {
     return (__atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE) & 1u) != 0;
 }
 unsigned sleepCycles, suspendFailures, wakeRecoveries, wakeAuthOk, wakeDhcpOk, fwFaultRecoveries;
+unsigned reconnectTimeouts;
+// Allow all four scan slots (22 s), three joins (30 s), worker polling
+// and a final lease observation. Never extend this on a busy poll.
+constexpr uint64_t kReconnectWindowMs = 4 * 22000ULL + 3 * 30000ULL + 30000ULL;
 constexpr unsigned kBootMsgCap = 64;
 struct BootMessage { unsigned seq; char line[128]; };
 BootMessage bootMessages[kBootMsgCap]{};
@@ -336,7 +342,7 @@ extern "C" int opd2404_wifi_is_up(void) {
     if (__atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE) < 4) return 0;
     nw_wifi_status station{};
     nw_wifi_status_get(&station);
-    return station.state == NW_STA_UP ? 1 : 0;
+    return station.state == NW_STA_UP && leaseSnapshot().up ? 1 : 0;
 }
 // The power thread owns the radio before the driver can publish its endpoint.
 // Pair the two sequentially consistent checks so sleep cannot miss that handoff.
@@ -350,6 +356,7 @@ extern "C" bool opd2404_wifi_sleep_pending(void) { return sleepRequested(); }
 extern "C" void opd2404_wifi_end_power(bool stopped) {
     __atomic_store_n(&gWorkerActive, stopped ? 0u : 2u, __ATOMIC_SEQ_CST);
 }
+static const char opd2404_runtime_abi[] __attribute__((used)) = "opd2404-wifi-v2-runtime";
 extern "C" int opd2404_wifi_system_will_sleep(void) {
     uint32_t current = __atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE);
     uint32_t request;
@@ -417,7 +424,7 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         " linked_short=%u linked_long=%u dhcp_discover=%u dhcp_request=%u dhcp_renew_rebind=%u dhcp_ack=%u dhcp_nak=%u"
         " last_renew_ms=%llu last_ack_ms=%llu input_handed=%u input_accounted=%llu input_stalls=%u stall_rec=%u boot_retries=%u"
         " msi=(att=%u mode=%u cnt=%u bits=%#x rc=%d storm=%u)"
-        " sleep=(cyc=%u susp_err=%u wake_ok=%u wake_auth=%u wake_dhcp_ack=%u fw_rec=%u)\n"
+        " sleep=(cyc=%u susp_err=%u wake_ok=%u wake_auth=%u wake_dhcp_ack=%u fw_rec=%u retry_expired=%u)\n"
         "OPD2404 ath12k dp: rx=[%s] tx=[%s] ring=[%s] link=[%s]\n"
         "%s%s"
         "OPD2404 ath12k startup: %s\n", stage, runtimeResult, nw_wifi_stats.stage, nw_wifi_stats.last_err,
@@ -452,6 +459,7 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         __atomic_load_n(&wakeAuthOk, __ATOMIC_RELAXED),
         __atomic_load_n(&wakeDhcpOk, __ATOMIC_RELAXED),
         __atomic_load_n(&fwFaultRecoveries, __ATOMIC_RELAXED),
+        __atomic_load_n(&reconnectTimeouts, __ATOMIC_RELAXED),
         rx, tx, ring, link, failDump, stallDump, message);
     if (n <= 0 || size_t(n) >= room) return 0;
     unsigned used = n;
@@ -550,7 +558,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
     auto controlReady = [&]() -> uint64_t {
         nw_control_stats stats{};
         nw_wifi_control_stats_get(&stats);
-        return stats.active_session;
+        return stats.active_session && stats.active_session == opd2404_wifi_control_ready()
+            ? stats.active_session : 0;
     };
     bool pciReady = trained;
     auto bringUpRadio = [&](bool isResume) -> bool {
@@ -736,7 +745,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
         wakeAuthCounted = false;
 
         postWakeReconnectAt = now + 2500;
-        postWakeDeadlineMs = now + 45000;
+        postWakeDeadlineMs = now + kReconnectWindowMs;
     };
 
     for (;;) {
@@ -835,10 +844,11 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         if (netAttached && opd2404_wifi_net_did_wake) opd2404_wifi_net_did_wake();
                         else nextNetAttachAt = nowSnap;
                         postWakeReconnectAt = nowSnap + 2500;
-                        postWakeDeadlineMs = nowSnap + 45000;
+                        postWakeDeadlineMs = nowSnap + kReconnectWindowMs;
                     }
                 }
                 if (!session) controlKickClient();
+                else if (netAttached && !stallStage) opd2404_wifi_net_service();
             }
             if (controlSession && !netAttached && nextNetAttachAt && nowSnap >= nextNetAttachAt) {
                 if (tryAttachNetwork()) {
@@ -850,6 +860,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
             if (controlSession && netAttached && postWakeReconnectAt && nowSnap >= postWakeReconnectAt) {
                 if (nowSnap >= postWakeDeadlineMs) {
                     postWakeReconnectAt = 0;
+                    __atomic_add_fetch(&reconnectTimeouts, 1u, __ATOMIC_RELAXED);
+                    IOLog("OPD2404 ath12k: reconnect deadline expired\n");
                 } else {
                     int step = kOpdWifiWakeDone;
                     if (opd2404_wifi_net_wake_reconnect_step) {
@@ -971,7 +983,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                     if (opd2404_wifi_stall_power(true, &stallToken)) {
                         __atomic_add_fetch(&stallRecoveries, 1u, __ATOMIC_RELAXED);
                         postWakeReconnectAt = nowSnap + 2500;
-                        postWakeDeadlineMs = nowSnap + 45000;
+                        postWakeDeadlineMs = nowSnap + kReconnectWindowMs;
                     }
                     stallStage = 0;
                 }
@@ -984,7 +996,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             nw_wifi_status station{};
             if (published) nw_wifi_status_get(&station);
             const bool idle = published && (station.state == NW_STA_IDLE || station.state == NW_STA_OFF);
-            const bool linked = published && station.state == NW_STA_UP;
+            const bool linked = published && station.state == NW_STA_UP && leaseSnapshot().up;
             unsigned maxMs = gMsiAttached ? 250u : (idle ? 4u : 1u);
             if (!gMsiAttached && (linked || idle)) {
                 const unsigned wake = __atomic_load_n(&wakeSignals, __ATOMIC_RELAXED);

@@ -6,7 +6,7 @@
  }
 +/* Retained in the signed binary so a reused addon cannot silently ignore the
 + * board's explicit WPA2/SAE selector. */
-+static const char opd2404_join_abi[] __attribute__((used)) = "opd2404-join-akm-v1";
++static const char opd2404_join_abi[] __attribute__((used)) = "opd2404-join-akm-v1;opd2404-wifi-v2-supplicant";
  static int join(struct wpa_supplicant *supplicant, const struct nw_control_view *event)
  {
    size_t ssid_length, password_length;
