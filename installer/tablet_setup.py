@@ -1858,8 +1858,8 @@ class TabletRuntime:
                                                           self.backup / boot.name, original[boot.name],
                                                           slot=self.slot))
         self._record_stage("boot_committed")
-        executor.mark_transaction_slot(tx, self.backup)
-        self._record_stage("boot_slot_marked")
+        outcome = tx.mark_slot(self.slot, self.backup)
+        self._record_stage("boot_slot_" + outcome)
         tx.finish()
 
     def _same_transaction_params(self, incoming: dict) -> bool:

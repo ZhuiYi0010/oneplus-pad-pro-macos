@@ -435,6 +435,44 @@ class _Transaction:
         if progress and name not in ("preflight", "complete"):
             progress("tx:" + name)
 
+    def mark_slot(self, slot, backup_dir=None):
+        """Only reuse a recorded, verified outcome. v0.6.14 could log a skipped write."""
+        _need(normalize_slot(slot) == self.slot, "标记槽位与事务不符")
+        part = slot_boot_partition(self.slot)
+        name = f"mark_{part}_successful"
+        done, details = self.state.completed_steps, self.state.details
+        if name in done and details.get(name) in ("marked", "already_marked"):
+            return details[name]
+        # Invalidate legacy success before the first new side effect. On retry
+        # never replay partitioning or erasure merely to verify a slot.
+        if name in done or "complete" in done:
+            done[:] = [step for step in done if step not in (name, "complete")]
+            self.state.save(self.work)
+
+        def mark():
+            # The tablet stages its boot image before creating the transaction.
+            # A retry can reach this point with a previously journalled commit.
+            expected = details.get("prepare_boot") or self.state.inputs.get(f"{part}.img")
+            _need(f"commit_{part}" in done and expected
+                  and self.t.digest(part, self.t.partition_size(part)) == expected,
+                  "启动镜像与事务记录不一致，拒绝标记")
+            marker = getattr(self.t, "mark_boot_slot_successful", None)
+            _need(callable(marker), "当前传输未提供启动槽双表验证")
+            changed = marker(self.slot, backup_dir=backup_dir)
+            _need(type(changed) is bool, "启动槽未完成双表校验")
+            details[name] = "marked" if changed else "already_marked"
+            details["boot_slot_changed"] = changed
+
+        try:
+            self.step(name, mark)
+        except Exception:
+            if name not in done:
+                details[name] = "failed"
+                with suppress(OSError):
+                    self.state.save(self.work)
+            raise
+        return details[name]
+
     def partition(self, target, *, on_gpt_written=None):
         def apply():
             self.state.details["writing_gpt"] = True
@@ -506,6 +544,8 @@ def _install(tx):
     folder = work / "backup"
     tx.start(plan.gpt, folder, dict(hashes, erase=erase, boot_mode=mode))
     if "complete" in tx.state.completed_steps:
+        if mode == "stage0":
+            tx.mark_slot(slot, folder)
         return tx.finish()
     tx.step("backup", lambda: _backup(t, folder, tx.info, tx.before, paths.get("stock_boot_backup")))
     table, original = _verify_backup(t, folder, tx.info, tx.before)
@@ -562,20 +602,8 @@ def _install(tx):
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
                                                            original[stock.name], slot=slot))
-        mark_transaction_slot(tx, folder)
+        tx.mark_slot(slot, folder)
     return tx.finish()
-
-
-def mark_transaction_slot(tx, backup_dir):
-    marker = getattr(tx.t, "mark_boot_slot_successful", None)
-    _need(callable(marker), "当前传输未提供启动槽双表验证")
-
-    def mark():
-        changed = marker(tx.slot, backup_dir=backup_dir)
-        _need(type(changed) is bool, "启动槽未完成双表校验")
-        tx.state.details["boot_slot_changed"] = changed
-
-    tx.step(f"mark_{slot_boot_partition(tx.slot)}_successful", mark)
 
 
 def _update(tx):
@@ -607,6 +635,8 @@ def _update(tx):
         inputs["previous_esp"] = _opt(opts, "previous_esp_digest")
     tx.start(tx.before, None, inputs)
     if "complete" in tx.state.completed_steps:
+        if update_boot:
+            tx.mark_slot(slot, work / "backup")
         return tx.finish()
     t.refresh(tx.before)
     _need(t.read_gpt() == _raw(tx.before), "更新前 GPT 不匹配")
@@ -731,7 +761,7 @@ def _commit_update(tx, changes):
         details.pop("writing_update", None)
         if slot_boot_partition(tx.slot) in sources:
             check_target()
-            mark_transaction_slot(tx, tx.work / "backup")
+            tx.mark_slot(tx.slot, tx.work / "backup")
         return tx.finish()
     except boot_slot.BootSlotDamagedError:
         # Leave the ESP (including boot-LUN backups) and all undo sources intact.
@@ -740,6 +770,11 @@ def _commit_update(tx, changes):
         details["rolling_back"] = True
         if "complete" in done:
             done.remove("complete")
+        mark = f"mark_{slot_boot_partition(tx.slot)}_successful"
+        if mark in done:
+            done.remove(mark)
+            details.pop(mark, None)
+            details.pop("boot_slot_changed", None)
         failures = []
         # Even if the RAM journal is full, do not skip the actual recovery.
         with suppress(OSError):
