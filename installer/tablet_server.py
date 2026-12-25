@@ -168,6 +168,33 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
         if verb == "info" and not rest:
             info = runtime.info() if runtime else {"model": "OPD2404", "soc": "SM8650"}
             return json.dumps(info, separators=(",", ":"))
+        if runtime and verb in ("undo-index", "undo-file", "undo-confirm"):
+            with runtime.undo_access() as (folder, index):
+                if verb == "undo-file":
+                    if rest not in index["files"]:
+                        raise ValueError("文件不在升级前镜像清单中")
+                    with (folder / rest).open("rb") as source, sending:
+                        receiving.set()
+                        _write(writer, f"DATA {index['files'][rest]['size']}\n".encode())
+                        while block := source.read(CHUNK):
+                            _write(writer, block)
+                            heartbeat()
+                    return "sent"
+                for name, entry in index["files"].items():
+                    digest = hashlib.sha256()
+                    with (folder / name).open("rb") as stream:
+                        while block := stream.read(CHUNK):
+                            digest.update(block)
+                            heartbeat()
+                    entry["sha256"] = digest.hexdigest()
+                if verb == "undo-index" and not rest:
+                    return json.dumps(index, separators=(",", ":"))
+                if verb != "undo-confirm" or json.loads(rest) != index:
+                    raise ValueError("未确认全部升级前镜像已导出")
+                heartbeat()
+                (folder / "exported").touch()
+                runtime.check_reboot()
+                return "verified"
         if verb == "recovery-index" and runtime and not rest:
             index = runtime.recovery_index()
             runtime.stage_sink = stages.append
@@ -240,6 +267,8 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     verb, _, rest = match[2].decode().partition(" ")
                     if verb == "reboot" and runtime and rest in ("", "normal", "fastboot"):
                         runtime.close()
+                        if hasattr(runtime, "check_reboot"):
+                            runtime.check_reboot()
                         reboot = rest or "normal"
                     else:
                         receiving.clear()

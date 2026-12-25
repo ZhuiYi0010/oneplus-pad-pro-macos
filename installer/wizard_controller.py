@@ -91,6 +91,14 @@ def probe_device():
     info.update(layout=layout.detect_layout(table), last_usable_lba=table.last_usable_lba,
                 userdata_first_lba=u_part.first_lba, userdata_index=u_part.index)
     if info["layout"] == "installed_v2":
+        if not pending:
+            try:
+                node = disk.check_esp_mapping(table)
+                tablet_setup.executor.require_install_commit(node, disk, table, info)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+                # Continue offering explicit factory recovery, never infer that
+                # an interrupted erase should be resumed automatically.
+                info["install_incomplete"] = True
         info.update(android_gib=u_part.size_bytes // GIB,
                     macos_gib=table.by_name("unixnu-data").size_bytes // GIB)
     return info
@@ -123,6 +131,10 @@ class WizardController:
         with self.lock:
             if self.screen == "host_usb" and screen != "host_usb":
                 return
+            if screen == "error":
+                undo = tablet_setup.undo_directory()
+                fields.update(disk_lock=tablet_setup.disk_lock_status(),
+                              undo_dir=str(undo or ""), rollback_pending=int(undo is not None))
             self.screen = screen
             try:
                 self.output.write(json_line(dict(screen=screen, **fields)))
@@ -158,7 +170,8 @@ class WizardController:
                   slot=info.get("current_slot") or "",
                   ota_snapshot=int(ota_blocked_welcome),
                   can_upgrade=int(installed and not info.get("ota_snapshot_unknown")
-                                  and not info.get("restore_gpt_pending")),
+                                  and not info.get("restore_gpt_pending") and not info.get("install_incomplete")),
+                  install_incomplete=int(bool(info.get("install_incomplete"))),
                   can_restore=int(installed))
 
     def _ota_blocked(self, *, allow_blank_restore: bool = False):
@@ -303,7 +316,8 @@ class WizardController:
         local = self.action in ("restore", "recover-gpt")
         self.show("confirm", action=self.action, keep_android=int(self.keep),
                   android_gib=self.android, macos_gib=self.macos, network_mode="local" if local else "wifi",
-                  ssid="" if local else self.ssid, proxy="" if local else self.proxy,
+                  ssid="" if local else self.ssid, selected_ssid="" if local else self.ssid,
+                  proxy="" if local else self.proxy,
                   account_user=self.account_user, account_password_set=int(bool(self.account_password)),
                   auto_login=int(self.auto_login))
 
@@ -388,6 +402,8 @@ class WizardController:
     def handle(self, event):
         if self.check_host():
             return
+        if self.screen == "error" and tablet_setup.undo_directory():
+            return
         self.beat()
         name = event.get("event")
         try:
@@ -409,6 +425,8 @@ class WizardController:
                     self.review()
                     return
                 self.action = action
+                if self.info.get("install_incomplete") and self.action != "restore":
+                    raise ValueError("新装提交状态未能确认，禁止普通升级，请先核实分区与引导")
                 if self.info.get("restore_gpt_pending") and self.action != "restore":
                     raise ValueError("检测到未完成的原厂 GPT 恢复，只能核实后继续恢复")
                 if self.kind == "installed_legacy":

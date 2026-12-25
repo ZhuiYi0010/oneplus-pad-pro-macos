@@ -319,10 +319,27 @@ class ReleaseTests(TempCase):
     def test_effective_kernel_args(self):
         text = BOOT_TOML.decode()
         self.assertEqual(prebuilt.audit_boot_config(text), text)
-        for invalid in ("", "ethernet=0", "opd2404-wifi-pcie=2", "wifi-aj=2", "gpu-addon=0"):
+        for invalid in ("", "ethernet=0", "opd2404-wifi-pcie=2", "wifi-aj=2", "gpu-addon=0",
+                        "wifi-fw=2", "gpu-addon=1", "pad-attempt=1"):
             conflict = text.replace("observe=1", "observe=1 " + invalid) if invalid else text.replace("observe=1", "observe=0")
             with self.subTest(invalid=invalid), self.assertRaises(prebuilt.ComplianceError):
                 prebuilt.audit_boot_config(conflict)
+
+        with self.assertRaises(prebuilt.ComplianceError):
+            prebuilt.audit_boot_config(text.replace(" gpu-addon=1", ""))
+
+    def test_final_tool_links(self):
+        regular = stat.S_IFREG | 0o755, 4
+        symlink = stat.S_IFLNK | 0o777
+        files = {"bin/mdeltree": (symlink, b"mcopy"), "bin/mcopy": regular,
+                 "bin/python3": (symlink, b"../usr/bin/python3.12"), "usr/bin/python3.12": regular}
+        for name in ("bin/mdeltree", "bin/python3"):
+            self.assertTrue(image._executable(files, name))
+        for target in (b"absent", b"mdeltree", b"../usr/bin/python3.12"):
+            files["bin/mdeltree"] = symlink, target
+            self.assertFalse(image._executable(files, "bin/mdeltree"))
+        files["usr/bin/python3.12"] = stat.S_IFREG | 0o644, 4
+        self.assertFalse(image._executable(files, "bin/python3"))
 
     def test_complete_release(self):
         manifest = release.build_release(**self.args)

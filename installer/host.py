@@ -555,6 +555,20 @@ class HostTransport:
             raise ValueError("分区超出内存读取限制")
         return self._shell(f"dd if={BY_NAME}{name} bs=1M status=none", timeout=180)
 
+    def update_blocks(self, name, size):
+        """Read a stable mapping in bounded pieces on a reconnected host."""
+        node = self._check_target(name)
+        if self.partition_size(name) != size or size % SECTOR:
+            raise ValueError("升级分区容量已变化")
+        stride = 8 << 20
+        for start in range(0, size, stride):
+            length = min(stride, size - start)
+            data = self._shell(f"dd if={node} bs={SECTOR} skip={start // SECTOR} "
+                               f"count={length // SECTOR} status=none", timeout=180)
+            if len(data) != length:
+                raise RuntimeError(f"{name} 残留分段读取不完整")
+            yield data
+
     def dump_esp(self, path):
         with path.open("wb") as stream:
             self._shell(f"dd if={BY_NAME}unixnu-boot bs=4M status=none", stdout=stream, timeout=600)

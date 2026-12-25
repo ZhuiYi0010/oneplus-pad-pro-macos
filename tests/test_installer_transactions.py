@@ -277,6 +277,26 @@ class Transactions(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b'{"serial":"different"}')
         self.assertEqual(self.t.events, [])
 
+    def test_reconnected_partial_update_requires_exact_provenance(self):
+        part = "macos_nvram"
+        sector = layout.SECTOR
+        before, after = self.base / "old", self.base / "new"
+        before.write_bytes(b"A" * (4 * sector))
+        after.write_bytes(b"B" * (4 * sector))
+
+        def verify(raw, writing=True, restoring=False):
+            self.t.update_blocks = lambda name, size: (raw[:sector], raw[sector:])
+            e._verify_interrupted_write(self.t, part, before, after, sha256(raw),
+                                        writing=writing, restoring=restoring)
+
+        verify(b"B" * (sector + 23) + b"A" * (3 * sector - 23))
+        verify((b"A" * sector + b"B" * (2 * sector) + b"A" * sector), restoring=True)
+        verify(b"A" * sector + b"B" * (3 * sector), writing=False, restoring=True)
+        with self.assertRaises(ValueError):
+            verify(b"B" * sector + b"A" * sector + b"B" * (2 * sector))
+        with self.assertRaises(ValueError):
+            verify(b"B" * sector + b"?" + b"A" * (3 * sector - 1))
+
     def test_update_rollback(self):
         self.install()
         self.t.events.clear()
