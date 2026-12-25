@@ -45,6 +45,7 @@ jobs:
           #include "boot/ui_assets.h"
           #include "userland/osk/OskPolicy.h"
           #include "userland/pad-companion/CompanionPolicy.h"
+          #include "userland/powerd/PowerPolicy.h"
           #include "userland/wifi-service/WifiProfile.h"
           #include "userland/wifi-service/DesktopGate.h"
           int main(void) { return 0; }
@@ -57,6 +58,7 @@ jobs:
           #include "boot/ui_assets.h"
           #include "userland/osk/OskPolicy.h"
           #include "userland/pad-companion/CompanionPolicy.h"
+          #include "userland/powerd/PowerPolicy.h"
           #include "userland/wifi-service/WifiProfile.h"
           #include "userland/wifi-service/DesktopGate.h"
           int main() { return 0; }

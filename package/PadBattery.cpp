@@ -190,8 +190,12 @@ public:
         flag("AppleRawExternalConnected", online);
         flag("FullyCharged", fullyCharged);
         setIsCharging(charging);
-        setCurrentCapacity((v[Capacity] + 50) / 100);
+        const uint32_t capPct = (v[Capacity] + 50) / 100;
+        const bool draining = (present && !charging && (!online || v[Current] > 50000));
+        setCurrentCapacity(capPct);
         setMaxCapacity(100);
+        setAtWarnLevel(draining && capPct <= 10);
+        setAtCriticalLevel(draining && capPct <= 2);
         setVoltage(v[Voltage] / 1000);
         // OnePlus reports negative battery current into the cell; IOKit expects positive.
         setAmperage(-(v[Current] / 1000));

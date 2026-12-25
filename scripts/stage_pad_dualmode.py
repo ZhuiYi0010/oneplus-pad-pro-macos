@@ -90,6 +90,11 @@ def stage_wifi_service_into_addon(files, extra_cdhashes, wifi_service_dir, requi
     return _stage_signed(files, extra_cdhashes, wifi_service_dir, required, wifi_svc, wifi_svc.RESOURCES)
 
 
+def stage_powerd_into_addon(files, extra_cdhashes, powerd_dir, required=False):
+    import build_pad_powerd as powerd
+    return _stage_signed(files, extra_cdhashes, powerd_dir, required, powerd, (powerd.PLIST,))
+
+
 def upgrade_nvram_proxy(data):
     """Expand volatile CHRP NVRAM bank to 32 KiB with both common and system partitions.
 
