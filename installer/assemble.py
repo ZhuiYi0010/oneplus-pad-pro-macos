@@ -535,12 +535,14 @@ def _compose_components(inputs, stage, *, install_id=None):
     hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
     listed = {h.lower() for h in hashes}
     from scripts.stage_pad_dualmode import (stage_boot_switch_into_addon, stage_companion_into_addon,
-                                            stage_osk_into_addon, stage_wifi_service_into_addon)
+                                            stage_osk_into_addon, stage_powerd_into_addon,
+                                            stage_wifi_service_into_addon)
     modes = {}
     for package, verify in (("boot-switch", stage_boot_switch_into_addon),
                             ("pad-companion", stage_companion_into_addon),
                             ("pad-osk", stage_osk_into_addon),
-                            ("wifi-service", stage_wifi_service_into_addon)):
+                            ("wifi-service", stage_wifi_service_into_addon),
+                            ("pad-powerd", stage_powerd_into_addon)):
         folder = stage / "userland" / package
         if folder.is_dir():
             verified = {}

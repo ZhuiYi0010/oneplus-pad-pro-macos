@@ -13,12 +13,12 @@
 #define OPD2404_PWR_WARN_PCT            10
 #define OPD2404_PWR_CRITICAL_PCT        3
 #define OPD2404_PWR_CONFIRM_SAMPLES     3u
+#define OPD2404_PWR_MIN_SAMPLE_GAP_MS   10000ULL
 #define OPD2404_PWR_WEAK_CHARGE_MS      30000ULL
 #define OPD2404_PWR_WAKE_GRACE_MS       90000ULL
 #define OPD2404_PWR_SLEEP_COOLDOWN_MS   120000ULL
 
 #define OPD2404_LPM_GPU_MAX_LEVEL       3
-#define OPD2404_LPM_PANEL_HZ            60
 
 enum PadPowerAction {
     PAD_PWR_ACTION_NONE  = 0,
@@ -44,6 +44,8 @@ typedef struct {
     uint64_t last_sleep_req_ms;
     bool has_sleep_req;
     unsigned critical_streak;
+    bool has_last_crit_sample;
+    uint64_t last_crit_sample_ms;
 } PadPowerGuard;
 
 typedef struct {
@@ -51,17 +53,16 @@ typedef struct {
     bool gpu_overridden;
     int saved_gpu_max_level;
     int applied_gpu_max_level;
-    bool panel_overridden;
-    int saved_panel_hz;
-    int applied_panel_hz;
 } PadLpmState;
 
 typedef struct {
+    bool target_active;
     bool write_gpu;
     int gpu_max_level;
-    bool write_panel;
-    int panel_hz;
-} PadLpmApply;
+    bool next_gpu_overridden;
+    int next_saved_gpu_max_level;
+    int next_applied_gpu_max_level;
+} PadLpmPlan;
 
 static inline void opd2404_power_guard_init(PadPowerGuard *g, uint64_t now_ms) {
     memset(g, 0, sizeof(*g));
@@ -73,6 +74,9 @@ static inline void opd2404_power_guard_on_wake(PadPowerGuard *g, uint64_t now_ms
     if (!g) return;
     g->last_wake_ms = now_ms;
     g->critical_streak = 0;
+    g->has_last_crit_sample = false;
+    g->weak_drain_active = false;
+    g->weak_drain_since_ms = 0;
 }
 
 /* 判定当前是否处于不可维持负载的净放电状态 */
@@ -97,7 +101,11 @@ static inline bool opd2404_power_is_draining(PadPowerGuard *g, const PadPowerSam
 
 static inline enum PadPowerAction opd2404_power_step(PadPowerGuard *g, const PadPowerSample *s) {
     if (!g || !s || !s->battery_present || s->percent < 0 || s->percent > 100) {
-        if (g) g->critical_streak = 0;
+        if (g) {
+            g->critical_streak = 0;
+            g->has_last_crit_sample = false;
+            g->weak_drain_active = false;
+        }
         return PAD_PWR_ACTION_NONE;
     }
     if (!g->initialized) {
@@ -107,6 +115,7 @@ static inline enum PadPowerAction opd2404_power_step(PadPowerGuard *g, const Pad
     bool draining = opd2404_power_is_draining(g, s);
     if (!draining) {
         g->critical_streak = 0;
+        g->has_last_crit_sample = false;
         if (s->percent > OPD2404_PWR_WARN_PCT) {
             g->warn_emitted = false;
         }
@@ -114,8 +123,16 @@ static inline enum PadPowerAction opd2404_power_step(PadPowerGuard *g, const Pad
     }
 
     if (s->percent <= OPD2404_PWR_CRITICAL_PCT) {
-        if (g->critical_streak < OPD2404_PWR_CONFIRM_SAMPLES) {
-            g->critical_streak++;
+        /* 限制最小确认采样间隔，防止短时多次电源通知在 1 秒内连打 3 次绕过防抖 */
+        bool allow_count = !g->has_last_crit_sample ||
+                           (s->now_ms >= g->last_crit_sample_ms &&
+                            s->now_ms - g->last_crit_sample_ms >= OPD2404_PWR_MIN_SAMPLE_GAP_MS);
+        if (allow_count) {
+            g->has_last_crit_sample = true;
+            g->last_crit_sample_ms = s->now_ms;
+            if (g->critical_streak < OPD2404_PWR_CONFIRM_SAMPLES) {
+                g->critical_streak++;
+            }
         }
         bool in_wake_grace = (s->now_ms >= g->last_wake_ms) &&
                              (s->now_ms - g->last_wake_ms < OPD2404_PWR_WAKE_GRACE_MS);
@@ -125,12 +142,14 @@ static inline enum PadPowerAction opd2404_power_step(PadPowerGuard *g, const Pad
             g->last_sleep_req_ms = s->now_ms;
             g->has_sleep_req = true;
             g->critical_streak = 0;
+            g->has_last_crit_sample = false;
             return PAD_PWR_ACTION_SLEEP;
         }
         return PAD_PWR_ACTION_NONE;
     }
 
     g->critical_streak = 0;
+    g->has_last_crit_sample = false;
     if (s->percent <= OPD2404_PWR_WARN_PCT) {
         if (!g->warn_emitted) {
             g->warn_emitted = true;
@@ -146,51 +165,54 @@ static inline void opd2404_lpm_init(PadLpmState *st) {
     memset(st, 0, sizeof(*st));
 }
 
-/* 计算进入/退出低电量模式时的 sysctl 写入计划，尊重用户原有更保守档位及 LPM 期间手动改动 */
-static inline PadLpmApply opd2404_lpm_plan(PadLpmState *st, bool enable,
-                                           bool have_gpu, int cur_gpu_max,
-                                           bool have_panel, int cur_panel_hz) {
-    PadLpmApply act;
-    memset(&act, 0, sizeof(act));
-    if (!st) return act;
+/*
+ * 纯计算低电量模式 GPU 限频计划（绝不提前修改内部状态，仅在 sysctl 写入成功后调用 opd2404_lpm_commit）。
+ * 注意：当前内核 hw.opd2404_panel_hz 写入非 0 值会关闭自适应刷新率且无法只读还原自动标志，
+ * 因此用户态仅无损联动确定可还原的 hw.opd2404_gpu_max_level。
+ */
+static inline PadLpmPlan opd2404_lpm_plan(const PadLpmState *st, bool enable,
+                                          bool have_gpu, int cur_gpu_max) {
+    PadLpmPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    if (!st) return plan;
+    plan.target_active = enable;
 
     if (enable) {
-        if (st->active) return act;
-        st->active = true;
-        st->gpu_overridden = false;
-        st->panel_overridden = false;
-
+        if (st->active) {
+            plan.next_gpu_overridden = st->gpu_overridden;
+            plan.next_saved_gpu_max_level = st->saved_gpu_max_level;
+            plan.next_applied_gpu_max_level = st->applied_gpu_max_level;
+            return plan;
+        }
         if (have_gpu && (cur_gpu_max == 0 || cur_gpu_max > OPD2404_LPM_GPU_MAX_LEVEL)) {
-            st->gpu_overridden = true;
-            st->saved_gpu_max_level = cur_gpu_max;
-            st->applied_gpu_max_level = OPD2404_LPM_GPU_MAX_LEVEL;
-            act.write_gpu = true;
-            act.gpu_max_level = OPD2404_LPM_GPU_MAX_LEVEL;
+            plan.write_gpu = true;
+            plan.gpu_max_level = OPD2404_LPM_GPU_MAX_LEVEL;
+            plan.next_gpu_overridden = true;
+            plan.next_saved_gpu_max_level = cur_gpu_max;
+            plan.next_applied_gpu_max_level = OPD2404_LPM_GPU_MAX_LEVEL;
         }
-        if (have_panel && (cur_panel_hz == 0 || cur_panel_hz > OPD2404_LPM_PANEL_HZ)) {
-            st->panel_overridden = true;
-            st->saved_panel_hz = cur_panel_hz;
-            st->applied_panel_hz = OPD2404_LPM_PANEL_HZ;
-            act.write_panel = true;
-            act.panel_hz = OPD2404_LPM_PANEL_HZ;
-        }
-        return act;
+        return plan;
     }
 
-    if (!st->active) return act;
-    st->active = false;
+    if (!st->active) return plan;
     /* 仅当当前值仍等于 LPM 施加值时才还原，防止覆盖用户在 LPM 期间手动调整的档位 */
     if (st->gpu_overridden && have_gpu && cur_gpu_max == st->applied_gpu_max_level) {
-        act.write_gpu = true;
-        act.gpu_max_level = st->saved_gpu_max_level;
+        plan.write_gpu = true;
+        plan.gpu_max_level = st->saved_gpu_max_level;
     }
-    if (st->panel_overridden && have_panel && cur_panel_hz == st->applied_panel_hz) {
-        act.write_panel = true;
-        act.panel_hz = st->saved_panel_hz;
+    return plan;
+}
+
+static inline void opd2404_lpm_commit(PadLpmState *st, const PadLpmPlan *plan, bool write_ok) {
+    if (!st || !plan) return;
+    if (plan->write_gpu && !write_ok) {
+        /* sysctl 写入失败时不提交状态，保留原始保存值以便下次通知或退出时安全重试 */
+        return;
     }
-    st->gpu_overridden = false;
-    st->panel_overridden = false;
-    return act;
+    st->active = plan->target_active;
+    st->gpu_overridden = plan->next_gpu_overridden;
+    st->saved_gpu_max_level = plan->next_saved_gpu_max_level;
+    st->applied_gpu_max_level = plan->next_applied_gpu_max_level;
 }
 
 #endif /* OPD2404_POWER_POLICY_H */

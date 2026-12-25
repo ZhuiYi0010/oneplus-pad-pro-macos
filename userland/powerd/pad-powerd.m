@@ -2,7 +2,7 @@
 /*
  * 一加平板 Pro（OPD2404 / OPD2403）电源与低电量模式守护进程（pad-powerd）。
  * - 监听 macOS 低电量模式（NSProcessInfoPowerStateDidChangeNotification），
- *   自动联动板级 GPU 性能上限（hw.opd2404_gpu_max_level）与面板刷新率（hw.opd2404_panel_hz），
+ *   自动联动板级 GPU 性能上限（hw.opd2404_gpu_max_level），不覆盖动态刷新率，
  *   并在退出低电量模式或进程终止时精准还原原始设定。
  * - 持续监控电池电量与净放电状态，在电量极低（<= 3%）连续确认且不在唤醒宽限期内时，
  *   先刷新文件系统缓存再触发系统睡眠（IOPMSleepSystem），保护 APFS 卷不因硬掉电损坏。
@@ -55,25 +55,22 @@ static bool write_sysctl_int(const char *name, int val) {
 }
 
 static void apply_lpm_state(bool enabled) {
-    int curGpu = 0, curPanel = 0;
+    int curGpu = 0;
     bool haveGpu = read_sysctl_int("hw.opd2404_gpu_max_level", &curGpu);
-    bool havePanel = read_sysctl_int("hw.opd2404_panel_hz", &curPanel);
 
-    /* 若未来内核导出统一 hw.opd2404_lpm，也顺带同步写入 */
+    /* 若内核导出统一 hw.opd2404_lpm，同步写入 */
     int lpmFlag = enabled ? 1 : 0;
     (void)write_sysctl_int("hw.opd2404_lpm", lpmFlag);
 
-    PadLpmApply act = opd2404_lpm_plan(&gLpm, enabled, haveGpu, curGpu, havePanel, curPanel);
-    if (act.write_gpu) {
-        if (write_sysctl_int("hw.opd2404_gpu_max_level", act.gpu_max_level)) {
-            os_log(gLog, "低电量联动：设置 GPU 上限档位 -> %d（原值 %d）", act.gpu_max_level, curGpu);
+    PadLpmPlan plan = opd2404_lpm_plan(&gLpm, enabled, haveGpu, curGpu);
+    bool writeOk = true;
+    if (plan.write_gpu) {
+        writeOk = write_sysctl_int("hw.opd2404_gpu_max_level", plan.gpu_max_level);
+        if (writeOk) {
+            os_log(gLog, "低电量联动：设置 GPU 上限档位 -> %d（原值 %d）", plan.gpu_max_level, curGpu);
         }
     }
-    if (act.write_panel) {
-        if (write_sysctl_int("hw.opd2404_panel_hz", act.panel_hz)) {
-            os_log(gLog, "低电量联动：设置屏幕刷新率 -> %d Hz（原值 %d）", act.panel_hz, curPanel);
-        }
-    }
+    opd2404_lpm_commit(&gLpm, &plan, writeOk);
 }
 
 static PadPowerSample read_power_sample(void) {
@@ -163,7 +160,7 @@ static void system_power_callback(void *refCon, io_service_t service, natural_t 
 }
 
 static void install_signal_source(int sig, dispatch_source_t *outSource) {
-    signal(sig, SIG_IGN);
+    void (*prev)(int) = signal(sig, SIG_IGN);
     dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sig, 0,
                                                    dispatch_get_main_queue());
     if (src) {
@@ -172,6 +169,9 @@ static void install_signal_source(int sig, dispatch_source_t *outSource) {
             CFRunLoopStop(CFRunLoopGetMain());
         });
         dispatch_resume(src);
+    } else {
+        /* 创建信号源失败时恢复原有信号处理方式，避免进程无法响应终止信号 */
+        signal(sig, prev);
     }
     if (outSource) *outSource = src;
 }

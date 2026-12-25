@@ -166,6 +166,8 @@ public:
                 clearReading(field);
                 if (pack0) pack0->removeProperty(field);
             }
+            setAtWarnLevel(false);
+            setAtCriticalLevel(false);
             updateStatus();
         }
     }

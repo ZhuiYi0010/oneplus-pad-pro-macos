@@ -205,6 +205,8 @@ def main() -> None:
     ap.add_argument("--require-osk", action="store_true")
     ap.add_argument("--wifi-service", type=Path, default=ROOT / "out/power-caihong/wifi-service")
     ap.add_argument("--require-wifi-service", action="store_true")
+    ap.add_argument("--powerd", type=Path, default=ROOT / "out/power-caihong/pad-powerd")
+    ap.add_argument("--require-powerd", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
@@ -375,6 +377,9 @@ def main() -> None:
         wifi_service = stage_wifi_service_into_addon(files, extra_cdhashes, args.wifi_service, args.require_wifi_service)
         if wifi_service:
             payload.update(wifi_service_sha256=wifi_service["sha256"], wifi_service_cdhash=wifi_service["cdhash"])
+        powerd = stage_powerd_into_addon(files, extra_cdhashes, args.powerd, args.require_powerd)
+        if powerd:
+            payload.update(powerd_sha256=powerd["sha256"], powerd_cdhash=powerd["cdhash"])
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")
