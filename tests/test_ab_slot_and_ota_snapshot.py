@@ -199,6 +199,51 @@ class SlotTransactions(unittest.TestCase):
         self.assertIn("mark_boot_b_successful", state.completed_steps)
         self.assertIs(state.details["boot_slot_changed"], False)
 
+    def test_legacy_false_success_rechecks_only_boot_slot(self):
+        state = e.cmd_install(self.disk, self.opts)
+        marker = self.disk.mark_boot_slot_successful = Mock(return_value=False)
+        self.disk.events.clear()
+        key = "mark_boot_b_successful"
+        del state.details[key]
+        state.details.pop("boot_slot_changed")
+        state.save(self.opts["work"])
+        resumed = e.cmd_install(self.disk, self.opts)
+        self.assertEqual(resumed.details[key], "already_marked")
+        self.assertIn("complete", resumed.completed_steps)
+        self.assertEqual(self.disk.events, [])
+        e.cmd_install(self.disk, self.opts)
+        marker.assert_called_once_with("b", backup_dir=self.backup)
+
+    def test_failed_marker_retry_refuses_changed_boot(self):
+        marker = self.disk.mark_boot_slot_successful = Mock(return_value=None)
+        with self.assertRaisesRegex(ValueError, "未完成双表校验"):
+            e.cmd_install(self.disk, self.opts)
+        self.disk.events.clear()
+        self.disk.parts["boot_b"] = self.original["boot_b"]
+        with self.assertRaisesRegex(ValueError, "启动镜像与事务记录"):
+            e.cmd_install(self.disk, self.opts)
+        marker.assert_called_once()
+        state = e.InstallState.load(self.opts["work"])
+        self.assertEqual(state.details["mark_boot_b_successful"], "failed")
+        self.assertNotIn("complete", state.completed_steps)
+        self.assertEqual(self.disk.events, [])
+
+    def test_legacy_upgrade_rechecks_skipped_marker_without_rewriting(self):
+        e.cmd_install(self.disk, self.opts)
+        opts = dict(self.opts, update_boot=True)
+        state = e.cmd_update(self.disk, opts)
+        key = "mark_boot_b_successful"
+        state.completed_steps.remove(key)
+        state.details[key] = "skipped"
+        state.save(opts["work"])
+        marker = self.disk.mark_boot_slot_successful = Mock(return_value=True)
+        self.disk.events.clear()
+        resumed = e.cmd_update(self.disk, opts)
+        marker.assert_called_once_with("b", backup_dir=self.backup)
+        self.assertEqual(resumed.details[key], "marked")
+        self.assertIn("complete", resumed.completed_steps)
+        self.assertEqual(self.disk.events, [])
+
     def test_upgrade_rolls_back_on_marker_error_but_freezes_on_gpt_damage(self):
         e.cmd_install(self.disk, self.opts)
         before = self.disk.parts.copy()

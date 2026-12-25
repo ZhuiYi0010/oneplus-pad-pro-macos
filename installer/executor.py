@@ -493,6 +493,68 @@ class _Transaction:
         if progress and name not in ("preflight", "complete"):
             progress("tx:" + name)
 
+    def mark_slot(self, slot, backup_dir=None):
+        """Read actual boot data before repairing an old journal or committing a slot."""
+        _need(normalize_slot(slot) == self.slot, "标记槽位与事务不符")
+        part = slot_boot_partition(self.slot)
+        name = f"mark_{part}_successful"
+        done, details = self.state.completed_steps, self.state.details
+        expected = details.get("prepare_boot") or self.state.inputs.get(f"{part}.img")
+        _need(f"commit_{part}" in done and expected
+              and self.t.digest(part, self.t.partition_size(part)) == expected,
+              "启动镜像与事务记录不一致，拒绝标记")
+        verified = name in done and details.get(name) in ("marked", "already_marked")
+        if "complete" in done and verified and not details.get("slot_commit_pending"):
+            # Completed transactions are read-only. Never trust a step name
+            # alone, and never rewrite partitions to fix a stale completion.
+            verify = getattr(self.t, "verify_boot_success", None)
+            if verify:
+                verify(self.slot)
+            return details[name]
+
+        marker = getattr(self.t, "mark_boot_slot_successful", None)
+        _need(callable(marker), "当前传输未提供启动槽双表验证")
+        pending = details.get("slot_commit_pending") or name in done or "complete" in done
+        describe = getattr(self.t, "describe_boot_slot", None)
+        if describe:
+            live = describe(self.slot)
+            intent = details.setdefault("slot_intent", dict(live, backup=str(backup_dir)))
+            _need(live["before"] in (intent["before"], intent["after"])
+                  and live["after"] == intent["after"], "引导盘与事务的原值和目标值均不符")
+
+        # Invalidate skipped legacy results and persist both table digests
+        # before any side effect. Preserve the boot commit and erase steps.
+        done[:] = [step for step in done if step not in (name, "complete")]
+        details["slot_commit_pending"] = True
+        try:
+            self.state.save(self.work)
+        except BaseException:
+            if not pending:
+                details.pop("slot_commit_pending", None)
+            raise
+        try:
+            changed = marker(self.slot, backup_dir=backup_dir)
+            _need(type(changed) is bool, "启动槽未完成双表校验")
+            if describe:
+                _need(describe(self.slot)["before"] == intent["after"], "启动槽提交后双表与记录不匹配")
+        except boot_slot.BootSlotDamagedError:
+            raise
+        except BaseException:
+            # An interrupt can arrive after verified hardware I/O. Only an
+            # unchanged original pair permits undo of the earlier partitions.
+            if not pending and (not describe or describe(self.slot)["before"] == intent["before"]):
+                details.pop("slot_commit_pending", None)
+            details[name] = "failed"
+            with suppress(OSError):
+                self.state.save(self.work)
+            raise
+        details["boot_slot_changed"] = changed or (verified and details.get("boot_slot_changed", False))
+        details[name] = "marked" if details["boot_slot_changed"] else "already_marked"
+        done.append(name)
+        details.pop("slot_commit_pending", None)
+        self.state.save(self.work)
+        return details[name]
+
     def partition(self, target, *, on_gpt_written=None):
         def apply():
             self.state.details["writing_gpt"] = True
@@ -515,19 +577,14 @@ class _Transaction:
         return digest
 
     def confirmed(self):
+        if "complete" not in self.state.completed_steps:
+            return self.finish()  # A legacy slot outcome was just repaired.
         print(self.operation, "上次事务已完成，已复核分区表和引导文件，未重复写入")
         return self.state
 
-    def check_outputs(self, esp_hash, boot_hash=None):
+    def check_outputs(self, esp_hash):
         _need(esp_hash and self.t.digest("unixnu-boot", self.t.partition_size("unixnu-boot")) == esp_hash,
               "历史记录与当前启动卷不符，需先核实已安装版本")
-        if boot_hash:
-            part = slot_boot_partition(self.slot)
-            _need(self.t.digest(part, self.t.partition_size(part)) == boot_hash,
-                  f"历史记录与当前 {part} 不符")
-            verify = getattr(self.t, "verify_boot_success", None)
-            if verify:
-                verify(self.slot)
         guard = boot_guard.load(_full_read(self.t, "macos_nvram"))
         _need(guard.slot >= 0, "启动守卫无有效记录，请先检查当前安装")
 
@@ -582,10 +639,11 @@ def _install(tx):
     folder = work / "backup"
     tx.start(plan.gpt, folder, dict(hashes, erase=erase, boot_mode=mode))
     if "complete" in tx.state.completed_steps:
-        _need(mode != "stage0" or tx.state.details.get("prepare_boot"), "缺少历史引导摘要")
-        tx.check_outputs(tx.state.details.get("prepare_esp"), tx.state.details.get("prepare_boot"))
+        tx.check_outputs(tx.state.details.get("prepare_esp"))
         _need(t.digest("unixnu-root", paths["root_image"].stat().st_size) == hashes["root_image"],
               "已安装根卷内容与原镜像不符")
+        if mode == "stage0":
+            tx.mark_slot(slot, folder)
         return tx.confirmed()
     tx.step("backup", lambda: _backup(t, folder, tx.info, tx.before, paths.get("stock_boot_backup")))
     table, original = _verify_backup(t, folder, tx.info, tx.before)
@@ -643,50 +701,8 @@ def _install(tx):
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
                                                            original[stock.name], slot=slot))
-        mark_transaction_slot(tx, folder)
+        tx.mark_slot(slot, folder)
     return tx.finish()
-
-
-def mark_transaction_slot(tx, backup_dir):
-    marker = getattr(tx.t, "mark_boot_slot_successful", None)
-    _need(callable(marker), "当前传输未提供启动槽双表验证")
-
-    # Save intent before the last hardware operation. A stale completion
-    # record never substitutes for re-reading both GPT copies on resume.
-    state = tx.state
-    step = f"mark_{slot_boot_partition(tx.slot)}_successful"
-    pending = state.details.get("slot_commit_pending") or step in state.completed_steps
-    describe = getattr(tx.t, "describe_boot_slot", None)
-    if describe:
-        live = describe(tx.slot)
-        intent = state.details.setdefault("slot_intent", dict(live, backup=str(backup_dir)))
-        _need(live["before"] in (intent["before"], intent["after"])
-              and live["after"] == intent["after"], "引导盘与事务的原值和目标值均不符")
-    if not pending:
-        state.details["slot_commit_pending"] = True
-        try:
-            state.save(tx.work)
-        except BaseException:
-            state.details.pop("slot_commit_pending", None)
-            raise
-    try:
-        changed = marker(tx.slot, backup_dir=backup_dir)
-    except boot_slot.BootSlotDamagedError:
-        raise
-    except BaseException:
-        # An interrupt may also land between verified I/O and return to Python.
-        # Never undo ESP on an unknown outcome or an already committed slot.
-        if not pending and (not describe or describe(tx.slot)["before"] == intent["before"]):
-            state.details.pop("slot_commit_pending", None)
-        raise
-    _need(type(changed) is bool, "启动槽未完成双表校验")
-    if describe:
-        _need(describe(tx.slot)["before"] == intent["after"], "启动槽提交后双表与记录不匹配")
-    state.details["boot_slot_changed"] = changed or state.details.get("boot_slot_changed", False)
-    if step not in state.completed_steps:
-        state.completed_steps.append(step)
-    state.details.pop("slot_commit_pending", None)
-    state.save(tx.work)
 
 
 INSTALL_RECEIPT_FORMAT = "opd2404-install-gpt-v1"
@@ -746,9 +762,9 @@ def _update(tx):
         inputs["previous_esp"] = _opt(opts, "previous_esp_digest")
     tx.start(tx.before, None, inputs)
     if "complete" in tx.state.completed_steps:
-        _need(not update_boot or tx.state.details.get("prepare_boot"), "缺少历史引导摘要")
-        tx.check_outputs(inputs["esp_image"] if "previous_esp" in inputs else tx.state.details.get("prepare_esp"),
-                         tx.state.details.get("prepare_boot"))
+        tx.check_outputs(inputs["esp_image"] if "previous_esp" in inputs else tx.state.details.get("prepare_esp"))
+        if update_boot:
+            tx.mark_slot(slot, work / "backup")
         return tx.confirmed()
     verify_install_boot(tx.info, _stock(_full_read(t, boot_part)))
     t.refresh(tx.before)
@@ -885,8 +901,11 @@ def _commit_update(tx, changes):
             writing = None
         details.pop("writing_update", None)
         if slot_boot_partition(tx.slot) in sources:
+            active = slot_boot_partition(tx.slot)
+            wanted = next(item[-1] for item in changes if item[1] == active)
+            _need(details.setdefault("prepare_boot", wanted) == wanted, "升级启动摘要与日志不一致")
             check_target()
-            mark_transaction_slot(tx, tx.work / "backup")
+            tx.mark_slot(tx.slot, tx.work / "backup")
         return tx.finish()
     except boot_slot.BootSlotDamagedError:
         # Leave the ESP (including boot-LUN backups) and all undo sources intact.
@@ -898,6 +917,11 @@ def _commit_update(tx, changes):
         details["rolling_back"] = True
         if "complete" in done:
             done.remove("complete")
+        mark = f"mark_{slot_boot_partition(tx.slot)}_successful"
+        if mark in done:
+            done.remove(mark)
+            details.pop(mark, None)
+            details.pop("boot_slot_changed", None)
         failures = []
         # Even if the RAM journal is full, do not skip the actual recovery.
         with suppress(OSError):
@@ -928,6 +952,7 @@ def _commit_update(tx, changes):
         if not failures:
             details.pop("writing_update", None)
             details.pop("rolling_back", None)
+            details.pop("slot_intent", None)
             release = _opt(tx.opts, "finish_undo")
             if release:
                 release()
