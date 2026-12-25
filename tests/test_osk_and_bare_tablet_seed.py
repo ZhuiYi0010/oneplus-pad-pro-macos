@@ -285,9 +285,11 @@ class TabletTests(unittest.TestCase):
                                 encoding="utf-8", stdout=subprocess.PIPE, timeout=30, check=True)
         ready, *messages = map(json.loads, result.stdout.splitlines())
         self.assertEqual(ready["event"], "ready")
-        self.assertEqual(messages, [dict(event=event, account_user="pa", account_password="oneplus",
-                                         auto_login=auto) for event, auto in
-                                    (("set_account", 1), ("set_account", 0), ("confirm", 0))])
+        self.assertEqual(messages, [
+            dict(event="set_account", account_user="pa", account_password="oneplus", auto_login=1),
+            dict(event="set_account", account_user="pa", account_password="oneplus", auto_login=0),
+            dict(event="confirm", account_user="pa", account_password="oneplus", auto_login=0, language="zh-Hans"),
+        ])
         pixels = (self.root / "confirm.ppm").read_bytes()
         self.assertTrue(pixels.startswith(b"P6\n1600 1060\n255\n"))
         self.assertEqual(len(pixels.split(b"\n", 3)[-1]), 1600 * 1060 * 3)
