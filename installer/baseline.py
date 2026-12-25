@@ -21,6 +21,15 @@ OTA_UNKNOWN_MESSAGE = "无法读取 metadata 分区以确认系统 OTA 快照状
 _MAX_MANIFEST = 64 << 20
 _NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
 _SLOT_ARG_RE = re.compile(r"\b(?:androidboot|oplusboot)\.(?:slot_suffix|slot)=([^\s\"']+)")
+_SAFE_OTA_WORDS = frozenset({"", "none", "merged", "merge_completed", "merge-completed", "cancelled", "0", "false"})
+_ACTIVE_OTA_RE = re.compile(
+    r"(?<![a-z])(?:merging|unverified|initiated|snapshotted|cow|pending|"
+    r"merge[-_ ](?:needs[-_ ]reboot|failed|in[-_ ]progress))(?![a-z])",
+    re.I,
+)
+# AOSP android.snapshot.UpdateState (system/core/fs_mgr/libsnapshot/android/snapshot/snapshot.proto)
+_PROTO_OTA_SAFE_STATES = frozenset({0, 5, 7})       # None=0, MergeCompleted=5, Cancelled=7
+_PROTO_OTA_ACTIVE_STATES = frozenset({1, 2, 3, 4, 6})  # Initiated=1, Unverified=2, Merging=3, MergeNeedsReboot=4, MergeFailed=6
 
 
 def normalize_slot(value):
@@ -54,35 +63,175 @@ def parse_active_slot_from_cmdline(text, *, strict=False, default="a"):
     return normalize_slot(default)
 
 
-def detect_ota_snapshot_state(*, mapper_entries=(), dm_statuses=(), ota_state_text="",
-                              snapshot_files=(), merge_state_prop="") -> bool:
+def _parse_proto_snapshot_status(raw: bytes) -> tuple[bool, bool] | None:
+    """尝试按 AOSP SnapshotUpdateStatus Protobuf wire-format 完整解析状态字节。"""
+    pos = 0
+    end = len(raw)
+    state_val: int | None = None
+    sectors_allocated = 0
+    saw_field = False
+    try:
+        while pos < end:
+            key, pos = _varint(raw, pos)
+            field_id, wire = divmod(key, 8)
+            if not 0 < field_id < (1 << 29):
+                return None
+            saw_field = True
+            if wire == 0:
+                val, pos = _varint(raw, pos)
+                if field_id == 1:
+                    state_val = val
+                elif field_id == 2:
+                    sectors_allocated = val
+            elif wire == 1:
+                if pos + 8 > end:
+                    return None
+                pos += 8
+            elif wire == 2:
+                size, pos = _varint(raw, pos)
+                if size > end - pos:
+                    return None
+                pos += size
+            elif wire == 5:
+                if pos + 4 > end:
+                    return None
+                pos += 4
+            else:
+                return None
+    except ValueError:
+        return None
+    if not saw_field:
+        return False, False
+    if state_val in _PROTO_OTA_ACTIVE_STATES:
+        return True, False
+    if state_val in _PROTO_OTA_SAFE_STATES:
+        if state_val == 0 and sectors_allocated > 0:
+            return True, False
+        return False, False
+    if state_val is None and sectors_allocated > 0:
+        return True, False
+    return None
+
+
+def parse_ota_state_bytes(raw: bytes | str | None) -> tuple[bool, bool]:
+    """三态解析 /metadata/ota/state 或 merge_state，返回 (pending, unknown)。"""
+    if raw is None:
+        return False, False
+    data = raw.encode("utf-8", errors="surrogateescape") if isinstance(raw, str) else bytes(raw)
+    if not data or not data.strip():
+        return False, False
+    # 先尝试无二进制控制字符的纯文本格式（兼容旧版文本状态与键值行）
+    trimmed = data.rstrip(b"\x00")
+    try:
+        text = trimmed.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None and not any(ord(ch) < 0x20 and ch not in "\r\n\t" for ch in text):
+        cleaned = text.strip()
+        if not cleaned:
+            return False, False
+        lowered = cleaned.lower()
+        for prefix in ("state=", "merge_state=", "status="):
+            if lowered.startswith(prefix):
+                lowered = lowered[len(prefix):].strip()
+                break
+        if lowered in _SAFE_OTA_WORDS:
+            return False, False
+        if _ACTIVE_OTA_RE.search(cleaned):
+            return True, False
+    # 再按 AOSP libsnapshot Protobuf SnapshotUpdateStatus wire-format 解析
+    proto_res = _parse_proto_snapshot_status(data)
+    if proto_res is not None:
+        return proto_res
+    # 非空但既不是已知安全/活跃文本，也不是合法 SnapshotUpdateStatus 消息：按未知阻断
+    return False, True
+
+
+def inspect_ota_snapshot_state(*, mapper_entries=(), dm_statuses=(), ota_state_text="",
+                               ota_state_bytes: bytes | None = None,
+                               merge_state_bytes: bytes | None = None,
+                               snapshot_files=(), merge_state_prop="") -> tuple[bool, bool]:
+    """返回 (ota_snapshot_pending, ota_snapshot_unknown)。"""
     for entry in mapper_entries:
         name = str(entry).strip().lower()
         if name == "cow" or name.endswith("-cow") or "-cow-" in name:
-            return True
+            return True, False
     if any(re.search(r"\b(?:snapshot(?:-merge)?|snapuserd)\b", line, re.I) for line in dm_statuses):
-        return True
-    if merge_state_prop.strip().lower() not in ("", "none", "merged", "cancelled", "0", "false"):
-        return True
+        return True, False
+    if merge_state_prop.strip().lower() not in _SAFE_OTA_WORDS:
+        return True, False
     if any(Path(name).name and not Path(name).name.startswith(".") for name in snapshot_files):
-        return True
-    return bool(re.search(r"(?<![a-z])(?:merging|unverified|initiated|snapshotted|cow|pending|"
-                          r"merge[-_ ](?:needs[-_ ]reboot|failed|in[-_ ]progress))(?![a-z])",
-                          ota_state_text, re.I))
+        return True, False
+    unknown = False
+    for candidate in (ota_state_text, ota_state_bytes, merge_state_bytes):
+        if not candidate:
+            continue
+        p_flag, u_flag = parse_ota_state_bytes(candidate)
+        if p_flag:
+            return True, False
+        if u_flag:
+            unknown = True
+    return False, unknown
 
 
-def android_ota_snapshot_pending(props, mapper_listing="", *, active_cow_entries=None,
-                                 ota_state_text="", snapshot_files=(), root_verified=False):
+def detect_ota_snapshot_state(*, mapper_entries=(), dm_statuses=(), ota_state_text="",
+                              ota_state_bytes: bytes | None = None,
+                              merge_state_bytes: bytes | None = None,
+                              snapshot_files=(), merge_state_prop="") -> bool:
+    pending, unknown = inspect_ota_snapshot_state(
+        mapper_entries=mapper_entries,
+        dm_statuses=dm_statuses,
+        ota_state_text=ota_state_text,
+        ota_state_bytes=ota_state_bytes,
+        merge_state_bytes=merge_state_bytes,
+        snapshot_files=snapshot_files,
+        merge_state_prop=merge_state_prop,
+    )
+    return pending or unknown
+
+
+def inspect_android_ota_snapshot(props, mapper_listing="", *, active_cow_entries=None,
+                                 ota_state_text="", ota_state_bytes: bytes | None = None,
+                                 merge_state_bytes: bytes | None = None,
+                                 snapshot_files=(), root_verified=False,
+                                 metadata_unreadable=False) -> tuple[bool, bool]:
     # 两个属性可能同时存在，其中一个为 none 不能掩盖另一个的合并状态。
     if any(detect_ota_snapshot_state(merge_state_prop=props.get(key, ""))
            for key in ("ro.virtual_ab.merge_state", "sys.snapshot.merge_state")):
-        return True
+        return True, False
     if any(props.get(key) == "running" for key in ("init.svc.snapuserd", "init.svc.snapuserd_proxy")):
-        return True
+        return True, False
     if root_verified:
-        return detect_ota_snapshot_state(mapper_entries=active_cow_entries or (),
-                                         ota_state_text=ota_state_text, snapshot_files=snapshot_files)
-    return detect_ota_snapshot_state(mapper_entries=mapper_listing.splitlines())
+        pending, unknown = inspect_ota_snapshot_state(
+            mapper_entries=active_cow_entries or (),
+            ota_state_text=ota_state_text,
+            ota_state_bytes=ota_state_bytes,
+            merge_state_bytes=merge_state_bytes,
+            snapshot_files=snapshot_files,
+        )
+        if pending:
+            return True, False
+        return False, bool(unknown or metadata_unreadable)
+    return detect_ota_snapshot_state(mapper_entries=mapper_listing.splitlines()), False
+
+
+def android_ota_snapshot_pending(props, mapper_listing="", *, active_cow_entries=None,
+                                 ota_state_text="", ota_state_bytes: bytes | None = None,
+                                 merge_state_bytes: bytes | None = None,
+                                 snapshot_files=(), root_verified=False,
+                                 metadata_unreadable=False):
+    pending, unknown = inspect_android_ota_snapshot(
+        props,
+        mapper_listing,
+        active_cow_entries=active_cow_entries,
+        ota_state_text=ota_state_text,
+        ota_state_bytes=ota_state_bytes,
+        merge_state_bytes=merge_state_bytes,
+        snapshot_files=snapshot_files,
+        root_verified=root_verified,
+        metadata_unreadable=metadata_unreadable,
+    )
+    return pending or unknown
 
 
 @dataclass(frozen=True)

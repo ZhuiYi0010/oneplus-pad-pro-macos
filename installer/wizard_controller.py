@@ -24,7 +24,7 @@ GIB = layout.GIB
 HOST = Path("/run/installer-host")
 
 
-def parse_scan(text):
+def parse_scan(text, limit=12):
     """按信号取每个可显示 SSID 的最强接入点，保留名称中的空格。"""
     found = {}
     for block in re.split(r"(?m)^BSS\s+", text)[1:]:
@@ -43,7 +43,7 @@ def parse_scan(text):
         secure = bool(re.search(r"(?m)^\s*(?:RSN:|WPA:|capability:.*\bPrivacy\b)", block))
         if ssid not in found or strength > found[ssid]["signal"]:
             found[ssid] = dict(ssid=ssid, signal=strength, secure=int(secure))
-    return sorted(found.values(), key=lambda item: -item["signal"])[:5]
+    return sorted(found.values(), key=lambda item: -item["signal"])[:limit]
 
 
 def check_proxy(value, dial=socket.create_connection):
@@ -215,14 +215,22 @@ class WizardController:
         self.network()
 
     def join(self, event):
-        ssid = event["ssid"]
-        if not any(item["ssid"] == ssid for item in self.networks):
+        ssid = str(event.get("ssid") or "")
+        raw_ssid = ssid.encode("utf-8")
+        if not (1 <= len(raw_ssid) <= 32) or not ssid.isprintable():
             self.network("ssid_unavailable")
+            return
+        psk = event.get("psk") or None
+        try:
+            # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
+            tablet_setup.wifi_config(ssid, psk)
+        except ValueError:
+            self.network("join_failed")
             return
         self.network("connecting")
         try:
             if ssid != self.ssid:
-                self.connect(ssid, event.get("psk") or None)
+                self.connect(ssid, psk)
                 self.ssid = ssid
         except (OSError, ValueError, subprocess.SubprocessError):
             self.network("join_failed")

@@ -21,6 +21,13 @@ import zipfile
 from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
+from tests.synthetic_fixtures import (
+    make_valid_adt_template,
+    make_valid_gmu_fw,
+    make_valid_nt36532_fw,
+    make_valid_sqe_fw,
+    make_valid_zap_fw,
+)
 from tests.test_prebuilt_compliance import LocalHTTPServer
 
 
@@ -284,13 +291,13 @@ class AppleTests(unittest.TestCase):
         self.assertEqual(second.read_bytes(), b"old2")
 
     def test_upgrade_local_runner(self):
-        # 用合成数据代替设备输入，只替换依赖 Linux 工具链或真实镜像的边界。
+        # 用合成数据代替设备输入，并验证升级优先继承旧 ESP 已安装的既有非零 unique-chip-id。
         dirs = {name: self.base / name for name in ("boot", "kernel", "userland")}
         for folder in dirs.values():
             folder.mkdir()
         boot, userland = dirs["boot"], dirs["userland"]
-        (boot / "kernel.macho.adt").write_bytes(bytes(128))
-        slots = dict(wifi_mac=[0], bt_mac=[6], board_serial=[12], mlb=[24], system_uuid=[48], unique_chip_id=[88])
+        adt_tpl, slots = make_valid_adt_template()
+        (boot / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot / "identity-offsets.json").write_text(json.dumps(slots))
         (boot / "unixnu.toml").write_text('version = "new"')
         (dirs["kernel"] / "mach.native").write_bytes(b"native")
@@ -310,6 +317,8 @@ class AppleTests(unittest.TestCase):
         (work / "boot.fat").write_bytes(b"old")
         plan = a.plan_assembly(release, cache, work, mode="upgrade", serial="mock-alpha", firmware_dir=vendor)
         policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
+        legacy_ecid = bytes.fromhex("0102030405060708")
+        old_installed_adt, _ = make_valid_adt_template(chip_id_bytes=legacy_ecid)
 
         def native(command, **kwargs):
             if command[0] == "mkfs.fat":
@@ -320,19 +329,31 @@ class AppleTests(unittest.TestCase):
                 self.assertEqual((old / "kernel.macho.vroot").read_bytes(), policy)
                 payload = efi / "UniXNU/Payloads"
                 adt = (payload / "kernel.macho.adt").read_bytes()
-                self.assertEqual(adt[12:24].decode(), plan.identity["board_serial"])
+                nodes = {}
+                self.assertEqual(a._walk_adt(adt, 0, (), nodes)[0], len(adt))
+                sn_off, sn_len = nodes[()][3]["serial-number"]
+                self.assertEqual(adt[sn_off:sn_off + sn_len], plan.identity["board_serial"].encode() + b"\0")
+                ecid_off, ecid_len = nodes[("chosen",)][3]["unique-chip-id"]
+                self.assertEqual(adt[ecid_off:ecid_off + ecid_len], legacy_ecid)
                 self.assertEqual((payload / "kernel.macho.gpuaddon").read_bytes()[:8], b"NGPUADD2")
                 self.assertEqual((payload / "kernel.macho.vroot").read_bytes(), policy)
             else:
                 previous = Path(command[-1]) / "UniXNU/Payloads"
                 previous.mkdir(parents=True)
                 (previous / "kernel.macho.vroot").write_bytes(policy)
+                (previous / "kernel.macho.adt").write_bytes(old_installed_adt)
 
         def prelink(_, stage):
             (stage / "kernel.macho").write_bytes(b"kernel")
 
+        empty_fw = self.base / "empty-fw"
+        empty_fw.mkdir()
+        (empty_fw / ".staged-slot.json").write_text('{"slot": "a"}', encoding="utf-8")
         with (patch.object(a, "_prelink", prelink), patch.object(a, "subprocess") as commands,
-              patch.dict(a.CFG, boot_gib=0), patch("tools.boot_hook.hook_boot_image", return_value=b"hook")):
+              patch.dict(a.CFG, boot_gib=0), patch("tools.boot_hook.hook_boot_image", return_value=b"hook"),
+              patch.dict("os.environ", {"CAIHONG_LINUX_FW_DIR": str(empty_fw),
+                                        "CAIHONG_PARTLABELS_DIR": str(self.base / "no-labels"),
+                                        "CAIHONG_LIVE_FDT_PATH": str(self.base / "no-fdt")})):
             commands.run.side_effect = native
             result = a.run_assembly(plan)
         self.assertEqual(result.outputs["boot"].read_bytes(), b"new")
@@ -341,50 +362,7 @@ class AppleTests(unittest.TestCase):
         self.assertEqual(set(result.outputs), {"boot", "boot_a", "boot_image"})
 
     def test_stamp_structured_adt_injects_identity_and_local_firmware(self):
-        # 构造真实结构的最小 Apple Device Tree（root + /chosen）
-        def pack_prop(name: str, val: bytes) -> bytes:
-            return struct.pack("<32sI", name.encode("ascii"), len(val)) + val + bytes(-len(val) % 4)
-
-        tpl = a.derive_device_identity("template")
-        chosen_props = [
-            ("name", b"chosen\0"),
-            ("mac-address-wifi0", bytes(6)),
-            ("mac-address-bluetooth0", bytes(6)),
-            ("mlb", bytes(len(tpl["mlb"]))),
-            ("system-id", bytes(len(tpl["system_uuid"]))),
-            ("unique-chip-id", bytes(8)),
-            ("dram-base", struct.pack("<Q", 0x80000000)),
-            ("dram-size", struct.pack("<Q", 0xB80000000)),
-            ("darwinboot-memory-size", struct.pack("<Q", 0x380000000)),
-            ("random-seed", bytes(256)),
-        ]
-        root_props = [
-            ("name", b"device-tree\0"),
-            ("serial-number", bytes(len(tpl["board_serial"])) + b"\0"),
-        ]
-        adt = bytearray()
-        adt.extend(struct.pack("<II", len(root_props), 1))
-        offsets = {}
-        for k, v in root_props:
-            val_off = len(adt) + 36
-            adt.extend(pack_prop(k, v))
-            if k == "serial-number":
-                offsets["board_serial"] = [val_off]
-        adt.extend(struct.pack("<II", len(chosen_props), 0))
-        for k, v in chosen_props:
-            val_off = len(adt) + 36
-            adt.extend(pack_prop(k, v))
-            if k == "mac-address-wifi0":
-                offsets["wifi_mac"] = [val_off]
-            elif k == "mac-address-bluetooth0":
-                offsets["bt_mac"] = [val_off]
-            elif k == "mlb":
-                offsets["mlb"] = [val_off]
-            elif k == "system-id":
-                offsets["system_uuid"] = [val_off]
-            elif k == "unique-chip-id":
-                offsets["unique_chip_id"] = [val_off]
-
+        adt, offsets = make_valid_adt_template()
         stage = self.base / "adt-stage"
         (stage / "boot").mkdir(parents=True)
         (stage / "boot/kernel.macho.adt").write_bytes(adt)
@@ -394,15 +372,17 @@ class AppleTests(unittest.TestCase):
         policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
         (cache / "root-policies.bin").write_bytes(policy)
 
-        touch_payload = b"TOUCH_FW" * 9000
-        gmu_payload = b"GMU_FW__" * 2048 + struct.pack("<I", 0x20060001)
+        touch_payload = make_valid_nt36532_fw(seed=3)
+        gmu_payload = make_valid_gmu_fw()
+        sqe_payload = make_valid_sqe_fw()
+        zap_payload = make_valid_zap_fw()
         fw_dir = self.base / "fw-dir"
         (fw_dir / "novatek").mkdir(parents=True)
         (fw_dir / "qcom/sm8650/Oneplus/caihong").mkdir(parents=True)
         (fw_dir / "novatek/odm-nt36532.bin").write_bytes(touch_payload)
         (fw_dir / "qcom/gmu_gen70900.bin").write_bytes(gmu_payload)
-        (fw_dir / "qcom/gen70900_sqe.fw").write_bytes(b"SQE_FW")
-        (fw_dir / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn").write_bytes(b"ZAP_FW")
+        (fw_dir / "qcom/gen70900_sqe.fw").write_bytes(sqe_payload)
+        (fw_dir / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn").write_bytes(zap_payload)
         (fw_dir / ".staged-slot.json").write_text('{"slot": "b"}', encoding="utf-8")
 
         # 模拟一台 12 GB 本机 FDT（低段 0x80000000 + 2 GiB，高段 0x880000000 + 10 GiB）
@@ -429,11 +409,15 @@ class AppleTests(unittest.TestCase):
         self.assertEqual(a._walk_adt(stamped, 0, (), nodes)[0], len(stamped))
         root_p = nodes[()][3]
         chosen_p = nodes[("chosen",)][3]
+        bt_p = nodes[("arm-io", "bluetooth")][3]
         sn_off, sn_len = root_p["serial-number"]
         self.assertEqual(stamped[sn_off:sn_off + sn_len], plan.identity["board_serial"].encode() + b"\0")
         wifi_off, wifi_len = chosen_p["mac-address-wifi0"]
         self.assertEqual(stamped[wifi_off:wifi_off + wifi_len],
                          bytes.fromhex(plan.identity["wifi_mac"].replace(":", "")))
+        bt_expected = bytes.fromhex(plan.identity["bt_mac"].replace(":", ""))
+        self.assertEqual(stamped[chosen_p["mac-address-bluetooth0"][0]:chosen_p["mac-address-bluetooth0"][0] + 6], bt_expected)
+        self.assertEqual(stamped[bt_p["local-mac-address"][0]:bt_p["local-mac-address"][0] + 6], bt_expected)
         ecid_off, ecid_len = chosen_p["unique-chip-id"]
         self.assertEqual(stamped[ecid_off:ecid_off + ecid_len],
                          bytes.fromhex(plan.identity["unique_chip_id"]))
@@ -442,11 +426,33 @@ class AppleTests(unittest.TestCase):
         for prop, expected in (
             ("opd2404-nt36532-fw", touch_payload),
             ("opd2404-a750-gmu-fw", gmu_payload),
-            ("opd2404-a750-sqe-fw", b"SQE_FW"),
-            ("opd2404-a750-zap-fw", b"ZAP_FW"),
+            ("opd2404-a750-sqe-fw", sqe_payload),
+            ("opd2404-a750-zap-fw", zap_payload),
         ):
             off, length = chosen_p[prop]
             self.assertEqual(stamped[off:off + length], expected)
+
+        # 验证跨 4 GiB 边界的单个连续 12 GiB 内存段（0x80000000 起 12 GiB -> 上窗口 4..14 GiB = 10 GiB）
+        fdt_single_span = self.base / "live_span.fdt"
+        fdt_single_span.write_bytes(_make_fdt([
+            ("memory@80000000", {"device_type": b"memory\0", "reg": struct.pack(">QQ", 0x80000000, 0x300000000)})
+        ]))
+        with patch.dict("os.environ", {"CAIHONG_LINUX_FW_DIR": str(fw_dir),
+                                       "CAIHONG_PARTLABELS_DIR": str(self.base / "no-labels"),
+                                       "CAIHONG_LIVE_FDT_PATH": str(fdt_single_span)}):
+            a._stamp(plan, stage)
+        span_adt = (stage / "board.adt").read_bytes()
+        span_nodes = {}
+        a._walk_adt(span_adt, 0, (), span_nodes)
+        self.assertEqual(struct.unpack_from("<Q", span_adt, span_nodes[("chosen",)][3]["darwinboot-memory-size"][0])[0],
+                         0x280000000)
+
+        # 真机模式缺少 /sys/firmware/fdt 时拒绝静默保留模板内存属性
+        with patch.dict("os.environ", {"CAIHONG_LINUX_FW_DIR": str(fw_dir),
+                                       "CAIHONG_PARTLABELS_DIR": str(self.base / "no-labels"),
+                                       "CAIHONG_LIVE_FDT_PATH": str(self.base / "missing.fdt")}), \
+             self.assertRaisesRegex(ValueError, "物理内存布局"):
+            a._stamp(plan, stage)
 
         # 升级模式（root_device=None）开启 require_device_inputs 时同样强制核验必需固件
         (fw_dir / "qcom/gen70900_sqe.fw").unlink()
@@ -458,7 +464,8 @@ class AppleTests(unittest.TestCase):
             dry_run=False, slot="b", require_device_inputs=True,
         )
         with patch.dict("os.environ", {"CAIHONG_LINUX_FW_DIR": str(fw_dir),
-                                       "CAIHONG_PARTLABELS_DIR": str(self.base / "no-labels")}), \
+                                       "CAIHONG_PARTLABELS_DIR": str(self.base / "no-labels"),
+                                       "CAIHONG_LIVE_FDT_PATH": str(fdt_12g)}), \
              self.assertRaisesRegex(ValueError, "opd2404-a750-sqe-fw"):
             a._stamp(upgrade_plan, stage)
 

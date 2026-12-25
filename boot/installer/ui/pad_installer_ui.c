@@ -389,29 +389,34 @@ static void render_network(void)
         snprintf(label, sizeof(label), "%s  (%d%%)%s",
                  g_st.wifi_list[i].ssid, g_st.wifi_list[i].signal,
                  g_st.wifi_list[i].secure ? L(" · 加密", " · Lock") : "");
-        draw_card_btn(id, 160, 340 + i * 150, 1260, 128, label, NULL, selected, 1, COL_ACCENT);
+        draw_card_btn(id, 160, 340 + i * 136, 1260, 116, label, NULL, selected, 1, COL_ACCENT);
     }
 
-    /* Right column: password & proxy fields + join / USB buttons */
-    draw_text_px(sx(1560), sy(230), sx(2800), L("网络凭据与可选代理", "Credentials & Optional Proxy"), 1, COL_FG, COL_BG);
+    /* Right column: SSID, password & proxy fields + join / USB buttons */
+    draw_text_px(sx(1560), sy(230), sx(2840), L("网络名称、凭据与可选代理", "SSID, Credentials & Optional Proxy"), 1, COL_FG, COL_BG);
+
+    snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 名称", "SSID"),
+             g_st.selected_ssid[0] ? g_st.selected_ssid : L("点选左侧或轻触手动输入", "Pick on left or tap to enter"));
+    draw_card_btn("field_ssid", 1560, 340, 1280, 132, label, NULL,
+                  g_st.active_field == FIELD_SSID, 1, COL_ACCENT);
 
     snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 密码", "Password"),
-             g_st.psk_buf[0] ? g_st.psk_buf : L("轻触输入", "Tap to enter"));
-    draw_card_btn("field_psk", 1560, 340, 1280, 140, label, NULL,
+             g_st.psk_buf[0] ? g_st.psk_buf : L("轻触输入（开放网络留空）", "Tap to enter (blank if open)"));
+    draw_card_btn("field_psk", 1560, 500, 1280, 132, label, NULL,
                   g_st.active_field == FIELD_PSK, 1, COL_ACCENT);
 
     snprintf(label, sizeof(label), "%s：%s", L("HTTP 代理", "HTTP Proxy"),
              g_st.proxy_buf[0] ? g_st.proxy_buf : L("可选，例如 192.168.1.10:7897", "Optional, e.g. 192.168.1.10:7897"));
-    draw_card_btn("field_proxy", 1560, 520, 1280, 140, label, NULL,
+    draw_card_btn("field_proxy", 1560, 660, 1280, 132, label, NULL,
                   g_st.active_field == FIELD_PROXY, 1, COL_ACCENT);
 
-    draw_pill_btn("btn_join_wifi", 1560, 710, 620, 112,
+    draw_pill_btn("btn_join_wifi", 1560, 836, 620, 112,
                   L("连接 Wi-Fi 并继续", "Join Wi-Fi & Continue"), 1, g_st.selected_ssid[0] != '\0');
-    draw_pill_btn("btn_usb_mode", 2220, 710, 620, 112,
+    draw_pill_btn("btn_usb_mode", 2220, 836, 620, 112,
                   L("等待电脑 USB 推送", "Use PC USB Push"), 0, 1);
 
     if (g_st.wifi_status[0] && strcmp(g_st.wifi_status, "idle") != 0) {
-        draw_text_px(sx(1560), sy(870), sx(2840), g_st.wifi_status, 0, COL_AMBER, COL_BG);
+        draw_text_px(sx(1560), sy(988), sx(2840), g_st.wifi_status, 0, COL_AMBER, COL_BG);
     }
 
     if (g_st.active_field != FIELD_NONE) {
@@ -547,8 +552,8 @@ static void render_error(void)
                      : (strcmp(g_st.error_code, "ota_snapshot") == 0
                             ? L("检测到未合并完成的系统 OTA 动态快照，请先开机进入原厂桌面等待合并完成",
                                 "Pending Android OTA snapshot merge detected; boot Android desktop to finish merging")
-                            : L("执行过程中发生错误，内置闪存已恢复只读保护",
-                                "An error occurred; storage has been re-locked read-only")),
+                            : L("执行已中止，内置闪存写权限已重新锁定为只读",
+                                "Execution stopped; internal storage write access has been re-locked read-only")),
                  1, COL_AMBER, COL_SURFACE);
     if (g_st.error_detail[0]) {
         draw_text_px(sx(320), sy(660), sx(2680), g_st.error_detail, 0, COL_FG, COL_SURFACE);
@@ -737,6 +742,7 @@ static void activate_button(const char *id)
         }
         return;
     }
+    if (strcmp(id, "field_ssid") == 0) { g_st.active_field = FIELD_SSID; render_all(); return; }
     if (strcmp(id, "field_psk") == 0) { g_st.active_field = FIELD_PSK; render_all(); return; }
     if (strcmp(id, "field_proxy") == 0) { g_st.active_field = FIELD_PROXY; render_all(); return; }
     if (strcmp(id, "field_user") == 0) { g_st.active_field = FIELD_USER; render_all(); return; }
@@ -787,7 +793,9 @@ static void activate_button(const char *id)
     if (strncmp(id, "kb_", 3) == 0) {
         char *dst = g_st.psk_buf;
         size_t cap = sizeof(g_st.psk_buf);
-        if (g_st.active_field == FIELD_PROXY) {
+        if (g_st.active_field == FIELD_SSID) {
+            dst = g_st.selected_ssid; cap = 33U;
+        } else if (g_st.active_field == FIELD_PROXY) {
             dst = g_st.proxy_buf; cap = sizeof(g_st.proxy_buf);
         } else if (g_st.active_field == FIELD_USER) {
             dst = g_st.account_user; cap = sizeof(g_st.account_user);

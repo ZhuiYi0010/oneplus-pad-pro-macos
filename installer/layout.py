@@ -329,6 +329,6 @@ def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
     raw = _rebuild(bytearray(gpt.primary), bytearray(gpt.backup), entries)
     result = parse_gpt(*raw, gpt.total_sectors)
     _require(detect_layout(result) == "installed_v2" and all(
-        result.partitions[i].raw == gpt.partitions[i].raw for i in range(1, USER)),
+        result.partitions[i].raw == gpt.partitions[i].raw for i in range(1, u_idx)),
         "保护分区发生变化")
     return LayoutPlan(gpt, result)

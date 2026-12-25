@@ -537,34 +537,71 @@ def _encode_identity_field(name: str, value: str) -> bytes:
     return value.encode("ascii")
 
 
-def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict) -> None:
-    """当目标平板暴露 /sys/firmware/fdt 时，按本机真实 DDR 段动态更新启动设备树内存跨度。"""
+def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict, *, require_hw: bool = False) -> None:
+    """按目标平板本机 /sys/firmware/fdt 真实 DDR 段更新启动设备树内存跨度；真机组装时拒绝静默回退模板值。"""
     fdt_path = Path(os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"))
     if not fdt_path.is_file():
+        if require_hw:
+            raise ValueError(f"缺少本机设备树 {fdt_path}，无法核实目标平板物理内存布局")
         return
     try:
         banks = device_firmware.parse_fdt_memory_banks(fdt_path.read_bytes())
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if require_hw:
+            raise ValueError(f"解析本机设备树物理内存布局失败: {exc}") from exc
         return
-    upper_banks = [b for b, _s in banks if b >= (1 << 32)]
-    if not upper_banks:
+    # 支持跨 4 GiB 边界的单个连续大内存段及非连续多高段
+    upper_segments = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
+    if not upper_segments:
+        if require_hw:
+            raise ValueError("本机设备树未报告 4 GiB 以上的高地址物理内存段")
         return
+    total_ram = sum(s for _b, s in banks)
+    if require_hw and total_ram < (10 << 30):
+        raise ValueError(f"本机设备树可用物理内存总量不足 12 GiB 档位要求: {total_ram / (1 << 30):.2f} GiB")
     low = min(b for b, _s in banks)
-    upper_start = min(upper_banks)
-    high = max(b + s for b, s in banks)
+    upper_start = min(seg[0] for seg in upper_segments)
+    high = max(seg[1] for seg in upper_segments)
     window = high - upper_start
     if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
         raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
-    if "dram-base" in chosen_props and chosen_props["dram-base"][1] == 8:
-        struct.pack_into("<Q", adt, chosen_props["dram-base"][0], low)
-    if "dram-size" in chosen_props and chosen_props["dram-size"][1] == 8:
-        struct.pack_into("<Q", adt, chosen_props["dram-size"][0], high - low)
-    if "darwinboot-memory-size" in chosen_props and chosen_props["darwinboot-memory-size"][1] == 8:
-        struct.pack_into("<Q", adt, chosen_props["darwinboot-memory-size"][0], window)
+    mem_targets = (
+        ("dram-base", low),
+        ("dram-size", high - low),
+        ("darwinboot-memory-size", window),
+    )
+    missing_props = [key for key, _ in mem_targets if key not in chosen_props or chosen_props[key][1] != 8]
+    if missing_props:
+        if require_hw:
+            raise ValueError(f"模板 ADT /chosen 缺少 8 字节内存属性: {', '.join(missing_props)}")
+        return
+    for key, val in mem_targets:
+        struct.pack_into("<Q", adt, chosen_props[key][0], val)
+
+
+def _read_existing_adt_chip_id(previous_adt_path: Path) -> str | None:
+    """从旧版已安装 ESP 的 kernel.macho.adt 中读取既有非零 unique-chip-id，确保升级前后芯片身份连续。"""
+    if not previous_adt_path.is_file():
+        return None
+    try:
+        old_data = previous_adt_path.read_bytes()
+        old_nodes = {}
+        if _walk_adt(old_data, 0, (), old_nodes)[0] != len(old_data) or ("chosen",) not in old_nodes:
+            return None
+        chosen_props = old_nodes[("chosen",)][3]
+        if "unique-chip-id" not in chosen_props:
+            return None
+        off, length = chosen_props["unique-chip-id"]
+        if length != 8:
+            return None
+        raw = bytes(old_data[off:off + 8])
+        return raw.hex().upper() if any(raw) else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
 
 
 def _stamp(plan, stage):
-    """先按模板固定宽度槽位写入设备身份，再按本机真实硬件更新内存跨度、随机熵与专有固件。"""
+    """先按模板写入设备身份并按本机真实硬件注入内存跨度与专有固件，升级时继承旧 ESP 既有芯片标识与根策略。"""
     boot = stage / "boot"
     adt = bytearray((boot / "kernel.macho.adt").read_bytes())
     slots = json.loads((boot / "identity-offsets.json").read_bytes())
@@ -604,7 +641,7 @@ def _stamp(plan, stage):
         if "random-seed" in chosen_props and chosen_props["random-seed"][1] == 256:
             seed_off = chosen_props["random-seed"][0]
             adt[seed_off:seed_off + 256] = secrets.token_bytes(256)
-        _apply_live_memory_envelope(adt, chosen_props)
+        _apply_live_memory_envelope(adt, chosen_props, require_hw=require_hw)
         _set_adt_property(adt, (), "serial-number", plan.identity["board_serial"].encode("ascii") + b"\x00")
         _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(plan.identity["unique_chip_id"]))
         fw_blobs = device_firmware.collect_macos_adt_firmware(
@@ -626,14 +663,17 @@ def _stamp(plan, stage):
             if missing_fw:
                 raise ValueError(f"缺少平板本机必需固件，无法生成完整启动设备树: {', '.join(missing_fw)}")
 
-    (stage / "board.adt").write_bytes(adt)
     policy = plan.apple_cache_dir / "root-policies.bin"
     if plan.preserve_previous_efi:
         previous = stage / "previous"
         previous.mkdir()
         subprocess.run(["mcopy", "-s", "-i", plan.boot_device, "::/EFI/UniXNU", previous], check=True)
+        existing_ecid = _read_existing_adt_chip_id(previous / "UniXNU/Payloads/kernel.macho.adt")
+        if existing_ecid and valid_adt:
+            _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(existing_ecid))
         # 升级不改根窗口，保留与当前窗口匹配的策略。
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
+    (stage / "board.adt").write_bytes(adt)
     with policy.open("rb") as stream:
         header = stream.read(32)
     if header[:8] != b"VROOTB01" or int.from_bytes(header[24:32], "little") != policy.stat().st_size:

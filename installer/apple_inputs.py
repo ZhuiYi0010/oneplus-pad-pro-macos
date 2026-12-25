@@ -5,6 +5,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+from datetime import timezone
+import email.utils
 import hashlib
 import http.client
 import io
@@ -36,6 +38,38 @@ PREFETCH_BUDGET = 32 << 20
 PREFETCH_BLOCK_LARGE = 2 << 20
 MAX_RAM_STAGING_MIB = 512
 ROOT_COMPONENTS = {"OS": "OS", "SystemOS": "Cryptex1,SystemOS", "App": "Cryptex1,AppOS"}
+_NET_UTC_LOCK = threading.Lock()
+_NET_UTC_ANCHOR: tuple[float, float] | None = None
+
+
+def record_http_date_header(date_value: str | None) -> None:
+    """从可信 HTTPS/HTTP 响应头记录最新服务器 UTC 与单调时钟锚点。"""
+    global _NET_UTC_ANCHOR
+    if not date_value:
+        return
+    try:
+        dt = email.utils.parsedate_to_datetime(date_value)
+    except (TypeError, ValueError):
+        return
+    if dt is None:
+        return
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    epoch = dt.timestamp()
+    if epoch >= 1735689600:
+        with _NET_UTC_LOCK:
+            _NET_UTC_ANCHOR = (epoch, time.monotonic())
+
+
+def latest_network_utc() -> int | None:
+    """按最近一次网络响应 Date 头与单调时钟推算当前时刻的精确 UTC 秒数。"""
+    with _NET_UTC_LOCK:
+        anchor = _NET_UTC_ANCHOR
+    if anchor is None:
+        return None
+    base_epoch, base_mono = anchor
+    elapsed = max(0.0, time.monotonic() - base_mono)
+    return int(base_epoch + elapsed)
 
 
 def _guard_target(path):
@@ -160,6 +194,7 @@ class RangeFile(io.RawIOBase):
                         body = response.read(expected)
                     if response.version < 11 or resp_headers.get("Connection", "").lower() == "close":
                         self._drop_conn()
+                    record_http_date_header(resp_headers.get("Date"))
                     return status, resp_headers, body
                 except (http.client.RemoteDisconnected, http.client.CannotSendRequest,
                         http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
@@ -218,6 +253,7 @@ class RangeFile(io.RawIOBase):
                                     != f"bytes {start}-{end}/{self.size}" or int(length) != expected):
                                 raise ValueError("IPSW 必须返回精确的 HTTP 206、Content-Range 和 Content-Length")
                             data = response.read(expected)
+                        record_http_date_header(resp_headers.get("Date"))
                 if start is None:
                     return int(resp_headers.get("Content-Length", "0"))
                 with self._lock:

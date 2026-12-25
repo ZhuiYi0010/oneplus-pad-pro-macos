@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""符合内核驱动与发布审计真实二进制协议的最小合成测试夹具。"""
+
+import struct
+
+from installer import assemble, device_firmware
+
+
+def pack_adt_prop(name: str, val: bytes) -> bytes:
+    return struct.pack("<32sI", name.encode("ascii"), len(val)) + val + bytes(-len(val) % 4)
+
+
+def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[bytes, dict[str, list[int]]]:
+    """构造完整可遍历的结构化 Apple Device Tree 模板（含 root、/chosen、/arm-io/bluetooth）与 6 项清零偏移表。"""
+    tpl = assemble.derive_device_identity("template")
+    ecid = bytes(8) if chip_id_bytes is None else chip_id_bytes
+    root_props = [
+        ("name", b"device-tree\0"),
+        ("serial-number", bytes(len(tpl["board_serial"])) + b"\0"),
+    ]
+    chosen_props = [
+        ("name", b"chosen\0"),
+        ("mac-address-wifi0", bytes(6)),
+        ("mac-address-bluetooth0", bytes(6)),
+        ("mlb-serial-number", bytes(len(tpl["mlb"])) + b"\0"),
+        ("system-uuid", bytes(len(tpl["system_uuid"])) + b"\0"),
+        ("unique-chip-id", ecid),
+        ("dram-base", struct.pack("<Q", 0x80000000)),
+        ("dram-size", struct.pack("<Q", 0xB80000000)),
+        ("darwinboot-memory-size", struct.pack("<Q", 0x380000000)),
+        ("random-seed", bytes(256)),
+    ]
+    armio_props = [("name", b"arm-io\0")]
+    bt_props = [
+        ("name", b"bluetooth\0"),
+        ("local-mac-address", bytes(6)),
+    ]
+
+    adt = bytearray()
+    offsets: dict[str, list[int]] = {"bt_mac": []}
+    # root node (2 children: chosen, arm-io)
+    adt.extend(struct.pack("<II", len(root_props), 2))
+    for key, val in root_props:
+        val_off = len(adt) + 36
+        adt.extend(pack_adt_prop(key, val))
+        if key == "serial-number":
+            offsets["board_serial"] = [val_off]
+    # /chosen (0 children)
+    adt.extend(struct.pack("<II", len(chosen_props), 0))
+    for key, val in chosen_props:
+        val_off = len(adt) + 36
+        adt.extend(pack_adt_prop(key, val))
+        if key == "mac-address-wifi0":
+            offsets["wifi_mac"] = [val_off]
+        elif key == "mac-address-bluetooth0":
+            offsets["bt_mac"].append(val_off)
+        elif key == "mlb-serial-number":
+            offsets["mlb"] = [val_off]
+        elif key == "system-uuid":
+            offsets["system_uuid"] = [val_off]
+        elif key == "unique-chip-id":
+            offsets["unique_chip_id"] = [val_off]
+    # /arm-io (1 child: bluetooth)
+    adt.extend(struct.pack("<II", len(armio_props), 1))
+    for key, val in armio_props:
+        adt.extend(pack_adt_prop(key, val))
+    # /arm-io/bluetooth (0 children)
+    adt.extend(struct.pack("<II", len(bt_props), 0))
+    for key, val in bt_props:
+        val_off = len(adt) + 36
+        adt.extend(pack_adt_prop(key, val))
+        if key == "local-mac-address":
+            offsets["bt_mac"].append(val_off)
+    return bytes(adt), offsets
+
+
+def make_valid_nt36532_fw(*, seed: int = 1, total_bytes: int = 69632) -> bytes:
+    """构造满足 NvtProtocol nvt_fw_parse 分段表与 ILM/DLM 约束的最小合规 NT36532 触控固件。"""
+    if total_bytes < 69632:
+        total_bytes = 69632
+    buf = bytearray(total_bytes)
+    header_end = 0x40  # 0x30..0x40 含 1 个 Info 段
+    ilm_off, ilm_size = 0x40, 0x8000
+    dlm_off, dlm_size = 0x8040, 0x8000
+    info_off, info_size = 0x10040, 0x40
+    struct.pack_into("<III", buf, 0, ilm_off, 0x000000, ilm_size)
+    struct.pack_into("<III", buf, 12, dlm_off, 0x100000, dlm_size)
+    struct.pack_into("<II", buf, 0x18, 0xA6B863AE, 0xDF14AD7E)
+    # Info-0 record at 0x30: <sram_addr, size, bin_addr, crc>
+    struct.pack_into("<IIII", buf, 0x30, 0x1159F8, info_size, info_off, 0x12345678 ^ seed)
+    pattern = bytes(((i + seed) & 0xFF) or 1 for i in range(256))
+    buf[header_end:header_end + 4096] = (pattern * 16)[:4096]
+    buf[dlm_off:dlm_off + 256] = pattern
+    device_firmware.validate_nt36532_firmware(bytes(buf))
+    return bytes(buf)
+
+
+def make_valid_gmu_fw(*, hfi_version: int = device_firmware.SUPPORTED_GMU_HFI_VERSION) -> bytes:
+    """构造满足 AdrenoFirmwarePlanGmu 块链与 DTCM HFI 版本字偏移的合规 Adreno 750 GMU 固件。"""
+    icache_payload = b"\x01\x02\x03\x04" * 4096  # 16 KiB @ 0x4000
+    dtcm_payload = bytearray(0x4000)              # 16 KiB @ 0x10004000
+    dtcm_payload[0:4] = b"DTCM"
+    struct.pack_into("<I", dtcm_payload, 0xFFC * 4, hfi_version)
+    blob = (
+        struct.pack("<IIII", 0x4000, len(icache_payload), 0, 0)
+        + icache_payload
+        + struct.pack("<IIII", 0x10004000, len(dtcm_payload), 0, 0)
+        + bytes(dtcm_payload)
+    )
+    if hfi_version == device_firmware.SUPPORTED_GMU_HFI_VERSION:
+        device_firmware.validate_a750_gmu_firmware(blob)
+    return blob
+
+
+def make_valid_sqe_fw(*, header_word: int = 0x17090001, body_bytes: int = 4096) -> bytes:
+    """构造满足 PadA750GpuDma 4 字节对齐与微码范围约束的合规 Adreno 750 SQE 固件。"""
+    blob = struct.pack("<I", header_word) + (b"\x5a\xa5\x12\x34" * (body_bytes // 4))
+    device_firmware.validate_a750_sqe_firmware(blob)
+    return blob
+
+
+def make_valid_zap_fw() -> bytes:
+    """构造满足 PadA750Zap 小端 ELF32 MBN、哈希段与重定位加载段约束的合规 ZAP 固件。"""
+    buf = bytearray(8192)
+    phoff = 52
+    phentsize = 32
+    phnum = 3
+    # ELF32 LE header
+    buf[0:7] = b"\x7fELF\x01\x01\x01"
+    struct.pack_into("<HHIIIIIHHHHHH", buf, 16, 2, 189, 1, 0x80000000, phoff, 0, 0, 52, phentsize, phnum, 0, 0, 0)
+    # ph0: ELF + program header metadata segment (type=0, offset=0, filesz=256)
+    struct.pack_into("<8I", buf, phoff + 0 * 32, 0, 0, 0, 0, 256, 0, 0, 4)
+    # ph1: Qualcomm MBN hash segment (flags bits 26:24 == 2)
+    struct.pack_into("<8I", buf, phoff + 1 * 32, 0, 256, 0, 0, 256, 0, 2 << 24, 4)
+    # ph2: Relocatable PT_LOAD segment (type=1, offset=4096, paddr=0x80000000, filesz=4096, memsz=8192, flag bit 27)
+    struct.pack_into("<8I", buf, phoff + 2 * 32, 1, 4096, 0x80000000, 0x80000000, 4096, 8192, (1 << 27) | 5, 4096)
+    buf[256:512] = b"\xaa" * 256
+    buf[4096:8192] = b"\x55" * 4096
+    device_firmware.validate_a750_zap_firmware(bytes(buf))
+    return bytes(buf)

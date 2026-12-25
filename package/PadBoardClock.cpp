@@ -43,7 +43,7 @@ uint64_t floorUtc = (uint64_t(PAD_RTC_REFERENCE) + uint64_t(PAD_RTC_OFFSET) >= B
                         ? (uint64_t(PAD_RTC_REFERENCE) + uint64_t(PAD_RTC_OFFSET))
                         : uint64_t(BC_EARLIEST);
 uint32_t firstCounter, firstTime, reads, lastError;
-uint32_t dtLoaded, nvramLoaded, syncStarted;
+uint32_t dtLoaded, nvramLoaded, nvramUnsupported, syncStarted;
 uint32_t pendingSaveSeq, savedSeq;
 
 uint32_t crc32Bytes(const void *data, size_t len)
@@ -150,6 +150,7 @@ void rtcSyncThread(void *, wait_result_t)
             uint8_t raw64[64]{};
             const int ioRc = opd2404_nvram_rtc_io(0, raw64);
             if (ioRc == ENOTSUP || ioRc == EINVAL) {
+                __atomic_store_n(&nvramUnsupported, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&nvramLoaded, 2u, __ATOMIC_RELEASE);
                 break;
             }
@@ -187,7 +188,7 @@ void rtcSyncThread(void *, wait_result_t)
         }
     }
 
-    if (!opd2404_nvram_rtc_io) {
+    if (!opd2404_nvram_rtc_io || __atomic_load_n(&nvramUnsupported, __ATOMIC_ACQUIRE)) {
         thread_terminate(current_thread());
         return;
     }
@@ -217,9 +218,16 @@ void rtcSyncThread(void *, wait_result_t)
                 rec.crc32 = crc32Bytes(&rec, 24);
                 uint8_t raw64[64]{};
                 memcpy(raw64, &rec, sizeof(rec));
-                if (opd2404_nvram_rtc_io(1, raw64) == 0) {
+                const int wRc = opd2404_nvram_rtc_io(1, raw64);
+                if (wRc == 0) {
                     savedSeq = targetSeq;
                     continue;
+                }
+                if (wRc == ENOTSUP || wRc == EINVAL) {
+                    __atomic_store_n(&nvramUnsupported, 1u, __ATOMIC_RELEASE);
+                    savedSeq = targetSeq;
+                    thread_terminate(current_thread());
+                    return;
                 }
             }
             IOSleep(2000);
@@ -257,8 +265,10 @@ int readTime(uint64_t *seconds)
     if (!rc) {
         if (raw < reference) {
             reanchorForResetLocked(raw, floorUtc);
-            __atomic_add_fetch(&pendingSaveSeq, 1u, __ATOMIC_RELEASE);
-            thread_wakeup((event_t)&pendingSaveSeq);
+            if (!__atomic_load_n(&nvramUnsupported, __ATOMIC_ACQUIRE)) {
+                __atomic_add_fetch(&pendingSaveSeq, 1u, __ATOMIC_RELEASE);
+                thread_wakeup((event_t)&pendingSaveSeq);
+            }
         }
         rc = bc_time(raw, offset, seconds);
     }
@@ -285,7 +295,7 @@ void setTime(uint64_t seconds)
         updated = true;
     }
     __atomic_clear(&busy, __ATOMIC_RELEASE);
-    if (updated) {
+    if (updated && !__atomic_load_n(&nvramUnsupported, __ATOMIC_ACQUIRE)) {
         __atomic_add_fetch(&pendingSaveSeq, 1u, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&pendingSaveSeq);
     }

@@ -113,13 +113,16 @@ def main():
     if has_root:
         rc_blk, blk_out, _ = adb_shell(
             serial,
-            'su -c "cat /sys/class/block/sda/queue/logical_block_size; '
+            'su -c "ud=\\$(basename \\"\\$(readlink -f /dev/block/by-name/userdata)\\"); '
+            'cat /sys/class/block/sda/queue/logical_block_size; '
             'cat /sys/class/block/sda/size; '
-            'cat /sys/class/block/sda14/start; '
-            'cat /sys/class/block/sda14/size"',
+            'cat /sys/class/block/\\$ud/start; '
+            'cat /sys/class/block/\\$ud/size; '
+            'printf \'%s\\n\' \\"\\$ud\\""',
         )
         if rc_blk == 0:
-            nums = [int(x) for x in blk_out.splitlines() if x.strip().isdigit()]
+            lines = [x.strip() for x in blk_out.splitlines() if x.strip()]
+            nums = [int(x) for x in lines[:4] if x.isdigit()]
             if len(nums) == 4:
                 lba_bytes, total_512, ud_start_512, ud_size_512 = nums
                 factor = lba_bytes // 512
@@ -128,6 +131,7 @@ def main():
                 storage_info = {
                     "lba_bytes": lba_bytes,
                     "total_gib": round((total_512 * 512) / (1024**3), 1),
+                    "userdata_device": lines[4] if len(lines) >= 5 else "",
                     "userdata_first_lba": first_lba,
                     "userdata_last_lba": last_lba,
                 }
@@ -171,8 +175,8 @@ def main():
         warnings.append(f"Unexpected model '{model}' (expected one of {allowed})")
     if not unlocked:
         warnings.append("Bootloader appears locked (ro.boot.flash.locked != 0)")
-    if slot and slot != "_a":
-        warnings.append(f"Active slot is '{slot}' (slot '_a' is recommended)")
+    if slot and slot.strip().lower().removeprefix("_") not in ("a", "b"):
+        warnings.append(f"Unexpected active slot '{slot}' (expected slot A or B)")
     if storage_info and board_ud:
         if (
             storage_info["userdata_first_lba"] != board_ud.get("first_lba")

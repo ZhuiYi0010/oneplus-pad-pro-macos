@@ -169,8 +169,10 @@ def firmware_properties():
 
 
 
-def add_bluetooth_properties(data, *, encoding, use_stock_address=False, include_firmware=True):
-    """Publish the boot-time radio identity and (when requested) stock firmware before launchd."""
+def add_bluetooth_properties(data, *, encoding, use_stock_address=False, include_firmware=False):
+    """Publish the boot-time radio identity and (only when explicitly requested) stock firmware before launchd."""
+    if include_firmware is False and os.environ.get("UNIXNU_EMBED_LOCAL_BT_FIRMWARE") == "1":
+        include_firmware = True
     if encoding not in (1, 3):
         raise ValueError("Unknown caihong Bluetooth transport encoding")
     nodes = {}

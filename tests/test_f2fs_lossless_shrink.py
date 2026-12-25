@@ -20,6 +20,13 @@ from unittest.mock import MagicMock, Mock, patch
 from installer import assemble, f2fs_shrink as fs, layout, tablet_setup as tablet
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import (
+    make_valid_adt_template,
+    make_valid_gmu_fw,
+    make_valid_nt36532_fw,
+    make_valid_sqe_fw,
+    make_valid_zap_fw,
+)
 from tools import build_installer_img as builder
 if __package__:
     from .test_installer_transactions import MemoryDevice
@@ -350,7 +357,7 @@ class OnlineBootstrapTests(TemporaryCase):
     def setUp(self):
         super().setUp()
         self.info = dict(serial="mock-pad", mode="device", model="OPD2404", unlocked=True,
-                         current_slot="b", battery_percent=88)
+                         ram_gib=16, current_slot="b", battery_percent=88)
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.kernel = self.base / "kernel"
         self.kernel.write_bytes(b"kernel")
@@ -368,6 +375,13 @@ class OnlineBootstrapTests(TemporaryCase):
         self.fail = False
         self.su = "/debug_ramdisk/su"
         self.ota = "state:"
+        self.remote_files = {
+            "/vendor/firmware/gmu_gen70900.bin": make_valid_gmu_fw(),
+            "/vendor/firmware/gen70900_sqe.fw": make_valid_sqe_fw(),
+            "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn": make_valid_zap_fw(),
+            "/odm/firmware/tp/23926/FW_NT36532_HUAXING.img": make_valid_nt36532_fw(seed=7),
+        }
+        self.part_check_out = "OK"
         self.args = cli.parser().parse_args(["bootstrap", "--serial", "mock-pad", "--mode", "tablet-wizard",
                                              "--yes", "--ipsw", "not-local.ipsw", "--installer-img", str(self.img)])
         self.plan = cli.plan_bootstrap(self.args, self.info)
@@ -395,11 +409,22 @@ class OnlineBootstrapTests(TemporaryCase):
                     self.assertEqual(cmd, "id -u")
                     raise subprocess.CalledProcessError(1, argv)
                 self.assertEqual(flag, "-c")
-                out = self.root(cmd)
+                try:
+                    out = self.root(cmd)
+                except subprocess.CalledProcessError as exc:
+                    if kwargs.get("check", True) is False:
+                        return subprocess.CompletedProcess(argv, exc.returncode, b"", b"")
+                    raise
         self.events.append(cmd)
         return subprocess.CompletedProcess(argv, 0, out, "")
 
     def root(self, cmd):
+        if cmd.startswith("test -r ") and " && dd if=" in cmd:
+            target_part = cmd.split(" && dd if=", 1)[1].split(" bs=", 1)[0]
+            target_path = shlex.split(target_part)[0]
+            if target_path in self.remote_files:
+                return self.remote_files[target_path]
+            raise subprocess.CalledProcessError(1, cmd)
         if cmd.startswith("dd "):
             fields = dict(v.split("=", 1) for v in cmd.split()[1:5])
             start = int(fields["skip"]) * BLOCK
@@ -428,10 +453,10 @@ class OnlineBootstrapTests(TemporaryCase):
         if cmd.startswith(("chmod ", "rm ")):
             self.assertEqual(cmd.split()[-1], self.remote)
             return ""
-        if "MISSING_PART" in cmd and "gmu_gen70900.bin" in cmd:
-            return getattr(self, "fw_probe_out", "")
-        if cmd == "test -d /vendor/firmware -o -d /odm/firmware && echo YES || echo NO":
-            return getattr(self, "has_vendor_out", "YES")
+        if cmd.startswith("test -e /dev/block/by-name/super"):
+            return self.part_check_out
+        if cmd.startswith("find /odm/firmware/tp"):
+            return "\n".join(p for p in self.remote_files if "/tp/" in p)
         return {"id -u": "0", "readlink -f /dev/block/by-name/userdata": "/dev/block/sda14",
                 "cat /sys/class/block/sda14/uevent || true": "MAJOR=8\nMINOR=14\nPARTNAME=userdata",
                 "ls -1 /sys/class/block/sda14/holders": "dm-8", "ls -1 /sys/class/block/dm-8/slaves": "sda14",
@@ -492,13 +517,20 @@ class OnlineBootstrapTests(TemporaryCase):
         self.assertLess(limit - target, fs.ALIGN_8M)
 
     def test_ota_and_resize_failure(self):
-        self.fw_probe_out = "MISSING_FW:gmu_gen70900.bin"
-        self.has_vendor_out = "YES"
+        # 二次审查 P0-2：缺失或短假固件以及未知 RAM 均必须在在线缩容前拦截，保持零 push 零缩容
+        with self.assertRaisesRegex(ValueError, "内存"):
+            cli.prepare_encrypted_userdata_online(dict(self.info, ram_gib=None), self.args, self.plan, adb=self.adb)
+        saved_gmu = self.remote_files["/vendor/firmware/gmu_gen70900.bin"]
+        self.remote_files["/vendor/firmware/gmu_gen70900.bin"] = b"GMU"
         with self.assertRaisesRegex(ValueError, "固件预检未通过"):
             self.prepare()
         self.assertNotIn("push", self.events)
-        self.fw_probe_out = ""
+        self.remote_files["/vendor/firmware/gmu_gen70900.bin"] = saved_gmu
         self.ota = "file:vendor_b\nstate:"
+        with self.assertRaisesRegex(ValueError, "OTA"):
+            self.prepare()
+        self.assertNotIn("push", self.events)
+        self.ota = "state:hex:0803"
         with self.assertRaisesRegex(ValueError, "OTA"):
             self.prepare()
         self.assertNotIn("push", self.events)
@@ -508,6 +540,22 @@ class OnlineBootstrapTests(TemporaryCase):
             self.prepare()
         self.assertEqual(self.events[-1], "rm -f " + self.remote)
         self.assertNotIn("reboot", self.events)
+
+    def test_dynamic_userdata_indices_12_to_16_plan_and_online_target(self):
+        # 二次审查第 5 节反例：遍历 userdata 编号 12..16，验证 plan_layout 保护区校验与 _online_target_bytes 目标计算
+        sectors_256g = 60_817_408
+        args_auto = cli.parser().parse_args(["bootstrap", "--serial", "mock-pad", "--mode", "host-usb"])
+        for u_idx in (12, 13, 14, 15, 16):
+            with self.subTest(userdata_index=u_idx):
+                raw_p, raw_b = layout.build_synthetic_gpt(sectors_256g, userdata_index=u_idx)
+                tbl = layout.parse_gpt(raw_p, raw_b, sectors_256g)
+                planned = layout.plan_layout(tbl, android_gib=64).gpt
+                self.assertEqual(planned.userdata_index, u_idx)
+                for p_i in range(1, u_idx):
+                    self.assertEqual(planned.partitions[p_i].raw, tbl.partitions[p_i].raw)
+                online_target = cli._online_target_bytes(tbl, args_auto, 24 * GIB)
+                self.assertGreaterEqual(online_target, 64 * GIB)
+                self.assertLessEqual(online_target, planned.userdata.size_bytes)
 
     def test_corrupt_backup_and_insufficient_space(self):
         self.args.android_gib = 32
@@ -655,8 +703,11 @@ class RuntimeTests(TemporaryCase):
 
         def extract(source, directory, **kwargs):
             directory.mkdir()
-            for name in ("stage0.bin", "uefi.bin", "unixnu.toml", "kernel.macho.adt", "identity-offsets.json"):
-                (directory / name).touch()
+            adt_bytes, adt_offsets = make_valid_adt_template()
+            for name in ("stage0.bin", "uefi.bin", "unixnu.toml"):
+                (directory / name).write_bytes(b"ok")
+            (directory / "kernel.macho.adt").write_bytes(adt_bytes)
+            (directory / "identity-offsets.json").write_text(json.dumps(adt_offsets), encoding="utf-8")
 
         path = self.base / "sources/UniXNU/kits/XnuPrelink/fileset_segmented.py"
         path.parent.mkdir(parents=True)

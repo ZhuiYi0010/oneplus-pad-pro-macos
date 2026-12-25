@@ -12,6 +12,12 @@ from unittest.mock import patch
 
 from installer import device_firmware as df, tablet_setup
 from scripts import build_pad_release as release, pad_install as cli
+from tests.synthetic_fixtures import (
+    make_valid_gmu_fw,
+    make_valid_nt36532_fw,
+    make_valid_sqe_fw,
+    make_valid_zap_fw,
+)
 from tools import build_installer_img as builder
 
 
@@ -230,12 +236,12 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.root = Path(tmp.name)
 
     def test_extract_nt36532_from_dtbo(self):
-        fw_bytes = bytes(range(256)) * 300
+        fw_bytes = make_valid_nt36532_fw(seed=11)
         disabled = _make_fdt([
             ("novatek@0", {
                 "compatible": b"novatek,nf_nt36532\0",
                 "status": b"disabled\0",
-                "firmware-data-0": b"X" * 70000,
+                "firmware-data-0": make_valid_nt36532_fw(seed=99),
             })
         ])
         enabled = _make_fdt([
@@ -250,8 +256,8 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertEqual(df.extract_nt36532_from_dtbo(enabled), fw_bytes)
 
     def test_extract_nt36532_unmerged_overlay_and_strict_compat(self):
-        fw_overlay = bytes(range(256)) * 280
-        fw_compat = bytes(reversed(range(256))) * 280
+        fw_overlay = make_valid_nt36532_fw(seed=21)
+        fw_compat = make_valid_nt36532_fw(seed=22)
         # 模拟真机未合并 DTBO：nt36532@0 overlay 节点仅含 firmware-data-0，无 compatible
         unmerged_overlay = _make_fdt([
             ("nt36532@0", {"firmware-data-0": fw_overlay}),
@@ -261,7 +267,7 @@ class DeviceFirmwareTests(unittest.TestCase):
         wrong_compat = _make_fdt([
             ("nt36532@0", {
                 "compatible": b"other,vendor-touch\0",
-                "firmware-data-0": b"Z" * 70000,
+                "firmware-data-0": make_valid_nt36532_fw(seed=23),
             }),
         ])
         with self.assertRaises(ValueError):
@@ -312,17 +318,22 @@ class DeviceFirmwareTests(unittest.TestCase):
     def test_stage_linux_and_macos_addon_firmware(self):
         labels = self.root / "by-partlabel"
         labels.mkdir()
-        fw_bytes = b"NT36532_BIN" * 7000
+        fw_bytes = make_valid_nt36532_fw(seed=31)
         (labels / "dtbo_b").write_bytes(_make_dtbo([_make_fdt([
             ("tp@0", {"compatible": b"novatek,nf_nt36532\0", "firmware-data-0": fw_bytes})
         ])]))
         (labels / "super").write_bytes(b"placeholder")
         (labels / "modem_b").write_bytes(b"placeholder")
 
+        sqe_valid = make_valid_sqe_fw()
+        gmu_valid = make_valid_gmu_fw()
+        zap_valid = make_valid_zap_fw()
         vendor_mnt = self.root / "vendor_mnt"
-        (vendor_mnt / "firmware").mkdir(parents=True)
-        (vendor_mnt / "firmware/gen70900_sqe.fw").write_bytes(b"SQE")
-        (vendor_mnt / "firmware/gmu_gen70900.bin").write_bytes(b"GMU")
+        (vendor_mnt / "firmware/qcom/sm8650/Oneplus/caihong").mkdir(parents=True)
+        (vendor_mnt / "firmware/gen70900_sqe.fw").write_bytes(sqe_valid)
+        (vendor_mnt / "firmware/gmu_gen70900.bin").write_bytes(gmu_valid)
+        # 验证嵌套子目录中的 ZAP 与 VPU 也能被提取
+        (vendor_mnt / "firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn").write_bytes(zap_valid)
         (vendor_mnt / "firmware/vpu33_4v.mbn").write_bytes(b"VPU")
 
         modem_mnt = self.root / "modem_mnt"
@@ -352,8 +363,10 @@ class DeviceFirmwareTests(unittest.TestCase):
              patch.object(df, "mount_vfat_ro", side_effect=fake_vfat):
             report = df.stage_linux_firmware(dest, slot="b", labels_dir=labels, upstream_dir=upstream)
         self.assertEqual(report["slot"], "b")
+        self.assertTrue(report["complete"])
         self.assertEqual((dest / "novatek/DT-novatek-nt36532.bin").read_bytes(), fw_bytes)
-        self.assertEqual((dest / "qcom/gen70900_sqe.fw").read_bytes(), b"SQE")
+        self.assertEqual((dest / "qcom/gen70900_sqe.fw").read_bytes(), sqe_valid)
+        self.assertEqual((dest / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn").read_bytes(), zap_valid)
         self.assertEqual((dest / "ath12k/WCN7850/hw2.0/board.bin").read_bytes(), b"BOARD")
         self.assertEqual((dest / "ath12k/WCN7850/hw2.0/caihong/amss.bin").read_bytes(), b"AMSS_UPSTREAM")
         self.assertEqual((dest / "ath12k/WCN7850/hw2.0/board-2.bin").read_bytes(), b"BOARD2_UPSTREAM")
@@ -365,7 +378,7 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertEqual((addon / "firmware/ath12k/WCN7850/hw2.0/join.txt").read_bytes(), b"\n\n")
 
     def test_extract_fwup_bluetooth_partition_and_macos_adt_firmware(self):
-        payload = bytes(range(256)) * 976  # 249,856 bytes
+        payload = make_valid_nt36532_fw(seed=41, total_bytes=249856)
         fwup_hdr = bytearray(80)
         fwup_hdr[0:4] = b"FwUp"
         struct.pack_into("<I", fwup_hdr, 12, len(payload))
@@ -377,19 +390,21 @@ class DeviceFirmwareTests(unittest.TestCase):
 
         labels = self.root / "by-partlabel-adt"
         labels.mkdir()
-        dtbo_touch = b"DTBO_TP_" * 9000
+        dtbo_touch = make_valid_nt36532_fw(seed=42, total_bytes=72000)
         (labels / "dtbo_b").write_bytes(_make_dtbo([_make_fdt([
             ("nt36532@0", {"firmware-data-0": dtbo_touch}),
         ])]))
         (labels / "super").write_bytes(b"placeholder")
         (labels / "bluetooth_b").write_bytes(b"placeholder")
 
-        gmu_valid = b"GMU_HDR_" * 2048 + struct.pack("<I", df.SUPPORTED_GMU_HFI_VERSION) + b"TAIL" * 256
+        gmu_valid = make_valid_gmu_fw()
+        sqe_valid = make_valid_sqe_fw()
+        zap_valid = make_valid_zap_fw()
         vendor_mnt = self.root / "vendor_mnt_adt"
         (vendor_mnt / "firmware").mkdir(parents=True)
         (vendor_mnt / "firmware/gmu_gen70900.bin").write_bytes(gmu_valid)
-        (vendor_mnt / "firmware/gen70900_sqe.fw").write_bytes(b"SQE_BIN")
-        (vendor_mnt / "firmware/gen70900_zap.mbn").write_bytes(b"ZAP_BIN")
+        (vendor_mnt / "firmware/gen70900_sqe.fw").write_bytes(sqe_valid)
+        (vendor_mnt / "firmware/gen70900_zap.mbn").write_bytes(zap_valid)
 
         odm_mnt = self.root / "odm_mnt_adt"
         (odm_mnt / "firmware/tp/23926").mkdir(parents=True)
@@ -443,21 +458,128 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertEqual(adt_fw["opd2404-nt36532-probe-fw"], dtbo_touch)
         self.assertEqual(adt_fw["opd2404-nt36532-fw"], payload)
         self.assertEqual(adt_fw["opd2404-a750-gmu-fw"], gmu_valid)
-        self.assertEqual(adt_fw["opd2404-a750-sqe-fw"], b"SQE_BIN")
-        self.assertEqual(adt_fw["opd2404-a750-zap-fw"], b"ZAP_BIN")
+        self.assertEqual(adt_fw["opd2404-a750-sqe-fw"], sqe_valid)
+        self.assertEqual(adt_fw["opd2404-a750-zap-fw"], zap_valid)
         self.assertEqual(adt_fw["opd2404-bt-rampatch"], b"BT_TLV")
         self.assertEqual(adt_fw["opd2404-bt-nvm"], b"BT_NVM_GENERIC")
         self.assertTrue(adt_fw["opd2404-sensor-registry"].startswith(b"PSNSREG1"))
         self.assertEqual(adt_fw["opd2404-rtc-calibration"], struct.pack("<II", 12345, 1770000000))
 
         # 仅单份触控固件时不重复注入 probe 属性；不兼容的 GMU HFI 版本在写盘前校验时被拦截
+        no_labels = self.root / "no-labels"
         (dest / "novatek/odm-nt36532.bin").unlink()
-        single_tp = df.collect_macos_adt_firmware(slot="b", labels_dir=labels, linux_fw_dir=dest)
+        single_tp = df.collect_macos_adt_firmware(slot="b", labels_dir=no_labels, linux_fw_dir=dest)
         self.assertEqual(single_tp["opd2404-nt36532-fw"], dtbo_touch)
         self.assertNotIn("opd2404-nt36532-probe-fw", single_tp)
-        (dest / "qcom/gmu_gen70900.bin").write_bytes(b"BAD_HFI_" * 4096)
+        (dest / "qcom/gmu_gen70900.bin").write_bytes(make_valid_gmu_fw(hfi_version=0x20050001))
         with self.assertRaisesRegex(ValueError, "HFI"):
-            df.verify_required_firmware(slot="b", labels_dir=labels, linux_fw_dir=dest)
+            df.verify_required_firmware(slot="b", labels_dir=no_labels, linux_fw_dir=dest)
+
+    def test_recheck_counterexamples_firmware_super_sensor_and_rtc(self):
+        # 1. 二次审查第 4 节反例：65536 全零触控、3 字节 GMU、随机塞版本字的无块 GMU、7 字节 SQE、7 字节 ZAP 全部拒绝
+        with self.assertRaises(ValueError):
+            df.validate_nt36532_firmware(bytes(65536))
+        with self.assertRaises(ValueError):
+            df.validate_a750_gmu_firmware(b"GMU")
+        with self.assertRaises(ValueError):
+            df.validate_a750_gmu_firmware(b"BAD_" * 5000 + struct.pack("<I", df.SUPPORTED_GMU_HFI_VERSION))
+        with self.assertRaises(ValueError):
+            df.validate_a750_sqe_firmware(b"SQE_7BY")
+        with self.assertRaises(ValueError):
+            df.validate_a750_zap_firmware(b"ZAP_7BY")
+
+        # 2. 二次审查第 8 节反例：几何头 513 非扇区对齐、全零 SHA-256、单槽请求 B 槽拒绝回读槽 0
+        bad_geom = bytearray(16384)
+        bad_geom[4096:4096 + 52] = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, bytes(32), 513, 2, 4096)
+        bad_geom[8192:8192 + 52] = bad_geom[4096:4096 + 52]
+        bad_path = self.root / "super-513-zero.img"
+        bad_path.write_bytes(bad_geom)
+        with self.assertRaisesRegex(ValueError, "对齐|摘要"):
+            df.parse_lp_linear_extents(bad_path, "vendor_a", slot="a")
+
+        zero_hash_geom = bytearray(16384)
+        zero_hash_geom[4096:4096 + 52] = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, bytes(32), 65536, 2, 4096)
+        zero_hash_geom[8192:8192 + 52] = zero_hash_geom[4096:4096 + 52]
+        zero_path = self.root / "super-zero-hash.img"
+        zero_path.write_bytes(zero_hash_geom)
+        with self.assertRaisesRegex(ValueError, "摘要"):
+            df.parse_lp_linear_extents(zero_path, "vendor_a", slot="a")
+
+        # 单槽 super 请求 B 槽必须报错，不能静默回读槽 0
+        g_zero = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, bytes(32), 65536, 1, 4096)
+        g_one = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, hashlib.sha256(g_zero).digest(), 65536, 1, 4096)
+        single_slot = bytearray(512 << 10)
+        single_slot[4096:4096 + 52] = g_one
+        single_slot[8192:8192 + 52] = g_one
+        meta_one = _encode_lp_metadata([("vendor_a", [(100, 600)])])
+        single_slot[12288:12288 + len(meta_one)] = meta_one
+        single_path = self.root / "super-1slot.img"
+        single_path.write_bytes(single_slot)
+        with self.assertRaisesRegex(ValueError, "无法访问 B 槽"):
+            df.parse_lp_linear_extents(single_path, "vendor_b", slot="b")
+
+        # 3. 半成品 /run/fw 缓存自动重试：首次挂载失败 complete=False，模块就绪后二次 verify 自动补齐
+        retry_labels = self.root / "retry-labels"
+        retry_labels.mkdir()
+        (retry_labels / "dtbo_b").write_bytes(_make_dtbo([_make_fdt([
+            ("nt36532@0", {"firmware-data-0": make_valid_nt36532_fw(seed=51)})
+        ])]))
+        (retry_labels / "super").write_bytes(b"placeholder")
+        retry_fw = self.root / "retry-fw"
+
+        @contextmanager
+        def fail_first_super(*_args, **_kwargs):
+            raise RuntimeError("erofs module not loaded yet")
+            yield  # pragma: no cover
+
+        with patch.object(df, "mount_super_partition_ro", side_effect=fail_first_super):
+            first_rep = df.stage_linux_firmware(retry_fw, slot="b", labels_dir=retry_labels)
+        self.assertFalse(first_rep["complete"])
+
+        ready_vendor = self.root / "retry-vendor"
+        (ready_vendor / "firmware").mkdir(parents=True)
+        (ready_vendor / "firmware/gmu_gen70900.bin").write_bytes(make_valid_gmu_fw())
+        (ready_vendor / "firmware/gen70900_sqe.fw").write_bytes(make_valid_sqe_fw())
+        (ready_vendor / "firmware/gen70900_zap.mbn").write_bytes(make_valid_zap_fw())
+
+        @contextmanager
+        def ok_super(_dev, name, **_kwargs):
+            yield ready_vendor if name == "vendor_b" else self.root / "empty_odm2"
+
+        with patch.object(df, "mount_super_partition_ro", side_effect=ok_super):
+            verified = df.verify_required_firmware(slot="b", labels_dir=retry_labels, linux_fw_dir=retry_fw)
+        self.assertIn("opd2404-a750-zap-fw", verified)
+
+        # 4. 二次审查第 11 节反例：32 个各 65,536 字节文件（2,097,410 字节 > 2 MiB）编码预算控制
+        over_entries = {str(i): b"A" * 65536 for i in range(32)}
+        with self.assertRaisesRegex(ValueError, "超出内核 2097152 字节"):
+            df.pack_sensor_registry_blob(over_entries)
+        p_labels = self.root / "sensor-labels"
+        p_labels.mkdir()
+        (p_labels / "persist").write_bytes(b"placeholder")
+        p_mnt = self.root / "sensor-mnt"
+        reg_dir = p_mnt / "sensors/registry/registry"
+        reg_dir.mkdir(parents=True)
+        for k, v in over_entries.items():
+            (reg_dir / k).write_bytes(v)
+
+        @contextmanager
+        def fake_persist(_dev, **_kwargs):
+            yield p_mnt
+
+        copied, warns = [], []
+        s_dest = self.root / "sensor-out"
+        with patch.object(df, "mount_ext4_ro", side_effect=fake_persist):
+            df._extract_persist_sensors(p_labels, s_dest, copied, warns)
+        packed = (s_dest / "sensors/persist-registry.bin").read_bytes()
+        self.assertLessEqual(len(packed), 2 << 20)
+        self.assertEqual(struct.unpack_from("<I", packed, 8)[0], 31)
+        self.assertTrue(any("persist:" in w for w in warns))
+
+        # 5. 二次审查第 12 节反例：Linux rtc0 已叠加现代 Epoch 偏移时拒绝生成错误小偏移
+        wall_rtc = self.root / "wall_since_epoch"
+        wall_rtc.write_text("1770012340\n", encoding="utf-8")
+        self.assertIsNone(df.collect_rtc_calibration_blob(rtc_counter_path=wall_rtc, reference_utc=1770012345))
 
     def test_fetch_upstream_wcn7850_cache_and_offline_fallback(self):
         cache = self.root / "cache"

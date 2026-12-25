@@ -331,12 +331,16 @@ static void padRunTouchWire(const TouchTransport &s)
     __atomic_store_n(&padTouchTrim, idStatus ? 0 : (uint32_t(trim[3]) << 16 | uint32_t(trim[4]) << 8 | trim[5]), __ATOMIC_RELAXED);
     __atomic_store_n(&padTouchReset, readRegister(wire.panel, 4) & 1, __ATOMIC_RELAXED);
     bool ready = !infoStatus && padTouchValidFirmware(info);
+    OSSharedPtr<IORegistryEntry> chosen(IORegistryEntry::fromPath("/chosen", gIODTPlane), OSNoRetain);
+    const bool hasProbe = chosen && chosen->getProperty("opd2404-nt36532-probe-fw");
+    const bool hasMain = chosen && chosen->getProperty("opd2404-nt36532-fw");
     if (!ready) {
-        OSSharedPtr<IORegistryEntry> chosen(IORegistryEntry::fromPath("/chosen", gIODTPlane), OSNoRetain);
-        const bool hasProbe = chosen && chosen->getProperty("opd2404-nt36532-probe-fw");
         bool initialized = !hasProbe || padTouchLoadFirmware(chip, info, true);
         if (initialized && hasProbe) __atomic_store_n(&padTouchProbeFw, uint32_t(info[0]), __ATOMIC_RELAXED);
-        ready = initialized && padTouchLoadFirmware(chip, info);
+        ready = initialized && padTouchLoadFirmware(chip, info, false);
+    } else if (hasProbe && hasMain) {
+        // 当存在双阶段不同固件时，避免前级引导遗留的探测态固件因满足协议与 PID 而跳过正式 ODM 固件加载。
+        ready = padTouchLoadFirmware(chip, info, false);
     }
     __atomic_store_n(&padTouchFw, info[0], __ATOMIC_RELAXED);
     __atomic_store_n(&padTouchFwInverse, info[1], __ATOMIC_RELAXED);

@@ -22,7 +22,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer import baseline, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
+from installer import baseline, device_firmware, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
 from installer.state import file_sha256
 from scripts import pad_device_identity
 from tools.build_installer_img import clone_with_extra_cmdline, extract_ramdisk_file, inspect_installer_img
@@ -125,6 +125,8 @@ def _fastboot_info(serial, runner, model=None):
 def _check_device(info):
     if info["model"] not in ("OPD2404", "OPD2403"):
         raise ValueError("仅支持 OPD2404 和 OPD2403")
+    if info.get("mode") in ("device", "recovery") and info.get("ram_gib") is None:
+        raise ValueError("无法读取平板运行内存容量，已中止操作以保护数据")
     if info.get("ram_gib") is not None and info["ram_gib"] < layout.CFG["min_ram_gib"]:
         raise ValueError(f"运行内存不足，至少需要 {layout.CFG['min_ram_gib']} GiB")
     if info.get("current_slot") not in baseline.VALID_SLOTS:
@@ -189,22 +191,26 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     def shell(command):
         return query("shell", command)
 
-    ram_gib = host._integer(props.get("ro.boot.ram_size", ""))
-    if ram_gib not in (8, 12, 16, 24):
+    nominal_ram = host._integer(props.get("ro.boot.ram_size", ""))
+    ram_gib = nominal_ram if nominal_ram in (8, 12, 16, 24) else None
+    if ram_gib is None:
         with suppress(OSError, ValueError, subprocess.SubprocessError, TypeError):
             mem_match = re.search(r"MemTotal:\s+(\d+)", shell("cat /proc/meminfo"))
             if mem_match:
                 mem_kb = int(mem_match[1])
-                ram_bytes = mem_kb << 10
-                ram_gib = next((n for n in (8, 12, 16, 24) if n * layout.GIB >= ram_bytes > (n - 2) * layout.GIB),
-                               ram_bytes / layout.GIB)
+                if mem_kb > 0:
+                    ram_bytes = mem_kb << 10
+                    ram_gib = next((n for n in (8, 12, 16, 24) if n * layout.GIB >= ram_bytes > (n - 2) * layout.GIB),
+                                   ram_bytes / layout.GIB)
     slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
     slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
     current_slot = "" if (slot_suffix and slot_plain and slot_suffix != slot_plain) else (slot_suffix or slot_plain)
-    pending = host.query_android_ota(props, shell, host.detect_android_su(shell))
+    ota_pending, ota_unknown = host.inspect_android_ota(props, shell, host.detect_android_su(shell))
     return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
                               ram_gib=ram_gib,
-                              ota_snapshot_pending=pending,
+                              ota_snapshot_pending=ota_pending,
+                              ota_snapshot_unknown=ota_unknown,
+                              project_id=props.get("ro.boot.prjname") or props.get("ro.separate.soft") or "",
                               model=props.get("ro.product.model") or props.get("ro.product.vendor.model"),
                               current_slot=current_slot,
                               battery_percent=percent, charging=charging))
@@ -287,10 +293,11 @@ def _cache_inputs(args, plan):
         manifest = prebuilt.download_release(
             release, version=plan["version"], release_base=args.release_base,
             assets=None if cache_release else [prebuilt.INSTALLER_NAME], proxy=args.proxy)
+        if (args.mode in ("host-usb", "tablet-wifi") and args.action != "restore"
+                and not {"boot", "kernel", "userland"} <= manifest["archives"].keys()):
+            raise ValueError("发布包缺少启动、内核或用户组件")
         if cache_release:
-            prebuilt.verify_release_dir(release, audit=False)
-            if not {"boot", "kernel", "userland"} <= manifest["archives"].keys():
-                raise ValueError("发布包缺少启动、内核或用户组件")
+            prebuilt.verify_release_dir(release, audit=True)
             names = [prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME]
             names += [item["filename"] for item in manifest["archives"].values()]
             if "installer" in manifest:
@@ -324,7 +331,7 @@ def _online_target_bytes(table, args, minimum):
             android = max(android, 128 if table.total_sectors * layout.SECTOR >= 400 * gib else 64)
     planned = tablet_setup.plan_install_layout(table, args.data_gib, android)
     # 原厂分区起点未按 8 MiB 对齐，凭证向上对齐后仍须完全落在目标分区内。
-    limit = planned.partitions[layout.USER].size_bytes // align * align
+    limit = planned.userdata.size_bytes // align * align
     if limit < minimum:
         raise ValueError("目标分区不足以保留 Android 数据、预留块和安全余量")
     return minimum if automatic and args.mode == "tablet-wizard" else limit
@@ -360,9 +367,105 @@ def _run_online_resize(image, blocks, root, push):
             root(f"rm -f {remote}")
 
 
+def _verify_online_required_firmware(slot: str, info: dict, root, read_remote) -> None:
+    """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验四件必需固件。"""
+    try:
+        part_state = root(f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} && echo OK")
+    except subprocess.SubprocessError as exc:
+        raise ValueError("在线预缩容前固件预检未通过，缺少 super 或当前槽位 dtbo 分区，已保持原盘不动") from exc
+    if part_state.strip() != "OK":
+        raise ValueError("在线预缩容前固件预检未通过，缺少 super 或当前槽位 dtbo 分区，已保持原盘不动")
+
+    def first_valid(candidates: tuple[str, ...], validator, label: str) -> None:
+        last_err = "未找到文件"
+        for remote_path in candidates:
+            blob = read_remote(remote_path)
+            if not blob:
+                continue
+            try:
+                validator(blob)
+                return
+            except ValueError as exc:
+                last_err = f"{remote_path}: {exc}"
+        raise ValueError(f"在线预缩容前固件预检未通过（{label}: {last_err}），已保持原盘不动")
+
+    first_valid(
+        (
+            "/vendor/firmware/gmu_gen70900.bin",
+            "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gmu_gen70900.bin",
+            "/vendor/firmware/qcom/sm8650/gmu_gen70900.bin",
+            "/odm/firmware/gmu_gen70900.bin",
+            "/vendor/firmware_mnt/image/gmu_gen70900.bin",
+        ),
+        device_firmware.validate_a750_gmu_firmware,
+        "Adreno 750 GMU 固件",
+    )
+    first_valid(
+        (
+            "/vendor/firmware/gen70900_sqe.fw",
+            "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_sqe.fw",
+            "/vendor/firmware/qcom/sm8650/gen70900_sqe.fw",
+            "/odm/firmware/gen70900_sqe.fw",
+            "/vendor/firmware_mnt/image/gen70900_sqe.fw",
+        ),
+        device_firmware.validate_a750_sqe_firmware,
+        "Adreno 750 SQE 固件",
+    )
+    first_valid(
+        (
+            "/vendor/firmware/gen70900_zap.mbn",
+            "/vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+            "/vendor/firmware/qcom/sm8650/gen70900_zap.mbn",
+            "/odm/firmware/gen70900_zap.mbn",
+            "/odm/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
+            "/vendor/firmware_mnt/image/gen70900_zap.mbn",
+        ),
+        device_firmware.validate_a750_zap_firmware,
+        "Adreno 750 ZAP 固件",
+    )
+
+    tp_ok = False
+    tp_listing = root(
+        "find /odm/firmware/tp /vendor/firmware/tp -type f -name 'FW_NT36532*' 2>/dev/null || true"
+    ).splitlines()
+    prj = str(info.get("project_id") or "23926").strip()
+    tp_candidates = sorted(
+        (line.strip() for line in tp_listing if line.strip()),
+        key=lambda p: (
+            0 if prj and f"/{prj}/" in p else 1,
+            0 if "HUAXING" in p.upper() or "CSOT" in p.upper() else 1,
+            p,
+        ),
+    )
+    for tp_path in tp_candidates:
+        blob = read_remote(tp_path, max_bytes=1 << 20)
+        if not blob:
+            continue
+        with suppress(ValueError):
+            device_firmware.extract_nt36532_from_fwup(blob)
+            tp_ok = True
+            break
+    if not tp_ok:
+        live_fdt = read_remote("/sys/firmware/fdt", max_bytes=4 << 20)
+        dtbo_blob = read_remote(f"/dev/block/by-name/dtbo_{slot}", max_bytes=32 << 20)
+        try:
+            if dtbo_blob:
+                device_firmware.extract_nt36532_from_dtbo(dtbo_blob, live_fdt_bytes=live_fdt or None)
+                tp_ok = True
+            elif live_fdt:
+                device_firmware.extract_nt36532_from_dtbo(live_fdt)
+                tp_ok = True
+        except ValueError as exc:
+            raise ValueError(f"在线预缩容前固件预检未通过（NT36532 触控固件: {exc}），已保持原盘不动") from exc
+    if not tp_ok:
+        raise ValueError("在线预缩容前固件预检未通过（未找到可用的 NT36532 触控固件），已保持原盘不动")
+
+
 def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -> str | None:
     if info["mode"] != "device" or args.action != "install" or not plan["keep_android_data"]:
         return None
+    if info.get("ram_gib") is None or info["ram_gib"] < layout.CFG["min_ram_gib"]:
+        raise ValueError(f"在线预缩容要求至少 {layout.CFG['min_ram_gib']} GiB 已确认内存，已保持原盘不动")
     serial = info["serial"]
 
     def shell(command, **kwargs):
@@ -392,6 +495,13 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
             raise ValueError(f"读取 {node} 的数据不完整")
         return result.stdout
 
+    def read_remote_file(remote_path: str, *, max_bytes: int = 2 << 20) -> bytes:
+        quoted = host.shlex.quote(remote_path)
+        command = f"test -r {quoted} && dd if={quoted} bs=65536 count={max(1, max_bytes // 65536)} 2>/dev/null"
+        res = adb(["adb", "-s", serial, "shell", "-T", host.root_command(su, command)],
+                  capture_output=True, check=False, timeout=30)
+        return res.stdout if res.returncode == 0 else b""
+
     raw = root("readlink -f /dev/block/by-name/userdata")
     if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", raw):
         raise ValueError("userdata 分区映射不符")
@@ -402,25 +512,8 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     raw_uevent = root(f"cat /sys/class/block/{Path(raw).name}/uevent || true").splitlines()
     if raw_uevent and "PARTNAME=userdata" not in raw_uevent:
         raise ValueError("userdata 分区标签不符")
-    # 在线预缩容前确认当前槽核心固件分区与 Adreno 750 固件存在，防止先缩容后因固件缺失中断。
     slot = baseline.normalize_slot(info["current_slot"])
-    fw_probe = root(
-        f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} || echo MISSING_PART; "
-        "for f in gmu_gen70900.bin gen70900_sqe.fw; do "
-        "  if [ -f /vendor/firmware/$f ] || [ -f /vendor/firmware_mnt/image/$f ] || [ -f /odm/firmware/$f ]; then :; "
-        "  else echo MISSING_FW:$f; fi; "
-        "done; "
-        "if [ -f /vendor/firmware/qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn ] || "
-        "   [ -f /vendor/firmware/gen70900_zap.mbn ] || [ -f /odm/firmware/gen70900_zap.mbn ] || "
-        "   [ -f /vendor/firmware_mnt/image/gen70900_zap.mbn ]; then :; "
-        "else echo MISSING_FW:gen70900_zap.mbn; fi",
-        check=False,
-    )
-    if "MISSING_PART" in fw_probe or "MISSING_FW:" in fw_probe:
-        # 仅当目标确实挂载了 Android /vendor 时执行该拦截，保持纯合成单元测试桩兼容。
-        has_vendor_dir = root("test -d /vendor/firmware -o -d /odm/firmware && echo YES || echo NO", check=False)
-        if "YES" in has_vendor_dir:
-            raise ValueError(f"在线预缩容前固件预检未通过，已保持原盘不动: {fw_probe.strip()}")
+    _verify_online_required_firmware(slot, info, root, read_remote_file)
 
     holders = root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split()
     if len(holders) != 1 or not re.fullmatch(r"dm-[0-9]+", holders[0]):
@@ -468,7 +561,10 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     if blocks is not None:
         # 下载期间可能出现新的快照，执行缩容前重新核实。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
-        if host.query_android_ota(props, shell, su):
+        ota_p, ota_u = host.inspect_android_ota(props, shell, su)
+        if ota_u:
+            raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
+        if ota_p:
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
         _run_online_resize(plan["image"], blocks, root, push)
     root("sync", timeout=120)
@@ -522,8 +618,10 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         elif plan["data_gib"] is not None:
             print(f"Data 容量  至少 {plan['data_gib']} GiB")
         elif args.mode == "tablet-wizard":
-            print("保留加密数据时将在线缩至安全下界，最终分区容量在平板上选择" if plan["keep_android_data"]
-                  else "分区容量在平板上选择")
+            if plan["keep_android_data"]:
+                print("保留加密数据时将在重启前在线收缩 Android /data 边界至安全下界（最终容量在平板屏幕上选择；若中途取消，重启回 Android 会自动无损扩回原容量）")
+            else:
+                print("分区容量在平板上选择")
         else:
             print("Data 容量  按磁盘大小分配")
     for index, step in enumerate(plan["steps"], 1):
@@ -574,7 +672,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         if live.get("ota_snapshot_pending"):
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
         if plan["wifi"]:
-            channel.command("wifi-setup " + request)
+            params["host_utc"] = int(time.time())
+            channel.command("wifi-setup " + json.dumps(params, separators=(",", ":")))
             print("平板已接手下载与安装")
             return plan
         try:
@@ -585,8 +684,10 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                 else:
                     channel.send_file(path, target, sha)
             if args.action != "restore":
-                channel.command("run-assemble " + request)
-            channel.command("run-apply " + request)
+                params["host_utc"] = int(time.time())
+                assemble_req = json.dumps(params, separators=(",", ":"))
+                channel.command("run-assemble " + assemble_req)
+            channel.command("run-apply " + json.dumps(params, separators=(",", ":")))
         finally:
             channel.command("lock-disk")
     print("操作完成")
@@ -644,6 +745,8 @@ def parser():
     update.add_argument("--boot-image", type=Path, help="更新为指定的挂接镜像")
     restore.add_argument("--backup", required=True, type=Path, help="含 manifest.json 的原厂备份目录")
     restore.add_argument("--erase-userdata", action="store_true", help="清除 Android 数据")
+    restore.add_argument("--allow-mismatched-baseline", action="store_true",
+                         help="当同槽 Android 已更新导致 init_boot/vendor_boot 变化时仍强制写回旧备份引导")
     return root
 
 

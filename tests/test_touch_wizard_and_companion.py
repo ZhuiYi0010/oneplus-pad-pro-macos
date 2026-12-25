@@ -169,6 +169,26 @@ class TouchWizardTests(unittest.TestCase):
         self.execute.side_effect = RuntimeError("stop")
         self.assertEqual(self.send("confirm"), dict(screen="error", code="runtime_error", detail="stop"))
 
+    def test_wifi_scan_beyond_five_and_manual_hidden_ssid_join(self):
+        # 二次审查第 13 节：扫描结果超过 5 项不再只截断为 5 个，且支持直接连接未列在扫描快照中的隐藏 SSID
+        many_bss = "\n".join(
+            f"BSS 00:11:22:33:44:{i:02x}(on wlan0)\n    signal: -{40 + i}.0 dBm\n    SSID: Net_{i}\n    RSN:\n"
+            for i in range(9)
+        )
+        parsed = wizard.parse_scan(many_bss)
+        self.assertEqual(len(parsed), 9)
+        self.start()
+        self.send("next_storage")
+        self.assertEqual(self.send("join_wifi", ssid="", psk="12345678")["wifi_status"], "ssid_unavailable")
+        confirm = self.send("join_wifi", ssid="HiddenLab_5G", psk="hiddenpass")
+        self.assertEqual(confirm["screen"], "confirm")
+        self.assertEqual(confirm["ssid"], "HiddenLab_5G")
+        self.connect.assert_called_with("HiddenLab_5G", "hiddenpass")
+        from scripts import build_pad_bluetooth
+        import inspect
+        sig = inspect.signature(build_pad_bluetooth.add_bluetooth_properties)
+        self.assertIs(sig.parameters["include_firmware"].default, False)
+
     def test_host_marker(self):
         self.start()
         with patch.object(tablet_server, "heartbeat"):

@@ -304,6 +304,85 @@ def audit_prebuilt_archive(archive_path, *, kind=None):
         pass
 
 
+def audit_adt_template(data: bytes, offsets: dict) -> None:
+    """强制验证模板 kernel.macho.adt 为完整结构化 Apple Device Tree，且身份/内存/蓝牙属性精确对齐。"""
+    from .assemble import _encode_identity_field, _walk_adt, derive_device_identity
+
+    fields = derive_device_identity("template")
+    if not isinstance(offsets, dict) or offsets.keys() != fields.keys():
+        raise ComplianceError("ADT 身份字段与板级定义不符")
+    used = set()
+    for name, sample in fields.items():
+        width = len(_encode_identity_field(name, sample))
+        if not isinstance(offsets[name], list) or not offsets[name]:
+            raise ComplianceError(f"缺少 ADT 身份槽位 {name}")
+        for start in offsets[name]:
+            if type(start) is not int or start < 0 or start + width > len(data):
+                raise ComplianceError(f"ADT 身份槽位越界 {name}")
+            slot = range(start, start + width)
+            if any(data[start:start + width]) or not used.isdisjoint(slot):
+                raise ComplianceError(f"ADT 身份槽位未清零或重叠 {name}")
+            used.update(slot)
+
+    nodes = {}
+    try:
+        consumed = _walk_adt(data, 0, (), nodes)[0]
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ComplianceError(f"模板 kernel.macho.adt 不是有效的 Apple Device Tree: {exc}") from exc
+    if consumed != len(data) or () not in nodes or ("chosen",) not in nodes or ("arm-io", "bluetooth") not in nodes:
+        raise ComplianceError("模板 kernel.macho.adt 未被完整消费或缺少根节点、/chosen、/arm-io/bluetooth 必需节点")
+
+    chosen_props = nodes[("chosen",)][3]
+    for forbidden in (
+        "opd2404-nt36532-fw", "opd2404-nt36532-probe-fw", "opd2404-a750-gmu-fw",
+        "opd2404-a750-sqe-fw", "opd2404-a750-zap-fw", "opd2404-bt-rampatch",
+        "opd2404-bt-nvm", "opd2404-sensor-registry", "opd2404-rtc-calibration",
+    ):
+        if forbidden in chosen_props:
+            raise ComplianceError(f"模板 ADT 禁止内嵌本机固件或单机校准属性 {forbidden}")
+
+    for mem_prop, exact_len in (
+        ("dram-base", 8),
+        ("dram-size", 8),
+        ("darwinboot-memory-size", 8),
+        ("random-seed", 256),
+    ):
+        if mem_prop not in chosen_props or chosen_props[mem_prop][1] != exact_len:
+            raise ComplianceError(f"模板 ADT /chosen 缺少 {mem_prop} 或宽度不为 {exact_len} 字节")
+
+    expected_targets = {
+        "board_serial": ([ ((), ("serial-number",)) ], False),
+        "mlb": ([ (("chosen",), ("mlb-serial-number", "mlb")) ], False),
+        "system_uuid": ([ (("chosen",), ("system-uuid", "system-id")) ], False),
+        "unique_chip_id": ([ (("chosen",), ("unique-chip-id",)) ], True),
+        "wifi_mac": ([ (("chosen",), ("mac-address-wifi0",)) ], True),
+        "bt_mac": ([
+            (("chosen",), ("mac-address-bluetooth0",)),
+            (("arm-io", "bluetooth"), ("local-mac-address",)),
+        ], True),
+    }
+
+    for field_name, (required_locations, exact_width) in expected_targets.items():
+        width = len(_encode_identity_field(field_name, fields[field_name]))
+        actual_offsets = set(offsets[field_name])
+        expected_offsets = set()
+        for node_path, prop_candidates in required_locations:
+            node_props = nodes.get(node_path, (0, 0, 0, {}))[3]
+            matched = [p for p in prop_candidates if p in node_props]
+            if len(matched) != 1:
+                raise ComplianceError(f"模板 ADT 节点 {node_path or '/'} 缺少或重复定义身份属性 {prop_candidates[0]}")
+            matched_prop = matched[0]
+            p_off, p_len = node_props[matched_prop]
+            valid_len = (p_len == width) if exact_width else (p_len in (width, width + 1))
+            if not valid_len or any(data[p_off:p_off + p_len]):
+                raise ComplianceError(f"模板 ADT 属性 {matched_prop} 未完整清零或长度不合法 ({p_len} != {width})")
+            expected_offsets.add(p_off)
+        if actual_offsets != expected_offsets or len(offsets[field_name]) != len(expected_offsets):
+            raise ComplianceError(
+                f"identity-offsets.json 字段 {field_name} 与真实 ADT 属性偏移不一致"
+            )
+
+
 def extract_archive(archive_path, dest_root, *, kind=None):
     root = Path(dest_root)
     with _audited(archive_path, kind) as (archive, members):
@@ -422,13 +501,24 @@ def verify_release_dir(release_dir, *, audit=True):
             raise ValueError(f"{name} SHA-256 校验失败")
     if audit:
         for kind, entry in manifest["archives"].items():
-            audit_prebuilt_archive(root / entry["filename"], kind=kind)
+            archive_file = root / entry["filename"]
+            if kind == "boot":
+                with _audited(archive_file, kind) as (archive, members):
+                    by_name = {m.name: m for m in members if m.isfile()}
+                    if "kernel.macho.adt" in by_name or "identity-offsets.json" in by_name:
+                        if "kernel.macho.adt" not in by_name or "identity-offsets.json" not in by_name:
+                            raise ComplianceError("启动包必须同时包含 kernel.macho.adt 与 identity-offsets.json")
+                        adt_bytes = archive.extractfile(by_name["kernel.macho.adt"]).read()
+                        offsets = json.loads(archive.extractfile(by_name["identity-offsets.json"]).read())
+                        audit_adt_template(adt_bytes, offsets)
+            else:
+                audit_prebuilt_archive(archive_file, kind=kind)
     return manifest
 
 
 def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BASE,
                      assets=None, proxy=None, timeout=60, progress_cb=None):
-    from .apple_inputs import build_url_opener
+    from .apple_inputs import build_url_opener, record_http_date_header
 
     root = Path(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -458,6 +548,7 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
         if offset:
             headers["Range"] = f"bytes={offset}-"
         with opener.open(urllib.request.Request(base + name, headers=headers), timeout=timeout) as reply:
+            record_http_date_header(reply.headers.get("Date"))
             if reply.status == 200:
                 offset = 0
             elif reply.status == 206 and offset:
@@ -491,6 +582,7 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
 
     # SHA256SUMS 是发布入口，必须由可信发布源提供。
     with opener.open(base + SUMS_NAME, timeout=timeout) as response:
+        record_http_date_header(response.headers.get("Date"))
         if response.status != 200:
             raise ValueError("摘要下载失败")
         raw = response.read(65537)

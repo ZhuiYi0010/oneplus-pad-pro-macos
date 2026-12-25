@@ -140,13 +140,14 @@ def main():
         from pad_remote_boot import connect
         adb = connect(args.host, None)
     command = f"""set -e
-[ "$(getprop ro.product.model)" = OPD2404 ]
+model="$(getprop ro.product.model)"
+[ "$model" = OPD2404 ] || [ "$model" = OPD2403 ]
 [ "$(getprop ro.serialno)" = {shlex.quote(hardware_serial)} ]
 [ "$(getprop sys.boot_completed)" = 1 ]
-[ "$(readlink -f /dev/block/by-name/unixnu-boot)" = /dev/block/sda15 ]
-[ "$(cat /sys/class/block/sda15/start)" = 214341632 ]
-[ "$(blockdev --getsize64 /dev/block/sda15)" = 1073741824 ]
-dd if=/dev/block/sda15 bs=4096 skip={offset // 4096} count={size // 4096} status=none
+dev="$(readlink -f /dev/block/by-name/unixnu-boot)"
+case "$dev" in /dev/block/sda[1-9]*) ;; *) exit 1 ;; esac
+[ "$(blockdev --getsize64 "$dev")" = 1073741824 ]
+dd if="$dev" bs=4096 skip={offset // 4096} count={size // 4096} status=none
 """
     raw = adb.run("exec-out", "su -c " + shlex.quote(command), capture_output=True, timeout=15).stdout
     require(len(raw) == size, "Incomplete OPD2404 boot trace read")

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from scripts import pad_device_identity
 from . import boot_guard
-from .baseline import android_ota_snapshot_pending
+from .baseline import android_ota_snapshot_pending, inspect_android_ota_snapshot
 from .layout import GIB, SECTOR, START, region_sizes
 from .state import file_sha256
 
@@ -49,27 +49,96 @@ for dm in /sys/block/dm-*; do
                if [ -n "$holders" ]; then printf 'cow:%s\n' "$name"; fi ;;
     esac
 done
-for file in /metadata/ota/snapshots/*; do
-    [ -f "$file" ] || continue
-    printf 'file:%s\n' "$(basename "$file")"
-done
+if [ -e /dev/block/by-name/metadata ]; then
+    if [ ! -d /metadata ] || ! ls /metadata >/dev/null 2>&1; then
+        printf 'meta_err:metadata_unreadable\n'
+    fi
+fi
+if [ -d /metadata/ota/snapshots ]; then
+    if ! ls /metadata/ota/snapshots >/dev/null 2>&1; then
+        printf 'meta_err:snapshots_unreadable\n'
+    else
+        for file in /metadata/ota/snapshots/*; do
+            [ -e "$file" ] || continue
+            printf 'file:%s\n' "$(basename "$file")"
+        done
+    fi
+fi
+if [ -e /metadata/ota/merge_state ]; then
+    if [ ! -r /metadata/ota/merge_state ]; then
+        printf 'meta_err:merge_state_unreadable\n'
+    else
+        printf 'merge_hex:%s\n' "$(dd if=/metadata/ota/merge_state bs=4096 count=1 2>/dev/null | od -An -tx1 -v | tr -d ' \t\r\n')"
+    fi
+fi
 printf 'state:'
-if [ -f /metadata/ota/state ]; then cat /metadata/ota/state; fi"""
+if [ -e /metadata/ota/state ]; then
+    if [ ! -r /metadata/ota/state ]; then
+        printf '\nmeta_err:state_unreadable\n'
+    else
+        printf 'hex:%s' "$(dd if=/metadata/ota/state bs=4096 count=1 2>/dev/null | od -An -tx1 -v | tr -d ' \t\r\n')"
+    fi
+fi"""
+
+
+def _decode_ota_field(raw_text: str) -> tuple[bytes, bool]:
+    text = raw_text.strip()
+    if not text:
+        return b"", False
+    if text.startswith("hex:"):
+        hex_body = text[4:].strip()
+        if not hex_body:
+            return b"", False
+        try:
+            return bytes.fromhex(hex_body), False
+        except ValueError:
+            return b"", True
+    return raw_text.encode("utf-8", errors="surrogateescape"), False
+
+
+def inspect_android_ota(props, shell, su) -> tuple[bool, bool]:
+    """三态查询运行态 Android / Recovery 的 OTA 快照状态，返回 (pending, unknown)。"""
+    prop_pending, _ = inspect_android_ota_snapshot(props, "")
+    if su is None or prop_pending:
+        return prop_pending, False
+    try:
+        report = shell(root_command(su, _OTA_PROBE))
+    except (OSError, subprocess.SubprocessError):
+        return False, True
+    entries, marker, state_tail = report.partition("state:")
+    if not marker:
+        return False, True
+    lines = entries.splitlines()
+    meta_err = any(line.startswith("meta_err:") for line in lines) or "meta_err:" in state_tail
+    state_clean = state_tail.split("meta_err:", 1)[0]
+    state_bytes, bad_hex = _decode_ota_field(state_clean)
+    if bad_hex:
+        meta_err = True
+    merge_bytes = b""
+    for line in lines:
+        if line.startswith("merge_hex:"):
+            decoded, bad = _decode_ota_field("hex:" + line[10:])
+            if bad:
+                meta_err = True
+            else:
+                merge_bytes = decoded
+    return inspect_android_ota_snapshot(
+        props,
+        "",
+        root_verified=True,
+        ota_state_bytes=state_bytes,
+        merge_state_bytes=merge_bytes,
+        active_cow_entries=[s[4:] for s in lines if s.startswith("cow:")],
+        snapshot_files=[s[5:] for s in lines if s.startswith("file:")],
+        metadata_unreadable=meta_err,
+    )
 
 
 def query_android_ota(props, shell, su):
-    pending = android_ota_snapshot_pending(props, "")
-    if su is None or pending:
-        return pending
-    report = shell(root_command(su, _OTA_PROBE))
-    entries, marker, state = report.partition("state:")
-    if not marker:
+    pending, unknown = inspect_android_ota(props, shell, su)
+    if unknown:
         raise ValueError("无法核实 Android OTA 快照状态")
-    lines = entries.splitlines()
-    return android_ota_snapshot_pending(
-        props, "", root_verified=True, ota_state_text=state,
-        active_cow_entries=[s[4:] for s in lines if s.startswith("cow:")],
-        snapshot_files=[s[5:] for s in lines if s.startswith("file:")])
+    return pending
 
 
 def _integer(text):
@@ -224,7 +293,7 @@ class HostTransport:
             slot = ""
         else:
             slot = slot_suffix or slot_plain
-        pending = query_android_ota(props, shell, self.su)
+        pending, ota_unknown = inspect_android_ota(props, shell, self.su)
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
         # MemTotal 已扣除保留内存，优先读取标称值。
         nominal = _integer(props.get("ro.boot.ram_size", ""))
@@ -242,6 +311,7 @@ class HostTransport:
         return dict(mode=self.mode, serial=self.serial, model=model, ram_gib=gib, ram_bytes=ram,
                     storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
                     ota_snapshot_pending=pending,
+                    ota_snapshot_unknown=ota_unknown,
                     current_slot=slot, unlocked=props.get("ro.boot.flash.locked") == "0"
                     or (not props.get("ro.boot.flash.locked") and props.get("ro.boot.vbmeta.device_state") == "unlocked"),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
@@ -254,10 +324,17 @@ class HostTransport:
         if (self.mode != "recovery" or not self.root or self._text("getprop ro.bootmode") != "recovery"
                 or self._text("getprop sys.boot_completed") == "1"):
             raise RuntimeError("请进入已解锁的 A 槽或 B 槽 root Recovery")
-        suffix = self._text("getprop ro.boot.slot_suffix")
-        if suffix not in ("_a", "_b") or (self.active_slot is not None and suffix[1:] != self.active_slot):
+        raw_suffix = self._text("getprop ro.boot.slot_suffix").strip().lower().removeprefix("_")
+        if raw_suffix in ("a", "b"):
+            live_slot = raw_suffix
+        else:
+            raw_plain = self._text("getprop ro.boot.slot", check=False).strip().lower().removeprefix("_")
+            if raw_plain not in ("a", "b"):
+                raise RuntimeError("Recovery 活动槽位无效或已改变")
+            live_slot = raw_plain
+        if self.active_slot is not None and live_slot != self.active_slot:
             raise RuntimeError("Recovery 活动槽位无效或已改变")
-        self.active_slot = suffix[1:]
+        self.active_slot = live_slot
         if (int(self._text(f"blockdev --getss {DISK}")) != SECTOR
                 or int(self._text(f"blockdev --getsize64 {DISK}")) != self.total * SECTOR):
             raise RuntimeError("UFS 容量或扇区大小变化")

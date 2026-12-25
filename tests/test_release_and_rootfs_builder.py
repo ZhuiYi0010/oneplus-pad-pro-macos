@@ -18,6 +18,7 @@ from unittest.mock import patch
 from installer import prebuilt
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import build_pad_osk as osk, build_pad_release as release
+from tests.synthetic_fixtures import make_valid_adt_template, pack_adt_prop
 from tests.test_osk_and_bare_tablet_seed import signed_package
 from tools import build_installer_img as image, build_installer_rootfs as fs
 
@@ -255,7 +256,8 @@ class RootfsTests(TempCase):
         self.assertEqual(first, build("two"))
         self.assertEqual(first[4:8], bytes(4))
         entries = dict(image._members(gzip.decompress(first)))
-        for name in ("bin/sh", "bin/mkfs.ext4", "etc/resolv.conf", "lib/ld-linux-aarch64.so.1"):
+        for name in ("bin/sh", "bin/mkfs.ext4", "bin/mdeltree", "bin/mdel",
+                     "etc/resolv.conf", "lib/ld-linux-aarch64.so.1"):
             self.assertTrue(stat.S_ISLNK(entries[name][0]))
         for name in ("bin/mkapfs", "bin/apfsck", "bin/boot-switch", "bin/busybox", "bin/iw",
                      "bin/pad-f2fs-online-shrink"):
@@ -263,6 +265,11 @@ class RootfsTests(TempCase):
         self.assertIn("lib/modules/tablet.ko", entries)
         self.assertNotIn("usr/lib/python3.12/test/unused.py", entries)
         self.assertEqual((self.root / "one/root/etc/ssl/certs/ca-certificates.crt").read_bytes(), b"cert\n")
+        # 若缺少 mkapfs/apfsck，require_apfs=True 的完整安装能力校验必须报错拦截
+        fs.assemble_rootfs(self.root / "sys", self.root / "no-apfs/root",
+                           binaries_dir=self.root / "static", kmods=[module])
+        with self.assertRaisesRegex(ValueError, "mkapfs"):
+            fs.verify_installer_capabilities(self.root / "no-apfs/root", require_apfs=True)
 
     def test_overlay(self):
         entries = dict(image._members(image.build_overlay()))
@@ -275,7 +282,7 @@ class RootfsTests(TempCase):
 class ReleaseTests(TempCase):
     def setUp(self):
         super().setUp()
-        slots = dict(wifi_mac=[0], bt_mac=[6], board_serial=[12], mlb=[24], system_uuid=[48], unique_chip_id=[88])
+        adt_bytes, slots = make_valid_adt_template()
         self.put("addon/bin/coverd", mode=0o755)
         self.put("core/" + release.KIT + "/fileset_segmented.py")
         self.put("core/" + release.KIT + "/unrelated.o")
@@ -290,7 +297,7 @@ class ReleaseTests(TempCase):
         image.build_installer_img(self.put("Image"), img, gzip_overlay=True)
         self.output = self.root / "release"
         self.args = dict(output=self.output, version="v1.2.3", stage0=self.put("stage0.bin"),
-                         uefi=self.put("uefi.bin"), adt=self.put("kernel.macho.adt", bytes(128)),
+                         uefi=self.put("uefi.bin"), adt=self.put("kernel.macho.adt", adt_bytes),
                          identity_offsets=self.put("identity-offsets.json", json.dumps(slots).encode()),
                          unixnu_toml=self.put("unixnu.toml", b"[boot]\n"),
                          root_policies=self.put("boot/root-policies.bin", b"VROOTB01" + bytes(16)
@@ -388,65 +395,27 @@ class ReleaseTests(TempCase):
             publish.assert_not_called()
 
     def test_structured_adt_property_offset_and_residue_audit(self):
-        def pack_prop(name: str, val: bytes) -> bytes:
-            return struct.pack("<32sI", name.encode("ascii"), len(val)) + val + bytes(-len(val) % 4)
-
-        tpl = release.derive_device_identity("template")
-        root_props = [
-            ("name", b"device-tree\0"),
-            ("serial-number", bytes(len(tpl["board_serial"])) + b"\0"),
-        ]
-        chosen_props = [
-            ("name", b"chosen\0"),
-            ("mac-address-wifi0", bytes(6)),
-            ("mac-address-bluetooth0", bytes(6)),
-            ("mlb-serial-number", bytes(len(tpl["mlb"])) + b"\0"),
-            ("system-uuid", bytes(len(tpl["system_uuid"])) + b"\0"),
-            ("unique-chip-id", bytes(8)),
-        ]
-        bt_props = [
-            ("name", b"bluetooth\0"),
-            ("local-mac-address", bytes(6)),
-        ]
-        armio_props = [("name", b"arm-io\0")]
-
-        adt = bytearray()
-        offsets = {"bt_mac": []}
-        adt.extend(struct.pack("<II", len(root_props), 2))
-        for k, v in root_props:
-            val_off = len(adt) + 36
-            adt.extend(pack_prop(k, v))
-            if k == "serial-number":
-                offsets["board_serial"] = [val_off]
-        adt.extend(struct.pack("<II", len(chosen_props), 0))
-        for k, v in chosen_props:
-            val_off = len(adt) + 36
-            adt.extend(pack_prop(k, v))
-            if k == "mac-address-wifi0":
-                offsets["wifi_mac"] = [val_off]
-            elif k == "mac-address-bluetooth0":
-                offsets["bt_mac"].append(val_off)
-            elif k == "mlb-serial-number":
-                offsets["mlb"] = [val_off]
-            elif k == "system-uuid":
-                offsets["system_uuid"] = [val_off]
-            elif k == "unique-chip-id":
-                offsets["unique_chip_id"] = [val_off]
-        adt.extend(struct.pack("<II", len(armio_props), 1))
-        for k, v in armio_props:
-            adt.extend(pack_prop(k, v))
-        adt.extend(struct.pack("<II", len(bt_props), 0))
-        for k, v in bt_props:
-            val_off = len(adt) + 36
-            adt.extend(pack_prop(k, v))
-            if k == "local-mac-address":
-                offsets["bt_mac"].append(val_off)
-
+        adt, offsets = make_valid_adt_template()
         boot_dir = self.root / "struct-boot"
         boot_dir.mkdir()
         (boot_dir / "kernel.macho.adt").write_bytes(adt)
         (boot_dir / "identity-offsets.json").write_text(json.dumps(offsets), encoding="utf-8")
         release._audit_adt(boot_dir)
+
+        # 二次审查第 7 节独立反例：128 字节全零非结构化假模板必须被拒绝
+        zero_slots = dict(wifi_mac=[0], bt_mac=[6], board_serial=[12], mlb=[24], system_uuid=[48], unique_chip_id=[88])
+        with self.assertRaises(prebuilt.ComplianceError):
+            prebuilt.audit_adt_template(bytes(128), zero_slots)
+
+        # 缺少 /chosen 内存属性（如 dram-base）或缺少 /arm-io/bluetooth 第二蓝牙地址时必须拦截
+        no_mem = bytearray()
+        no_mem.extend(struct.pack("<II", 2, 1))
+        no_mem.extend(pack_adt_prop("name", b"device-tree\0"))
+        no_mem.extend(pack_adt_prop("serial-number", bytes(13)))
+        no_mem.extend(struct.pack("<II", 1, 0))
+        no_mem.extend(pack_adt_prop("name", b"chosen\0"))
+        with self.assertRaises(prebuilt.ComplianceError):
+            prebuilt.audit_adt_template(bytes(no_mem), offsets)
 
         # 若缺少第二处蓝牙节点偏移或偏移指错属性，必须拦截
         bad_offsets = dict(offsets, bt_mac=[offsets["bt_mac"][0]])

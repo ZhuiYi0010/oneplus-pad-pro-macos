@@ -53,6 +53,18 @@ class SlotPolicy(unittest.TestCase):
             self.assertFalse(detect(merge_state_prop=state, ota_state_text=state, snapshot_files=[".", "..", ".tmp"],
                                     mapper_entries=["control", "system_b", "cowboy"], dm_statuses=["0 128 linear"]))
         self.assertTrue(detect(merge_state_prop=" Unknown "))
+        # 二次审查第 3 节：AOSP SnapshotUpdateStatus Protobuf 二进制状态 wire-format
+        for active_proto in (b"\x08\x01", b"\x08\x02", b"\x08\x03", b"\x08\x04", b"\x08\x06",
+                             b"\x08\x03\x10\x80\x01"):
+            self.assertEqual(baseline.parse_ota_state_bytes(active_proto), (True, False))
+            self.assertTrue(detect(ota_state_bytes=active_proto))
+        for safe_proto in (b"", b"\x08\x00", b"\x08\x05", b"\x08\x07"):
+            self.assertEqual(baseline.parse_ota_state_bytes(safe_proto), (False, False))
+            self.assertFalse(detect(ota_state_bytes=safe_proto))
+        for bad_proto in (b"\xff\xfe\x00\x01", b"\x08\x7f", "unrecognized_garbage_state"):
+            self.assertEqual(baseline.parse_ota_state_bytes(bad_proto), (False, True))
+            self.assertTrue(detect(ota_state_bytes=bad_proto if isinstance(bad_proto, bytes) else None,
+                                   ota_state_text=bad_proto if isinstance(bad_proto, str) else ""))
 
     def test_android_verified_cow_and_services(self):
         pending = baseline.android_ota_snapshot_pending
@@ -136,6 +148,17 @@ class SlotTransactions(unittest.TestCase):
         self.assertEqual(self.disk.raw, self.raw)
         for name in e.ALL_BOOT_PARTITIONS:
             self.assertEqual(self.disk.parts[name], self.original[name])
+
+    def test_restore_blocks_mismatched_ota_baseline_unless_forced(self):
+        e.cmd_install(self.disk, self.opts)
+        self.disk.events.clear()
+        # 模拟用户在安装双系统后执行了同槽 Android OTA 更新导致 vendor_boot_b 改变
+        self.disk.parts["vendor_boot_b"] = b"VNDRBOOTN"
+        with self.assertRaisesRegex(ValueError, "底包不配套"):
+            e.cmd_restore_android(self.disk, dict(self.opts, backup=self.backup))
+        self.assertFalse(self.disk.events)
+        e.cmd_restore_android(self.disk, dict(self.opts, backup=self.backup, allow_mismatched_baseline=True))
+        self.assertEqual(self.disk.parts["vendor_boot_b"], self.original["vendor_boot_b"])
 
     def test_install_rollback_resume_and_slot_change(self):
         self.disk.mismatch = True
@@ -287,6 +310,8 @@ class SlotTransactions(unittest.TestCase):
               patch.object(tablet.subprocess, "run", return_value=subprocess.CompletedProcess([], 0))):
             runtime.execute("run-assemble", params)
         runtime.execute("run-apply", params)
+        # 平板本地升级已在单次组装中构建 EFI/PREV，不再在 _apply 中重复 dump_esp
+        self.assertNotIn("backup_esp", self.disk.events)
         self.assertEqual(self.disk.events[-1], "boot_b")
         self.assertNotEqual(self.disk.parts["boot_b"], previous)
         self.assertFalse(runtime.writable)
@@ -296,6 +321,53 @@ class SlotTransactions(unittest.TestCase):
         runtime.execute("run-apply", params)
         self.assertEqual(self.disk.events, ["backup_esp", *e.TRIPLET_B, "GPT", "erase userdata", "erase metadata"])
         self.assertEqual(self.disk.raw, self.raw)
+
+    def test_wipe_install_erased_metadata_does_not_self_lock_before_boot_commit(self):
+        # 二次审查 P0-1：清空模式对 metadata 执行 blkdiscard 后无法挂载，同事务后续 commit_boot 不得被 BLOCKED_OTA_UNKNOWN 拦住
+        orig_erase = self.disk.erase
+
+        def erase_making_metadata_unmountable(name):
+            orig_erase(name)
+            if name == "metadata":
+                self.disk.info["ota_snapshot_unknown"] = True
+
+        self.disk.erase = erase_making_metadata_unmountable
+        runtime = self.runtime()
+        params = self.params("install")
+        runtime.execute("unlock-disk", params)
+        boot, esp = runtime.work / "boot_b.img", runtime.work / "boot.fat"
+        e._hook(self.opts, runtime.backup / boot.name, boot)
+        esp.write_bytes(b"test")
+        runtime.hashes = {p.name: e.file_sha256(p) for p in (boot, esp)}
+        runtime.assembled = True
+        with patch.object(tablet, "_stage_partition"):
+            runtime.execute("run-apply", params)
+        self.assertIn("erase metadata", self.disk.events)
+        self.assertEqual(self.disk.events[-1], "boot_b")
+        self.assertTrue(boot_hook.inspect_boot(self.disk.parts["boot_b"])["hooked"])
+        self.assertFalse(runtime.writable)
+
+        # 反之：进入新事务前 metadata 不可读（ota_snapshot_unknown=True）时，必须严格只读阻断
+        self.disk.events.clear()
+        runtime2 = self.runtime()
+        with self.assertRaisesRegex(ValueError, "BLOCKED_OTA_UNKNOWN"):
+            runtime2.execute("unlock-disk", params)
+        self.assertFalse(self.disk.events)
+
+    def test_mid_write_failure_reports_completed_stages_not_readonly(self):
+        runtime = self.runtime()
+        params = self.params("install")
+        runtime.execute("unlock-disk", params)
+        boot, esp = runtime.work / "boot_b.img", runtime.work / "boot.fat"
+        e._hook(self.opts, runtime.backup / boot.name, boot)
+        esp.write_bytes(b"test")
+        runtime.hashes = {p.name: e.file_sha256(p) for p in (boot, esp)}
+        runtime.assembled = True
+        self.disk.mismatch = True
+        with patch.object(tablet, "_stage_partition"), self.assertRaises(ValueError) as ctx:
+            runtime.execute("run-apply", params)
+        self.assertIn("gpt_committed", str(ctx.exception))
+        self.assertNotIn("已保持只读以保护数据", str(ctx.exception))
 
     def test_tablet_mismatch_reads_only_manifest(self):
         e.cmd_install(self.disk, self.opts)
@@ -442,6 +514,13 @@ class EntryPoints(unittest.TestCase):
             self.assertTrue(tablet.detect_tablet_ota_snapshot(
                 metadata_node=node, mapper_dir=mapper, runner=runner))
             self.assertEqual(runner.call_count, 4)  # 两次调用各尝试 ext4 + f2fs
+        # 真机模式（require_metadata=True）下 metadata 分区节点缺失时必须返回 unknown=True
+        self.assertEqual(
+            tablet.inspect_tablet_ota_snapshot(
+                metadata_node=self.base / "missing-metadata", mapper_dir=mapper, require_metadata=True
+            ),
+            (False, True),
+        )
 
         (self.base / "ota/snapshots").mkdir(parents=True)
         (self.base / "ota/snapshots/system_b").touch()
@@ -490,6 +569,11 @@ class EntryPoints(unittest.TestCase):
             fields["getprop ro.boot.slot_suffix"] = "_a"
             with self.assertRaisesRegex(RuntimeError, "槽位"):
                 transport.require_recovery()
+            # 兼容仅提供裸槽属性 ro.boot.slot=b 的 Recovery 环境
+            fields["getprop ro.boot.slot_suffix"] = ""
+            fields["getprop ro.boot.slot"] = "b"
+            transport.require_recovery()
+            self.assertEqual(transport.active_slot, "b")
 
     def test_host_prefers_magisk_and_reuses_selected_su(self):
         transport = host.HostTransport("mock-pad")
@@ -521,7 +605,8 @@ class EntryPoints(unittest.TestCase):
 
     def test_bootstrap_b_and_ota_refusal(self):
         args = cli.parser().parse_args(["bootstrap", "--serial", "mock-pad", "--action", "restore", "--yes"])
-        props = {"ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_b", "ro.boot.flash.locked": "0"}
+        props = {"ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_b",
+                 "ro.boot.flash.locked": "0", "ro.boot.ram_size": "16"}
         replies = {"get-state": "device", "battery": "level: 60", "current-slot": "current-slot: b",
                    "unlocked": "unlocked: yes", "ls -1 /dev/block/mapper 2>/dev/null || true": "system_b"}
 
@@ -558,6 +643,13 @@ class EntryPoints(unittest.TestCase):
         self.assertFalse(cli.preflight_bootstrap(args, adb=tool)["ota_snapshot_pending"])
         replies[probe] = "cow:system_b-cow\nstate:"
         with self.assertRaisesRegex(ValueError, "OTA"):
+            cli.preflight_bootstrap(args, adb=tool)
+        # Protobuf 二进制 Merging 状态（08 03）与 metadata 不可读均必须在电脑端预检阶段阻断
+        replies[probe] = "state:hex:0803"
+        with self.assertRaisesRegex(ValueError, "OTA"):
+            cli.preflight_bootstrap(args, adb=tool)
+        replies[probe] = "meta_err:metadata_unreadable\nstate:"
+        with self.assertRaisesRegex(ValueError, "metadata"):
             cli.preflight_bootstrap(args, adb=tool)
         for flag in ("--update-boot", "--update-boot-a"):
             self.assertTrue(cli.parser().parse_args(["upgrade", flag]).update_boot)

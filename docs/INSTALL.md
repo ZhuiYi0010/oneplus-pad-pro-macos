@@ -144,15 +144,15 @@ pwsh -File scripts\win_install.ps1 -Action restore
 
 ### 1. 两种分区方案与容量分配
 
-安装器会保留前 13 个原厂系统与校准分区逐字节不变，仅调整第 14 号 `userdata` 并在其后以 8 MiB 对齐创建 4 个 macOS 分区：
+安装器会保留 `userdata` 之前的全部原厂系统与校准分区逐字节不变，按分区名动态定位 `userdata`（国行标准原厂布局通常为第 14 号分区 `N=14`）并在其后以 8 MiB 对齐依次创建 4 个 macOS 分区：
 
-| 序号 | 分区名 | 用途 | 512 GB 默认分配 | 256 GB 默认分配 |
+| 序号（示例 `N=14`） | 分区名 | 用途 | 512 GB 默认分配 | 256 GB 默认分配 |
 | :---: | --- | --- | --- | --- |
-| 14 | `userdata` | 原厂 Android 用户数据 | 128 GiB（可 `--android-gib` 自定义，最低 24 GiB） | 64 GiB（最低 24 GiB） |
-| 15 | `unixnu-boot` | 1 GiB FAT32 启动分区（内核、设备树、驱动与 `EFI/PREV/` 回退备份） | 1 GiB | 1 GiB |
-| 16 | `macos_nvram` | 8 MiB 启动守卫双槽计数分区 | 8 MiB | 8 MiB |
-| 17 | `unixnu-root` | macOS 27.3 系统卷容器 | 17 GiB | 17 GiB |
-| 18 | `unixnu-data` | macOS 可写 APFS 用户数据分区（最低 32 GiB） | 约 311 GiB | 约 135 GiB |
+| `N` (14) | `userdata` | 原厂 Android 用户数据 | 128 GiB（可 `--android-gib` 自定义，最低 24 GiB） | 64 GiB（最低 24 GiB） |
+| `N+1` (15) | `unixnu-boot` | 1 GiB FAT32 启动分区（内核、设备树、驱动与 `EFI/PREV/` 回退备份） | 1 GiB | 1 GiB |
+| `N+2` (16) | `macos_nvram` | 8 MiB 启动守卫双槽计数与实时时钟校准分区 | 8 MiB | 8 MiB |
+| `N+3` (17) | `unixnu-root` | macOS 27.3 系统卷容器 | 17 GiB | 17 GiB |
+| `N+4` (18) | `unixnu-data` | macOS 可写 APFS 用户数据分区（最低 32 GiB） | 约 311 GiB | 约 135 GiB |
 
 > 已有旧版三分区（无 `macos_nvram`）的平板仍可正常启动与识别，无需强制重分区。
 
@@ -163,7 +163,7 @@ pwsh -File scripts\win_install.ps1 -Action restore
 
 ### 3. 执行安装命令
 
-先进入已解锁的 A 槽 Root Recovery（支持 F2FS 在线缩容的 OrangeFox / TWRP），连接 USB 运行只读预览：
+先进入当前活动槽位（A 槽或 B 槽）已解锁的 Root Recovery（支持 F2FS 在线缩容的 OrangeFox / TWRP），连接 USB 运行只读预览：
 
 ```sh
 # 预览：清空 Android 数据模式（也可将 --erase-userdata 换为 --keep-android-data --f2fs-shrink <工具路径> 保留 Android 数据）
@@ -195,7 +195,7 @@ python3 scripts/pad_install.py install \
 
 ### 4. 中途断电或拔线续跑
 
-每一步完成后状态会原子写入 `--work/install-state.json`，原厂分区表与 A 槽引导三件套（`boot_a`、`init_boot_a`、`vendor_boot_a`）在改分区前就已备份到 `--work/backup/` 并同步写入 `unixnu-boot`。如果刷写中途断电或 USB 断开，重新进入 A 槽 Recovery 并运行同一条命令，安装器会自动核对 GPT 一致性并跳过已完成的写入步骤继续执行。
+每一步完成后状态会原子写入 `--work/install-state.json`，原厂分区表与当前活动槽引导三件套（`boot_<slot>`、`init_boot_<slot>`、`vendor_boot_<slot>`）在改分区前就已备份到 `--work/backup/` 并同步写入 `unixnu-boot`。如果刷写中途断电或 USB 断开，重新进入同一活动槽的 Recovery 并运行同一条命令，安装器会自动核对 GPT 一致性并跳过已完成的写入步骤继续执行。
 
 ---
 
@@ -284,7 +284,7 @@ python3 scripts/pad_install.py update \
 
 ### 一键恢复原厂 Android
 
-请保留首次安装生成的 `--work/backup/` 目录。进入 A 槽 Root Recovery 后先预览再执行：
+请保留首次安装生成的 `--work/backup/` 目录（或从 `unixnu-boot` 的 `EFI/CAIHONG/backup/` 提取）。进入原安装槽位（A 槽或 B 槽）Root Recovery 后先预览再执行：
 
 ```sh
 # 1. 只读预览（核对备份序列号、磁盘 GUID 与 SHA-256）

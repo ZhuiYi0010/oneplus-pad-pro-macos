@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """默认只读的安装、更新和恢复事务。"""
 
+from contextlib import suppress
 import json
 from pathlib import Path
 import subprocess
@@ -8,7 +9,7 @@ from typing import Protocol
 
 from tools import boot_hook
 from . import boot_guard
-from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot
+from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot, parse_boot_header
 from .host import HostTransport, prepare_esp
 from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_layout
 from .state import InstallState, atomic_write, file_sha256, save_json, sha256, work_lock
@@ -141,8 +142,12 @@ def cmd_switch(transport: DeviceTransport, target, no_reboot=False):
     transport.switch(target, no_reboot)
 
 
-def _preflight(info, *, expected_slot=None):
-    result = evaluate_baseline_and_downgrade(info)
+def _preflight(info, *, expected_slot=None, allow_erased_metadata=False):
+    checked = dict(info) if isinstance(info, dict) else info
+    if (allow_erased_metadata and isinstance(checked, dict)
+            and checked.get("ota_snapshot_unknown") and not checked.get("ota_snapshot_pending")):
+        checked["ota_snapshot_unknown"] = False
+    result = evaluate_baseline_and_downgrade(checked)
     _need(result.ready, f"{result.status} {result.message}")
     if expected_slot is not None:
         _need(normalize_slot(info.get("current_slot")) == expected_slot, "事务期间活动槽位已改变")
@@ -227,8 +232,19 @@ def _backup(t, folder, info, gpt, supplied):
             _need(len(data) == t.partition_size(name), f"原厂 {name} 大小不匹配")
         atomic_write(folder / (name + ".img"), data)
         hashes[name + ".img"] = sha256(data)
-    save_json(manifest, dict(serial=info["serial"], disk_guid=gpt.disk_guid, slot=slot, sha256=hashes),
-              exclusive=True)
+    baseline_meta = {}
+    with suppress(ValueError):
+        hdr = parse_boot_header((folder / f"{boot_part}.img").read_bytes())
+        for key in ("os_version", "security_patch", "rollback_index"):
+            if hdr.get(key) is not None:
+                baseline_meta[key] = hdr[key]
+    for prop_key in ("os_version", "security_patch", "android_api", "rollback_index"):
+        if info.get(prop_key) is not None and prop_key not in baseline_meta:
+            baseline_meta[prop_key] = info[prop_key]
+    manifest_payload = dict(serial=info["serial"], disk_guid=gpt.disk_guid, slot=slot, sha256=hashes)
+    if baseline_meta:
+        manifest_payload["baseline"] = baseline_meta
+    save_json(manifest, manifest_payload, exclusive=True)
 
 
 def _write(t, name, path, expected, *, full=True):
@@ -288,14 +304,20 @@ class _Transaction:
         self.execute = _opt(opts, "execute", False) is True
         self.operation = operation
         self.info = t.query()
-        _preflight(self.info)
-        self.slot = normalize_slot(self.info["current_slot"])
-        if self.execute:
-            t.require_recovery()
         self.state = InstallState.load(work)
         if self.state and (("complete" in self.state.completed_steps and self.state.operation != operation)
                            or self.state.completed_steps == ["preflight"]):
             self.state = None
+        resuming_erased = bool(
+            self.state
+            and self.state.operation == operation
+            and self.state.serial == self.info.get("serial")
+            and "erase_metadata" in self.state.completed_steps
+        )
+        _preflight(self.info, allow_erased_metadata=resuming_erased)
+        self.slot = normalize_slot(self.info["current_slot"])
+        if self.execute:
+            t.require_recovery()
         self.live = t.read_gpt()
         if self.state:
             s = self.state
@@ -414,11 +436,11 @@ def _install(tx):
                                            plan.gpt.userdata.size_bytes))
     else:
         for name in ("userdata", "metadata"):
-            tx.step("erase_" + name, lambda: t.erase(name))
+            tx.step("erase_" + name, lambda name=name: t.erase(name))
     tx.partition(plan.gpt)
     for step, name, key in (("write_root", "unixnu-root", "root_image"),
                             ("write_data", "unixnu-data", "data_image")):
-        tx.step(step, lambda: _write(t, name, paths[key], hashes[key], full=False))
+        tx.step(step, lambda name=name, key=key: _write(t, name, paths[key], hashes[key], full=False))
     tx.step("write_boot_esp", lambda: _write(t, "unixnu-boot", esp, esp_hash))
 
     def init_guard():
@@ -433,7 +455,8 @@ def _install(tx):
             _need(t.trial_boot(hooked) is True, f"试启动未确认，保留原 {boot_part}")
             _need(t.read_gpt() == _raw(plan.gpt), "试启动后 GPT 不匹配")
         tx.step("trial_boot", trial)
-        _preflight(t.query(), expected_slot=slot)
+        erased_meta = (not keep) and ("erase_metadata" in tx.state.completed_steps)
+        _preflight(t.query(), expected_slot=slot, allow_erased_metadata=erased_meta)
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
                                                            original[stock.name], slot=slot))
@@ -466,10 +489,15 @@ def _update(tx):
         return tx.finish()
     t.refresh(tx.before)
     _need(t.read_gpt() == _raw(tx.before), "更新前 GPT 不匹配")
-    previous = work / "previous-esp.img"
-    tx.stage("backup_esp", previous, lambda: t.dump_esp(previous))
-    esp = work / "prepared-esp.img"
-    digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
+    if bool(_opt(opts, "esp_preassembled", False)):
+        # 平板本地组装已在单次构建中写入 EFI/PREV 与 EFI/CAIHONG/backup，避免在 /run tmpfs 重复导出两份 1 GiB 镜像。
+        esp = paths["esp_image"]
+        digest = file_sha256(esp)
+    else:
+        previous = work / "previous-esp.img"
+        tx.stage("backup_esp", previous, lambda: t.dump_esp(previous))
+        esp = work / "prepared-esp.img"
+        digest = tx.stage("prepare_esp", esp, lambda: prepare_esp(paths["esp_image"], esp, previous=previous))
     if update_boot:
         old = work / "previous-boot.img"
         original = tx.stage("backup_boot", old, lambda: atomic_write(old, _full_read(t, boot_part)))
@@ -525,16 +553,27 @@ def _restore(tx):
     tx.start(table, folder, dict(manifest=file_sha256(folder / "manifest.json")))
     if "complete" in tx.state.completed_steps:
         return tx.finish()
-    _preflight(t.query(), expected_slot=target_slot)
+    erased_meta = "erase_metadata" in tx.state.completed_steps
+    _preflight(t.query(), expected_slot=target_slot, allow_erased_metadata=erased_meta)
+    if not bool(_opt(opts, "allow_mismatched_baseline")):
+        for companion_part in triplet[:2]:
+            if "restore_" + companion_part in tx.state.completed_steps:
+                continue
+            live_digest = sha256(_full_read(t, companion_part))
+            _need(
+                live_digest == hashes[companion_part + ".img"],
+                f"当前槽位的 {companion_part} 在安装后已被系统更新改写，旧备份与现有 Android 底包不配套；"
+                "为防止混刷无法启动已中止恢复（若确认强制回写旧引导请附加 --allow-mismatched-baseline）",
+            )
     for name in triplet:
         filename = name + ".img"
         if "restore_" + name in tx.state.completed_steps:
             _need(t.digest(name, t.partition_size(name)) == hashes[filename], f"{name} 恢复后发生变化")
         else:
-            tx.step("restore_" + name, lambda: _write(t, name, folder / filename, hashes[filename]))
+            tx.step("restore_" + name, lambda name=name, filename=filename: _write(t, name, folder / filename, hashes[filename]))
     tx.partition(table)
     for name in ("userdata", "metadata"):
-        tx.step("erase_" + name, lambda: t.erase(name))
+        tx.step("erase_" + name, lambda name=name: t.erase(name))
     return tx.finish()
 
 

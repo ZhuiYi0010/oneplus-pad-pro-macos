@@ -11,7 +11,7 @@
 #define PAD_UI_BASE_W      3000
 #define PAD_UI_BASE_H      2120
 #define PAD_UI_MAX_BUTTONS 96
-#define PAD_UI_MAX_WIFI    5
+#define PAD_UI_MAX_WIFI    8
 #define PAD_UI_STR_MAX     128
 
 enum pad_ui_screen {
@@ -41,7 +41,8 @@ enum pad_ui_input_field {
     FIELD_PSK   = 1,
     FIELD_PROXY = 2,
     FIELD_USER  = 3,
-    FIELD_PASS  = 4
+    FIELD_PASS  = 4,
+    FIELD_SSID  = 5
 };
 
 struct pad_wifi_item {

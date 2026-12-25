@@ -41,6 +41,14 @@ BIN_DIRS = ("bin", "sbin", "usr/bin", "usr/sbin")
 MULTIARCH = "aarch64-linux-gnu"
 LIB_DIRS = ("lib/" + MULTIARCH, "usr/lib/" + MULTIARCH, "lib")
 STATIC = ("pad-installer-ui", "boot-switch", "reboot-bootloader", "pad-f2fs-online-shrink")
+INSTALL_CAPABILITY_TOOLS = (
+    "sh", "mount", "umount", "blockdev", "losetup", "blkdiscard", "dmsetup", "sgdisk",
+    "mkfs.ext4", "fsck.ext4", "mkfs.fat", "fsck.fat", "fsck.f2fs", "resize.f2fs",
+    "mcopy", "mmd", "mdir", "mdel", "mdeltree", "wpa_supplicant", "iw", "udhcpc",
+    "zstd", "lzfse", "python3", "pad-installer-ui", "boot-switch", "reboot-bootloader",
+    "pad-f2fs-online-shrink",
+)
+APFS_CAPABILITY_TOOLS = ("mkapfs", "apfsck")
 
 
 def load_lockfile(path=ROOT / "pins/installer-rootfs.lock.toml"):
@@ -299,6 +307,28 @@ def verify_rootfs_runnable(root):
                         raise ValueError(f"{path} 找不到 env 指定的程序 {args[1:]}")
 
 
+def verify_installer_capabilities(root, *, require_apfs=False):
+    """核验组装后的安装器根文件系统具备首次安装、无损升级与恢复所需的全部可执行命令。"""
+    root = Path(root).resolve()
+
+    def has_cmd(name):
+        for folder in BIN_DIRS:
+            candidate = root / folder / name
+            if not (candidate.exists() or candidate.is_symlink()):
+                continue
+            resolved = _inside(root, candidate)
+            if resolved.is_file() and (os.name == "nt" or resolved.stat().st_mode & 0o111):
+                return True
+        return False
+
+    needed = list(INSTALL_CAPABILITY_TOOLS)
+    if require_apfs:
+        needed.extend(APFS_CAPABILITY_TOOLS)
+    missing = [name for name in needed if not has_cmd(name)]
+    if missing:
+        raise ValueError(f"安装器根文件系统缺少运行命令: {', '.join(missing)}")
+
+
 REBOOT = b"""\
 #define _GNU_SOURCE
 #include <linux/reboot.h>
@@ -383,7 +413,9 @@ def assemble_rootfs(sysroot_dir, output_root, *, binaries_dir=None, apfs_tools_d
         raise ValueError(f"缺少 ARM64 程序 {name}")
 
     links = {"bin/" + name: "busybox" for name in APPLETS}
-    links.update({"bin/mkfs.ext4": "mke2fs", "bin/fsck.ext4": "e2fsck", "bin/python3": "../usr/bin/python3.12",
+    links.update({"bin/mkfs.ext4": "mke2fs", "bin/fsck.ext4": "e2fsck",
+                  "bin/mdeltree": "mcopy", "bin/mdel": "mcopy",
+                  "bin/python3": "../usr/bin/python3.12",
                   "usr/bin/python3": "python3.12", "usr/bin/env": "../../bin/busybox",
                   "etc/resolv.conf": "/run/resolv.conf",
                   "usr/lib/ssl/cert.pem": "../../../etc/ssl/certs/ca-certificates.crt"})
@@ -451,6 +483,7 @@ def assemble_rootfs(sysroot_dir, output_root, *, binaries_dir=None, apfs_tools_d
     for name, target in links.items():
         _link(root / name, target, root)
     verify_rootfs_runnable(root)
+    verify_installer_capabilities(root, require_apfs=bool(apfs_tools_dir))
     archive = root.parent / "base-ramdisk.cpio.gz"
     _ramdisk(root, archive, links)
     return archive
@@ -485,6 +518,8 @@ def main(argv=None):
         return
     if (args.installer_img or args.dtb) and not args.kernel:
         parser.error("生成镜像需要 --kernel")
+    if args.kernel and not args.apfs_tools_dir:
+        parser.error("生成完整安装镜像需要提供 --apfs-tools-dir（含 mkapfs 与 apfsck）")
     packages = load_lockfile()
     args.cache_dir.mkdir(parents=True, exist_ok=True)
     args.output.mkdir(parents=True, exist_ok=True)
