@@ -29,8 +29,9 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
     report = json.loads(manifest.read_bytes())
     if not isinstance(report, dict) or report.get("built") is not True or not isinstance(report.get("files"), dict):
         raise ValueError(f"{directory.name} 构建报告无效")
-    if not {spec.BINARY, *resources} <= report["files"].keys():
-        raise ValueError(f"{directory.name} 缺少必要文件")
+    expected_files = {spec.BINARY, *resources}
+    if set(report["files"].keys()) != expected_files:
+        raise ValueError(f"{directory.name} 文件清单与组件定义不匹配")
     cdhash = report.get("cdhash")
     if not isinstance(cdhash, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", cdhash):
         raise ValueError(f"{directory.name} CDHash 无效")

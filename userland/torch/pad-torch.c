@@ -8,12 +8,20 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __APPLE__
 #include <sys/sysctl.h>
+#endif
 #include <time.h>
 
 #include "TorchArgs.h"
 
 #define PAD_TORCH_SYSCTL "hw.opd2404_torch"
+#ifndef PAD_TORCH_SYSCTLBYNAME
+#define PAD_TORCH_SYSCTLBYNAME sysctlbyname
+#else
+extern int PAD_TORCH_SYSCTLBYNAME(const char *name, void *oldp, size_t *oldlenp,
+                                  void *newp, size_t newlen);
+#endif
 
 static volatile sig_atomic_t gStopRequested = 0;
 
@@ -39,7 +47,7 @@ static void print_usage(FILE *out) {
 static int read_torch_pct(int *out_pct) {
     int val = 0;
     size_t len = sizeof(val);
-    if (sysctlbyname(PAD_TORCH_SYSCTL, &val, &len, NULL, 0) != 0) {
+    if (PAD_TORCH_SYSCTLBYNAME(PAD_TORCH_SYSCTL, &val, &len, NULL, 0) != 0) {
         return errno ? errno : EIO;
     }
     if (len != sizeof(val)) {
@@ -50,7 +58,7 @@ static int read_torch_pct(int *out_pct) {
 }
 
 static int write_torch_pct(int pct) {
-    if (sysctlbyname(PAD_TORCH_SYSCTL, NULL, NULL, &pct, sizeof(pct)) != 0) {
+    if (PAD_TORCH_SYSCTLBYNAME(PAD_TORCH_SYSCTL, NULL, NULL, &pct, sizeof(pct)) != 0) {
         return errno ? errno : EIO;
     }
     return 0;
