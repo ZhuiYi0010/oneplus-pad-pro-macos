@@ -14,8 +14,10 @@ struct PadWifiPower {
 };
 static PadWifiPower padWifiPower;
 static unsigned padWifiPowerReady;
+// The worker owns this state across both failed votes and suspend (step 0).
+static bool padWifiRailsReady;
 #if defined(XNU_PAD_WIFI_STACK)
-extern "C" void opd2404_wifi_start();
+extern "C" void opd2404_wifi_start(bool trained);
 extern "C" void opd2404_bluetooth_start() __attribute__((weak_import));
 extern "C" unsigned opd2404_wifi_report(char *, size_t);
 #endif
@@ -344,6 +346,14 @@ extern "C" bool opd2404_wifi_suspend_pci(void)
 extern "C" bool opd2404_wifi_retrain_pci(void)
 {
     PadWifiPower state = padWifiPower;
+    if (!padWifiRailsReady) {
+        state.rails = 0;
+        if (!padWifiVotes(state)) return false;
+        padWifiRailsReady = true;
+#if defined(XNU_PAD_WIFI_STACK)
+        if (opd2404_bluetooth_start) opd2404_bluetooth_start();
+#endif
+    }
     ++state.attempts;
     padWifiTrain(state, true);
     padWifiPower = state;
@@ -365,13 +375,13 @@ static void padWifiPowerThread(void *, wait_result_t)
         for (unsigned i = 0; i < 500 && !__atomic_load_n(&padA750CxReady, __ATOMIC_ACQUIRE); ++i) IOSleep(2);
     }
     state.step = 1;
-    bool railsReady = false;
+    padWifiRailsReady = false;
     for (unsigned v = 0; v < 3; ++v) {
         state.rails = 0;
-        if (padWifiVotes(state)) { railsReady = true; break; }
+        if (padWifiVotes(state)) { padWifiRailsReady = true; break; }
         IOSleep(10);
     }
-    if (railsReady) {
+    if (padWifiRailsReady) {
         for (unsigned attempt = 1; attempt <= 3; ++attempt) {
             state.attempts = attempt;
             padWifiTrain(state, attempt > 1);
@@ -388,10 +398,12 @@ static void padWifiPowerThread(void *, wait_result_t)
           state.ltssm, state.endpoint, state.bar, state.bhi, state.ee, state.bank, state.slot);
 #if defined(XNU_PAD_WIFI_STACK)
     unsigned mode = 0;
-    if (railsReady && PE_get_default("opd2404-wifi-pcie", &mode, sizeof(mode)) && mode == 4) {
-        // Both radios need the WCN supplies. Only WLAN uses the PCIe link.
-        if (opd2404_bluetooth_start) opd2404_bluetooth_start();
-        if (state.step == 18) opd2404_wifi_start();
+    if ((PE_get_default("opd2404-wifi-pcie", &mode, sizeof(mode)) ||
+         PE_parse_boot_argn("opd2404-wifi-pcie", &mode, sizeof(mode))) && mode == 4) {
+        if (padWifiRailsReady && opd2404_bluetooth_start) opd2404_bluetooth_start();
+        // A failed cold train must enter recovery too. The worker will not
+        // access endpoint registers until a successful retrain.
+        opd2404_wifi_start(padWifiRailsReady && state.step == 18);
     }
 #endif
     thread_terminate(current_thread());

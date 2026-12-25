@@ -50,7 +50,7 @@ extern "C" void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
 extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
-extern "C" void opd2404_wifi_system_will_sleep(void) __attribute__((weak_import));
+extern "C" int opd2404_wifi_system_will_sleep(void) __attribute__((weak_import));
 extern "C" void opd2404_wifi_system_did_wake(void) __attribute__((weak_import));
 extern "C" void opd2404_rpmh_prepare_sleep_cx(void) __attribute__((weak_import));
 extern "C" int opd2404_rpmh_program_sleep_wake(bool enable) __attribute__((weak_import));
@@ -255,7 +255,9 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         __atomic_fetch_add(&gWillSleepMsgs, 1U, __ATOMIC_RELAXED);
         gDisplayWasAwake = !(&opd2404_gop_asleep && opd2404_gop_asleep());
         if (&opd2404_wifi_system_will_sleep) {
-            opd2404_wifi_system_will_sleep();
+            const int status = opd2404_wifi_system_will_sleep();
+            if (status) IOLog("OPD2404 sleep: wireless suspend %s\n",
+                              status < 0 ? "timed out" : "failed");
         }
         if (&opd2404_cpu_idle_set_sleep_pause) {
             opd2404_cpu_idle_set_sleep_pause(true);
