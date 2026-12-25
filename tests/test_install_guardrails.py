@@ -69,7 +69,10 @@ class InstallGuardrails(unittest.TestCase):
                 for path in (pending, boot_slot.HOLD_PATH, lock):
                     with self.assertRaises(boot_slot.BootSlotDamagedError):
                         boot_slot.check_restart(root)
-                    path.rmdir() if path.is_dir() else path.unlink()
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
                 boot_slot.check_restart(root)
 
     def test_staged_kit_does_not_fall_back_to_host(self):

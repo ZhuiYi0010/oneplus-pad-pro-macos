@@ -572,6 +572,7 @@ def _verify_esp_backup(node, folder, slot):
 class LocalDisk:
     """适配已有事务的块设备接口，只允许校验过的标签和 GPT 范围。"""
 
+    slot_backup_location = boot_slot.ESP_BACKUP_DIR
     readback_progress = None
     gpt_progress = None
     def query(self):
@@ -1573,6 +1574,12 @@ class TabletRuntime:
         if self.disk.read_gpt() != self.initial_gpt:
             raise ValueError("磁盘布局已改变")
         if not self.writable:
+            # Downloads and prelink can take minutes. Check the current source
+            # and both boot-slot mappings again before relaxing the read-only lock.
+            if self.action != "restore" and isinstance(self.disk, LocalDisk):
+                _, hashes = executor._verify_backup(self.disk, self.backup, current, self.before)
+                executor.verify_restore_source(self.disk, self.backup, current, self.slot, hashes)
+                self.disk.preflight_boot_slot(self.slot)
             # 即使工具在切换后返回错误，也必须进入只读锁回流程。
             (RUN / boot_slot.RELOCK).touch(exist_ok=False)
             self.read_only = False

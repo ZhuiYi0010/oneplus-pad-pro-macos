@@ -541,6 +541,14 @@ def export_undo(channel, directory, serial):
         if path.stat().st_size != size or confirmed[name] != entry["sha256"]:
             raise ValueError(f"升级备份回读失败 {name}")
     save_json(directory / "undo.json", record, exclusive=True)
+    state = json.loads((directory / "install-state.json").read_bytes())
+    sources = state["details"]["rollback_sources"]
+    expected = {"previous-esp.fat": "unixnu-boot", "previous-guard.img": "macos_nvram",
+                "previous-boot.img": executor.slot_boot_partition(record["slot"])}
+    if (state["serial"] != serial or state["disk_guid"] != record["disk_guid"]
+            or state["details"]["slot"] != record["slot"]
+            or any(confirmed[name] != sources.get(part) for name, part in expected.items())):
+        raise ValueError("已导出文件，但与升级前记录的原始摘要不一致，保留平板挂起状态")
     if channel.command("undo-saved " + json.dumps(confirmed, separators=(",", ":"))) != "saved":
         raise ValueError("升级备份已导出，平板未确认")
     print(f"已回读并核对升级备份 {directory}。备份保留限制已解除，仍须核实引导盘和磁盘只读状态。")

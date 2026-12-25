@@ -325,7 +325,11 @@ class Transactions(unittest.TestCase):
         self.opts["stage0"].write_bytes(b"ABCD" + self.opts["stage0"].read_bytes()[4:])
         opts = dict(self.opts, update_boot=True)
         calls = []
-        self.t.mark_boot_slot_successful = lambda slot, **kw: not calls.append(slot)
+        def mark(slot, **kwargs):
+            calls.append(slot)
+            return True
+
+        self.t.mark_boot_slot_successful = mark
         save = e.InstallState.save
 
         def interrupted(state, folder):

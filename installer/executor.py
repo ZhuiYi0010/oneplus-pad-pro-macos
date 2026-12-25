@@ -243,7 +243,7 @@ def verify_install_boot(info, stock):
     _check_versions(info, parse_boot_header(stock), require=True)
 
 
-def verify_restore_source(t, folder, info, slot, hashes, *, force=False):
+def verify_restore_source(t, folder, info, slot, hashes, *, force=False, supplied=None):
     # A normal installed Stage 0 image differs from the archived boot by design.
     # Compare its reconstructed stock bytes, including the original footer.
     if force:
@@ -254,7 +254,7 @@ def verify_restore_source(t, folder, info, slot, hashes, *, force=False):
     for name in slot_triplet(slot):
         live = _full_read(t, name)
         if name == slot_boot_partition(slot):
-            live = _stock(live)
+            live = _stock(live, supplied)
             header = parse_boot_header(live)
             _check_versions(info, recorded, header)
             for field in ("rollback_index", "security_patch"):
@@ -518,7 +518,8 @@ class _Transaction:
         describe = getattr(self.t, "describe_boot_slot", None)
         if describe:
             live = describe(self.slot)
-            intent = details.setdefault("slot_intent", dict(live, backup=str(backup_dir)))
+            location = getattr(self.t, "slot_backup_location", None) or str(Path(backup_dir) / "boot-lun-gpt")
+            intent = details.setdefault("slot_intent", dict(live, backup=location))
             _need(live["before"] in (intent["before"], intent["after"])
                   and live["after"] == intent["after"], "引导盘与事务的原值和目标值均不符")
 
@@ -663,6 +664,7 @@ def _install(tx):
     erased_before_shrink = (not keep) and ("erase_metadata" in tx.state.completed_steps)
     live_before_shrink = t.query()
     _preflight(live_before_shrink, expected_slot=slot, allow_erased_metadata=erased_before_shrink)
+    verify_restore_source(t, folder, live_before_shrink, slot, original, supplied=paths.get("stock_boot_backup"))
     if keep:
         tx.step("shrink", lambda: t.shrink(tx.before,
                                            plan.gpt.userdata.size_bytes))
