@@ -17,7 +17,8 @@ const char *padBatterySerial() {
     static char cached[32] = {};
     if (cached[0]) return cached;
     if (auto *root = IORegistryEntry::fromPath("/", gIODTPlane)) {
-        for (const char *key : { "serial-number", "board-serial-number" }) {
+        static const char *const kKeys[] = { "serial-number", "board-serial-number" };
+        for (const char *key : kKeys) {
             if (auto *prop = OSDynamicCast(OSData, root->getProperty(key))) {
                 const unsigned len = prop->getLength();
                 const char *raw = static_cast<const char *>(prop->getBytesNoCopy());
