@@ -68,6 +68,7 @@ static void report_sysctl_error(const char *action, int err) {
 }
 
 static bool install_timer_signals(void) {
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return false;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_stop_signal;
@@ -83,9 +84,10 @@ static bool install_timer_signals(void) {
 static void wait_until_timeout_or_signal(int seconds) {
     struct timespec start;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) {
-        struct timespec req = { (time_t)seconds, 0 };
-        while (!gStopRequested && nanosleep(&req, &req) != 0) {
-            if (errno != EINTR) break;
+        int ticks = seconds * 5;
+        while (!gStopRequested && ticks-- > 0) {
+            struct timespec slice = { 0, 200000000L };
+            if (nanosleep(&slice, NULL) != 0 && errno != EINTR) break;
         }
         return;
     }
@@ -98,6 +100,8 @@ static void wait_until_timeout_or_signal(int seconds) {
         int64_t now_ns = (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
         if (now_ns >= end_ns) break;
         int64_t rem_ns = end_ns - now_ns;
+        /* 单次休眠封顶 200ms，消除信号检查与休眠之间的长阻塞竞态窗口 */
+        if (rem_ns > 200000000LL) rem_ns = 200000000LL;
         struct timespec req;
         req.tv_sec = (time_t)(rem_ns / 1000000000LL);
         req.tv_nsec = (long)(rem_ns % 1000000000LL);
@@ -164,8 +168,9 @@ int main(int argc, char **argv) {
     }
 
     /* PAD_TORCH_CMD_ON */
-    if (req.timeout_sec > 0) {
-        (void)install_timer_signals();
+    if (req.timeout_sec > 0 && !install_timer_signals()) {
+        fprintf(stderr, "错误: 注册定时熄灯信号处理失败，已中止点亮手电筒。\n");
+        return 1;
     }
     int err = write_torch_pct(req.percent);
     if (err != 0) {

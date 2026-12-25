@@ -17,6 +17,7 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
+#include <sys/errno.h>
 
 // Matches sources/UniXNU/drivers/ArmCpu/ArmCpuSleep.h exactly.
 struct armcpu_sleep_board {
@@ -50,7 +51,6 @@ extern "C" void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
 extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
-extern "C" int opd2404_camera_get_torch(void) __attribute__((weak_import));
 extern "C" int opd2404_camera_set_torch(int pct) __attribute__((weak_import));
 static const char opd2404_sleep_abi[] __attribute__((used)) = "opd2404-wifi-v3-sleep";
 extern "C" int opd2404_wifi_system_will_sleep(void) __attribute__((weak_import));
@@ -260,8 +260,11 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
     case kIOMessageSystemWillSleep:
         __atomic_store_n(&gSystemSleeping, 1U, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gWillSleepMsgs, 1U, __ATOMIC_RELAXED);
-        if (&opd2404_camera_get_torch && &opd2404_camera_set_torch && opd2404_camera_get_torch() > 0) {
-            (void)opd2404_camera_set_torch(0);
+        if (&opd2404_camera_set_torch) {
+            const int torchRc = opd2404_camera_set_torch(0);
+            if (torchRc != 0 && torchRc != ENODEV) {
+                IOLog("OPD2404 sleep: torch off failed (%d)\n", torchRc);
+            }
         }
         gDisplayWasAwake = !(&opd2404_gop_asleep && opd2404_gop_asleep());
         if (&opd2404_wifi_system_will_sleep) {

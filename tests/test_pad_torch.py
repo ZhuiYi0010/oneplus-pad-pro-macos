@@ -157,10 +157,14 @@ class PadTorchTests(unittest.TestCase):
             opt_labels = {label for label, _ in build_pad_release.OPTIONAL_USERLAND_PACKAGES}
             self.assertIn("pad-torch", opt_labels)
 
-        # 验证内核睡眠路径自动熄灯护栏
+        # 验证内核睡眠路径自动熄灯护栏与并发锁定
         sleep_cpp = (ROOT / "package/PadSleep.cpp").read_text(encoding="utf-8")
-        self.assertIn("opd2404_camera_get_torch", sleep_cpp)
         self.assertIn("opd2404_camera_set_torch(0)", sleep_cpp)
+        cam_cpp = (ROOT / "package/PadCamera.cpp").read_text(encoding="utf-8")
+        self.assertIn("opd2404_system_sleep_in_progress", cam_cpp)
+        torch_c = (ROOT / "userland/torch/pad-torch.c").read_text(encoding="utf-8")
+        self.assertIn("SIGPIPE", torch_c)
+        self.assertIn("!install_timer_signals()", torch_c)
 
 
 if __name__ == "__main__":

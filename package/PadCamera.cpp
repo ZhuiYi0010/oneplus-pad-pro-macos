@@ -1225,7 +1225,7 @@ static int torchSetPctLocked(int pct)
              flashSpmiWrite(s, 0x4eu, 0x03u);   // CHAN_EN = ch0 | ch1
     }
     if (ok) {
-        gCam.torchPct = uint8_t(pct);
+        __atomic_store_n(&gCam.torchPct, uint8_t(pct), __ATOMIC_RELEASE);
         (void)flashSpmiRead(s, 0x4eu, &gCam.torchChanEn);
         (void)flashSpmiRead(s, 0x06u, &gCam.torchSt1);
         (void)flashSpmiRead(s, 0x07u, &gCam.torchSt2);
@@ -2387,15 +2387,25 @@ extern "C" int opd2404_camera_set_focus(int pos)
     return rc;
 }
 
+extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
+
 extern "C" int opd2404_camera_get_torch(void)
 {
-    return int(gCam.torchPct);
+    return int(__atomic_load_n(&gCam.torchPct, __ATOMIC_ACQUIRE));
 }
 
 extern "C" int opd2404_camera_set_torch(int pct)
 {
     if (!gCam.lock) return ENODEV;
     IOLockLock(gCam.lock);
+    if (pct > 0 && &opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress()) {
+        IOLockUnlock(gCam.lock);
+        return EBUSY;
+    }
+    if (pct == 0 && __atomic_load_n(&gCam.torchPct, __ATOMIC_RELAXED) == 0u) {
+        IOLockUnlock(gCam.lock);
+        return 0;
+    }
     const int rc = torchSetPctLocked(pct);
     IOLockUnlock(gCam.lock);
     return rc;
