@@ -7,9 +7,9 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.6.26-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![version](https://img.shields.io/badge/version-0.6.27-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [常见问题](docs/FAQ.md) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
+[亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [常见问题](docs/FAQ.md) · [更新记录](CHANGELOG.md) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
 </div>
 
@@ -51,7 +51,7 @@
 | ✅ | 亮度与合盖 | 原生控制中心与快捷键 11-bit 背光调节；支持霍尔磁吸皮套防抖合盖熄屏与开盖唤醒 |
 | ✅ | 触控屏与手写笔 | 多点触控与主动手写笔（压感、倾斜识别、侧键），支持手写笔磁吸无线充电 |
 | ✅ | 官方键盘与触控板 | 支持有线 Pogo 触点与无线蓝牙双模约 1 秒自动切换、唤醒重握手、五指原生触控板手势及配件电量上报 |
-| ✅ | 屏幕软键盘与顶栏控制 | 提供事件驱动自动屏幕软键盘（`pad-osk`），覆盖登录界面、锁屏与桌面会话，无实体键盘时自动弹出、连接实体键盘时自动隐藏并支持手动隐藏防弹回；右上角状态栏（`PadCompanion`）集成电池功率/温度/CPU/内存/刷新率实时概览、保持唤醒防休眠、自动旋屏锁、鼠标与触控板独立反转滚动、软键盘显隐及双系统一键切换 |
+| ✅ | 屏幕软键盘与顶栏控制 | 提供事件驱动自动屏幕软键盘（`pad-osk`），覆盖登录界面、锁屏与桌面会话，无实体键盘时自动弹出、连接实体键盘时自动隐藏并支持手动隐藏防弹回；右上角状态栏（`PadCompanion`）集成电量/充放电功率/SoC 与 GPU 温度/磁吸手写笔电量/CPU/内存/刷新率实时概览、保持唤醒防休眠、自动旋屏锁、鼠标与触控板独立反转滚动、软键盘显隐、一键导出只读诊断报告、检查更新及双系统一键切换 |
 | 🟡 | 自动亮度与四向自动旋屏 | 内核已将环境光传感器以标准 HID 接入系统背光调节链路，并提供四向自动旋屏服务（`pad-rotated`）与触控/手写笔坐标自动旋转同步、有线磁吸键盘吸合强制横屏及拆离防抖（支持状态栏一键锁定旋屏）；旧内核缺失触控同步属性时自动保持只读观察模式防坐标错位，不同光照与实机场景持续校准中 |
 
 ### 网络与外设
@@ -97,7 +97,9 @@
 完整安装、降级准备、多系统切换与调试说明请分别查阅：
 
 - **安装、降级准备、多系统切换与恢复指南**：[docs/INSTALL.md](docs/INSTALL.md)
+- **AI 助手安装、升级与恢复契约**：[docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md)
 - **常见问题与排障指南**：[docs/FAQ.md](docs/FAQ.md)
+- **版本更新记录**：[CHANGELOG.md](CHANGELOG.md)
 - **交叉编译工具链与签名工具**：[toolchain/README.md](toolchain/README.md)
 - **USB 有线部署、日志采集与恢复**：[docs/usb-and-device-debugging.md](docs/usb-and-device-debugging.md)
 - **无线调试与远程切换**：[docs/wireless-debugging.md](docs/wireless-debugging.md)
