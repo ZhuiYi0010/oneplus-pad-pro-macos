@@ -59,6 +59,8 @@ volatile uint32_t gMsiCount, gMsiBits;
 bool gMsiLineAttached, gMsiStorm;
 int gMsiAttachRc = -1;
 unsigned runtimeStage, logGeneration, dpSnapGen;
+nw_wifi_status reportStation{};
+nw_control_stats reportControl{};
 unsigned wakePending, wakeSignals, idlePolls, activePolls;
 unsigned linkedShortTimeouts, linkedLongTimeouts;
 // Keep one transaction per carrier generation. No allocation, logging or
@@ -135,9 +137,17 @@ void pLog(int level, const char *line) {
         __atomic_store_n(&record.seq, seq, __ATOMIC_RELEASE);
     }
 }
-void setStage(unsigned stage) { __atomic_store_n(&runtimeStage, stage, __ATOMIC_RELEASE); }
+void setStage(unsigned stage) {
+    if (stage == 4 && leaseLock) {
+        auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
+        reportStation = {};
+        reportControl = {};
+        IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
+    }
+    __atomic_store_n(&runtimeStage, stage, __ATOMIC_RELEASE);
+}
 
-void snapshotDpState() {
+void snapshotDpState(const nw_wifi_status &station) {
     char rx[sizeof(dpRxState)]{};
     char tx[sizeof(dpTxReasons)]{};
     char ring[sizeof(dpRingState)]{};
@@ -146,6 +156,13 @@ void snapshotDpState() {
     nw_wifi_tx_reasons(tx, sizeof(tx));
     nwk_nw_wifi_ring_state(ring, sizeof(ring));
     nw_wifi_link_state(link, sizeof(link));
+    // Only the worker may acquire the driver's locks across teardown.
+    nw_control_stats control{};
+    nw_wifi_control_stats_get(&control);
+    auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
+    reportStation = station;
+    reportControl = control;
+    IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
     __atomic_add_fetch(&dpSnapGen, 1u, __ATOMIC_ACQ_REL);
     memcpy(dpRxState, rx, sizeof(dpRxState));
     memcpy(dpTxReasons, tx, sizeof(dpTxReasons));
@@ -340,9 +357,7 @@ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *s
 }
 extern "C" int opd2404_wifi_is_up(void) {
     if (__atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE) < 4) return 0;
-    nw_wifi_status station{};
-    nw_wifi_status_get(&station);
-    return station.state == NW_STA_UP && leaseSnapshot().up ? 1 : 0;
+    return opd2404_wifi_get_ready && opd2404_wifi_get_ready() && leaseSnapshot().up ? 1 : 0;
 }
 // The power thread owns the radio before the driver can publish its endpoint.
 // Pair the two sequentially consistent checks so sleep cannot miss that handoff.
@@ -408,8 +423,12 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
     if (dpBefore != __atomic_load_n(&dpSnapGen, __ATOMIC_ACQUIRE)) { rx[0] = tx[0] = ring[0] = link[0] = failDump[0] = stallDump[0] = 0; }
     nw_wifi_status station{};
     nw_control_stats control{};
-    if (stage >= 4) nw_wifi_status_get(&station);
-    if (stage >= 4) nw_wifi_control_stats_get(&control);
+    if (stage >= 4 && leaseLock) {
+        auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
+        station = reportStation;
+        control = reportControl;
+        IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
+    }
     uint32_t fault[10]{}, ee = 0, bhi = 0;
     if (stage >= 3) {
         native_ufs_extra_fault(fault);
@@ -930,8 +949,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 } else {
                     consecutiveDeadEe = 0;
                 }
-                snapshotDpState();
                 nw_wifi_status st{}; nw_wifi_status_get(&st);
+                snapshotDpState(st);
                 if (wakeCycleActive && (nowSnap >= postWakeDeadlineMs || opd2404_wifi_wake_cancelled()))
                     wakeCycleActive = false;
                 const auto progress = leaseSnapshot();

@@ -2422,6 +2422,7 @@ static bool padStartBoardWorker(thread_continue_t entry, const char *name)
 static thread_call_t padWorkerRetry;
 static constexpr unsigned kRetryA750 = 1u, kRetryWifi = 2u;
 static unsigned padPendingWorkers;
+static unsigned padRetryUnscheduled;
 
 static void padRetryBoardWorkers(thread_call_param_t, thread_call_param_t)
 {
@@ -2443,14 +2444,19 @@ static void padRetryBoardWorkers(thread_call_param_t, thread_call_param_t)
             padWorkerRetry = thread_call_allocate(padRetryBoardWorkers, nullptr);
         if (padWorkerRetry)
             thread_call_enter_delayed(padWorkerRetry, deadline);
-        else
+        else {
+            // A later board callback may retry even allocation of the timer.
             printf("OPD2404: unable to allocate board retry call (pending %u)\n", pending);
+            __atomic_store_n(&padRetryUnscheduled, 1u, __ATOMIC_RELEASE);
+        }
     }
 }
 
 static void padEnsureBoardDevicesStarted(void)
 {
     if (__atomic_exchange_n(&padBoardDevicesStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        if (__atomic_exchange_n(&padRetryUnscheduled, 0u, __ATOMIC_ACQ_REL))
+            padRetryBoardWorkers(nullptr, nullptr);
         return;
     }
     pmap_paddr_t base, end;
