@@ -1,34 +1,85 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * 一加平板 Pro（OPD2404 / OPD2403）macOS 顶部状态栏一键切换系统工具。
- * 界面排版、矢量模板图标与双语文案由项目直接设计，后端通过特权 UNIX 域套接字与
- * boot-switch daemon 通信，执行单次切换并触发优雅重启。
+ * 一加平板 Pro（OPD2404 / OPD2403）macOS 顶部状态栏伴侣控制面板。
+ * 视觉排版、矢量模板图标、硬件状态遥测、快捷开关与中英文双语文案均由项目亲自设计；
+ * 后端通过特权 UNIX 域套接字与 boot-switch daemon 通信，通过标准 IOKit/AppKit 框架实现
+ * 硬件遥测、保持唤醒防休眠、外设独立自然滚动反转、自动旋屏锁与屏幕软键盘联动。
  */
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#include <dlfcn.h>
 #include <errno.h>
+#include <mach/mach.h>
+#include <notify.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "CompanionPolicy.h"
+
 #define PAD_BOOTD_SOCK_PATH "/private/var/run/opd2404-boot.sock"
 #define PAD_OSK_BIN_PATH    "/private/var/ngpu/bin/pad-osk"
+#define PAD_COMPANION_ID    "org.opd2404.companion"
+
+/* 私有 CoreGraphics/IOKit 符号通过 dlsym 动态解析，保证仅依赖标准 AppKit/Foundation/IOKit */
+typedef const void *(*PadCGEventCopyIOHIDEventFn)(CGEventRef event);
+typedef uint64_t (*PadIOHIDEventGetSenderIDFn)(const void *hidEvent);
+typedef double (*PadIOHIDEventGetFloatValueFn)(const void *hidEvent, uint32_t field);
+typedef void (*PadIOHIDEventSetFloatValueFn)(const void *hidEvent, uint32_t field, double value);
+typedef Boolean (*PadAXIsProcessTrustedFn)(void);
+
+static PadCGEventCopyIOHIDEventFn   gCopyHidEvent = NULL;
+static PadIOHIDEventGetSenderIDFn   gGetSenderID = NULL;
+static PadIOHIDEventGetFloatValueFn gGetHidFloat = NULL;
+static PadIOHIDEventSetFloatValueFn gSetHidFloat = NULL;
+static PadAXIsProcessTrustedFn      gAxTrusted = NULL;
+
+static void PadLoadDynamicSymbols(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL);
+        if (cg) {
+            gCopyHidEvent = (PadCGEventCopyIOHIDEventFn)dlsym(cg, "CGEventCopyIOHIDEvent");
+        }
+        void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+        if (io) {
+            gGetSenderID = (PadIOHIDEventGetSenderIDFn)dlsym(io, "IOHIDEventGetSenderID");
+            gGetHidFloat = (PadIOHIDEventGetFloatValueFn)dlsym(io, "IOHIDEventGetFloatValue");
+            gSetHidFloat = (PadIOHIDEventSetFloatValueFn)dlsym(io, "IOHIDEventSetFloatValue");
+        }
+        void *as = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+                          RTLD_LAZY | RTLD_LOCAL);
+        if (as) {
+            gAxTrusted = (PadAXIsProcessTrustedFn)dlsym(as, "AXIsProcessTrusted");
+        }
+    });
+}
 
 static BOOL PadPrefersChinese(void) {
     NSArray<NSString *> *langs = [NSLocale preferredLanguages];
-    if (langs.count > 0 && [langs[0] hasPrefix:@"zh"]) {
-        return YES;
-    }
-    return NO;
+    return (langs.count > 0 && [langs[0] hasPrefix:@"zh"]);
 }
 
 static NSString *PadL(NSString *zh, NSString *en) {
     return PadPrefersChinese() ? zh : en;
+}
+
+static BOOL PadReadSysctlInt(const char *name, int *outVal) {
+    int val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname(name, &val, &len, NULL, 0) == 0 && len == sizeof(val)) {
+        if (outVal) *outVal = val;
+        return YES;
+    }
+    return NO;
 }
 
 static NSString *PadBootdRequest(NSString *command, NSString **errorOut) {
@@ -79,32 +130,263 @@ static NSString *PadBootdRequest(NSString *command, NSString **errorOut) {
     return reply;
 }
 
-static NSString *PadBatterySummary(void) {
-    CFTypeRef blob = IOPSCopyPowerSourcesInfo();
-    if (!blob) {
+static PadBatteryMetrics PadReadBatteryMetrics(void) {
+    PadBatteryMetrics m;
+    memset(&m, 0, sizeof(m));
+    m.percent = -1;
+    m.temp_deci_c = INT32_MIN;
+
+    /* 优先读取 IORegistry IOPMPowerSource 获取完整电压、电流与温度 */
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMPowerSource"));
+    if (svc != IO_OBJECT_NULL) {
+        CFMutableDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+            NSDictionary *dict = CFBridgingRelease(props);
+            NSNumber *cur = [dict[@"CurrentCapacity"] isKindOfClass:[NSNumber class]] ? dict[@"CurrentCapacity"] : nil;
+            NSNumber *max = [dict[@"MaxCapacity"] isKindOfClass:[NSNumber class]] ? dict[@"MaxCapacity"] : nil;
+            if (cur && max && max.intValue > 0) {
+                m.percent = opd2404_clamp_percent(cur.intValue, max.intValue);
+            }
+            NSNumber *ext = [dict[@"ExternalConnected"] isKindOfClass:[NSNumber class]] ? dict[@"ExternalConnected"] : nil;
+            NSNumber *chg = [dict[@"IsCharging"] isKindOfClass:[NSNumber class]] ? dict[@"IsCharging"] : nil;
+            NSNumber *full = [dict[@"FullyCharged"] isKindOfClass:[NSNumber class]] ? dict[@"FullyCharged"] : nil;
+            NSNumber *volt = [dict[@"Voltage"] isKindOfClass:[NSNumber class]] ? dict[@"Voltage"] : nil;
+            NSNumber *amp = [dict[@"InstantAmperage"] isKindOfClass:[NSNumber class]]
+                                ? dict[@"InstantAmperage"]
+                                : ([dict[@"Amperage"] isKindOfClass:[NSNumber class]] ? dict[@"Amperage"] : nil);
+            NSNumber *temp = [dict[@"Temperature"] isKindOfClass:[NSNumber class]] ? dict[@"Temperature"] : nil;
+            m.external_power = ext.boolValue;
+            m.is_charging = chg.boolValue;
+            m.fully_charged = full.boolValue;
+            if (volt) m.voltage_mv = volt.intValue;
+            if (amp) m.current_ma = amp.intValue;
+            if (temp) m.temp_deci_c = opd2404_normalize_battery_temp_deci_c(temp.intValue);
+        }
+        IOObjectRelease(svc);
+    }
+
+    /* 缺失百分比时回退标准 IOPSCopyPowerSourcesInfo */
+    if (m.percent < 0) {
+        CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+        if (blob) {
+            CFArrayRef list = IOPSCopyPowerSourcesList(blob);
+            if (list && CFArrayGetCount(list) > 0) {
+                CFDictionaryRef desc = IOPSGetPowerSourceDescription(blob, CFArrayGetValueAtIndex(list, 0));
+                if (desc) {
+                    NSNumber *cur = (__bridge NSNumber *)CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentCapacityKey));
+                    NSNumber *max = (__bridge NSNumber *)CFDictionaryGetValue(desc, CFSTR(kIOPSMaxCapacityKey));
+                    NSNumber *chg = (__bridge NSNumber *)CFDictionaryGetValue(desc, CFSTR(kIOPSIsChargingKey));
+                    if ([cur isKindOfClass:[NSNumber class]] && [max isKindOfClass:[NSNumber class]]) {
+                        m.percent = opd2404_clamp_percent(cur.intValue, max.intValue);
+                    }
+                    if ([chg isKindOfClass:[NSNumber class]]) {
+                        m.is_charging = chg.boolValue;
+                    }
+                }
+            }
+            if (list) CFRelease(list);
+            CFRelease(blob);
+        }
+    }
+    return m;
+}
+
+static PadCpuTicks PadReadCpuTicks(void) {
+    PadCpuTicks ticks;
+    memset(&ticks, 0, sizeof(ticks));
+    host_cpu_load_info_data_t info;
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) == KERN_SUCCESS) {
+        ticks.user = info.cpu_ticks[CPU_STATE_USER];
+        ticks.system = info.cpu_ticks[CPU_STATE_SYSTEM];
+        ticks.idle = info.cpu_ticks[CPU_STATE_IDLE];
+        ticks.nice = info.cpu_ticks[CPU_STATE_NICE];
+        ticks.valid = true;
+    }
+    return ticks;
+}
+
+static NSString *PadMemorySummary(void) {
+    uint64_t totalBytes = 0;
+    size_t len = sizeof(totalBytes);
+    if (sysctlbyname("hw.memsize", &totalBytes, &len, NULL, 0) != 0 || totalBytes == 0) {
         return nil;
     }
-    CFArrayRef list = IOPSCopyPowerSourcesList(blob);
-    NSString *summary = nil;
-    if (list && CFArrayGetCount(list) > 0) {
-        CFDictionaryRef desc = IOPSGetPowerSourceDescription(blob, CFArrayGetValueAtIndex(list, 0));
-        if (desc) {
-            NSNumber *cur = (__bridge NSNumber *)CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentCapacityKey));
-            NSNumber *max = (__bridge NSNumber *)CFDictionaryGetValue(desc, CFSTR(kIOPSMaxCapacityKey));
-            NSNumber *charging = (__bridge NSNumber *)CFDictionaryGetValue(desc, CFSTR(kIOPSIsChargingKey));
-            if (cur && max && max.integerValue > 0) {
-                NSInteger pct = (cur.integerValue * 100) / max.integerValue;
-                if (charging.boolValue) {
-                    summary = [NSString stringWithFormat:PadL(@"电量 %ld%% · 充电中", @"Battery %ld%% · Charging"), (long)pct];
-                } else {
-                    summary = [NSString stringWithFormat:PadL(@"电量 %ld%%", @"Battery %ld%%"), (long)pct];
-                }
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t pageSize = 16384;
+    host_page_size(mach_host_self(), &pageSize);
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
+        uint64_t usedBytes = ((uint64_t)vm.active_count + (uint64_t)vm.wire_count +
+                              (uint64_t)vm.compressor_page_count) * (uint64_t)pageSize;
+        double usedGiB = (double)usedBytes / (1024.0 * 1024.0 * 1024.0);
+        double totalGiB = (double)totalBytes / (1024.0 * 1024.0 * 1024.0);
+        return [NSString stringWithFormat:PadL(@"内存 %.1f / %.1f GB", @"Memory %.1f / %.1f GB"),
+                                           usedGiB, totalGiB];
+    }
+    double totalGiB = (double)totalBytes / (1024.0 * 1024.0 * 1024.0);
+    return [NSString stringWithFormat:PadL(@"内存 %.1f GB", @"Memory %.1f GB"), totalGiB];
+}
+
+static NSString *PadThermalLabel(void) {
+    switch ([NSProcessInfo processInfo].thermalState) {
+        case NSProcessInfoThermalStateFair:
+            return PadL(@"偏暖", @"Fair");
+        case NSProcessInfoThermalStateSerious:
+            return PadL(@"较热", @"Serious");
+        case NSProcessInfoThermalStateCritical:
+            return PadL(@"过热", @"Critical");
+        case NSProcessInfoThermalStateNominal:
+        default:
+            return PadL(@"正常", @"Nominal");
+    }
+}
+
+static NSString *PadBatterySummaryText(const PadBatteryMetrics *m) {
+    if (!m || m->percent < 0) return nil;
+    PadBatteryDerived d = opd2404_derive_battery(m);
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+
+    if (m->fully_charged && m->external_power) {
+        [parts addObject:[NSString stringWithFormat:PadL(@"电量 %d%% · 已充满", @"Battery %d%% · Full"), m->percent]];
+    } else if (m->is_charging) {
+        if (d.fast_charge) {
+            [parts addObject:[NSString stringWithFormat:PadL(@"电量 %d%% · 快充中", @"Battery %d%% · Fast Charging"), m->percent]];
+        } else {
+            [parts addObject:[NSString stringWithFormat:PadL(@"电量 %d%% · 充电中", @"Battery %d%% · Charging"), m->percent]];
+        }
+    } else {
+        [parts addObject:[NSString stringWithFormat:PadL(@"电量 %d%%", @"Battery %d%%"), m->percent]];
+    }
+
+    if (d.power_deci_w > 0) {
+        NSString *sign = m->is_charging ? @"+" : @"-";
+        [parts addObject:[NSString stringWithFormat:@"%@%.1f W", sign, d.power_deci_w / 10.0]];
+    }
+    if (d.valid_temp) {
+        [parts addObject:[NSString stringWithFormat:@"%.1f°C", d.temp_deci_c / 10.0]];
+    }
+    return [parts componentsJoinedByString:@" · "];
+}
+
+static BOOL PadAutoRotateIsLocked(void) {
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    Boolean valid = false;
+    Boolean locked = CFPreferencesGetAppBooleanValue(CFSTR(OPD2404_ROTATE_PREFS_KEY),
+                                                     CFSTR(OPD2404_ROTATE_PREFS_DOMAIN), &valid);
+    return valid && locked;
+}
+
+static void PadSetAutoRotateLocked(BOOL locked) {
+    CFPreferencesSetAppValue(CFSTR(OPD2404_ROTATE_PREFS_KEY),
+                             locked ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    notify_post(OPD2404_ROTATE_NOTIFY_NAME);
+}
+
+/* 滚动事件发送者分类缓存（16 槽环形缓存，避免每次滚轮都遍历 IORegistry） */
+typedef struct {
+    uint64_t sender_id;
+    bool is_trackpad;
+    bool used;
+} PadSenderCacheEntry;
+
+typedef struct {
+    BOOL reverseMouse;
+    BOOL reverseTrackpad;
+    PadSenderCacheEntry cache[16];
+    unsigned nextSlot;
+    CFMachPortRef tapPort;
+} PadScrollTapContext;
+
+static BOOL PadLookupSenderIsTrackpad(PadScrollTapContext *ctx, uint64_t senderId,
+                                      BOOL continuous, BOOL hasPhase) {
+    if (senderId != 0) {
+        for (unsigned i = 0; i < 16; ++i) {
+            if (ctx->cache[i].used && ctx->cache[i].sender_id == senderId) {
+                return ctx->cache[i].is_trackpad;
             }
         }
     }
-    if (list) CFRelease(list);
-    CFRelease(blob);
-    return summary;
+    char accelBuf[64] = {0};
+    char classBuf[64] = {0};
+    if (senderId != 0) {
+        io_service_t entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(senderId));
+        if (entry != IO_OBJECT_NULL) {
+            id accel = CFBridgingRelease(IORegistryEntrySearchCFProperty(
+                entry, kIOServicePlane, CFSTR("HIDScrollAccelerationType"), kCFAllocatorDefault,
+                kIORegistryIterateRecursively | kIORegistryIterateParents));
+            if ([accel isKindOfClass:[NSString class]]) {
+                strlcpy(accelBuf, [(NSString *)accel UTF8String], sizeof(accelBuf));
+            }
+            io_name_t cls = {0};
+            if (IOObjectGetClass(entry, cls) == KERN_SUCCESS) {
+                strlcpy(classBuf, cls, sizeof(classBuf));
+            }
+            IOObjectRelease(entry);
+        }
+    }
+    bool isTrackpad = opd2404_classify_trackpad(accelBuf[0] ? accelBuf : NULL,
+                                                classBuf[0] ? classBuf : NULL,
+                                                continuous, hasPhase);
+    if (senderId != 0) {
+        unsigned slot = ctx->nextSlot % 16;
+        ctx->nextSlot = (slot + 1) % 16;
+        ctx->cache[slot].sender_id = senderId;
+        ctx->cache[slot].is_trackpad = isTrackpad;
+        ctx->cache[slot].used = true;
+    }
+    return isTrackpad;
+}
+
+static CGEventRef PadScrollEventTapCallback(CGEventTapProxy proxy, CGEventType type,
+                                            CGEventRef event, void *refcon) {
+    (void)proxy;
+    PadScrollTapContext *ctx = (PadScrollTapContext *)refcon;
+    if (!ctx) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (ctx->tapPort) CGEventTapEnable(ctx->tapPort, true);
+        return event;
+    }
+    if (type != kCGEventScrollWheel) return event;
+    if (!ctx->reverseMouse && !ctx->reverseTrackpad) return event;
+
+    uint64_t senderId = 0;
+    const void *hid = NULL;
+    if (gCopyHidEvent && gGetSenderID) {
+        hid = gCopyHidEvent(event);
+        if (hid) senderId = gGetSenderID(hid);
+    }
+    BOOL continuous = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
+    BOOL hasPhase = CGEventGetIntegerValueField(event, kCGScrollWheelEventScrollPhase) != 0 ||
+                    CGEventGetIntegerValueField(event, kCGScrollWheelEventMomentumPhase) != 0;
+    BOOL isTrackpad = PadLookupSenderIsTrackpad(ctx, senderId, continuous, hasPhase);
+
+    if (opd2404_should_reverse_scroll(isTrackpad, ctx->reverseMouse, ctx->reverseTrackpad)) {
+        int64_t d1 = CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
+        int64_t d2 = CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2);
+        double f1 = CGEventGetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1);
+        double f2 = CGEventGetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis2);
+        int64_t p1 = CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1);
+        int64_t p2 = CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2);
+
+        CGEventSetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1, -d1);
+        CGEventSetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2, -d2);
+        CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1, -f1);
+        CGEventSetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis2, -f2);
+        CGEventSetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1, -p1);
+        CGEventSetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2, -p2);
+
+        if (hid && gGetHidFloat && gSetHidFloat) {
+            const uint32_t kScrollX = (6u << 16) | 0u;
+            const uint32_t kScrollY = (6u << 16) | 1u;
+            gSetHidFloat(hid, kScrollX, -gGetHidFloat(hid, kScrollX));
+            gSetHidFloat(hid, kScrollY, -gGetHidFloat(hid, kScrollY));
+        }
+    }
+    if (hid) CFRelease(hid);
+    return event;
 }
 
 static NSImage *PadCreateMenuBarIcon(void) {
@@ -127,12 +409,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
         arrows.lineCapStyle = NSLineCapStyleRound;
         arrows.lineJoinStyle = NSLineJoinStyleRound;
 
-        // 上箭头向右
         [arrows moveToPoint:NSMakePoint(5.2, 10.6)];
         [arrows lineToPoint:NSMakePoint(12.6, 10.6)];
         [arrows lineToPoint:NSMakePoint(10.6, 12.3)];
 
-        // 下箭头向左
         [arrows moveToPoint:NSMakePoint(12.8, 7.4)];
         [arrows lineToPoint:NSMakePoint(5.4, 7.4)];
         [arrows lineToPoint:NSMakePoint(7.4, 5.7)];
@@ -148,20 +428,195 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *menu;
 @property (nonatomic, copy) NSString *currentNextTarget;
+@property (nonatomic, strong) NSTimer *liveTimer;
+@property (nonatomic, assign) BOOL keepAwakeActive;
+@property (nonatomic, assign) IOPMAssertionID keepAwakeAssertion;
+@property (nonatomic, assign) BOOL showLiveTelemetry;
+@property (nonatomic, assign) PadCpuTicks lastCpuTicks;
+@property (nonatomic, assign) int lastCpuPercent;
+@property (nonatomic, assign) PadScrollTapContext scrollCtx;
+@property (nonatomic, assign) CFRunLoopSourceRef scrollRunLoopSource;
 @end
 
 @implementation PadCompanionController
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    PadLoadDynamicSymbols();
+    self.lastCpuPercent = -1;
+    self.lastCpuTicks = PadReadCpuTicks();
+
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     self.statusItem.button.image = PadCreateMenuBarIcon();
-    self.statusItem.button.toolTip = PadL(@"一加平板 Pro 启动切换", @"OnePlus Pad Pro Boot Switch");
+    self.statusItem.button.imagePosition = NSImageLeft;
+    self.statusItem.button.toolTip = PadL(@"一加平板 Pro 控制与切换", @"OnePlus Pad Pro Control & Boot Switch");
 
     self.menu = [[NSMenu alloc] initWithTitle:@""];
     self.menu.delegate = self;
     self.statusItem.menu = self.menu;
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults boolForKey:@OPD2404_COMPANION_PREF_KEEP_AWAKE]) {
+        [self setKeepAwakeEnabled:YES persist:NO];
+    }
+    self.showLiveTelemetry = [defaults boolForKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
+    self.scrollCtx.reverseMouse = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
+    self.scrollCtx.reverseTrackpad = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
+    if (self.scrollCtx.reverseMouse || self.scrollCtx.reverseTrackpad) {
+        [self syncScrollTapWithPrompt:NO];
+    }
+
+    [self updateLiveTimer];
+    [self refreshStatusBarTitle];
     [self rebuildMenu];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    [self.liveTimer invalidate];
+    self.liveTimer = nil;
+    [self setKeepAwakeEnabled:NO persist:NO];
+    [self teardownScrollTap];
+}
+
+- (void)setKeepAwakeEnabled:(BOOL)enabled persist:(BOOL)persist {
+    if (enabled == self.keepAwakeActive) {
+        if (persist) {
+            [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:@OPD2404_COMPANION_PREF_KEEP_AWAKE];
+        }
+        return;
+    }
+    if (enabled) {
+        IOPMAssertionID aid = kIOPMNullAssertionID;
+        IOReturn rc = IOPMAssertionCreateWithName(
+            kIOPMAssertPreventUserIdleDisplaySleep,
+            kIOPMAssertionLevelOn,
+            CFSTR("PadCompanion Keep Awake"),
+            &aid);
+        if (rc == kIOReturnSuccess && aid != kIOPMNullAssertionID) {
+            self.keepAwakeAssertion = aid;
+            self.keepAwakeActive = YES;
+        }
+    } else {
+        if (self.keepAwakeAssertion != kIOPMNullAssertionID) {
+            IOPMAssertionRelease(self.keepAwakeAssertion);
+            self.keepAwakeAssertion = kIOPMNullAssertionID;
+        }
+        self.keepAwakeActive = NO;
+    }
+    if (persist) {
+        [[NSUserDefaults standardUserDefaults] setBool:self.keepAwakeActive forKey:@OPD2404_COMPANION_PREF_KEEP_AWAKE];
+    }
+}
+
+- (void)teardownScrollTap {
+    if (self.scrollRunLoopSource) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), self.scrollRunLoopSource, kCFRunLoopCommonModes);
+        CFRelease(self.scrollRunLoopSource);
+        self.scrollRunLoopSource = NULL;
+    }
+    if (self.scrollCtx.tapPort) {
+        CGEventTapEnable(self.scrollCtx.tapPort, false);
+        CFMachPortInvalidate(self.scrollCtx.tapPort);
+        CFRelease(self.scrollCtx.tapPort);
+        self.scrollCtx.tapPort = NULL;
+    }
+}
+
+- (BOOL)syncScrollTapWithPrompt:(BOOL)promptUser {
+    BOOL needTap = self.scrollCtx.reverseMouse || self.scrollCtx.reverseTrackpad;
+    if (!needTap) {
+        [self teardownScrollTap];
+        return YES;
+    }
+    if (self.scrollCtx.tapPort) {
+        CGEventTapEnable(self.scrollCtx.tapPort, true);
+        return YES;
+    }
+    if (gAxTrusted && !gAxTrusted()) {
+        if (promptUser) {
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.alertStyle = NSAlertStyleInformational;
+            alert.messageText = PadL(@"需要辅助功能权限以分别反转滚动方向",
+                                     @"Accessibility Permission Required for Scroll Direction");
+            alert.informativeText = PadL(@"请在“系统设置 > 隐私与安全性 > 辅助功能”中允许 PadCompanion 控制外设滚轮事件。",
+                                         @"Allow PadCompanion in System Settings > Privacy & Security > Accessibility.");
+            [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
+            [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
+            if ([alert runModal] == NSAlertFirstButtonReturn) {
+                NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+                if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+            }
+        }
+        return NO;
+    }
+    CFMachPortRef tap = CGEventTapCreate(
+        kCGSessionEventTap,
+        kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault,
+        CGEventMaskBit(kCGEventScrollWheel),
+        PadScrollEventTapCallback,
+        &_scrollCtx);
+    if (!tap) {
+        return NO;
+    }
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+    if (!source) {
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        return NO;
+    }
+    self.scrollCtx.tapPort = tap;
+    self.scrollRunLoopSource = source;
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+    CGEventTapEnable(tap, true);
+    return YES;
+}
+
+- (void)updateLiveTimer {
+    [self.liveTimer invalidate];
+    self.liveTimer = nil;
+    if (self.showLiveTelemetry) {
+        __weak typeof(self) weakSelf = self;
+        self.liveTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
+                                                         repeats:YES
+                                                           block:^(NSTimer * _Nonnull timer) {
+            (void)timer;
+            [weakSelf refreshStatusBarTitle];
+        }];
+    }
+}
+
+- (void)sampleCpu {
+    PadCpuTicks now = PadReadCpuTicks();
+    int pct = opd2404_cpu_usage_percent(&_lastCpuTicks, &now);
+    if (pct >= 0) {
+        self.lastCpuPercent = pct;
+    }
+    if (now.valid) {
+        self.lastCpuTicks = now;
+    }
+}
+
+- (void)refreshStatusBarTitle {
+    if (!self.showLiveTelemetry) {
+        self.statusItem.button.title = @"";
+        return;
+    }
+    [self sampleCpu];
+    PadBatteryMetrics bat = PadReadBatteryMetrics();
+    PadBatteryDerived d = opd2404_derive_battery(&bat);
+    NSMutableArray<NSString *> *segs = [NSMutableArray array];
+    if (d.power_deci_w > 0) {
+        [segs addObject:[NSString stringWithFormat:@"%@%.1fW", bat.is_charging ? @"+" : @"-", d.power_deci_w / 10.0]];
+    } else if (bat.percent >= 0) {
+        [segs addObject:[NSString stringWithFormat:@"%d%%", bat.percent]];
+    }
+    if (self.lastCpuPercent >= 0) {
+        [segs addObject:[NSString stringWithFormat:@"%d%%", self.lastCpuPercent]];
+    }
+    self.statusItem.button.title = segs.count > 0 ? [@" " stringByAppendingString:[segs componentsJoinedByString:@" · "]] : @"";
 }
 
 - (NSString *)displayNameForTarget:(NSString *)target {
@@ -186,30 +641,73 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (NSMenuItem *)disabledInfoItem:(NSString *)title {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    item.enabled = NO;
+    return item;
+}
+
+- (NSMenuItem *)toggleItem:(NSString *)title action:(SEL)action checked:(BOOL)checked {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    item.target = self;
+    item.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    return item;
+}
+
 - (void)rebuildMenu {
     [self refreshBootStatus];
+    [self sampleCpu];
+    [self refreshStatusBarTitle];
     [self.menu removeAllItems];
 
-    NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:PadL(@"一加平板 Pro", @"OnePlus Pad Pro")
-                                                    action:nil
-                                             keyEquivalent:@""];
-    header.enabled = NO;
-    [self.menu addItem:header];
+    /* 一、设备与实时硬件遥测概览 */
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+    NSString *title = ver.length > 0
+        ? [NSString stringWithFormat:PadL(@"一加平板 Pro  v%@", @"OnePlus Pad Pro  v%@"), ver]
+        : PadL(@"一加平板 Pro", @"OnePlus Pad Pro");
+    [self.menu addItem:[self disabledInfoItem:title]];
 
-    NSString *battery = PadBatterySummary();
-    if (battery) {
-        NSMenuItem *batItem = [[NSMenuItem alloc] initWithTitle:battery action:nil keyEquivalent:@""];
-        batItem.enabled = NO;
-        [self.menu addItem:batItem];
+    PadBatteryMetrics bat = PadReadBatteryMetrics();
+    NSString *batteryText = PadBatterySummaryText(&bat);
+    if (batteryText) {
+        [self.menu addItem:[self disabledInfoItem:batteryText]];
     }
+
+    NSMutableArray<NSString *> *sysParts = [NSMutableArray array];
+    if (self.lastCpuPercent >= 0) {
+        [sysParts addObject:[NSString stringWithFormat:@"CPU %d%%", self.lastCpuPercent]];
+    }
+    NSString *mem = PadMemorySummary();
+    if (mem) [sysParts addObject:mem];
+    if (sysParts.count > 0) {
+        [self.menu addItem:[self disabledInfoItem:[sysParts componentsJoinedByString:@" · "]]];
+    }
+
+    NSMutableArray<NSString *> *stateParts = [NSMutableArray array];
+    [stateParts addObject:[NSString stringWithFormat:PadL(@"温控 %@", @"Thermal %@"), PadThermalLabel()]];
+    int panelHz = 0;
+    if (PadReadSysctlInt("hw.opd2404_panel_hz", &panelHz) && panelHz > 0) {
+        [stateParts addObject:[NSString stringWithFormat:@"%d Hz", panelHz]];
+    }
+    if ([NSProcessInfo processInfo].lowPowerModeEnabled) {
+        [stateParts addObject:PadL(@"低电量模式", @"Low Power")];
+    }
+    [self.menu addItem:[self disabledInfoItem:[stateParts componentsJoinedByString:@" · "]]];
 
     NSString *nextLabel = [NSString stringWithFormat:PadL(@"下次启动：%@", @"Next Boot: %@"),
                            [self displayNameForTarget:self.currentNextTarget]];
-    NSMenuItem *nextItem = [[NSMenuItem alloc] initWithTitle:nextLabel action:nil keyEquivalent:@""];
-    nextItem.enabled = NO;
-    [self.menu addItem:nextItem];
+    [self.menu addItem:[self disabledInfoItem:nextLabel]];
 
+    /* 二、常用平板快捷开关 */
     [self.menu addItem:[NSMenuItem separatorItem]];
+
+    [self.menu addItem:[self toggleItem:PadL(@"保持唤醒（防自动休眠）", @"Keep Awake (Prevent Sleep)")
+                                 action:@selector(actionToggleKeepAwake:)
+                                checked:self.keepAwakeActive]];
+
+    [self.menu addItem:[self toggleItem:PadL(@"自动旋转屏幕", @"Auto-Rotate Screen")
+                                 action:@selector(actionToggleAutoRotate:)
+                                checked:!PadAutoRotateIsLocked()]];
 
     NSMenuItem *toggleOsk = [[NSMenuItem alloc] initWithTitle:PadL(@"显示 / 隐藏屏幕软键盘", @"Show / Hide On-Screen Keyboard")
                                                        action:@selector(actionToggleOsk:)
@@ -217,6 +715,19 @@ static NSImage *PadCreateMenuBarIcon(void) {
     toggleOsk.target = self;
     [self.menu addItem:toggleOsk];
 
+    [self.menu addItem:[self toggleItem:PadL(@"反转鼠标滚动方向", @"Reverse Mouse Scroll")
+                                 action:@selector(actionToggleReverseMouse:)
+                                checked:self.scrollCtx.reverseMouse]];
+
+    [self.menu addItem:[self toggleItem:PadL(@"反转触控板滚动方向", @"Reverse Trackpad Scroll")
+                                 action:@selector(actionToggleReverseTrackpad:)
+                                checked:self.scrollCtx.reverseTrackpad]];
+
+    [self.menu addItem:[self toggleItem:PadL(@"在状态栏显示实时功耗与 CPU", @"Show Live Power & CPU in Menu Bar")
+                                 action:@selector(actionToggleLiveTelemetry:)
+                                checked:self.showLiveTelemetry]];
+
+    /* 三、双系统启动切换 */
     [self.menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *toAndroid = [[NSMenuItem alloc] initWithTitle:PadL(@"重启至 Android…", @"Restart to Android…")
@@ -247,7 +758,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 
     [self.menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:PadL(@"退出状态栏工具", @"Quit Boot Switch")
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:PadL(@"退出状态栏工具", @"Quit PadCompanion")
                                                       action:@selector(terminate:)
                                                keyEquivalent:@"q"];
     quitItem.target = NSApp;
@@ -256,6 +767,57 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)menuWillOpen:(NSMenu *)menu {
     (void)menu;
+    [self rebuildMenu];
+}
+
+- (void)actionToggleKeepAwake:(id)sender {
+    (void)sender;
+    [self setKeepAwakeEnabled:!self.keepAwakeActive persist:YES];
+    [self rebuildMenu];
+}
+
+- (void)actionToggleAutoRotate:(id)sender {
+    (void)sender;
+    BOOL currentlyLocked = PadAutoRotateIsLocked();
+    PadSetAutoRotateLocked(!currentlyLocked);
+    [self rebuildMenu];
+}
+
+- (void)actionToggleReverseMouse:(id)sender {
+    (void)sender;
+    BOOL next = !self.scrollCtx.reverseMouse;
+    self.scrollCtx.reverseMouse = next;
+    if (next && ![self syncScrollTapWithPrompt:YES]) {
+        self.scrollCtx.reverseMouse = NO;
+    } else if (!next) {
+        [self syncScrollTapWithPrompt:NO];
+    }
+    [[NSUserDefaults standardUserDefaults] setBool:self.scrollCtx.reverseMouse
+                                            forKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
+    [self rebuildMenu];
+}
+
+- (void)actionToggleReverseTrackpad:(id)sender {
+    (void)sender;
+    BOOL next = !self.scrollCtx.reverseTrackpad;
+    self.scrollCtx.reverseTrackpad = next;
+    if (next && ![self syncScrollTapWithPrompt:YES]) {
+        self.scrollCtx.reverseTrackpad = NO;
+    } else if (!next) {
+        [self syncScrollTapWithPrompt:NO];
+    }
+    [[NSUserDefaults standardUserDefaults] setBool:self.scrollCtx.reverseTrackpad
+                                            forKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
+    [self rebuildMenu];
+}
+
+- (void)actionToggleLiveTelemetry:(id)sender {
+    (void)sender;
+    self.showLiveTelemetry = !self.showLiveTelemetry;
+    [[NSUserDefaults standardUserDefaults] setBool:self.showLiveTelemetry
+                                            forKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
+    [self updateLiveTimer];
+    [self refreshStatusBarTitle];
     [self rebuildMenu];
 }
 
