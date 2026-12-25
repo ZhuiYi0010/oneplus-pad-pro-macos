@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """USB 安装服务。协议流与子进程日志分开，单会话串行执行事务。"""
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -91,12 +92,19 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
     writer = writer if writer is not None else sys.stdout.buffer
     sandbox = Path(root).resolve() if root is not None else None
 
+    # Only the protocol thread sends progress. A blocked tty must never park
+    # the disk worker between the secondary and primary GPT writes.
+    stages = deque(maxlen=128)
     sending = threading.Lock()
     receiving = threading.Event()
 
     def emit(line):
         with sending:
             _write(writer, (line + "\n").encode())
+
+    def flush_stages():
+        while stages:
+            emit("STAGE " + stages.popleft())
 
     def ready():
         receiving.set()
@@ -122,7 +130,7 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
             return json.dumps(info, separators=(",", ":"))
         if verb == "recovery-index" and runtime and not rest:
             index = runtime.recovery_index()
-            runtime.stage_sink = lambda stage: emit("STAGE " + stage)
+            runtime.stage_sink = stages.append
             return json.dumps(index, separators=(",", ":"))
         if verb == "recovery-file" and runtime:
             # 导出限于本次已验证的清单和原厂 GPT/活动槽引导文件。
@@ -200,7 +208,13 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                             except TimeoutError:
                                 if not job.done() and not receiving.is_set():
                                     heartbeat()
+                                    flush_stages()
                                     emit("BUSY")
+                            finally:
+                                if job.done():
+                                    flush_stages()
+                        # Also covers an operation that completed before the loop.
+                        flush_stages()
                         emit(job.result())
                     rc = 0
                 except EOFError as exc:

@@ -11,7 +11,7 @@ from tools import boot_hook
 from . import boot_guard
 from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot, parse_boot_header
 from .host import HostTransport, prepare_esp
-from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_layout
+from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_at_esp_lba, plan_layout
 from .state import InstallState, atomic_write, file_sha256, save_json, sha256, work_lock
 
 TRIPLET_A = ("init_boot_a", "vendor_boot_a", "boot_a")
@@ -275,16 +275,67 @@ def _gpt_hash(table):
     return sha256(table.primary + table.backup)
 
 
-def _apply(t, before, after, *, on_gpt_written=None):
+def _apply(t, before, after, *, on_gpt_written=None, mixed_only=False):
     raw = t.read_gpt()
+    if mixed_only:
+        _need(raw == (before.primary, after.backup), "恢复写入前 GPT 发生变化")
     if raw != _raw(after):
         _need(raw in (_raw(before), (before.primary, after.backup)), "GPT 在执行期间变化")
         t.write_gpt(*_raw(after))
     _need(t.read_gpt() == _raw(after), "主备 GPT 回读不符")
-    if on_gpt_written is not None:
-        on_gpt_written()
-    t.refresh(after)
-    _need(t.read_gpt() == _raw(after), "刷新后的 GPT 不匹配")
+    try:
+        if on_gpt_written is not None:
+            on_gpt_written()
+    finally:
+        t.refresh(after)
+        _need(t.read_gpt() == _raw(after), "刷新后的 GPT 不匹配")
+
+
+def _external_gpt_plan(t, folder, record):
+    """Accept only the exact secondary-first transition described by this export."""
+    info = t.query()
+    t.require_recovery()
+    action = record.get("action")
+    _need(action in ("install", "restore") and info.get("serial") == record.get("serial")
+          and record.get("slot") == normalize_slot(info["current_slot"]), "外置事务设备、槽位或操作不匹配")
+    _preflight(info, expected_slot=record["slot"], allow_erased_metadata=action == "restore")
+    if action == "restore":
+        _need(info.get("ota_unknown_reason") == "metadata_blank" and info.get("ota_snapshot_unknown")
+              and not info.get("ota_snapshot_pending"), "恢复的 metadata 尚未确认全零")
+    names = ("manifest.json", *GPT_FILES, *slot_boot_files(record["slot"]))
+    _need(set(record["files"]) == set(names) and "backup_verified" in record.get("stages", []),
+          "外置事务备份未完成")
+    for name in names:
+        path, item = folder / name, record["files"][name]
+        _need(0 < path.stat().st_size == item["size"] <= 256 << 20
+              and file_sha256(path) == item["sha256"], f"外置备份不完整 {name}")
+    stock = _parse(info, tuple((folder / name).read_bytes() for name in GPT_FILES))
+    _need(record.get("disk_guid") == stock.disk_guid and detect_layout(stock) == "stock", "外置原厂表不匹配")
+    v2 = plan_at_esp_lba(stock, record.get("v2_esp_lba")).gpt
+    before, target = (stock, v2) if action == "install" else (v2, stock)
+    _need(record.get("original_gpt") == _gpt_hash(before) and record.get("planned_gpt") == _gpt_hash(target),
+          "外置事务布局摘要不符")
+    _, hashes = _verify_backup(t, folder, info, v2)
+    for part in slot_triplet(record["slot"]):
+        _need(t.digest(part, t.partition_size(part)) == hashes[part + ".img"], f"引导状态不匹配 {part}")
+    _need(t.read_gpt() == (before.primary, target.backup), "仅支持事务中旧主表与新备份表精确匹配的中间状态")
+    return before, target
+
+
+def cmd_recover_gpt(t, opts):
+    folder = Path(_opt(opts, "backup"))
+    with work_lock(folder):
+        record = json.loads((folder / "transaction.json").read_bytes())
+        _need(isinstance(record, dict), "外置事务格式错误")
+        before, target = _external_gpt_plan(t, folder, record)
+        print(f"已核对 {record['action']} 的中间状态，仅完成 GPT 切换到 {detect_layout(target)}，不执行后续安装或清除")
+        if not _opt(opts, "execute", False):
+            return target
+        _need(_external_gpt_plan(t, folder, record) == (before, target), "恢复期间磁盘状态发生变化")
+        _apply(t, before, target, mixed_only=True)
+        record["stages"].append("gpt_recovered")
+        save_json(folder / "transaction.json", record)
+        return target
 
 
 def _input(opts, key):

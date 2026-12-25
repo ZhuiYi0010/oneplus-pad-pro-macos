@@ -927,6 +927,9 @@ def parser():
     preview = command("plan", "只读预览安装布局")
     update = command("update", "更新启动文件", ["upgrade"])
     restore = command("restore-android", "恢复 Android", ["restore"])
+    recover = command("recover-gpt", "核对 USB 外置事务并完成中断的 GPT 切换")
+    recover.add_argument("--backup", required=True, type=Path, help="包含 transaction.json 的 USB 备份目录")
+    recover.add_argument("--execute", action="store_true", help="只提交匹配的 GPT，默认只读预览")
     for sub in (install, update, restore, preview):
         sub.add_argument("--work", type=Path, default=Path("out/install"), help="事务目录")
         if sub is not preview:
@@ -975,7 +978,7 @@ def main(argv=None):
         elif args.command == "switch":
             executor.cmd_switch(t, args.target, args.no_reboot)
         else:
-            actions = {"install": executor.cmd_install, "update": executor.cmd_update,
+            actions = {"recover-gpt": executor.cmd_recover_gpt, "install": executor.cmd_install, "update": executor.cmd_update,
                        "restore-android": executor.cmd_restore_android}
             actions[args.command](t, args)
     except subprocess.SubprocessError as exc:

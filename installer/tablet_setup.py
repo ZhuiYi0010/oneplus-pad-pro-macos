@@ -929,7 +929,12 @@ class TabletRuntime:
             self.persistent_stages.append(stage_name)
         self._persist_session_journal()
         if self.stage_sink:
-            self.stage_sink(stage_name)
+            try:
+                self.stage_sink(stage_name)
+            except Exception:
+                # Notifications are advisory. Storage/verification errors still propagate.
+                self.stage_sink = None
+                self.progress_lost = True
 
     def recovery_index(self):
         if not self.session or self.writable or self.assembled:
@@ -939,7 +944,9 @@ class TabletRuntime:
                         "sha256": file_sha256(self.backup / name)} for name in names}
         return dict(action=self.action, serial=self.device["serial"], slot=self.slot,
                     disk_guid=self.before.disk_guid, original_gpt=executor._gpt_hash(self.before),
-                    planned_gpt=executor._gpt_hash(self.after), files=files)
+                    planned_gpt=executor._gpt_hash(self.after), files=files,
+                    v2_esp_lba=(self.after if self.action == "install" else self.before)
+                    .by_name("unixnu-boot").first_lba)
 
     def _sync_executor_stages(self) -> None:
         if self.work is None:
@@ -1001,6 +1008,7 @@ class TabletRuntime:
             "updated_utc": int(time.time()),
         }
         payload["read_only"] = self.read_only
+        payload["progress_lost"] = getattr(self, "progress_lost", False)
         if self.failure:
             payload["error"] = self.failure
         if self.lock_failure:
@@ -1163,6 +1171,7 @@ class TabletRuntime:
         self.pre_shrunk_volume = None
         self.metadata_erased = False
         self.persistent_stages = []
+        self.progress_lost = False
         self.prepared = {}
         self.fw_blobs = None
         self.lock_failure = None

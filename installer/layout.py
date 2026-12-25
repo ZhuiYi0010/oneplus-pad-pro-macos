@@ -298,7 +298,6 @@ def build_synthetic_gpt(total_sectors=60_817_408, *, userdata_first_lba=START,
 def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
     current = detect_layout(gpt)
     u_part = gpt.userdata
-    u_idx = u_part.index
     u_start = u_part.first_lba
     _require(sum(x is not None for x in (macos_gib, android_gib)) + bool(keep_existing) <= 1,
              "分区大小选项互斥")
@@ -316,6 +315,16 @@ def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
         if android_gib is None:
             android_gib = 128 if gpt.total_sectors * SECTOR >= 400 * GIB else 64
         start = (u_start + android_gib * GIB // SECTOR + ALIGN - 1) // ALIGN * ALIGN
+    return plan_at_esp_lba(gpt, start)
+
+
+def plan_at_esp_lba(gpt, start):
+    """Recreate the deterministic v2 entries from a verified stock table."""
+    u_idx = gpt.userdata_index
+    u_start = gpt.userdata.first_lba
+    end = gpt.last_usable_lba + 1
+    _require(type(start) is int and start % ALIGN == 0 and u_idx + len(TAIL) <= gpt.entry_count,
+             "ESP 对齐或分区表容量无效")
     _require((start - u_start) * SECTOR >= CFG["min_android_gib"] * GIB, "Android 至少需要 24 GiB")
     _require((end - start) * SECTOR >= sum(s[2] for s in TAIL), "数据分区至少需要 32 GiB")
     size = gpt.entry_size
