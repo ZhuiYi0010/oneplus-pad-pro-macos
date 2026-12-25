@@ -21,6 +21,7 @@ import zipfile
 from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
+from tests.synthetic_fixtures import make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
     make_board_userland,
@@ -222,6 +223,7 @@ class AppleTests(unittest.TestCase):
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
+        (boot_stage / "root-policies.bin").write_bytes(make_root_policy())
         (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
         release = self.base / "release"
         userland = self.base / "board-userland"
@@ -309,6 +311,7 @@ class AppleTests(unittest.TestCase):
         (boot / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot / "identity-offsets.json").write_text(json.dumps(slots))
         (boot / "unixnu.toml").write_bytes(BOOT_TOML)
+        (boot / "root-policies.bin").write_bytes(make_root_policy())
         (dirs["kernel"] / "mach.native").write_bytes(b"native")
         (userland / "addon").mkdir()
         (userland / "addon/app").write_bytes(b"app")
@@ -325,7 +328,7 @@ class AppleTests(unittest.TestCase):
         work.mkdir()
         (work / "boot.fat").write_bytes(b"old")
         plan = a.plan_assembly(release, cache, work, mode="upgrade", serial="mock-alpha", firmware_dir=vendor)
-        policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
+        policy = make_root_policy()
         legacy_ecid = bytes.fromhex("0102030405060708")
         old_installed_adt, _ = make_valid_adt_template(chip_id_bytes=legacy_ecid)
 
@@ -378,7 +381,7 @@ class AppleTests(unittest.TestCase):
         (stage / "boot/identity-offsets.json").write_text(json.dumps(offsets))
         cache = self.base / "adt-cache"
         cache.mkdir()
-        policy = b"VROOTB01" + bytes(16) + struct.pack("<Q", 32)
+        policy = make_root_policy()
         (cache / "root-policies.bin").write_bytes(policy)
 
         touch_payload = make_valid_nt36532_fw(seed=3)

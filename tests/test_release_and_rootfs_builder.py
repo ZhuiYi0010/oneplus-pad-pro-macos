@@ -19,6 +19,8 @@ from unittest.mock import patch
 from installer import prebuilt
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import build_pad_osk as osk, build_pad_release as release, build_pad_wifi_service as wifi_svc
+from tests.synthetic_fixtures import installer_tools
+from tests.synthetic_fixtures import make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import make_supplicant, make_valid_adt_template, pack_adt_prop
 from tests.test_osk_and_bare_tablet_seed import signed_package
@@ -300,14 +302,13 @@ class ReleaseTests(TempCase):
                                (osk, "pad-osk"), (wifi_svc, "wifi-service")):
             cd_list.append(signed_package(module, self.root / folder))
         img = self.root / "installer.img"
-        image.build_installer_img(self.put("Image"), img, gzip_overlay=True, version="1.2.3")
+        image.build_installer_img(self.put("Image"), img, extra_bin=installer_tools(self.root), gzip_overlay=True, version="1.2.3")
         self.output = self.root / "release"
         self.args = dict(output=self.output, version="v1.2.3", stage0=self.put("stage0.bin"),
                          uefi=self.put("uefi.bin"), adt=self.put("kernel.macho.adt", adt_bytes),
                          identity_offsets=self.put("identity-offsets.json", json.dumps(slots).encode()),
                          unixnu_toml=self.put("unixnu.toml", BOOT_TOML),
-                         root_policies=self.put("boot/root-policies.bin", b"VROOTB01" + bytes(16)
-                                                + struct.pack("<Q", 32)),
+                         root_policies=self.put("boot/root-policies.bin", make_root_policy(external_dir=self.root / "boot")),
                          kernel=self.put("mach.release"), startup_json=self.put("startup.o.json", b"{}"),
                          unixnu_root=self.root / "core", userland_addon=self.root / "addon",
                          cdhashes=self.put("cdhashes.json", json.dumps(sorted(set(cd_list))).encode()),
@@ -352,7 +353,7 @@ class ReleaseTests(TempCase):
         make_supplicant(self.root / "addon")
         # 跨包一致性门禁：旧版本 installer.img 或漏传 wifi-service 必须被拦截
         stale_img = self.root / "stale-installer.img"
-        image.build_installer_img(self.put("Image"), stale_img, gzip_overlay=True, version="1.2.2")
+        image.build_installer_img(self.put("Image"), stale_img, extra_bin=installer_tools(self.root), gzip_overlay=True, version="1.2.2")
         with self.assertRaisesRegex(prebuilt.ComplianceError, "不一致"):
             release.build_release(**dict(self.args, output=self.root / "bad-ver", installer_img=stale_img))
         with self.assertRaisesRegex(prebuilt.ComplianceError, "wifi-service"):

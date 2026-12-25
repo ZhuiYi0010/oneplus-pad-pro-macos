@@ -18,6 +18,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 from installer import layout, prebuilt, tablet_server, tablet_setup, usb_transport
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import installer_tools
+from tests.synthetic_fixtures import make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML, make_board_userland, make_valid_adt_template
 from tools import build_installer_img as builder
 
@@ -36,6 +38,7 @@ class TemporaryCase(unittest.TestCase):
         dtb = self.base / "board.dtb"
         dtb.write_bytes(b"\xd0\x0d\xfe\xed" + bytes(512))
         path = self.base / "installer.img"
+        kwargs.setdefault("extra_bin", installer_tools(self.base))
         builder.build_installer_img(kernel, path, dtb=dtb, **kwargs)
         return path
 
@@ -290,6 +293,7 @@ class BootstrapTests(TemporaryCase):
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
+        (boot_stage / "root-policies.bin").write_bytes(make_root_policy())
         (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
         userland = self.base / "board-userland"
         make_board_userland(userland)

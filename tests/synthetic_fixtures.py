@@ -11,6 +11,37 @@ from installer import assemble, device_firmware, prebuilt
 BOOT_TOML = b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\nargs = "opd2404-a750-clock-observe=1"\n'
 
 
+def installer_tools(directory, *, omit=()):
+    from tools.build_installer_img import COMMON_TOOLS, INSTALL_TOOLS
+    tool = directory / "stub-arm64"
+    tool.write_bytes(b"synthetic-tool")
+    return [f"{tool}:{name}" for name in (*COMMON_TOOLS, *INSTALL_TOOLS) if name not in omit]
+
+
+def make_root_policy(*, external_dir=None, image_size=4096):
+    """Wire-format fixture only. Does not contain a usable signature."""
+    import hashlib
+    from uuid import UUID
+    from installer import root_policy
+    data = bytearray(32 + len(root_policy.NAMES) * 16)
+    for index, name in enumerate(root_policy.NAMES):
+        root = assemble.BOARD["root"]
+        blocks = (image_size + 4095) // 4096
+        table = bytes([index + 1]) * (32 * blocks)
+        entry = struct.pack("<8s4I2Q16s32s32s32sQ", b"VROOT01", 1, 160, 4096, 0, image_size, blocks,
+                            UUID(root[name.lower() + "_volume_uuid"]).bytes,
+                            bytes.fromhex(root[name.lower() + "_image_sha256"]),
+                            hashlib.sha256(table).digest(), b"K" * 32, 1) + b"S" * 384
+        if external_dir is None:
+            entry += table
+        else:
+            (external_dir / (name + ".vroot")).write_bytes(table)
+        struct.pack_into("<QQ", data, 32 + index * 16, len(data), len(entry))
+        data.extend(entry)
+    struct.pack_into("<8sQQQ", data, 0, b"VROOTB01", 1, 3, len(data))
+    return bytes(data)
+
+
 def make_supplicant(addon, *, interval=1):
     binary, config, daemon = (addon / name for name in prebuilt.WIFI_SUPPLICANT)
     for path in (binary, config, daemon):

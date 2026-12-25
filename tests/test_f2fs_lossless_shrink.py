@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, Mock, patch
 from installer import assemble, f2fs_shrink as fs, layout, tablet_setup as tablet
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import installer_tools
 from tests.synthetic_fixtures import (
     make_valid_adt_template,
     make_valid_gmu_fw,
@@ -365,7 +366,7 @@ class OnlineBootstrapTests(TemporaryCase):
         self.tool = self.base / "pad-f2fs-online-shrink"
         self.tool.write_bytes(b"synthetic-helper")
         self.img = self.base / "installer.img"
-        builder.build_installer_img(self.kernel, self.img, extra_bin=[self.tool], cmdline="quiet")
+        builder.build_installer_img(self.kernel, self.img, extra_bin=[self.tool, *installer_tools(self.base, omit={"bin/pad-f2fs-online-shrink"})], cmdline="quiet")
         self.total = 123_786_240
         self.primary, self.backup = layout.build_synthetic_gpt(self.total)
         self.table = layout.parse_gpt(self.primary, self.backup, self.total)
@@ -396,7 +397,8 @@ class OnlineBootstrapTests(TemporaryCase):
         self.enterContext(patch.object(cli.prebuilt, "verify_release_dir", return_value={"version": self.plan["version"]}))
         self.enterContext(patch.object(tablet, "unpack_install_assets"))
         self.enterContext(patch.object(tablet, "_policies"))
-        self.enterContext(patch.object(cli, "_backup_online", return_value=Mock()))
+        self.enterContext(patch.object(cli, "_backup_online", return_value=(Mock(), self.base)))
+        self.enterContext(patch.object(cli, "_preflight_online_boot"))
         self.enterContext(patch.object(cli, "_fetch_upstream_wcn7850", return_value={}))
         self.start_512 = self.table.userdata.first_lba * BLOCK // 512
 

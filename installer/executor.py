@@ -64,7 +64,7 @@ class DeviceTransport(Protocol):
     def write_partition(self, name: str, path: Path) -> None: ...
     def digest(self, name: str, size: int) -> str: ...
     def erase(self, name: str) -> None: ...
-    def shrink(self, old_size: int, new_size: int) -> None: ...
+    def shrink(self, before: GPT, new_size: int) -> None: ...
     def trial_boot(self, image: Path) -> bool: ...
     def switch(self, target: str, no_reboot: bool) -> None: ...
 
@@ -482,6 +482,8 @@ def _install(tx):
         paths["stock_boot_backup"] = _input(opts, "stock_boot_backup")
     for key, part_name in (("root_image", "unixnu-root"), ("data_image", "unixnu-data")):
         _need(paths[key].stat().st_size <= plan.gpt.by_name(part_name).size_bytes, f"{key} 超出分区")
+    if hasattr(t, "validate_install_images"):
+        t.validate_install_images(paths["root_image"], paths["data_image"], paths["esp_image"])
     hashes = {key: file_sha256(path) for key, path in paths.items()}
     folder = work / "backup"
     tx.start(plan.gpt, folder, dict(hashes, erase=erase, boot_mode=mode))
@@ -505,7 +507,7 @@ def _install(tx):
     live_before_shrink = t.query()
     _preflight(live_before_shrink, expected_slot=slot, allow_erased_metadata=erased_before_shrink)
     if keep:
-        tx.step("shrink", lambda: t.shrink(tx.before.userdata.size_bytes,
+        tx.step("shrink", lambda: t.shrink(tx.before,
                                            plan.gpt.userdata.size_bytes))
     tx.partition(plan.gpt)
     tx.step("write_boot_esp", lambda: _write(t, "unixnu-boot", esp, esp_hash))

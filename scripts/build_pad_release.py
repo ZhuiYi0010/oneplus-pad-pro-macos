@@ -58,6 +58,10 @@ def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_pol
     prebuilt.audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8"))
     for table in Path(root_policies).parent.glob("*.vroot"):
         _copy(table, boot / table.name)
+    try:
+        prebuilt.root_policy.load(boot / "root-policies.bin")
+    except ValueError as exc:
+        raise ComplianceError(str(exc)) from exc
 
 
 def _stage_kernel(dest, kernel, startup_json, unixnu_root):
@@ -139,7 +143,10 @@ REQUIRED_USERLAND_PACKAGES = (
 
 
 def _audit_image(image, *, expected_version=None):
-    info = inspect_installer_img(image)
+    try:
+        info = inspect_installer_img(image, action="install")
+    except ValueError as exc:
+        raise ComplianceError(str(exc)) from exc
     files = set(info["files"])
     for name in info["files"]:
         _audit_name(name)

@@ -18,7 +18,7 @@ import tempfile
 import tomllib
 import uuid
 
-from . import device_firmware, macos_seed
+from . import device_firmware, macos_seed, root_policy
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
@@ -390,6 +390,11 @@ def _prelink_file(stage, relative):
 
 def validate_prelink_inputs(stage):
     kit = _prelink_file(stage, "kits/XnuPrelink/fileset_segmented.py").parent
+    for script in kit.rglob("*.py"):
+        try:
+            compile(script.read_bytes(), str(script), "exec", dont_inherit=True)
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"预链接脚本无法解析 {script.name}") from exc
     profile = _prelink_file(stage, Path("profiles/os") / BOARD["board"]["os_profile"] / "profile.toml")
     with profile.open("rb") as stream:
         defaults = tomllib.load(stream)["kernel"]["prelink"]
@@ -525,6 +530,8 @@ def _compose_components(inputs, stage, *, install_id=None):
             out.write(struct.pack("<IIQQ", len(raw), mode, source.stat().st_size, length))
             out.seek(end)
         out.seek(0)
+        if end > root_policy.MAX_ADDON:
+            raise ValueError("运行时插件超过 DarwinBoot 的 64 MiB 读取上限")
         out.write(struct.pack("<8sIIQ", b"NGPUADD2", len(entries), 0, end))
     merge_compacted_trustcache([inputs[k] for k in TRUST], hashes, stage / "trustcache")
 
@@ -771,10 +778,11 @@ def _stamp(plan, stage, *, verified_fw=None):
         # 升级不改根窗口，保留与当前窗口匹配的策略。
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
     (stage / "board.adt").write_bytes(adt)
-    with policy.open("rb") as stream:
-        header = stream.read(32)
-    if header[:8] != b"VROOTB01" or int.from_bytes(header[24:32], "little") != policy.stat().st_size:
-        raise ValueError("根策略头无效")
+    objects = root_policy.load(policy, check_tables=not plan.preserve_previous_efi)
+    if not plan.preserve_previous_efi:
+        for window in getattr(plan, "windows", ()):
+            if objects[window.name][0] != window.size:
+                raise ValueError(f"{window.name} 长度与根策略不匹配")
     shutil.copyfile(policy, stage / "root.vroot")
 
 
@@ -879,7 +887,8 @@ class _LocalRunner:
         elif step == "hook_boot_a":
             from tools.boot_hook import hook_boot_image
             image = hook_boot_image(stage0_path=stage / "boot/stage0.bin", uefi_path=stage / "boot/uefi.bin",
-                                    android_path=stage / "vendor" / filename)
+                                    android_path=stage / "vendor" / filename,
+                                    boot_bytes=(stage / "vendor" / filename).stat().st_size)
             atomic_write(self.candidate(boot_part, plan.work_dir / filename), image)
             self.outputs["boot_image"] = self.outputs[boot_part]
         else:

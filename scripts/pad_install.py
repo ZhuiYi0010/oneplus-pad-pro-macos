@@ -265,7 +265,7 @@ def plan_bootstrap(args, info):
     release = cache / "release"
     image = args.installer_img or release / prebuilt.INSTALLER_NAME
     if args.installer_img:
-        inspect_installer_img(image)
+        inspect_installer_img(image, action=args.action)
     steps = ["校验本地安装镜像" if args.installer_img else "下载或校验缓存中的安装镜像"]
     plan = dict(info=info, cache=cache, release=release, image=image, version=version, wifi=wifi,
                 steps=steps, keep_android_data=not erase, erase_userdata=erase,
@@ -323,7 +323,7 @@ def _cache_inputs(args, plan):
                 names.append(prebuilt.INSTALLER_NAME)
             uploads.extend((release / name, "release/" + name) for name in names)
     image = plan["image"]
-    inspect_installer_img(image)
+    inspect_installer_img(image, action=args.action)
     embedded = extract_ramdisk_file(image, "opt/caihong/VERSION").decode("ascii").strip()
     if embedded != plan["version"]:
         raise ValueError(f"安装镜像内置版本 {embedded!r} 与所选版本 {plan['version']!r} 不一致")
@@ -578,7 +578,20 @@ def _backup_online(plan, info, table, root, read, target):
         save_json(folder / "transaction.json", record)
 
     stage("backup_verified")
-    return stage
+    return stage, folder
+
+
+def _preflight_online_boot(image, extras, stage, stock):
+    from tools.boot_hook import hook_boot_image
+    # Exact stock size and the largest legal receipt, before any filesystem change.
+    with tempfile.TemporaryDirectory() as tmp:
+        token = f2fs_shrink.format_pre_shrunk_token(2**64 - 1, 2**64 - 1, "f" * 64)
+        clone_with_extra_cmdline(image, Path(tmp) / "candidate.img",
+                                 f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token}", extra_files=extras)
+    hooked = hook_boot_image(stage0_path=stage / "boot/stage0.bin", uefi_path=stage / "boot/uefi.bin",
+                             android_path=stock, boot_bytes=stock.stat().st_size)
+    if len(hooked) != stock.stat().st_size or executor._stock(hooked) != stock.read_bytes():
+        raise ValueError("缩容前无法核实目标槽引导镜像容量和还原结果")
 
 
 def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -> str | None:
@@ -698,8 +711,30 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp)
             tablet_setup.unpack_install_assets(release, manifest, stage)
-            tablet_setup._policies(stage, stage)
-        checkpoint_stage = _backup_online(plan, info, table, root, read, target)
+            objects = tablet_setup._policies(stage, stage)
+            for name, entry in plan.get("root_uploads", {}).items():
+                if name.endswith(".raw.dmg"):
+                    component = Path(name).name.removesuffix(".raw.dmg")
+                    if (entry["size"], entry["sha256"]) != (objects[component][0], objects[component][1].hex()):
+                        raise ValueError(f"{component} 根组件与策略不匹配")
+            if args.mode == "host-usb":
+                from installer import assemble, apple_inputs
+                paths = plan["apple_paths"]
+                for component in apple_inputs.ROOT_COMPONENTS:
+                    raw = component + ".raw.dmg"
+                    encrypted = component + ".aea"
+                    if (raw in paths) == (encrypted in paths):
+                        raise ValueError(f"预缩容前缺少唯一的根组件 {component}")
+                    if encrypted in paths:
+                        with paths[encrypted].open("rb") as stream:
+                            tablet_setup._verify_archive_key(stream, key=paths[component + ".pem"].read_bytes())
+                            end = stream.tell()
+                            stream.seek(0)
+                            if stream.read(end) != paths[component + ".header"].read_bytes():
+                                raise ValueError(f"{component} 的 AEA 头与实际归档不一致")
+                assemble._compose_components(paths, stage, install_id="-")
+            checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
+            _preflight_online_boot(plan["image"], plan.get("extra_files"), stage, folder / f"boot_{slot}.img")
         # 下载期间可能出现电量下降、槽位切换或新的 OTA 快照，执行首次在线缩容前实时全量复核。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
         if any(props.get(k) and props[k] not in layout.CFG["supported_project_ids"]
@@ -744,6 +779,8 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 or root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split() != [dm]
                 or not mapping_matches()):
             raise ValueError("在线缩容前磁盘布局或数据映射已改变")
+        if plan.get("image_digest") and file_sha256(plan["image"]) != plan["image_digest"]:
+            raise ValueError("预缩容期间安装镜像已改变")
         checkpoint_stage("shrink_start")
         _run_online_resize(plan["image"], blocks, root, push, node)
         checkpoint_stage("resize_returned")
@@ -840,11 +877,14 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         if getattr(args, "wifi_security", None):
             params["wifi_security"] = args.wifi_security
     digest, uploads = _cache_inputs(args, plan)
+    plan["image_digest"] = digest
     if args.mode == "host-usb" and args.action == "install":
         params["root_uploads"] = {
             name: {"size": path.stat().st_size, "sha256": sha}
             for path, name, sha in uploads if name.endswith((".aea", ".raw.dmg"))
         }
+        plan["root_uploads"] = params["root_uploads"]
+        plan["apple_paths"] = {Path(name).name: path for path, name, _ in uploads if name.startswith("apple/")}
     extra_files = None
     if args.mode in ("tablet-wizard", "tablet-wifi") and args.action != "restore":
         extra_files = _fetch_upstream_wcn7850(args.cache_dir, proxy=args.proxy) or None
@@ -852,6 +892,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         plan["extra_files"] = extra_files
     extra = prepare_encrypted_userdata_online(info, args, plan, adb=adb)
     plan.pop("extra_files", None)
+    plan.pop("root_uploads", None)
+    plan.pop("apple_paths", None)
     _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra, extra_files=extra_files)
     if args.mode == "tablet-wizard":
         print("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")

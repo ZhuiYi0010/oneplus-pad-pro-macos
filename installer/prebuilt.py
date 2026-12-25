@@ -3,6 +3,7 @@
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import plistlib
@@ -17,6 +18,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+from . import root_policy
 from .state import atomic_write, file_sha256
 
 MANIFEST_FORMAT = 1
@@ -623,6 +625,23 @@ def verify_release_dir(release_dir, *, audit=True):
                     if "unixnu.toml" not in by_name:
                         raise ComplianceError("启动包缺少 unixnu.toml")
                     audit_boot_config(archive.extractfile(by_name["unixnu.toml"]).read().decode())
+                    policy = by_name.get("root-policies.bin")
+                    if not policy or not 32 <= policy.size <= root_policy.MAX_POLICY:
+                        raise ComplianceError("启动包缺少有效根策略")
+                    try:
+                        objects = root_policy.inspect_bundle(archive.extractfile(policy).read())
+                    except ValueError as exc:
+                        raise ComplianceError(str(exc)) from exc
+                    for name in root_policy.NAMES:
+                        filename = name + ".vroot"
+                        table, expected = by_name.get(filename), objects.get(filename)
+                        if not table and not expected:
+                            continue
+                        if not table or not expected or table.size != expected[0]:
+                            raise ComplianceError(f"{name} 根哈希表缺失、冗余或长度错误")
+                        with archive.extractfile(table) as stream:
+                            if hashlib.file_digest(stream, "sha256").digest() != expected[1]:
+                                raise ComplianceError(f"{name} 根哈希表摘要错误")
             elif kind == "userland":
                 with _audited(archive_file, kind) as (archive, members), tempfile.TemporaryDirectory() as tmp:
                     # Verify the archived modes and bytes, even on a host whose

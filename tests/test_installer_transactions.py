@@ -82,8 +82,8 @@ class MemoryDevice:
     def erase(self, name):
         self.events.append("erase " + name)
 
-    def shrink(self, old_size, new_size):
-        if old_size <= new_size:
+    def shrink(self, before, new_size):
+        if before.userdata.size_bytes <= new_size:
             raise ValueError("缩容大小无效")
         self.events.append("shrink")
 

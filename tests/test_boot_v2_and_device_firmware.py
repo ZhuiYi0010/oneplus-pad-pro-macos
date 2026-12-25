@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from installer import device_firmware as df, tablet_setup
 from scripts import build_pad_release as release, pad_install as cli
+from tests.synthetic_fixtures import installer_tools
 from tests.synthetic_fixtures import (
     make_valid_gmu_fw,
     make_valid_nt36532_fw,
@@ -158,7 +159,7 @@ class BootV2Tests(unittest.TestCase):
         extra.write_bytes(b"\x7fELF_SAMPLE_BINARY")
         meta = builder.build_installer_img(
             self.kernel, out, dtb=self.dtb, gzip_overlay=True,
-            cmdline="rdinit=/init console=tty0", extra_bin=[extra], header_version=2,
+            cmdline="rdinit=/init console=tty0", extra_bin=[extra, *installer_tools(self.root, omit={"bin/pad-f2fs-online-shrink"})], header_version=2,
         )
         self.assertEqual(meta["header_version"], 2)
         self.assertEqual(meta["header_size"], 1660)
@@ -179,7 +180,7 @@ class BootV2Tests(unittest.TestCase):
         out2 = self.root / "installer2.img"
         builder.build_installer_img(
             self.kernel, out2, dtb=self.dtb, gzip_overlay=True,
-            cmdline="rdinit=/init console=tty0", extra_bin=[extra], header_version=2,
+            cmdline="rdinit=/init console=tty0", extra_bin=[extra, *installer_tools(self.root, omit={"bin/pad-f2fs-online-shrink"})], header_version=2,
         )
         self.assertEqual(raw, out2.read_bytes())
 

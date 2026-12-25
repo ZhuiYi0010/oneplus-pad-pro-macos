@@ -497,9 +497,10 @@ def main() -> None:
         adt_path.write_bytes(adt_data)
         vroot_name = PAYLOAD + ".vroot"
         if args.root_policies:
+            sys.path.insert(0, str(ROOT))
+            from installer import root_policy
             rp_bytes = args.root_policies.read_bytes()
-            if rp_bytes[:8] != b"VROOTB01" or int.from_bytes(rp_bytes[24:32], "little") != len(rp_bytes):
-                raise ValueError(f"Invalid VROOTB01 bundle: {args.root_policies}")
+            root_policy.inspect_bundle(rp_bytes)
             (tree / vroot_name).write_bytes(rp_bytes)
 
         config_name = "EFI/UniXNU/unixnu.toml"

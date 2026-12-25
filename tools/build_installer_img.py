@@ -25,7 +25,7 @@ SUMS = "PREBUILT-SHA256SUMS"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
     "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "device_firmware",
-                  "executor", "f2fs_shrink", "host", "layout", "macos_seed", "prebuilt", "state",
+                  "executor", "f2fs_shrink", "host", "layout", "macos_seed", "prebuilt", "root_policy", "state",
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
                 "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion",
@@ -159,7 +159,7 @@ def build_overlay(root=ROOT, *, sums=None, extra_bin=(), version=None):
             name = f"{folder}/{module}.py"
             files["opt/caihong/" + name] = (0o644, read(name))
     core = root / "sources/UniXNU"
-    profile = core / "profiles/os/macos-27.3-26C5035r/profile.toml"
+    profile = core / "profiles/os" / tomllib.loads(board.decode())["board"]["os_profile"] / "profile.toml"
     for path in [*sorted((core / "kits/XnuPrelink").glob("*.py")), profile]:
         if path.is_file():
             name = path.relative_to(root).as_posix()
@@ -210,14 +210,37 @@ def _members(data, *, extract=None):
                 raise ValueError("newc 文件截断")
             if name.is_absolute() or ".." in name.parts or _private(name):
                 raise ValueError(f"根文件系统含私有路径 {name}")
-            payload = data[pos:pos + size] if str(name) == extract else size
+            selected = str(name) in extract if isinstance(extract, set) else str(name) == extract
+            payload = data[pos:pos + size] if selected else size
             pos = start + _align(pos + size - start, 4)
             if str(name) == "TRAILER!!!":
                 break
             yield str(name), (mode, payload)
 
 
-def inspect_installer_img(path):
+# Check the actual files used by init, not just the overlay manifest.
+COMMON_TOOLS = ("bin/busybox", "usr/bin/python3.12", "bin/mcopy", "bin/mmd", "bin/mdir",
+                "bin/losetup", "bin/blkdiscard", "bin/pad-installer-ui", "bin/reboot-bootloader")
+INSTALL_TOOLS = ("bin/pad-f2fs-online-shrink", "bin/mkapfs", "bin/apfsck", "bin/mke2fs",
+                 "bin/fsck.f2fs", "bin/resize.f2fs", "bin/dmsetup", "bin/mkfs.fat",
+                 "bin/zstd", "bin/lzfse", "bin/iw", "bin/wpa_supplicant")
+
+
+def _inspect_members(data):
+    modules = {f"opt/caihong/{folder}/{name}.py" for folder, names in RUNTIME.items() for name in names}
+    files = {}
+    for name, (mode, value) in _members(data, extract=modules):
+        if name in modules:
+            try:
+                compile(value, name, "exec", dont_inherit=True)
+            except (SyntaxError, ValueError) as exc:
+                raise ValueError(f"安装器模块无法解析 /{name}") from exc
+            value = len(value)
+        files[name] = mode, value
+    return files
+
+
+def inspect_installer_img(path, *, action=None):
     path = Path(path)
     total_size = path.stat().st_size
     with path.open("rb") as stream:
@@ -234,7 +257,7 @@ def inspect_installer_img(path):
             if total_size != offset + _align(ramdisk) + _align(signature):
                 raise ValueError("镜像长度或页对齐错误")
             stream.seek(offset)
-            files = dict(_members(stream.read(ramdisk)))
+            files = _inspect_members(stream.read(ramdisk))
             result = dict(header_version=version, header_size=length, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, files=sorted(files))
         elif version == 2:
@@ -252,7 +275,7 @@ def inspect_installer_img(path):
             if stream.read(4) != b"\xd0\x0d\xfe\xed":
                 raise ValueError("v2 镜像缺少有效的 FDT 魔数")
             stream.seek(ramdisk_offset)
-            files = dict(_members(stream.read(ramdisk)))
+            files = _inspect_members(stream.read(ramdisk))
             result = dict(header_version=2, header_size=header_size, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, dtb_size=dtb_size,
                           files=sorted(files))
@@ -271,6 +294,15 @@ def inspect_installer_img(path):
             mode, size = files.get(rel, (0, 0))
             if not stat.S_ISREG(mode) or not size:
                 raise ValueError(f"安装器覆盖层缺少运行时模块 /{rel}")
+    if action is not None:
+        cmdline = _read_v2_cmdline(header) if version == 2 else header[44:1580].split(b"\0", 1)[0].decode()
+        if any(arg.partition("=")[0] == "pad.f2fs_shrunk" for arg in cmdline.split()):
+            raise ValueError("基础镜像不得预置 F2FS 预缩容凭证")
+        required = COMMON_TOOLS + (() if action == "restore" else INSTALL_TOOLS)
+        for name in required:
+            mode, size = files.get(name, (0, 0))
+            if not stat.S_ISREG(mode) or not size or not mode & 0o111:
+                raise ValueError(f"安装镜像缺少有效的可执行工具 /{name}")
     return result
 
 
@@ -327,8 +359,11 @@ def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline:
     ramdisk = raw[ramdisk_offset:ramdisk_offset + ramdisk_size]
     if extra_slice:
         ramdisk = ramdisk + bytes(-len(ramdisk) % 4) + extra_slice
+    existing = (bytes(header[44:1580]).split(b"\0", 1)[0].decode()
+                if version == 4 else _read_v2_cmdline(header))
+    if sum(arg.partition("=")[0] == "pad.f2fs_shrunk" for arg in (existing + " " + extra_text).split()) > 1:
+        raise ValueError("启动参数包含重复的预缩容凭证")
     if version == 4:
-        existing = bytes(header[44:44 + 1536]).split(b"\0", 1)[0].decode()
         cmdline = (existing + " " + extra_text).strip().encode() if extra_text else existing.encode()
         if len(cmdline) >= 1536:
             raise ValueError("启动参数过长")
@@ -339,7 +374,6 @@ def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline:
         signature = raw[sig_offset:sig_offset + sig_size] if sig_size else b""
         sections = (header, kernel_payload, ramdisk, *([signature] if sig_size else []))
     else:
-        existing = _read_v2_cmdline(header)
         cmdline = (existing + " " + extra_text).strip() if extra_text else existing
         _write_v2_cmdline(header, cmdline)
         struct.pack_into("<I", header, 16, len(ramdisk))

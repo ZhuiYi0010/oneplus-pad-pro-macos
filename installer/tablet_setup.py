@@ -19,7 +19,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import apple_inputs, assemble, baseline, device_firmware, executor, f2fs_shrink, layout, macos_seed, prebuilt
+from installer import apple_inputs, assemble, baseline, device_firmware, executor, f2fs_shrink, layout, macos_seed, prebuilt, root_policy
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -824,22 +824,13 @@ def _prepare_roots(cache, *, key_dir=None):
 def _policies(stage, cache):
     # 使用与预构建内核信任锚配套的已签名头和外部哈希表。
     source = stage / "boot/root-policies.bin"
-    if not source.exists():
-        source = ROOT / "root-policies.bin"
-    if not source.is_file():
-        raise ValueError("缺少与内核配套的 root-policies.bin")
-    with source.open("rb") as stream:
-        header = stream.read(32)
-    if header[:8] != b"VROOTB01" or int.from_bytes(header[24:32], "little") != source.stat().st_size:
-        raise ValueError("根策略头无效")
-    tables = [source.parent / (name + ".vroot") for name in apple_inputs.ROOT_COMPONENTS]
-    if any(p.is_file() for p in tables) and not all(p.is_file() for p in tables):
-        raise ValueError("根策略哈希表不完整")
+    objects = root_policy.load(source)
     shutil.copyfile(source, cache / source.name)
     for name in apple_inputs.ROOT_COMPONENTS:
         table = source.parent / (name + ".vroot")
         if table.is_file():
             shutil.copyfile(table, cache / table.name)
+    return objects
 
 
 def unpack_install_assets(release, manifest, stage):
@@ -1353,7 +1344,12 @@ class TabletRuntime:
                 require_hw=require_dev,
             )
             if self.action == "install":
-                _policies(stage, self.cache)
+                objects = _policies(stage, self.cache)
+                declared = self.params.get("root_uploads") or {}
+                for name in root_policy.NAMES:
+                    raw = declared.get("apple/" + name + ".raw.dmg")
+                    if raw and raw["size"] != objects[name][0]:
+                        raise ValueError(f"{name} 明文长度与根策略不一致")
 
             if check_boot_inputs:
                 from types import SimpleNamespace
@@ -1370,8 +1366,9 @@ class TabletRuntime:
                 filename = f"boot_{self.slot}.img"
                 stock = self.backup / filename
                 image = hook_boot_image(stage0_path=stage / "boot/stage0.bin",
-                                        uefi_path=stage / "boot/uefi.bin", android_path=stock)
-                if executor._stock(image) != stock.read_bytes():
+                                        uefi_path=stage / "boot/uefi.bin", android_path=stock,
+                                        boot_bytes=stock.stat().st_size)
+                if len(image) != stock.stat().st_size or executor._stock(image) != stock.read_bytes():
                     raise ValueError("临时启动镜像无法还原本机原厂 boot")
                 (stage / filename).write_bytes(image)
                 prepared = self.work / "prepared"
@@ -1430,7 +1427,7 @@ class TabletRuntime:
         declared = self.params.get("root_uploads")
         if not isinstance(declared, dict) or len(declared) != len(apple_inputs.ROOT_COMPONENTS):
             raise ValueError("缺少完整的根组件上传清单，请更新电脑安装器")
-        total = 0
+        lengths = []
         for component in apple_inputs.ROOT_COMPONENTS:
             raw, encrypted = (f"apple/{component}" + ext for ext in (".raw.dmg", ".aea"))
             if (raw in declared) == (encrypted in declared):
@@ -1439,7 +1436,7 @@ class TabletRuntime:
             if (not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] <= 0
                     or not re.fullmatch("[0-9a-f]{64}", str(entry.get("sha256", "")))):
                 raise ValueError(f"根组件长度或摘要无效 {component}")
-            total += entry["size"]
+            lengths.append(entry["size"])
             if raw in declared:
                 if entry["sha256"] != layout.BOARD["root"][component.lower() + "_image_sha256"]:
                     raise ValueError(f"根组件摘要与板级配置不一致 {component}")
@@ -1449,7 +1446,11 @@ class TabletRuntime:
                     _verify_archive_key(stream, key=key)
                     if stream.tell() >= entry["size"] or stream.read(1):
                         raise ValueError(f"AEA 组件头长度无效 {component}")
-        if total > layout.CFG["root_gib"] << 30:
+        # Encrypted sizes describe the scratch space. The policy independently
+        # supplies the plaintext and table sizes for the final root windows.
+        if all(name.endswith(".raw.dmg") for name in declared):
+            root_policy.window_end(lengths)
+        if sum(lengths) > layout.CFG["root_gib"] << 30:
             raise ValueError("根组件总长度超过板级容量")
         return declared
 
@@ -1535,6 +1536,8 @@ class TabletRuntime:
                     local(name, current)
                 elif name == "seed_data_volume":
                     _verify_roots(current)
+                    objects = root_policy.load(self.cache / "root-policies.bin")
+                    root_policy.check_windows(current.root_device, objects)
                     self._record_stage("root_verified")
                     self.scratch.close()
                     os_window = current.windows[0]
@@ -1551,12 +1554,16 @@ class TabletRuntime:
             if not install:
                 # Preserve the already verified dump without a second 1 GiB
                 # copy. Publishing replaces boot.fat with a different inode.
+                if isinstance(self.disk, LocalDisk):
+                    policy = root_policy.load(local.stage / "root.vroot", check_tables=False)
+                    root_policy.check_windows(self.disk.node("unixnu-root"), policy)
                 self.previous_esp = self.work / "previous-esp.fat"
                 os.link(self.work / "boot.fat", self.previous_esp)
                 self.previous_esp_digest = file_sha256(self.previous_esp)
             local.publish()
         boot = self.work / f"boot_{self.slot}.img"
-        if executor._stock(boot.read_bytes()) != (self.backup / boot.name).read_bytes():
+        if (boot.stat().st_size != (self.backup / boot.name).stat().st_size
+                or executor._stock(boot.read_bytes()) != (self.backup / boot.name).read_bytes()):
             raise ValueError("启动镜像与原厂备份不符")
         esp = self.work / "boot.fat"
         for directory in ("::/EFI/CAIHONG", "::/EFI/CAIHONG/backup"):

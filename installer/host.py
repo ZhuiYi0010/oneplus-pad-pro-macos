@@ -600,13 +600,38 @@ class HostTransport:
                                    or self.digest(name, size) != _zero_digest(size)):
             raise RuntimeError("metadata 清空回读失败")
 
-    def shrink(self, old_size, new_size):
+    def validate_install_images(self, root, data, esp):
+        from . import root_policy
+        with data.open("rb") as source:
+            head = source.read(SECTOR)
+        if len(head) != SECTOR or head[32:36] != b"NXSB":
+            raise ValueError("Data 缺少 APFS 容器头")
+        block, count = struct.unpack_from("<IQ", head, 36)
+        if block not in (4096, 8192, 16384, 32768, 65536) or not 0 < count * block <= data.stat().st_size:
+            raise ValueError("Data 容器容量不符")
+        _fat32(esp)
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = Path(tmp) / "kernel.macho.vroot"
+            subprocess.run(["mcopy", "-i", esp, "::/EFI/UniXNU/Payloads/kernel.macho.vroot", policy],
+                           check=True, capture_output=True)
+            objects = root_policy.load(policy, check_tables=False)
+            root_policy.check_windows(root, objects, verify_images=True)
+
+    def shrink(self, before, new_size):
         self.require_recovery()
+        part = before.userdata
+        old_size = part.size_bytes
         raw = self._check_target("userdata")
-        raw_name = Path(raw).name
-        start_sectors = int(self._text(f"cat /sys/class/block/{raw_name}/start"))
-        if start_sectors <= 0 or start_sectors % 8:
-            raise RuntimeError("userdata 起始扇区对齐异常")
+        def check_mapping():
+            self.require_recovery()
+            sysfs = f"/sys/class/block/{Path(raw).name}"
+            if (raw != DISK + str(part.index) or self._check_target("userdata") != raw
+                    or int(self._text(f"cat {sysfs}/start")) * 512 != part.first_lba * SECTOR
+                    or int(self._text(f"cat {sysfs}/size")) * 512 != old_size
+                    or self.partition_size("userdata") != old_size
+                    or self.read_gpt() != (before.primary, before.backup)):
+                raise RuntimeError("Recovery userdata 范围或原厂分区表已改变")
+        check_mapping()
         tool = "f2fs-shrink"
         if self.helper:
             tool = "/tmp/f2fs-shrink-" + uuid4().hex
@@ -620,6 +645,7 @@ class HostTransport:
         if probe["partition_bytes"] != old_size or limit >= old_size // SECTOR:
             raise RuntimeError("F2FS 原始容量不符")
         expected = blocks - max(0, (blocks-limit + 511)//512)*512
+        check_mapping()
         self._shell(f"{tool} shrink {raw} {old_size} {blocks} {limit}", timeout=7200)
         self._shell("sync && umount /data")
         self._shell(f"{tool} offline {raw} {old_size} {expected} {limit} "

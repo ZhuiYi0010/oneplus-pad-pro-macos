@@ -25,6 +25,7 @@ from installer import (
 )
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
     make_board_userland,
@@ -140,7 +141,7 @@ class StrictRecheckRegressionTests(unittest.TestCase):
         (stages["boot"] / "unixnu.toml").write_bytes(BOOT_TOML)
         (stages["boot"] / "kernel.macho.adt").write_bytes(adt_bytes)
         (stages["boot"] / "identity-offsets.json").write_text(json.dumps(adt_slots), encoding="utf-8")
-        (stages["boot"] / "root-policies.bin").write_bytes(b"VROOTB01" + bytes(16) + struct.pack("<Q", 32))
+        (stages["boot"] / "root-policies.bin").write_bytes(make_root_policy())
         (stages["kernel"] / "mach.development").write_bytes(b"native-kernel")
         arguments = ["-mkernel", "-fptrauth-function-pointer-type-discrimination",
                      "-fptrauth-block-descriptor-pointers", "-DXNU_BOARD_OPD2404=1",
