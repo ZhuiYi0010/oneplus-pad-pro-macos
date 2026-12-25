@@ -40,6 +40,7 @@
 
 extern char **environ;
 
+static const char kSeedReceiptPath[] = OPD2404_WIFI_PROFILE_DIR "/first-boot";
 static const char kRestartReceiptPath[] = "/private/var/run/opd2404-airportd-restart";
 static const char kKickReceiptPath[] = "/private/var/run/opd2404-airportd-kick";
 
@@ -179,13 +180,16 @@ static int check_boot_receipt(const char *path, const char *boot_uuid)
 
 static int write_boot_receipt(const char *path, const char *boot_uuid)
 {
-    char tmp_path[] = "/private/var/run/opd2404-airportd-kick.XXXXXX";
+    char tmp_path[1024];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return -1;
     int fd = mkstemp(tmp_path);
     if (fd < 0) return -1;
     (void)fchmod(fd, 0600);
     char line[80];
     int len = snprintf(line, sizeof(line), "%s\n", boot_uuid);
-    if (len <= 0 || write(fd, line, (size_t)len) != len) {
+    if (len <= 0 || (size_t)len >= sizeof(line) ||
+        write(fd, line, (size_t)len) != len || fsync(fd) != 0) {
         close(fd);
         unlink(tmp_path);
         return -1;
@@ -217,11 +221,16 @@ static int wait_for_airportd_adoption(unsigned seconds, pid_t *adopted_out)
 // ---------------------------------------------------------------------------
 // Subcommand 1: `kick`
 // ---------------------------------------------------------------------------
+static int check_seed_lifetime(const char *boot, int first_check);
+
 static int cmd_kick(void)
 {
     if (geteuid() != 0) return 1;
     char boot[64];
     if (read_boot_uuid(boot) != 0) return 1;
+    // Bound the seed even when the driver never starts or launchd cannot run join.
+    if (check_seed_lifetime(boot, 1) < 0)
+        fprintf(stderr, "pad-wifi-service kick: unable to bind first-boot profile\n");
     // The receipt proves adoption only. A failed launch must remain retryable.
     if (!check_boot_receipt(kKickReceiptPath, boot)) {
 
@@ -267,6 +276,7 @@ static int cmd_kick(void)
         fflush(stdout);
     }
 
+    if (check_seed_lifetime(boot, 0) < 0) return 1;
     struct stat pst;
     if (lstat(OPD2404_WIFI_PROFILE_PATH, &pst) != 0) {
         if (errno != ENOENT) return 1;
@@ -275,19 +285,18 @@ static int cmd_kick(void)
         return 0;
     }
 
-    int join_started = 0;
+    int launched = 0;
     for (unsigned i = 0; i < 15; ++i) {
-        if (run_launchctl("kickstart", "system/org.opd2404.wifi-join", NULL) == 0) {
-            join_started = 1;
-            break;
-        }
+        if (!launched)
+            launched = run_launchctl("kickstart", "system/org.opd2404.wifi-join", NULL) == 0;
         sleep(1);
+        if (lstat(OPD2404_WIFI_PROFILE_PATH, &pst) != 0 && errno == ENOENT) {
+            fprintf(stdout, "pad-wifi-service kick: stage=join_trigger status=seed_retired\n");
+            return 0;
+        }
     }
-    fprintf(join_started ? stdout : stderr,
-            "pad-wifi-service kick: stage=join_trigger status=%s\n",
-            join_started ? "ok" : "failed");
-    fflush(join_started ? stdout : stderr);
-    return join_started ? 0 : 1;
+    fprintf(stderr, "pad-wifi-service kick: stage=join_trigger status=unclaimed launched=%d\n", launched);
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -462,8 +471,7 @@ static int safe_open_profile(const char *path)
     return fd;
 }
 
-// Overwrite the seeded plaintext profile with zeros, fsync, unlink, and remove its
-// directory if empty so subsequent boots or "Forget This Network" never re-import it.
+// Remove the pathname before provisioning, then zero and sync the open file.
 static int consume_and_shred_profile(const char *path, int fd)
 {
     struct stat fs, entry;
@@ -474,6 +482,9 @@ static int consume_and_shred_profile(const char *path, int fd)
     // Unlink first: even if the importer terminates while waiting for
     // System.keychain, a later boot must not re-add a forgotten network.
     if (unlink(path) != 0) return -1;
+    if (!strcmp(path, OPD2404_WIFI_PROFILE_PATH) &&
+        unlink(kSeedReceiptPath) != 0 && errno != ENOENT)
+        fprintf(stderr, "pad-wifi-service join: cannot remove first-boot receipt\n");
     uint8_t zeros[512] = {0};
     for (off_t off = 0; off < fs.st_size;) {
         size_t size = (size_t)(fs.st_size - off);
@@ -495,6 +506,34 @@ static int consume_and_shred_profile(const char *path, int fd)
         }
     }
     return 0;
+}
+
+// Use boot identity and uptime rather than wall time (unreliable before network time sync).
+// Only the kick job may bind an installer seed to its first observed boot.
+static int check_seed_lifetime(const char *boot, int first_check)
+{
+    int fd = safe_open_profile(OPD2404_WIFI_PROFILE_PATH);
+    if (fd == -2) return 0;
+    if (fd < 0) return -1;
+    struct timespec uptime;
+    if (clock_gettime(CLOCK_UPTIME_RAW, &uptime) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct stat st;
+    if (first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
+        if (write_boot_receipt(kSeedReceiptPath, boot) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    int result = 0;
+    if (uptime.tv_sec >= 600 || !check_boot_receipt(kSeedReceiptPath, boot)) {
+        result = consume_and_shred_profile(OPD2404_WIFI_PROFILE_PATH, fd) == 0 ? 1 : -1;
+        fprintf(stderr, "pad-wifi-service join: first-boot window expired, retired=%d\n", result > 0);
+    }
+    close(fd);
+    return result;
 }
 
 static enum known_state inspect_known_networks(NSDictionary *records, NSData *ssid, uint64_t mask, BOOL exact)
@@ -670,6 +709,13 @@ static int cmd_join(const char *profile_path)
         return 1;
     }
 
+    if (!strcmp(profile_path, OPD2404_WIFI_PROFILE_PATH)) {
+        const int lifetime = check_seed_lifetime(boot, 0);
+        if (lifetime != 0) {
+            close(fd);
+            return lifetime < 0 ? 1 : 0;
+        }
+    }
     uint8_t raw[4097];
     memset(raw, 0, sizeof(raw));
     const ssize_t got = pread(fd, raw, sizeof(raw), 0);
