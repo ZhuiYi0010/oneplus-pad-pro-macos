@@ -662,7 +662,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         psk = args.wifi_psk
         if psk is None and not args.yes:
             psk = getpass.getpass("Wi-Fi 密码（开放网络留空）  ")
-        tablet_setup.wifi_config(ssid, psk)
+        tablet_setup.wifi_config(ssid, psk, security=getattr(args, "wifi_security", None))
         params.update(wifi_ssid=ssid, wifi_psk=psk, proxy=args.tablet_proxy,
                       ipsw=args.ipsw, release_base=args.release_base)
         if getattr(args, "wifi_security", None):

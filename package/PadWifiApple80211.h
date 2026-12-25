@@ -29,6 +29,10 @@
 //   - bit 75: WPA3-SAE Personal
 #define OPD2404_WIFI_CAPS_BYTES 23u
 
+// Maximum duration (ms) for the boot-ON power guard before automatic unlock if the
+// userland desktop handoff daemon has not armed explicit control yet.
+#define OPD2404_WIFI_BOOT_GUARD_MS 45000ULL
+
 static inline void opd2404_wifi_caps_fill(uint8_t caps[OPD2404_WIFI_CAPS_BYTES])
 {
     static const uint8_t bits[] = {
@@ -207,18 +211,40 @@ static inline int opd2404_wifi_validate_associate(
     return 0;
 }
 
-// Boot-ON guard: before desktop session + AirPort SCDynamicStore state are stable
-// (explicit_gate == false), ignore unrequested early SET POWER=0 calls so background
-// daemons never leave the radio powered off on boot.
+// Bounded boot-ON guard: before desktop session + AirPort SCDynamicStore state are stable
+// (explicit_gate == false), ignore unrequested early SET POWER=0 calls during the first
+// OPD2404_WIFI_BOOT_GUARD_MS (45 s). After the guard window expires, automatically unlock
+// explicit power control so the user's menu bar toggle can never stay permanently locked.
+static inline bool opd2404_wifi_should_apply_power_set_timed(
+    bool current_power, bool requested_power, bool explicit_gate,
+    uint64_t elapsed_since_ready_ms, bool *out_timed_unlock)
+{
+    (void)current_power;
+    if (out_timed_unlock) *out_timed_unlock = false;
+    if (requested_power || explicit_gate) return true;
+    if (elapsed_since_ready_ms >= OPD2404_WIFI_BOOT_GUARD_MS) {
+        if (out_timed_unlock) *out_timed_unlock = true;
+        return true;
+    }
+    return false;
+}
+
 static inline bool opd2404_wifi_should_apply_power_set(
     bool current_power, bool requested_power, bool explicit_gate)
 {
-    (void)current_power;
-    if (requested_power) return true;
-    return explicit_gate;
+    return opd2404_wifi_should_apply_power_set_timed(
+        current_power, requested_power, explicit_gate, 0ULL, NULL);
 }
 
-// GET CHANNELS_INFO (207): 0x2720-byte structure-of-arrays table consumed by 27.3 IO80211/CoreWiFi.
+// Redundant SET POWER=1 guard: when the radio is already logically and physically powered on,
+// confirm idempotently instead of calling nw_wifi_power(true) which resets active connections.
+static inline bool opd2404_wifi_is_redundant_power_on(
+    bool current_power, bool requested_power, uint32_t station_state, uint32_t off_state)
+{
+    return requested_power && current_power && station_state != off_state;
+}
+
+// GET CHANNELS_INFO (207) and GET SUPPORTED_CHANNELS / HW_SUPPORTED_CHANNELS unified channel table.
 #define OPD2404_WIFI_CHANNELS_INFO_BYTES 0x2720u
 #define OPD2404_WIFI_CHINFO_COUNT_AT     0x000cu
 #define OPD2404_WIFI_CHINFO_SPEC_AT      0x000eu
@@ -231,6 +257,12 @@ static inline bool opd2404_wifi_should_apply_power_set(
 #define OPD2404_WIFI_CHINFO_BITMAP_AT    0x12d0u
 #define OPD2404_WIFI_CHINFO_MAX          400u
 
+struct opd2404_wifi_chan_record {
+    uint32_t version;
+    uint32_t channel;
+    uint32_t flags;
+};
+
 static inline bool opd2404_wifi_is_dfs_freq(uint16_t mhz)
 {
     return mhz >= 5250u && mhz <= 5730u;
@@ -242,6 +274,47 @@ static inline uint32_t opd2404_wifi_freq_to_channel(uint16_t mhz)
     if (mhz >= 2412u && mhz < 2484u) return (uint32_t)(mhz - 2407u) / 5u;
     if (mhz >= 5000u && mhz <= 5895u) return (uint32_t)(mhz - 5000u) / 5u;
     return 0u;
+}
+
+// Single source of truth for 40/80 MHz channel bonding capability:
+// 5 GHz channels support 40/80 MHz except ISM standalone 20 MHz channel 165 (5825 MHz).
+static inline bool opd2404_wifi_freq_supports_wide_bw(uint16_t mhz)
+{
+    const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
+    return mhz >= 4900u && ch != 0u && ch != 165u;
+}
+
+static inline uint32_t opd2404_wifi_fill_supported_channels(
+    struct opd2404_wifi_chan_record *list, uint32_t max_entries,
+    const uint16_t *freqs, uint32_t freq_count)
+{
+    if (!list || !freqs || max_entries == 0u) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < freq_count && n < max_entries; ++i) {
+        const uint16_t mhz = freqs[i];
+        const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
+        if (ch == 0u) continue;
+        const bool is_5g = mhz >= 4900u;
+        const uint32_t band_flag = (is_5g ? 0x10u : 0x8u) | 0x80u;
+
+        list[n].version = 1u;
+        list[n].channel = ch;
+        list[n].flags = 0x2u | band_flag;
+        ++n;
+
+        if (opd2404_wifi_freq_supports_wide_bw(mhz) && n + 2u <= max_entries) {
+            list[n].version = 1u;
+            list[n].channel = ch;
+            list[n].flags = 0x4u | band_flag;   // 40 MHz
+            ++n;
+
+            list[n].version = 1u;
+            list[n].channel = ch;
+            list[n].flags = 0x400u | band_flag; // 80 MHz
+            ++n;
+        }
+    }
+    return n;
 }
 
 static inline uint32_t opd2404_wifi_fill_channels_info(
@@ -260,6 +333,7 @@ static inline uint32_t opd2404_wifi_fill_channels_info(
         const uint32_t ch = opd2404_wifi_freq_to_channel(mhz);
         const bool is_5g = mhz >= 4900u;
         const bool is_dfs = is_5g && opd2404_wifi_is_dfs_freq(mhz);
+        const bool wide_bw = opd2404_wifi_freq_supports_wide_bw(mhz);
         const uint16_t spec = (uint16_t)((is_5g ? 0xd000u : 0x1000u) | (ch & 0xffu));
         out[OPD2404_WIFI_CHINFO_SPEC_AT + (uint32_t)i * 2u] = (uint8_t)(spec & 0xffu);
         out[OPD2404_WIFI_CHINFO_SPEC_AT + (uint32_t)i * 2u + 1u] = (uint8_t)(spec >> 8);
@@ -267,7 +341,7 @@ static inline uint32_t opd2404_wifi_fill_channels_info(
         out[OPD2404_WIFI_CHINFO_INDOOR_AT + i] = (mhz >= 5150u && mhz <= 5250u) ? 1u : 0u;
         out[OPD2404_WIFI_CHINFO_DFS_AT + i] = is_dfs ? 1u : 0u;
         out[OPD2404_WIFI_CHINFO_PASSIVE_AT + i] = is_dfs ? 1u : 0u;
-        if (is_5g && ch != 165u) {
+        if (wide_bw) {
             out[OPD2404_WIFI_CHINFO_BW40_AT + i] = 1u;
             out[OPD2404_WIFI_CHINFO_BW80_AT + i] = 1u;
         }

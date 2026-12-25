@@ -89,11 +89,16 @@ def signed_package(module, folder):
     """用真实 CodeDirectory 和分页摘要构造可由生产校验器验证的最小签名包。"""
     with patch.object(switch, "IDENT", module.IDENT):
         binary, cdhash = signed_fixture()
-    files = {module.BINARY: binary, module.PLIST: module.SRC.with_name(Path(module.PLIST).name).read_bytes()}
-    if hasattr(module, "INFO"):
-        files[module.INFO] = module.SRC.with_name("Info.plist").read_bytes()
-    if hasattr(module, "BOOTD"):
-        files[module.BOOTD] = module.SRC.with_name(Path(module.BOOTD).name).read_bytes()
+    files = {module.BINARY: binary}
+    if hasattr(module, "RESOURCES"):
+        for rel in module.RESOURCES:
+            files[rel] = module.SRC.with_name(Path(rel).name).read_bytes()
+    else:
+        files[module.PLIST] = module.SRC.with_name(Path(module.PLIST).name).read_bytes()
+        if hasattr(module, "INFO"):
+            files[module.INFO] = module.SRC.with_name("Info.plist").read_bytes()
+        if hasattr(module, "BOOTD"):
+            files[module.BOOTD] = module.SRC.with_name(Path(module.BOOTD).name).read_bytes()
     digests = {}
     for name, data in files.items():
         dest = folder / name

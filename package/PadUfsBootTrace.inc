@@ -2400,6 +2400,8 @@ static void padWatchDisplayWait(void *, wait_result_t)
     thread_terminate(current_thread());
 }
 
+static uint32_t padBoardDevicesStarted;
+
 static void padEnsureWatchdogStarted(void)
 {
     if (!PadGunyahWatchdog::diagnosticWindowSeconds() &&
@@ -2416,28 +2418,54 @@ static void padEnsureWatchdogStarted(void)
     opd2404_start_watchdog_service();
 }
 
+static void padEnsureBoardDevicesStarted(void)
+{
+    if (__atomic_exchange_n(&padBoardDevicesStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return;
+    }
+    pmap_paddr_t base, end;
+    padOutsideEligibleBytes = 0;
+    for (unsigned index = 0; arm_vm_outside_range(index, &base, &end); ++index) {
+        padOutsideEligibleBytes += end - base;
+    }
+    unsigned wifi = 0;
+    if ((PE_get_default("opd2404-wifi-pcie", &wifi, sizeof(wifi)) ||
+         PE_parse_boot_argn("opd2404-wifi-pcie", &wifi, sizeof(wifi))) &&
+        (wifi >= 1 && wifi <= 4)) {
+        padObserveWifiPcie();
+    }
+    if (wifi >= 2 && wifi <= 4) {
+        thread_t wifiThread = THREAD_NULL;
+        if (kernel_thread_start(padWifiPowerThread, nullptr, &wifiThread) == KERN_SUCCESS) {
+            thread_deallocate(wifiThread);
+        }
+    }
+    opd2404_touch_start();
+#ifdef XNU_PAD_IRIS33
+    opd2404_iris33_start(gHost.smmu);
+#endif
+}
+
 extern "C" void native_ufs_pad_start_boot_trace(void)
 {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("opd2404-boot-trace", &enabled, sizeof(enabled)) || enabled != 1) {
         padEnsureWatchdogStarted();
+        padEnsureBoardDevicesStarted();
         return;
     }
     if (!gStoreGeometry.valid || !gPadBootFirst || gPadBootLast < gPadBootFirst ||
         (gPadBootLast - gPadBootFirst + 1) != kPadBootBlocks) {
         padEnsureWatchdogStarted();
+        padEnsureBoardDevicesStarted();
         return;
     }
     const uint64_t traceFirst = gPadBootLast + 1 - kPadTraceBlocks;
 
-    pmap_paddr_t base, end;
-    padOutsideEligibleBytes = 0;
-    for (unsigned index = 0; arm_vm_outside_range(index, &base, &end); ++index)
-        padOutsideEligibleBytes += end - base;
-
     auto *sample = static_cast<PadBootTraceSample *>(IOMallocZero(sizeof(PadBootTraceSample)));
     if (!sample) {
         padEnsureWatchdogStarted();
+        padEnsureBoardDevicesStarted();
         return;
     }
     const auto *sector = reinterpret_cast<const uint8_t *>(sample);
@@ -2451,6 +2479,7 @@ extern "C" void native_ufs_pad_start_boot_trace(void)
     if (!initialized || !hostLogOpen(traceFirst + 1, kPadTraceBlocks - 1)) {
         IOFree(sample, sizeof(*sample));
         padEnsureWatchdogStarted();
+        padEnsureBoardDevicesStarted();
         return;
     }
 
@@ -2462,28 +2491,14 @@ extern "C" void native_ufs_pad_start_boot_trace(void)
         && gpuClocks == 1;
     if (observeGpu)
         __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
-    thread_t thread = THREAD_NULL;
-    if ((PadGunyahWatchdog::diagnosticWindowSeconds() || PadGunyahWatchdog::desktopKeepaliveRequested()) &&
-        __atomic_exchange_n(&padWatchdogThreadsStarted, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        if (kernel_thread_start(padRefreshBootWatchdog, nullptr, &thread) == KERN_SUCCESS)
-            thread_deallocate(thread);
-    }
-    unsigned wifi = 0;
-    if (PE_get_default("opd2404-wifi-pcie", &wifi, sizeof(wifi)) && (wifi >= 1 && wifi <= 4))
-        padObserveWifiPcie();
+    padEnsureWatchdogStarted();
+    padEnsureBoardDevicesStarted();
     padSampleBootTrace(sample, 1);
-    thread = THREAD_NULL;
+    thread_t thread = THREAD_NULL;
     if (kernel_thread_start(padWriteBootTrace, sample, &thread) == KERN_SUCCESS)
         thread_deallocate(thread);
     else
         IOFree(sample, sizeof(*sample));
-    opd2404_start_watchdog_service();
-    if ((wifi >= 2 && wifi <= 4) && padWifiPcie.stage >= 1 &&
-        kernel_thread_start(padWifiPowerThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-    opd2404_touch_start();
-#ifdef XNU_PAD_IRIS33
-    opd2404_iris33_start(gHost.smmu);
-#endif
     thread = THREAD_NULL;
     unsigned panelTrace = 0;
     if ((PE_get_default("opd2404-panel-register-trace", &panelTrace, sizeof(panelTrace)) ||

@@ -54,79 +54,128 @@ struct opd2404_wifi_pci_hw_ops {
     void (*sleep_ms)(void *ctx, uint32_t ms);
 };
 
-static inline void opd2404_wifi_hw_bits(
+static inline bool opd2404_wifi_hw_bits(
     const struct opd2404_wifi_pci_hw_ops *ops, void *ctx,
     int space, uint32_t offset, uint32_t mask, uint32_t value)
 {
     const uint32_t old = ops->read32(ctx, space, offset);
-    if (old == 0xffffffffu) return;
+    if (old == 0xffffffffu) return false;
     ops->write32(ctx, space, offset, (old & ~mask) | (value & mask));
+    return true;
 }
 
 // Ordered PCIe0 + WCN7850 WLAN power-down for s2idle:
 //   1. Disable Endpoint & Root Port bus mastering/MMIO and mask DBI iMSI when clocked
-//   2. Stop PARF LTSSM
+//   2. Stop PARF LTSSM and verify exit from L0 (0x11)
 //   3. Assert PERST# (GPIO 94 low), wait >= 2 ms, then deassert WLAN_EN (GPIO 16 low);
 //      BT_EN (GPIO 17) and shared RPMh WCN rails remain untouched for Bluetooth coexistence
 //   4. Power down PARF PHY and switch GCC pipe_clk mux back to safe XO source (2)
 //   5. Drop PCIe0 clock votes in GCC 0x52008 (0x7f) and 0x52000 (bits 12,19,22) only
 //   6. Disable TCSR clkref (0x100 bit 0) and collapse PCIe0 PHY + Core GDSCs
+// Always completes the electrical pin/clock teardown even if an intermediate register
+// read faults or LTSSM drain times out, while reporting false so the caller can account
+// for incomplete suspend state.
 static inline bool opd2404_wifi_pci_suspend_sequence(
     const struct opd2404_wifi_pci_hw_ops *ops, void *ctx, bool endpoint_reachable)
 {
     if (!ops || !ops->read32 || !ops->write32 || !ops->sleep_ms) return false;
 
+    bool all_ok = true;
     const uint32_t core_gdsc = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
+    if (core_gdsc == 0xffffffffu) all_ok = false;
     const bool core_powered = (core_gdsc != 0xffffffffu) && ((core_gdsc & (1u << 31)) != 0u);
 
     if (core_powered) {
         if (endpoint_reachable) {
             const uint32_t ep_id = ops->read32(ctx, kOpdWifiMmioCfg, 0u);
-            if (ep_id == 0x110717cbu) {
-                opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioCfg, OPD2404_WIFI_DBI_CMD_OFF, 7u, 0u);
+            if (ep_id == 0xffffffffu) {
+                all_ok = false;
+            } else if (ep_id == 0x110717cbu) {
+                if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioCfg, OPD2404_WIFI_DBI_CMD_OFF, 7u, 0u)) {
+                    all_ok = false;
+                }
             }
         }
         ops->write32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_MSI_EN_OFF, 0u);
         ops->write32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_MSI_MASK_OFF, 0xffffffffu);
-        opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_CMD_OFF, 7u, 0u);
-        opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioParf, OPD2404_WIFI_PARF_LTSSM_OFF,
-                             OPD2404_WIFI_PARF_LTSSM_EN, 0u);
-        for (unsigned i = 0; i < 10u; ++i) {
-            const uint32_t ltssm = ops->read32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_PORT_DEBUG0_OFF) & 0x3fu;
-            if (ltssm != 0x11u) break;
+        if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_CMD_OFF, 7u, 0u)) {
+            all_ok = false;
+        }
+        if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioParf, OPD2404_WIFI_PARF_LTSSM_OFF,
+                                  OPD2404_WIFI_PARF_LTSSM_EN, 0u)) {
+            all_ok = false;
+        }
+        bool ltssm_stopped = false;
+        for (unsigned i = 0; i < 20u; ++i) {
+            const uint32_t dbg = ops->read32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_PORT_DEBUG0_OFF);
+            if (dbg != 0xffffffffu && (dbg & 0x3fu) != 0x11u) {
+                ltssm_stopped = true;
+                break;
+            }
             ops->sleep_ms(ctx, 1u);
         }
+        if (!ltssm_stopped) all_ok = false;
     }
 
     // Always pull PERST# low before WLAN_EN low; never touch BT_EN (GPIO 17).
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioPerst, OPD2404_WIFI_GPIO_IO_OFF,
-                         OPD2404_WIFI_GPIO_OUT_HIGH, 0u);
+    if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioPerst, OPD2404_WIFI_GPIO_IO_OFF,
+                              OPD2404_WIFI_GPIO_OUT_HIGH, 0u)) {
+        all_ok = false;
+    }
     ops->sleep_ms(ctx, 2u);
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioWlanEn, OPD2404_WIFI_GPIO_IO_OFF,
-                         OPD2404_WIFI_GPIO_OUT_HIGH, 0u);
+    if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioWlanEn, OPD2404_WIFI_GPIO_IO_OFF,
+                              OPD2404_WIFI_GPIO_OUT_HIGH, 0u)) {
+        all_ok = false;
+    }
+
+    const uint32_t perst_io = ops->read32(ctx, kOpdWifiMmioPerst, OPD2404_WIFI_GPIO_IO_OFF);
+    const uint32_t wlan_io = ops->read32(ctx, kOpdWifiMmioWlanEn, OPD2404_WIFI_GPIO_IO_OFF);
+    if (perst_io == 0xffffffffu || (perst_io & OPD2404_WIFI_GPIO_OUT_HIGH) != 0u ||
+        wlan_io == 0xffffffffu || (wlan_io & OPD2404_WIFI_GPIO_OUT_HIGH) != 0u) {
+        all_ok = false;
+    }
 
     if (core_powered) {
-        opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioParf, OPD2404_WIFI_PARF_PHY_CTRL_OFF, 1u, 1u);
+        if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioParf, OPD2404_WIFI_PARF_PHY_CTRL_OFF, 1u, 1u)) {
+            all_ok = false;
+        }
     }
 
     // Switch pipe_clk mux back to XO before gating clocks and collapsing GDSCs.
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PIPE_MUX_OFF,
-                         3u, OPD2404_WIFI_PIPE_MUX_XO);
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_VOTE8_OFF,
-                         OPD2404_WIFI_GCC_VOTE8_MASK, 0u);
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_VOTE0_OFF,
-                         OPD2404_WIFI_GCC_VOTE0_MASK, 0u);
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioRef, OPD2404_WIFI_TCSR_CLKREF_OFF, 1u, 0u);
+    if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PIPE_MUX_OFF,
+                              3u, OPD2404_WIFI_PIPE_MUX_XO)) {
+        all_ok = false;
+    }
+    if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_VOTE8_OFF,
+                              OPD2404_WIFI_GCC_VOTE8_MASK, 0u)) {
+        all_ok = false;
+    }
+    if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_VOTE0_OFF,
+                              OPD2404_WIFI_GCC_VOTE0_MASK, 0u)) {
+        all_ok = false;
+    }
+    if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioRef, OPD2404_WIFI_TCSR_CLKREF_OFF, 1u, 0u)) {
+        all_ok = false;
+    }
 
-    // Collapse PHY and Core GDSCs (SW_COLLAPSE bit 0 = 1).
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_GDSC_OFF, 1u, 1u);
-    opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF, 1u, 1u);
-    return true;
+    // Collapse PHY and Core GDSCs (SW_COLLAPSE bit 0 = 1) and confirm readback.
+    if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_GDSC_OFF, 1u, 1u) ||
+        !opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF, 1u, 1u)) {
+        all_ok = false;
+    }
+    const uint32_t phy_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_GDSC_OFF);
+    const uint32_t core_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
+    if (phy_after == 0xffffffffu || (phy_after & 1u) == 0u ||
+        core_after == 0xffffffffu || (core_after & 1u) == 0u) {
+        all_ok = false;
+    }
+    return all_ok;
 }
 
-// Ephemeral in-memory active session snapshot used solely for seamless post-wake fallback
-// if airportd does not issue SET ASSOCIATE within the post-wake scan window. Wiped immediately
-// on explicit user disconnect or radio power-off.
+// Ephemeral in-memory session snapshot:
+//   - `pending`: candidate credentials of an in-flight join request (never treated as verified)
+//   - `verified`: last session that actually completed authorization into NW_STA_UP
+// Wiped immediately on explicit user disconnect or radio power-off.
 struct opd2404_wifi_saved_session {
     bool valid;
     bool has_bssid;
@@ -168,3 +217,46 @@ static inline void opd2404_wifi_session_save(
     s->auth_upper = auth_upper;
     s->valid = true;
 }
+
+// Promote a pending join candidate into the verified post-wake fallback session
+// ONLY after 802.11 port authorization succeeds (NW_RES_OK && state == NW_STA_UP).
+static inline void opd2404_wifi_session_commit(
+    struct opd2404_wifi_saved_session *verified,
+    struct opd2404_wifi_saved_session *pending,
+    const uint8_t *active_bssid, bool has_active_bssid)
+{
+    if (!verified || !pending || !pending->valid) return;
+    opd2404_wifi_session_save(
+        verified,
+        pending->ssid, pending->ssid_len,
+        has_active_bssid && active_bssid ? active_bssid : pending->bssid,
+        (has_active_bssid && active_bssid != NULL) || pending->has_bssid,
+        pending->pass_len ? pending->pass : NULL, pending->pass_len,
+        pending->auth_upper);
+    opd2404_wifi_session_wipe(pending);
+}
+
+// Handle a failed join candidate without clobbering a previously verified network A
+// when a switch to network B fails; only invalidate `verified` if the same SSID
+// failed with NW_RES_BAD_KEY (passphrase changed on the router).
+static inline void opd2404_wifi_session_on_connect_fail(
+    struct opd2404_wifi_saved_session *verified,
+    struct opd2404_wifi_saved_session *pending,
+    bool is_bad_key)
+{
+    if (is_bad_key && verified && verified->valid && pending && pending->valid &&
+        verified->ssid_len == pending->ssid_len &&
+        memcmp(verified->ssid, pending->ssid, verified->ssid_len) == 0) {
+        opd2404_wifi_session_wipe(verified);
+    }
+    if (pending) {
+        opd2404_wifi_session_wipe(pending);
+    }
+}
+
+enum opd2404_wifi_wake_step {
+    kOpdWifiWakeDone = 0,        // Authorized (NW_STA_UP), cancelled, powered off, or no verified session
+    kOpdWifiWakeBusy = 1,        // Scan or authentication in progress: wait without consuming scan budget
+    kOpdWifiWakeNeedScan = 2,    // Idle and target SSID not yet in scan cache: trigger scan
+    kOpdWifiWakeStartedJoin = 3, // Target SSID found and connect queued: continue monitoring until NW_STA_UP
+};

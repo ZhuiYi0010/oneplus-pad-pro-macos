@@ -41,8 +41,17 @@ def parse_scan(text, limit=12):
             continue
         strength = max(0, min(100, round(2 * (float(signal[1]) + 100))))
         secure = bool(re.search(r"(?m)^\s*(?:RSN:|WPA:|capability:.*\bPrivacy\b)", block))
-        if ssid not in found or strength > found[ssid]["signal"]:
-            found[ssid] = dict(ssid=ssid, signal=strength, secure=int(secure))
+        is_sae = bool(re.search(r"(?m)^\s*\*\s*Authentication suites:.*\bSAE\b", block))
+        entry = dict(ssid=ssid, signal=strength, secure=int(secure))
+        if is_sae:
+            entry["security"] = "wpa3-sae"
+        prev = found.get(ssid)
+        if prev is None or strength > prev["signal"]:
+            if prev is not None and prev.get("security") == "wpa3-sae" and "security" not in entry:
+                entry["security"] = "wpa3-sae"
+            found[ssid] = entry
+        elif is_sae and "security" not in prev:
+            prev["security"] = "wpa3-sae"
     return sorted(found.values(), key=lambda item: -item["signal"])[:limit]
 
 
@@ -221,16 +230,24 @@ class WizardController:
             self.network("ssid_unavailable")
             return
         psk = event.get("psk") or None
+        sec = event.get("security") or next(
+            (item.get("security") for item in self.networks if item.get("ssid") == ssid), None
+        )
+        if not psk and sec == "wpa3-sae":
+            sec = None
         try:
             # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
-            tablet_setup.wifi_config(ssid, psk)
+            tablet_setup.wifi_config(ssid, psk, security=sec)
         except ValueError:
             self.network("join_failed")
             return
         self.network("connecting")
         try:
             if ssid != self.ssid:
-                self.connect(ssid, psk)
+                if sec == "wpa3-sae":
+                    self.connect(ssid, psk, security=sec)
+                else:
+                    self.connect(ssid, psk)
                 self.ssid = ssid
         except (OSError, ValueError, subprocess.SubprocessError):
             self.network("join_failed")

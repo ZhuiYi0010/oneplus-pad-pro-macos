@@ -19,7 +19,7 @@ from installer import prebuilt
 from installer.assemble import derive_device_identity
 from installer.prebuilt import ComplianceError
 from scripts import stage_pad_dualmode as stage
-from tools.build_installer_img import inspect_installer_img
+from tools.build_installer_img import RUNTIME, extract_ramdisk_file, inspect_installer_img
 
 PROFILE = "profiles/os/macos-27.3-26C5035r/profile.toml"
 KIT = "kits/XnuPrelink"
@@ -117,10 +117,57 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         validate({}, [], folder, required=True)
 
 
-def _audit_image(image):
+REQUIRED_USERLAND_PACKAGES = (
+    ("boot-switch", stage.stage_boot_switch_into_addon),
+    ("pad-companion", stage.stage_companion_into_addon),
+    ("pad-osk", stage.stage_osk_into_addon),
+    ("wifi-service", stage.stage_wifi_service_into_addon),
+)
+
+
+def _audit_image(image, *, expected_version=None):
     info = inspect_installer_img(image)
+    files = set(info["files"])
     for name in info["files"]:
         _audit_name(name)
+    for folder, modules in RUNTIME.items():
+        for module in modules:
+            rel = f"opt/caihong/{folder}/{module}.py"
+            if rel not in files:
+                raise ComplianceError(f"发布安装镜像缺少运行时模块 /{rel}")
+    try:
+        raw_ver = extract_ramdisk_file(image, "opt/caihong/VERSION").decode("utf-8").strip()
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ComplianceError(f"发布安装镜像缺少有效的 /opt/caihong/VERSION: {exc}") from exc
+    img_version = prebuilt._version(raw_ver)
+    if expected_version is not None and img_version != prebuilt._version(expected_version):
+        raise ComplianceError(
+            f"发布安装镜像内置版本 {img_version!r} 与发布版本 {prebuilt._version(expected_version)!r} 不一致"
+        )
+
+
+def _audit_userland_archive(archive_path, *, require_all_packages=False):
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp)
+        prebuilt.extract_archive(archive_path, dest, kind="userland")
+        cdhashes_path = dest / "cdhashes.json"
+        if not cdhashes_path.is_file():
+            raise ComplianceError("发布用户态归档缺少 cdhashes.json")
+        hashes = json.loads(cdhashes_path.read_bytes())
+        if not isinstance(hashes, list) or any(
+                not isinstance(h, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes):
+            raise ComplianceError("发布用户态归档 cdhashes.json 格式无效")
+        hash_set = {h.lower() for h in hashes}
+        for label, validate in REQUIRED_USERLAND_PACKAGES:
+            folder = dest / label
+            if not folder.is_dir():
+                if require_all_packages:
+                    raise ComplianceError(f"发布用户态归档缺少必需的签名组件 {label}")
+                continue
+            verified = {}
+            report = validate(verified, hashes, folder, required=True)
+            if report["cdhash"].lower() not in hash_set:
+                raise ComplianceError(f"发布用户态组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
 
 
 def verify_release(directory):
@@ -137,8 +184,13 @@ def verify_release(directory):
         names = {m.name for m in members if m.isfile()}
         if not {"kernel.macho.adt", "identity-offsets.json"} <= names:
             raise ComplianceError("发布目录启动包缺少 kernel.macho.adt 或 identity-offsets.json")
-    if "installer" in manifest:
-        _audit_image(directory / prebuilt.INSTALLER_NAME)
+    has_installer = "installer" in manifest
+    _audit_userland_archive(
+        directory / manifest["archives"]["userland"]["filename"],
+        require_all_packages=has_installer,
+    )
+    if has_installer:
+        _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])
     return manifest
 
 
@@ -167,7 +219,7 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
     if bool(stage0) == bool(build_stage0):
         raise ValueError("请选择 --stage0 或 --build-stage0 之一")
     if installer_img:
-        _audit_image(installer_img)
+        _audit_image(installer_img, expected_version=version)
     if output.exists() and any(output.iterdir()):
         verify_release(output)
     with tempfile.TemporaryDirectory() as tmp:

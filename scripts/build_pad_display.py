@@ -1135,7 +1135,6 @@ def main():
                 net = net.replace(old_get, "else if (sent && sent == room && room < 4) length = sent;\n"
                                   "                " + old_get)
                 for original, replacement in (
-                    ('"ethernet", &enabled', '"opd2404-desktop-window", &enabled'),
                     ("sheng_ethernet_probe(void)", "opd2404_timesync_interface_probe(void)"),
                     ("sheng_ethernet_state", "opd2404_timesync_interface_state"),
                 ):

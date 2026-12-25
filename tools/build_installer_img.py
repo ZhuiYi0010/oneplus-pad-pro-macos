@@ -28,7 +28,8 @@ RUNTIME = {
                   "executor", "f2fs_shrink", "host", "layout", "macos_seed", "prebuilt", "state",
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
-                "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion", "build_pad_osk"),
+                "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion",
+                "build_pad_osk", "build_pad_wifi_service"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
 PRIVATE_PARTS = {".git", "__pycache__", "evidence", "private", "device.local.json", "device.json", "local.toml"}
@@ -122,7 +123,7 @@ def _newc(files):
     return bytes(out) + bytes(-len(out) % 512)
 
 
-def build_overlay(root=ROOT, *, sums=None, extra_bin=()):
+def build_overlay(root=ROOT, *, sums=None, extra_bin=(), version=None):
     root = Path(root).resolve()
 
     def read(name):
@@ -140,12 +141,19 @@ def build_overlay(root=ROOT, *, sums=None, extra_bin=()):
     spec = tomllib.loads(board.decode())["bootimg"]["image"]
     if (spec["header_version"], spec["pagesize"]) != (4, PAGE):
         raise ValueError("板级启动镜像配置不匹配")
+    if version is None:
+        version_bytes = read("VERSION")
+    else:
+        clean_ver = str(version).strip().removeprefix("v")
+        if not clean_ver or any(c in clean_ver for c in "\0\r\n "):
+            raise ValueError(f"安装器版本号无效 {version!r}")
+        version_bytes = (clean_ver + "\n").encode("utf-8")
     files = {"init": (0o755, init),
              "etc/udhcpc.script": (0o755, dhcp),
              "usr/share/udhcpc/default.script": (0o755, dhcp),
              "etc/installer-board": (0o644, b"DISK=/dev/sda\nSESSION_SECONDS=1800\n"),
              "opt/caihong/board.toml": (0o644, board),
-             "opt/caihong/VERSION": (0o644, read("VERSION"))}
+             "opt/caihong/VERSION": (0o644, version_bytes)}
     for folder, modules in RUNTIME.items():
         for module in modules:
             name = f"{folder}/{module}.py"
@@ -254,6 +262,16 @@ def inspect_installer_img(path):
         mode, size = files.get(name, (0, 0))
         if not stat.S_ISREG(mode) or not size or (name == "init" and not mode & 0o111):
             raise ValueError(f"缺少有效的 /{name}")
+    if "opt/caihong/installer/assemble.py" in files:
+        ver_mode, ver_size = files.get("opt/caihong/VERSION", (0, 0))
+        if not stat.S_ISREG(ver_mode) or not ver_size:
+            raise ValueError("安装器覆盖层缺少有效的 /opt/caihong/VERSION")
+        for folder, modules in RUNTIME.items():
+            for module in modules:
+                rel = f"opt/caihong/{folder}/{module}.py"
+                mode, size = files.get(rel, (0, 0))
+                if not stat.S_ISREG(mode) or not size:
+                    raise ValueError(f"安装器覆盖层缺少运行时模块 /{rel}")
     return result
 
 
@@ -342,7 +360,7 @@ def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline:
 
 def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROOT,
                         gzip_overlay=False, sums=None, cmdline="", extra_bin=(),
-                        header_version=4):
+                        header_version=4, version=None):
     if header_version not in (2, 4):
         raise ValueError("仅支持生成 Android v2 或 v4 镜像")
     image = Path(kernel).read_bytes()
@@ -351,7 +369,7 @@ def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROO
     ramdisk = Path(base_ramdisk).read_bytes() if base_ramdisk else b""
     if ramdisk:
         dict(_members(ramdisk))
-    overlay = build_overlay(root, sums=sums, extra_bin=extra_bin)
+    overlay = build_overlay(root, sums=sums, extra_bin=extra_bin, version=version)
     if gzip_overlay:
         overlay = _gzip_deterministic(overlay)
     ramdisk += bytes(-len(ramdisk) % 4) + overlay

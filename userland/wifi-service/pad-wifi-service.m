@@ -3,9 +3,11 @@
 //   - `kick`: verifies airportd adoption of en0 once per boot (restarting airportd if needed)
 //             and triggers the optional first-boot Known Network importer (`org.opd2404.wifi-join`).
 //   - `controls`: hands off the boot-ON power guard (`machdep.opd2404_wifi_power_explicit=1`)
-//                 once a real console desktop user and SCDynamicStore AirPort state are stable.
+//                 once a real console desktop user and SCDynamicStore AirPort state are stable,
+//                 with a bounded timeout fallback so user power-off is never permanently blocked.
 //   - `join`: imports an optional root-only installer profile (`/private/var/db/opd2404-wifi/profile`)
-//             into macOS System.keychain + CoreWLAN Known Networks without overwriting user edits.
+//             into macOS System.keychain + CoreWLAN Known Networks AT MOST ONCE, immediately
+//             shredding and unlinking the seeded profile after consumption.
 
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -127,10 +129,10 @@ static pid_t find_daemon_pid(const char *target_name)
     const int cap = est + 64;
     pid_t *pids = (pid_t *)calloc((size_t)cap, sizeof(pid_t));
     if (!pids) return 0;
-    const int bytes = proc_listallpids(pids, cap * (int)sizeof(pid_t));
-    const int count = bytes > 0 ? (bytes / (int)sizeof(pid_t)) : 0;
+    const int listed = proc_listallpids(pids, cap * (int)sizeof(pid_t));
+    const int count = opd2404_wifi_clamp_pid_count(listed, cap);
     pid_t found = 0;
-    for (int i = 0; i < count && i < cap; ++i) {
+    for (int i = 0; i < count; ++i) {
         if (pids[i] <= 0) continue;
         char name[64] = {0};
         if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, target_name) == 0) {
@@ -229,9 +231,11 @@ static int cmd_kick(void)
         sleep(1);
     }
     if (ready != 1) {
-        fprintf(stderr, "pad-wifi-service kick: Wi-Fi driver did not become ready within 180s\n");
-        return 0;
+        fprintf(stderr, "pad-wifi-service kick: stage=driver_ready status=timeout after=180s\n");
+        return 1;
     }
+    fprintf(stdout, "pad-wifi-service kick: stage=driver_ready status=ok\n");
+    fflush(stdout);
 
     pid_t adopted_pid = 0;
     const char *mode = "observed";
@@ -245,22 +249,36 @@ static int cmd_kick(void)
             (void)run_launchctl("kickstart", "system/com.apple.airportd", NULL);
         }
         if (!wait_for_airportd_adoption(30, &adopted_pid)) {
-            fprintf(stderr, "pad-wifi-service kick: airportd adoption timed out (mode=%s)\n", mode);
+            fprintf(stderr, "pad-wifi-service kick: stage=airportd_adoption status=timeout mode=%s\n", mode);
             return 1;
         }
     }
 
     if (write_kick_receipt(boot) != 0) return 1;
-    fprintf(stdout, "pad-wifi-service kick: complete mode=%s airportd_pid=%d\n", mode, (int)adopted_pid);
+    fprintf(stdout, "pad-wifi-service kick: stage=airportd_adoption status=ok mode=%s airportd_pid=%d\n",
+            mode, (int)adopted_pid);
     fflush(stdout);
 
+    struct stat pst;
+    if (lstat(OPD2404_WIFI_PROFILE_PATH, &pst) != 0) {
+        fprintf(stdout, "pad-wifi-service kick: stage=join_trigger status=skipped(no_profile)\n");
+        fflush(stdout);
+        return 0;
+    }
+
+    int join_started = 0;
     for (unsigned i = 0; i < 15; ++i) {
         if (run_launchctl("kickstart", "system/org.opd2404.wifi-join", NULL) == 0) {
+            join_started = 1;
             break;
         }
         sleep(1);
     }
-    return 0;
+    fprintf(join_started ? stdout : stderr,
+            "pad-wifi-service kick: stage=join_trigger status=%s\n",
+            join_started ? "ok" : "failed");
+    fflush(join_started ? stdout : stderr);
+    return join_started ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -328,20 +346,36 @@ static int cmd_controls(int probe_only)
 
     openlog("pad-wifi-controls", LOG_PID, LOG_DAEMON);
     struct opd2404_wifi_desktop_gate gate = { 0u, 0u };
+    uint32_t desktop_ticks = 0u;
+    uint32_t total_ticks = 0u;
     for (;;) {
         if (explicit_gate_armed()) break;
         struct desktop_sample s = sample_desktop_state(store);
+        ++total_ticks;
+        if (s.desktop) ++desktop_ticks;
+        else desktop_ticks = 0u;
+
         if (opd2404_wifi_desktop_ready(&gate, (uint32_t)s.uid, s.desktop, s.published, s.power_on)) {
             struct desktop_sample again = sample_desktop_state(store);
             if (again.desktop && again.published && again.power_on &&
                 (uint32_t)again.uid == gate.prior_uid) {
                 if (write_sysctl_int("machdep.opd2404_wifi_power_explicit", 1) == 0 &&
                     explicit_gate_armed()) {
-                    syslog(LOG_NOTICE, "OPD2404 Wi-Fi desktop handoff complete; menu bar power toggle unlocked");
+                    syslog(LOG_NOTICE,
+                           "OPD2404 Wi-Fi desktop handoff=normal (uid=%u ticks=%u); menu bar power toggle unlocked",
+                           (unsigned)s.uid, total_ticks);
                     break;
                 }
             }
             gate.stable = 0u;
+        } else if (opd2404_wifi_desktop_gate_timed_out(desktop_ticks, total_ticks)) {
+            if (write_sysctl_int("machdep.opd2404_wifi_power_explicit", 1) == 0 &&
+                explicit_gate_armed()) {
+                syslog(LOG_WARNING,
+                       "OPD2404 Wi-Fi desktop handoff=timeout_fallback (desktop=%d sc_published=%d raw_power_on=%d desktop_ticks=%u total_ticks=%u); unlocked menu bar power toggle",
+                       s.desktop, s.published, s.power_on, desktop_ticks, total_ticks);
+                break;
+            }
         }
         sleep(2);
     }
@@ -351,7 +385,7 @@ static int cmd_controls(int probe_only)
 }
 
 // ---------------------------------------------------------------------------
-// Subcommand 3: `join` (First-boot optional profile -> System.keychain & CoreWLAN)
+// Subcommand 3: `join` (One-shot first-boot profile -> System.keychain & CoreWLAN)
 // ---------------------------------------------------------------------------
 extern OSStatus CWAddNetworkProfile(CWNetworkProfile *, SFAuthorization *);
 extern OSStatus CWKeychainFindWiFiPassword(CWKeychainDomain, NSData *, NSString **);
@@ -417,6 +451,44 @@ static int safe_open_profile(const char *path)
         return -1;
     }
     return fd;
+}
+
+// Overwrite the seeded plaintext profile with zeros, fsync, unlink, and remove its
+// directory if empty so subsequent boots or "Forget This Network" never re-import it.
+static void consume_and_shred_profile(const char *path)
+{
+    if (!path || !path[0]) return;
+    int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat fs;
+        if (fstat(fd, &fs) == 0 && S_ISREG(fs.st_mode) && fs.st_uid == 0 &&
+            fs.st_size > 0 && fs.st_size <= 4096) {
+            uint8_t zeros[512];
+            memset(zeros, 0, sizeof(zeros));
+            off_t rem = fs.st_size;
+            off_t off = 0;
+            while (rem > 0) {
+                const size_t chunk = (size_t)rem > sizeof(zeros) ? sizeof(zeros) : (size_t)rem;
+                if (pwrite(fd, zeros, chunk, off) <= 0) break;
+                off += (off_t)chunk;
+                rem -= (off_t)chunk;
+            }
+            (void)fsync(fd);
+        }
+        close(fd);
+    }
+    (void)unlink(path);
+
+    char dir[1024];
+    const size_t len = strlen(path);
+    if (len > 1 && len < sizeof(dir)) {
+        memcpy(dir, path, len + 1);
+        char *slash = strrchr(dir, '/');
+        if (slash && slash != dir) {
+            *slash = '\0';
+            (void)rmdir(dir);
+        }
+    }
 }
 
 static enum known_state inspect_known_networks(NSDictionary *records, NSData *ssid, uint64_t mask, BOOL exact)
@@ -581,7 +653,7 @@ static int cmd_join(const char *profile_path)
     if (geteuid() != 0) return 1;
     const int fd = safe_open_profile(profile_path);
     if (fd == -2) {
-        // No installer Wi-Fi profile seeded; silent success.
+        // No installer Wi-Fi profile seeded (or already consumed on first boot); silent success.
         return 0;
     }
     if (fd < 0) return 1;
@@ -605,7 +677,8 @@ static int cmd_join(const char *profile_path)
     const char *problem = opd2404_wifi_profile_parse(raw, (uint32_t)got, &prof);
     secure_wipe(raw, sizeof(raw));
     if (problem) {
-        fprintf(stderr, "pad-wifi-service join: rejected profile (%s)\n", problem);
+        fprintf(stderr, "pad-wifi-service join: rejected corrupt profile (%s); shredding\n", problem);
+        consume_and_shred_profile(profile_path);
         opd2404_wifi_profile_wipe(&prof);
         return 1;
     }
@@ -614,10 +687,6 @@ static int cmd_join(const char *profile_path)
     @autoreleasepool {
         NSString *bsdName = CFBridgingRelease(copy_wifi_bsd_name());
         CWInterface *iface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:bsdName];
-        if (iface && !iface.powerOn) {
-            opd2404_wifi_profile_wipe(&prof);
-            return 0;
-        }
 
         enum saved_state st = provision_known_network(&prof);
         if (st == kSavedUnavailable) {
@@ -629,18 +698,37 @@ static int cmd_join(const char *profile_path)
                 st == kSavedReady ? "verified" : (st == kSavedPreserved ? "preserved" : "unavailable"));
         fflush(stdout);
 
-        if (st != kSavedPreserved && iface) {
+        if (st == kSavedReady || st == kSavedPreserved) {
+            // One-shot migration complete: shred and remove the installer seed immediately
+            // so future reboots or user "Forget This Network" choices are strictly respected.
+            consume_and_shred_profile(profile_path);
+        }
+
+        if (st == kSavedReady && iface && iface.powerOn) {
             NSData *wantSsid = [NSData dataWithBytes:prof.ssid length:prof.ssid_len];
-            // Wait up to 12s for airportd native Auto-Join before issuing one CoreWLAN fallback join.
+            const uint64_t compat = (prof.security == Opd2404WifiSecSae) ? 0x40ULL
+                                  : (prof.psk_len > 0) ? 0x10ULL : 0ULL;
+            // Wait up to 12s for airportd native Auto-Join. Stop immediately if the interface
+            // connects to ANY network (never hijack an active user connection) or powers off.
             for (unsigned w = 0; w < 12; ++w) {
-                if ([iface.ssidData isEqualToData:wantSsid]) {
+                if (!iface.powerOn || iface.ssidData.length > 0) {
                     opd2404_wifi_profile_wipe(&prof);
                     return 0;
                 }
                 sleep(1);
             }
+            CWFKeyValueStore *store = open_known_store();
+            if (!iface.powerOn || iface.ssidData.length > 0 ||
+                (compat && inspect_known_networks([store dictionaryRepresentation], wantSsid, compat, NO) != kKnownMatches)) {
+                opd2404_wifi_profile_wipe(&prof);
+                return 0;
+            }
             NSError *scanErr = nil;
             NSSet<CWNetwork *> *nets = [iface scanForNetworksWithSSID:wantSsid error:&scanErr];
+            if (!iface.powerOn || iface.ssidData.length > 0) {
+                opd2404_wifi_profile_wipe(&prof);
+                return 0;
+            }
             CWNetwork *best = nil;
             for (CWNetwork *cand in nets) {
                 if (!best || cand.rssiValue > best.rssiValue) best = cand;

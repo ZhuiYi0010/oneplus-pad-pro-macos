@@ -194,8 +194,22 @@ new_join_pick = """  int best_score = -400;
   }"""
 if mainline_source.count(old_join_pick) != 1:
     raise SystemExit("Review nw_mainline.c 5 GHz join preference block")
+mainline_disconnect_helper = """
+int opd2404_wifi_disconnect_settled(void) {
+  bool settled;
+  struct net_device *dev = nw_cfg80211_primary();
+  lx_shared_spin_lock(&boundary_lock);
+  settled = !stopping && !radio.pending && ui.operation == 0 && status.state < NW_STA_AUTH;
+  lx_shared_spin_unlock(&boundary_lock);
+  if (!settled) return 0;
+  if (dev && dev->ieee80211_ptr && dev->ieee80211_ptr->connected) return 0;
+  return 1;
+}
+"""
 board_mainline = output / "opd2404" / mainline_path.name
-board_mainline.write_text(mainline_source.replace(old_join_pick, new_join_pick, 1))
+board_mainline.write_text(
+    mainline_source.replace(old_join_pick, new_join_pick, 1) + mainline_disconnect_helper
+)
 
 # OPD2404 / WCN7850 MHI re-entry fix across s2idle suspend/resume & PCIe retrain (nw_mhi.c):
 # Upstream nw_mhi_pre_load() guarded the 200 ms post-reset settle and pre-image mhi_init_mmio()
@@ -304,7 +318,7 @@ overrides = (
 source = source.replace(job, overrides + job)
 source = source.replace(
     "keep.add('_nw_wifi_set_platform')",
-    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country'})",
+    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled'})",
 )
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))
 sys.path.insert(0, str(root / "sources/UniXNU/scripts"))

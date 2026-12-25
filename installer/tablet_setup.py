@@ -40,11 +40,32 @@ def kernel_option(key, cmdline=None):
     return next((item.split("=", 1)[1] for item in text.split() if item.startswith(key + "=")), None)
 
 
-def wifi_config(ssid, psk=None):
+def _escape_wpa_quoted(text):
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def wifi_config(ssid, psk=None, *, security=None):
     if not ssid or len(ssid.encode()) > 32:
         raise ValueError("需要有效的 Wi-Fi 名称")
+    sec = (security or "").strip().lower()
+    if sec not in ("", "open", "wpa2-psk", "wpa3-sae"):
+        raise ValueError(f"不支持的 Wi-Fi 安全类型 {security!r}")
+    if sec == "open" and psk:
+        raise ValueError("开放网络不能同时设置 Wi-Fi 密码")
     if not psk:
+        if sec in ("wpa2-psk", "wpa3-sae"):
+            raise ValueError("加密 Wi-Fi 需要提供密码")
         auth = "key_mgmt=NONE"
+    elif sec == "wpa3-sae":
+        raw_pw = psk.encode()
+        if not (8 <= len(raw_pw) <= 64) or any(b < 0x20 or b == 0x7F for b in raw_pw):
+            raise ValueError("WPA3-SAE 密码长度需为 8 至 64 字节可打印字符")
+        quoted = _escape_wpa_quoted(psk)
+        if len(raw_pw) <= 63:
+            pmk = hashlib.pbkdf2_hmac("sha1", raw_pw, ssid.encode(), 4096, 32).hex()
+            auth = f'key_mgmt=SAE WPA-PSK\n ieee80211w=1\n sae_password="{quoted}"\n psk={pmk}'
+        else:
+            auth = f'key_mgmt=SAE\n ieee80211w=2\n sae_password="{quoted}"'
     elif re.fullmatch("[0-9a-fA-F]{64}", psk):
         auth = "psk=" + psk
     elif 8 <= len(psk.encode()) <= 63:
@@ -69,10 +90,10 @@ def _parse_seeded_wifi_profile(raw_bytes):
     return ssid, psk, sec
 
 
-def connect_wifi(ssid, psk=None, *, runner=subprocess.run, interface="wlan0", directory=RUN):
+def connect_wifi(ssid, psk=None, *, security=None, runner=subprocess.run, interface="wlan0", directory=RUN):
     """WCN7850 由基础系统加载。SSID 和密钥不经过 shell 或进程参数。"""
-    content = wifi_config(ssid, psk)
-    profile_blob = macos_seed.format_wifi_profile(ssid, psk)
+    content = wifi_config(ssid, psk, security=security)
+    profile_blob = macos_seed.format_wifi_profile(ssid, psk, security)
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
         config = Path(tmp.name)
@@ -952,7 +973,8 @@ class TabletRuntime:
                 if (params.get("action") not in ACTIONS or params.get("confirmed") is not True
                         or params.get("serial") != self.info()["serial"]):
                     raise ValueError("未确认本机安装请求")
-                wifi_config(params.get("wifi_ssid"), params.get("wifi_psk"))
+                wifi_config(params.get("wifi_ssid"), params.get("wifi_psk"),
+                            security=params.get("wifi_security"))
                 if _read(RUN / "setup-status") == "running":
                     raise RuntimeError("平板正在安装")
                 # 内核参数启动的协调器等待 USB 交接。其余情况启动独立进程。
@@ -997,7 +1019,8 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
     proxy = params.get("proxy") or kernel_option("pad.http_proxy")
     action = params["action"]
     if action != "restore" and not connected:
-        connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"), runner=runner)
+        connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"),
+                     security=params.get("wifi_security"), runner=runner)
     try:
         runtime.execute("unlock-disk", params)
         if action != "restore":

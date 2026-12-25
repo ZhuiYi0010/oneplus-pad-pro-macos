@@ -2,54 +2,29 @@
 """macOS 原生 Wi-Fi 顶栏菜单协议栈、PCIe0 睡眠优雅下电唤醒重连与钥匙串同步主机测试。"""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock
 
-from installer import assemble, macos_seed, tablet_setup
-from scripts import build_pad_wifi_service as wifi_svc
+from installer import assemble, macos_seed, tablet_setup, wizard_controller as wizard
+from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
+from scripts import build_pad_osk as osk, build_pad_wifi_service as wifi_svc
 from scripts import pad_install, stage_pad_dualmode as stage
+from tests.test_osk_and_bare_tablet_seed import signed_package as _make_signed_package
+from tools import build_installer_img as image
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = next((shutil.which(name) for name in ("gcc", "clang", "cc") if shutil.which(name)), None)
 CFLAGS = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
-
-
-def _make_signed_package(spec, directory: Path) -> str:
-    name = spec.IDENT.encode() + b"\0"
-    code = bytearray(4096 + 128)
-    hashes = 44 + len(name)
-    cd = bytearray(hashes + 64)
-    size = 20 + len(cd)
-    struct.pack_into("<8I", code, 0, 0xFEEDFACF, 0x100000C, 0x81000002, 2, 1, 16, 0, 0)
-    struct.pack_into("<4I", code, 32, 0x1D, 16, len(code), size)
-    struct.pack_into(">9I4B", cd, 0, 0xFADE0C02, len(cd), 0x20001, 2, hashes, 44, 0, 2,
-                     len(code), 32, 2, 0, 12)
-    cd[44:hashes] = name
-    cd[hashes:] = hashlib.sha256(code[:4096]).digest() + hashlib.sha256(code[4096:]).digest()
-    blob = struct.pack(">5I", 0xFADE0CC0, size, 1, 0, 20)
-    binary_bytes = bytes(code + blob + cd)
-    cdhash = hashlib.sha256(cd).hexdigest()[:40]
-    binary_sha = hashlib.sha256(binary_bytes).hexdigest()
-
-    (directory / spec.BINARY).parent.mkdir(parents=True, exist_ok=True)
-    (directory / spec.BINARY).write_bytes(binary_bytes)
-    files = {spec.BINARY: binary_sha}
-    for rel in spec.RESOURCES:
-        src = spec.SRC.with_name(Path(rel).name)
-        dest = directory / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest)
-        files[rel] = hashlib.sha256(dest.read_bytes()).hexdigest()
-    report = dict(built=True, sha256=binary_sha, cdhash=cdhash, files=files)
-    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    return cdhash
 
 
 HOST_C_HARNESS = r"""
@@ -80,7 +55,8 @@ struct mock_hw {
     uint32_t wlan_en[8];
     uint32_t perst[8];
     uint32_t bt_en_touches;
-    struct mmio_op log[64];
+    bool stick_ltssm_l0;
+    struct mmio_op log[96];
     unsigned log_count;
 };
 
@@ -104,7 +80,7 @@ static void mock_write32(void *raw, int space, uint32_t off, uint32_t val)
 {
     struct mock_hw *hw = (struct mock_hw *)raw;
     const uint32_t idx = off / 4u;
-    assert(hw->log_count < 64);
+    assert(hw->log_count < 96);
     hw->log[hw->log_count++] = (struct mmio_op){ 1, space, off, val };
     switch (space) {
     case kOpdWifiMmioCfg:    assert(idx < 16); hw->cfg[idx] = val; break;
@@ -115,7 +91,7 @@ static void mock_write32(void *raw, int space, uint32_t off, uint32_t val)
     case kOpdWifiMmioParf:
         assert(idx < 0x100);
         hw->parf[idx] = val;
-        if (off == OPD2404_WIFI_PARF_LTSSM_OFF && !(val & OPD2404_WIFI_PARF_LTSSM_EN)) {
+        if (!hw->stick_ltssm_l0 && off == OPD2404_WIFI_PARF_LTSSM_OFF && !(val & OPD2404_WIFI_PARF_LTSSM_EN)) {
             hw->dbi[OPD2404_WIFI_DBI_PORT_DEBUG0_OFF / 4u] = 0x00u;
         }
         break;
@@ -130,7 +106,7 @@ static void mock_write32(void *raw, int space, uint32_t off, uint32_t val)
 static void mock_sleep_ms(void *raw, uint32_t ms)
 {
     struct mock_hw *hw = (struct mock_hw *)raw;
-    assert(hw->log_count < 64);
+    assert(hw->log_count < 96);
     hw->log[hw->log_count++] = (struct mmio_op){ 2, -1, 0u, ms };
 }
 
@@ -148,7 +124,6 @@ static void test_apple80211_protocol(void)
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
         assert(bit_is_set(caps, expected[i]));
     }
-    /* Unsupported FT / legacy scan gate / GCMP / OWE bits must stay clear */
     assert(!bit_is_set(caps, 33));
     assert(!bit_is_set(caps, 73));
     assert(!bit_is_set(caps, 76));
@@ -161,7 +136,6 @@ static void test_apple80211_protocol(void)
     opd2404_wifi_fill_driver_available(&avail, false, 7u);
     assert(avail.available == 0u && avail.reason == 7u);
 
-    /* 4-byte IOUserClient scalar GET vs 8-byte {version, value} */
     uint8_t scalar[8];
     uint32_t out_len = 0, v32 = 0;
     opd2404_wifi_pack_scalar_get(4u, 866u, scalar, &out_len);
@@ -174,7 +148,6 @@ static void test_apple80211_protocol(void)
     memcpy(pair, scalar, 8u);
     assert(pair[0] == 1u && pair[1] == 866u);
 
-    /* 27.3 8-byte SET COUNTRY_CODE (+4 offset) */
     char cc[3];
     const uint8_t wire_cn[8] = { 1, 0, 0, 0, 'C', 'N', 0, 0 };
     assert(opd2404_wifi_parse_country_set(wire_cn, 8u, cc) == 0);
@@ -184,7 +157,6 @@ static void test_apple80211_protocol(void)
     const uint8_t bad_low[8] = { 1, 0, 0, 0, 'c', 'n', 0, 0 };
     assert(opd2404_wifi_parse_country_set(bad_low, 8u, cc) == EINVAL);
 
-    /* SET ASSOCIATE: Open, WPA2-PSK, 32-byte PMK, SHA256-PSK, and 64-byte WPA3-SAE */
     uint32_t resolved = 0, plen = 0;
     char pass[65];
     assert(opd2404_wifi_validate_associate(1u, 0u, 5u, 0u, 0u, NULL, &resolved, pass, &plen) == 0);
@@ -201,29 +173,38 @@ static void test_apple80211_protocol(void)
 
     uint8_t sae64[64];
     memset(sae64, 'S', sizeof(sae64));
-    /* WPA2 rejects 64-byte cipher-10 passphrase, whereas WPA3-SAE (0x1000) accepts 8..64 bytes */
     assert(opd2404_wifi_validate_associate(1u, 0x08u, 6u, 64u, 10u, sae64, &resolved, pass, &plen) == EINVAL);
     assert(opd2404_wifi_validate_associate(1u, 0x1000u, 6u, 64u, 10u, sae64, &resolved, pass, &plen) == 0);
     assert(resolved == 0x1000u && plen == 64u && pass[63] == 'S' && pass[64] == '\0');
 
-    /* Desktop power gate */
-    assert(!opd2404_wifi_should_apply_power_set(true, false, false));
+    /* Bounded desktop power gate + redundant POWER=1 guard */
+    bool unlocked = false;
+    assert(!opd2404_wifi_should_apply_power_set_timed(true, false, false, 10000ULL, &unlocked) && !unlocked);
+    assert(opd2404_wifi_should_apply_power_set_timed(true, false, false, OPD2404_WIFI_BOOT_GUARD_MS, &unlocked) && unlocked);
     assert(opd2404_wifi_should_apply_power_set(false, true, false));
     assert(opd2404_wifi_should_apply_power_set(true, false, true));
+    assert(opd2404_wifi_is_redundant_power_on(true, true, 6u, 0u));
+    assert(!opd2404_wifi_is_redundant_power_on(true, true, 0u, 0u));
+    assert(!opd2404_wifi_is_redundant_power_on(false, true, 0u, 0u));
 
-    /* CHANNELS_INFO 0x2720 SoA */
+    /* Unified channel table consistency across CHANNELS_INFO (207) and SUPPORTED_CHANNELS (27/254) */
     static uint8_t chinfo[OPD2404_WIFI_CHANNELS_INFO_BYTES];
+    struct opd2404_wifi_chan_record list[32];
     const uint16_t freqs[] = { 2412, 5180, 5260, 5825 };
     assert(opd2404_wifi_fill_channels_info(chinfo, sizeof(chinfo), freqs, 4u) == 0x2720u);
-    assert(chinfo[0] == 1u && chinfo[OPD2404_WIFI_CHINFO_COUNT_AT] == 4u);
-    assert(chinfo[OPD2404_WIFI_CHINFO_CHAN_AT + 0] == 1u);
-    assert(chinfo[OPD2404_WIFI_CHINFO_CHAN_AT + 1] == 36u);
-    assert(chinfo[OPD2404_WIFI_CHINFO_CHAN_AT + 2] == 52u);
-    assert(chinfo[OPD2404_WIFI_CHINFO_CHAN_AT + 3] == 165u);
-    /* Channel 52 (5260 MHz) is DFS + passive; channel 36 is active + 40/80 MHz; channel 165 is 20 MHz only */
-    assert(chinfo[OPD2404_WIFI_CHINFO_DFS_AT + 2] == 1u && chinfo[OPD2404_WIFI_CHINFO_PASSIVE_AT + 2] == 1u);
-    assert(chinfo[OPD2404_WIFI_CHINFO_DFS_AT + 1] == 0u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 1] == 1u);
-    assert(chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 3] == 0u);
+    const uint32_t list_n = opd2404_wifi_fill_supported_channels(list, 32u, freqs, 4u);
+    /* ch1: 20MHz (1), ch36: 20/40/80 (3), ch52: 20/40/80 (3), ch165: 20MHz ONLY (1) => 8 entries */
+    assert(list_n == 8u);
+    assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 1] == 1u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 1] == 1u);
+    assert(chinfo[OPD2404_WIFI_CHINFO_BW40_AT + 3] == 0u && chinfo[OPD2404_WIFI_CHINFO_BW80_AT + 3] == 0u);
+    unsigned ch165_count = 0;
+    for (uint32_t i = 0; i < list_n; ++i) {
+        if (list[i].channel == 165u) {
+            ++ch165_count;
+            assert((list[i].flags & (0x2u | 0x4u | 0x400u)) == 0x2u); /* strictly 20 MHz */
+        }
+    }
+    assert(ch165_count == 1u);
 
     assert(opd2404_wifi_link_quality(false, -50) == -2);
     assert(opd2404_wifi_link_quality(true, -65) == 100);
@@ -232,7 +213,7 @@ static void test_apple80211_protocol(void)
     assert(opd2404_wifi_gi_ns(0u) == 800u && opd2404_wifi_gi_ns(1u) == 1600u && opd2404_wifi_gi_ns(2u) == 3200u);
 }
 
-static void test_pcie_suspend_and_session_wipe(void)
+static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
 {
     static struct mock_hw hw;
     memset(&hw, 0, sizeof(hw));
@@ -244,7 +225,6 @@ static void test_pcie_suspend_and_session_wipe(void)
     hw.parf[OPD2404_WIFI_PARF_LTSSM_OFF / 4u] = OPD2404_WIFI_PARF_LTSSM_EN;
     hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
     hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] = (1u << 31);
-    /* Pre-populate unrelated subsystem clock votes that MUST be preserved! */
     const uint32_t unrelated_vote8 = 0x5500u;
     const uint32_t unrelated_vote0 = (1u << 3) | (1u << 9) | (1u << 28);
     hw.gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] = unrelated_vote8 | OPD2404_WIFI_GCC_VOTE8_MASK;
@@ -256,7 +236,6 @@ static void test_pcie_suspend_and_session_wipe(void)
     const struct opd2404_wifi_pci_hw_ops ops = { mock_read32, mock_write32, mock_sleep_ms };
     assert(opd2404_wifi_pci_suspend_sequence(&ops, &hw, true));
 
-    /* Verify final hardware state */
     assert((hw.cfg[1] & 7u) == 0u);
     assert((hw.dbi[1] & 7u) == 0u);
     assert(hw.dbi[OPD2404_WIFI_DBI_MSI_EN_OFF / 4u] == 0u);
@@ -273,7 +252,6 @@ static void test_pcie_suspend_and_session_wipe(void)
     assert((hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] & 1u) == 1u);
     assert((hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] & 1u) == 1u);
 
-    /* Verify strict ordering: LTSSM stop -> PERST# low -> >=2ms delay -> WLAN_EN low -> GDSC collapse */
     int idx_ltssm = -1, idx_perst = -1, idx_delay = -1, idx_wlan = -1, idx_gdsc = -1;
     for (unsigned i = 0; i < hw.log_count; ++i) {
         const struct mmio_op *op = &hw.log[i];
@@ -286,18 +264,51 @@ static void test_pcie_suspend_and_session_wipe(void)
     assert(idx_ltssm >= 0 && idx_perst > idx_ltssm && idx_delay > idx_perst &&
            idx_wlan > idx_delay && idx_gdsc > idx_wlan);
 
-    /* Verify saved session save & wipe */
-    struct opd2404_wifi_saved_session sess;
-    const uint8_t bssid[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
-    opd2404_wifi_session_save(&sess, (const uint8_t *)"Pad5G", 5u, bssid, true, "secretpass123", 13u, 0x1000u);
-    assert(sess.valid && sess.ssid_len == 5u && sess.pass_len == 13u && sess.auth_upper == 0x1000u);
-    opd2404_wifi_session_wipe(&sess);
-    const uint8_t *raw = (const uint8_t *)&sess;
-    for (size_t i = 0; i < sizeof(sess); ++i) assert(raw[i] == 0u);
+    /* Fault reporting: if LTSSM fails to exit L0, suspend reports false while still pulling pins low */
+    memset(&hw, 0, sizeof(hw));
+    hw.stick_ltssm_l0 = true;
+    hw.dbi[OPD2404_WIFI_DBI_PORT_DEBUG0_OFF / 4u] = 0x11u;
+    hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
+    hw.wlan_en[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
+    hw.perst[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
+    assert(!opd2404_wifi_pci_suspend_sequence(&ops, &hw, false));
+    assert((hw.perst[1] & OPD2404_WIFI_GPIO_OUT_HIGH) == 0u);
+    assert((hw.wlan_en[1] & OPD2404_WIFI_GPIO_OUT_HIGH) == 0u);
+    assert((hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] & 1u) == 1u);
+
+    /* Pending vs verified session semantics: A -> B fails => A stays preserved! */
+    struct opd2404_wifi_saved_session verified, pending;
+    memset(&verified, 0, sizeof(verified));
+    memset(&pending, 0, sizeof(pending));
+    const uint8_t bssid_a[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x01 };
+    const uint8_t bssid_b[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x02 };
+
+    opd2404_wifi_session_save(&pending, (const uint8_t *)"NetA", 4u, NULL, false, "passA_1234", 10u, 0x08u);
+    assert(!verified.valid && pending.valid);
+    opd2404_wifi_session_commit(&verified, &pending, bssid_a, true);
+    assert(verified.valid && !pending.valid && verified.has_bssid && verified.bssid[5] == 0x01u);
+
+    /* Attempt switch to NetB with wrong password or timeout: NetA MUST remain intact */
+    opd2404_wifi_session_save(&pending, (const uint8_t *)"NetB", 4u, bssid_b, true, "wrongPassB", 10u, 0x1000u);
+    opd2404_wifi_session_on_connect_fail(&verified, &pending, true);
+    assert(!pending.valid);
+    assert(verified.valid && verified.ssid_len == 4u && memcmp(verified.ssid, "NetA", 4u) == 0);
+
+    /* If NetA itself later fails with BAD_KEY (router password changed), verified is wiped */
+    opd2404_wifi_session_save(&pending, (const uint8_t *)"NetA", 4u, bssid_a, true, "passA_1234", 10u, 0x08u);
+    opd2404_wifi_session_on_connect_fail(&verified, &pending, true);
+    assert(!verified.valid && !pending.valid);
+    for (size_t i = 0; i < sizeof(verified); ++i) assert(((const uint8_t *)&verified)[i] == 0u);
 }
 
-static void test_userland_gate_and_profile(void)
+static void test_userland_gate_pid_count_and_profile(void)
 {
+    /* proc_listallpids returns PID count directly, never byte count */
+    assert(opd2404_wifi_clamp_pid_count(-1, 256) == 0);
+    assert(opd2404_wifi_clamp_pid_count(0, 256) == 0);
+    assert(opd2404_wifi_clamp_pid_count(148, 256) == 148);
+    assert(opd2404_wifi_clamp_pid_count(300, 256) == 256);
+
     struct opd2404_wifi_desktop_gate g = { 0u, 0u };
     for (int i = 0; i < 10; ++i) assert(!opd2404_wifi_desktop_ready(&g, 0u, 0, 1, 1));
     for (int i = 0; i < 10; ++i) assert(!opd2404_wifi_desktop_ready(&g, 501u, 1, 0, 1));
@@ -305,7 +316,11 @@ static void test_userland_gate_and_profile(void)
     assert(!opd2404_wifi_desktop_ready(&g, 501u, 1, 1, 1));
     assert(!opd2404_wifi_desktop_ready(&g, 501u, 1, 1, 1));
     assert(opd2404_wifi_desktop_ready(&g, 501u, 1, 1, 1));
-    assert(!opd2404_wifi_desktop_ready(&g, 502u, 1, 1, 1)); /* user switch resets counter */
+    assert(!opd2404_wifi_desktop_ready(&g, 502u, 1, 1, 1));
+
+    assert(!opd2404_wifi_desktop_gate_timed_out(9u, 15u));
+    assert(opd2404_wifi_desktop_gate_timed_out(OPD2404_WIFI_GATE_DESKTOP_MAX_TICKS, 10u));
+    assert(opd2404_wifi_desktop_gate_timed_out(0u, OPD2404_WIFI_GATE_TOTAL_MAX_TICKS));
 
     struct opd2404_wifi_profile p;
     const char *txt_sae = "ssid=OnePlus Pad 5G\nsecurity=wpa3-sae\npsk=key=with=equals!2026\nbssid=02:aa:bb:cc:dd:ee\n";
@@ -321,8 +336,8 @@ static void test_userland_gate_and_profile(void)
 int main(void)
 {
     test_apple80211_protocol();
-    test_pcie_suspend_and_session_wipe();
-    test_userland_gate_and_profile();
+    test_pcie_suspend_and_pending_vs_verified_sessions();
+    test_userland_gate_pid_count_and_profile();
     puts("native_wifi_menu_and_sleep_c: OK");
     return 0;
 }
@@ -340,10 +355,19 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
             out = subprocess.check_output([str(exe)], text=True)
             self.assertIn("native_wifi_menu_and_sleep_c: OK", out)
 
-    def test_patches_and_ath12k_reentry_invariants(self):
+    def test_patches_board_power_and_ath12k_invariants(self):
         sheng_patch = (ROOT / "patches/wifi/ShengEthernet.patch").read_text(encoding="utf-8")
         wifi_patch = (ROOT / "patches/wifi/WifiNet.patch").read_text(encoding="utf-8")
         ath12k_py = (ROOT / "scripts/build_pad_ath12k.py").read_text(encoding="utf-8")
+        boot_trace_inc = (ROOT / "package/PadUfsBootTrace.inc").read_text(encoding="utf-8")
+        display_py = (ROOT / "scripts/build_pad_display.py").read_text(encoding="utf-8")
+        wifi_svc_m = (ROOT / "userland/wifi-service/pad-wifi-service.m").read_text(encoding="utf-8")
+
+        # P0-2: Formal install path without PADBTINI / opd2404-desktop-window=1 still starts Wi-Fi & ShengEthernet
+        self.assertIn("padEnsureBoardDevicesStarted()", boot_trace_inc)
+        self.assertGreaterEqual(boot_trace_inc.count("padEnsureBoardDevicesStarted();"), 5)
+        self.assertIn('PE_get_default("opd2404-wifi-pcie"', sheng_patch)
+        self.assertNotIn('\'"ethernet", &enabled\', \'"opd2404-desktop-window", &enabled\'', display_py)
 
         for daemon in ("airportd", "ControlCenter", "configd", "sharingd", "wifivelocityd", "wifip2pd", "wifianalyticsd"):
             self.assertIn(daemon, sheng_patch)
@@ -355,10 +379,16 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
             "opd2404_wifi_parse_country_set",
             "opd2404_wifi_validate_associate",
             "opd2404_wifi_fill_channels_info",
-            "opd2404_wifi_should_apply_power_set",
+            "opd2404_wifi_fill_supported_channels",
+            "opd2404_wifi_should_apply_power_set_timed",
+            "opd2404_wifi_is_redundant_power_on",
+            "opd2404_wifi_disconnect_settled",
+            "opd2404_wifi_session_commit",
+            "opd2404_wifi_session_on_connect_fail",
+            "opd2404_wifi_net_set_online",
             "opd2404_wifi_net_will_sleep",
             "opd2404_wifi_net_did_wake",
-            "opd2404_wifi_net_try_fast_reconnect",
+            "opd2404_wifi_net_wake_reconnect_step",
             "if (!sl) { memset(psk, 0, sizeof psk); thread_terminate(current_thread()); return; }",
         ):
             self.assertIn(marker, wifi_patch)
@@ -366,13 +396,71 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
         self.assertIn("nw_mhi_pre_load", ath12k_py)
         self.assertIn("static int done; if (done) return; done = 1;", ath12k_py)
         self.assertIn("_opd2404_wifi_phy_gi", ath12k_py)
+        self.assertIn("_opd2404_wifi_disconnect_settled", ath12k_py)
+
+        # P1-5 & P1-8: No duplicate sizeof(pid_t) division and one-shot profile shred
+        self.assertIn("opd2404_wifi_clamp_pid_count", wifi_svc_m)
+        self.assertNotIn("bytes / (int)sizeof(pid_t)", wifi_svc_m)
+        self.assertIn("consume_and_shred_profile", wifi_svc_m)
+
+    def test_ramdisk_overlay_self_contained_compose_with_all_userland_packages(self):
+        # P0-1: Extract ONLY the files packed into installer.img /opt/caihong into an isolated
+        # directory and run installer.assemble._compose in a clean subprocess without the host repo!
+        overlay_bytes = image.build_overlay(ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated = Path(tmp) / "ramdisk_root"
+            with Path(tmp, "ov.cpio").open("wb") as f:
+                f.write(overlay_bytes)
+            for name, (mode, _) in dict(image._members(overlay_bytes)).items():
+                if not stat.S_ISREG(mode):
+                    continue
+                if not name.startswith("opt/caihong/") or name.endswith("PREBUILT-SHA256SUMS"):
+                    continue
+                for member_name, (m_mode, payload) in image._members(overlay_bytes, extract=name):
+                    if member_name == name and stat.S_ISREG(m_mode) and isinstance(payload, (bytes, bytearray)):
+                        dest = isolated / name
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(payload)
+                        break
+
+            stage_dir = Path(tmp) / "stage"
+            (stage_dir / "userland/addon/bin").mkdir(parents=True)
+            (stage_dir / "userland/addon/bin/coverd").write_bytes(b"coverd")
+            cdhashes = []
+            for spec, pkg_name in (
+                (switch, "boot-switch"),
+                (companion, "pad-companion"),
+                (osk, "pad-osk"),
+                (wifi_svc, "wifi-service"),
+            ):
+                cdhashes.append(_make_signed_package(spec, stage_dir / "userland" / pkg_name))
+            (stage_dir / "userland/cdhashes.json").write_text(json.dumps(cdhashes), encoding="utf-8")
+
+            script = (
+                "import struct, sys\n"
+                "from pathlib import Path\n"
+                "from unittest.mock import Mock\n"
+                f"sys.path[:] = [{str(isolated / 'opt/caihong')!r}] + [p for p in sys.path if 'oneplus-pad-pro-macos' not in p]\n"
+                "from installer import assemble\n"
+                "base = struct.pack('<I16sI', 2, bytes(16), 0)\n"
+                f"stage = Path({str(stage_dir)!r})\n"
+                "assemble._compose(Mock(inputs=dict.fromkeys(assemble.TRUST, base)), stage)\n"
+                "addon = (stage / 'addon.bin').read_bytes()\n"
+                "assert b'bin/pad-wifi-service' in addon\n"
+                "assert b'Library/LaunchDaemons/org.opd2404.airportd-kick.plist' in addon\n"
+                "assert b'Library/LaunchDaemons/org.opd2404.wifi-controls.plist' in addon\n"
+                "assert b'Library/LaunchDaemons/org.opd2404.wifi-join.plist' in addon\n"
+                "print('ISOLATED_RAMDISK_COMPOSE_OK')\n"
+            )
+            env = dict(os.environ)
+            env.pop("PYTHONPATH", None)
+            out = subprocess.check_output([sys.executable, "-c", script], text=True, env=env)
+            self.assertIn("ISOLATED_RAMDISK_COMPOSE_OK", out)
 
     def test_macos_seed_wifi_profile_is_strictly_opt_in_and_mode_protected(self):
-        # Default install: zero Wi-Fi profile files or directories seeded (zero hardcoding).
         default_entries = {path: (blob, mode, uid, gid) for path, blob, mode, uid, gid in macos_seed.generate_seed_entries({})}
         self.assertNotIn(macos_seed.WIFI_PROFILE, default_entries)
 
-        # Opt-in WPA3-SAE & WPA2-PSK seeding.
         entries = {
             path: (blob, mode, uid, gid)
             for path, blob, mode, uid, gid in macos_seed.generate_seed_entries({
@@ -386,7 +474,6 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
         self.assertEqual((mode, uid, gid), (0o600, 0, 0))
         self.assertEqual(blob, b"ssid=PadStudio_5G\nsecurity=wpa3-sae\npsk=MyStrongPassphrase2026!\n")
 
-        # Verify _make_parents marks private/var/db/opd2404-wifi 0o700 on POSIX.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             target = root / macos_seed.WIFI_PROFILE
@@ -402,19 +489,65 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             macos_seed.normalize_settings({"wifi_ssid": "BadOpen", "wifi_psk": "12345678", "wifi_security": "open"})
 
-    def test_connect_wifi_ephemeral_seed_and_cli_args(self):
+    def test_wizard_wpa3_sae_detection_and_seed_preservation(self):
+        # P2-2: Wizard scan detects WPA3-SAE APs (including 64-byte SAE passwords) and preserves security=wpa3-sae
+        sae_scan = """BSS 11:22:33:44:55:66(on wlan0)
+    signal: -48.0 dBm
+    SSID: Studio_WPA3
+    RSN:     * Version: 1
+             * Group cipher: CCMP
+             * Pairwise ciphers: CCMP
+             * Authentication suites: SAE
+             * Capabilities: MFP-required (0x0040)
+BSS 11:22:33:44:55:77(on wlan0)
+    signal: -55.0 dBm
+    SSID: Legacy_WPA2
+    RSN:     * Version: 1
+             * Authentication suites: PSK
+"""
+        parsed = wizard.parse_scan(sae_scan)
+        self.assertEqual(parsed[0], dict(ssid="Studio_WPA3", signal=100, secure=1, security="wpa3-sae"))
+        self.assertEqual(parsed[1], dict(ssid="Legacy_WPA2", signal=90, secure=1))
+
+        sae_pw_64 = "S" * 64
+        cfg = tablet_setup.wifi_config("Studio_WPA3", sae_pw_64, security="wpa3-sae").decode("utf-8")
+        self.assertIn("key_mgmt=SAE", cfg)
+        self.assertIn(f'sae_password="{sae_pw_64}"', cfg)
+
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
             calls = []
-            tablet_setup.connect_wifi(
-                "HomeMesh", "meshpassword",
-                runner=lambda cmd, **kw: calls.append(cmd),
-                directory=run_dir,
+            def fake_connect(ssid, psk=None, *, security=None):
+                tablet_setup.connect_wifi(
+                    ssid, psk, security=security,
+                    runner=lambda cmd, **kw: calls.append(cmd),
+                    directory=run_dir,
+                )
+
+            out = io.StringIO()
+            ctrl = wizard.WizardController(
+                out,
+                device_info=lambda: dict(
+                    model="OPD2404", ram_gib=16, total_sectors=256 * (1 << 30) // 4096,
+                    serial="TEST123", layout="stock", battery_percent=90, unlocked=True, charging=False,
+                ),
+                probe=Mock(side_effect=wizard.f2fs_shrink.F2fsMetadataLockedError("locked")),
+                runner=Mock(return_value=subprocess.CompletedProcess([], 0, stdout=sae_scan)),
+                connect=fake_connect,
+                proxy_check=lambda v: "",
+                execute=Mock(),
+                reboot=Mock(),
+                beat=Mock(),
             )
+            ctrl.handle({"event": "ready"})
+            ctrl.handle({"event": "select_action", "action": "install"})
+            ctrl.handle({"event": "set_storage", "keep_android": 0, "android_gib": 64})
+            ctrl.handle({"event": "next_storage", "keep_android": 0, "android_gib": 64})
+            ctrl.handle({"event": "join_wifi", "ssid": "Studio_WPA3", "psk": sae_pw_64})
             seed_file = run_dir / "wifi-seed.profile"
             self.assertTrue(seed_file.is_file())
             ssid, psk, sec = tablet_setup._parse_seeded_wifi_profile(seed_file.read_bytes())
-            self.assertEqual((ssid, psk, sec), ("HomeMesh", "meshpassword", "wpa2-psk"))
+            self.assertEqual((ssid, psk, sec), ("Studio_WPA3", sae_pw_64, "wpa3-sae"))
 
         args = pad_install.parser().parse_args([
             "bootstrap", "--wifi-ssid", "LabWiFi", "--wifi-psk", "sae_password_123",

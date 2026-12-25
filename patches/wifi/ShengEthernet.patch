@@ -290,7 +290,7 @@
  }
  // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
  extern "C" ifnet_t sheng_ethernet_ifnet(void)
-@@ -347,6 +485,20 @@
+@@ -347,11 +485,37 @@
      return controller ? controller->bsdIfnet() : nullptr;
  }
  
@@ -311,3 +311,23 @@
  // The board entry (LegacyDisplayProbe.cpp's late probes), macOS only: ethernet=1.
  extern "C" void sheng_ethernet_probe(void)
  {
+-    unsigned enabled = 0;
+-    if (!PE_parse_boot_argn("ethernet", &enabled, sizeof enabled) || enabled != 1) return;
++    unsigned ethArg = 1u;
++    if (PE_parse_boot_argn("ethernet", &ethArg, sizeof ethArg) && ethArg == 0u) return;
++    unsigned wifiPcie = 0u, desktopWin = 0u, ethExplicit = 0u;
++    const bool boardWifi = (PE_get_default("opd2404-wifi-pcie", &wifiPcie, sizeof wifiPcie) ||
++                            PE_parse_boot_argn("opd2404-wifi-pcie", &wifiPcie, sizeof wifiPcie)) &&
++                           wifiPcie >= 2u && wifiPcie <= 4u;
++    const bool legacyDesktop = PE_parse_boot_argn("opd2404-desktop-window", &desktopWin, sizeof desktopWin) &&
++                               desktopWin == 1u;
++    const bool explicitEth = PE_parse_boot_argn("ethernet", &ethExplicit, sizeof ethExplicit) &&
++                             ethExplicit == 1u;
++    if (!boardWifi && !legacyDesktop && !explicitEth) return;
++    static volatile uint32_t probeStarted;
++    if (__atomic_exchange_n(&probeStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+     thread_t thread = nullptr;
+-    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++    else __atomic_store_n(&probeStarted, 0u, __ATOMIC_RELEASE);
+ }
