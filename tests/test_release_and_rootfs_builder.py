@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import stat
 import struct
@@ -18,7 +19,7 @@ from unittest.mock import patch
 from installer import prebuilt
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import build_pad_osk as osk, build_pad_release as release, build_pad_wifi_service as wifi_svc
-from tests.synthetic_fixtures import make_valid_adt_template, pack_adt_prop
+from tests.synthetic_fixtures import make_supplicant, make_valid_adt_template, pack_adt_prop
 from tests.test_osk_and_bare_tablet_seed import signed_package
 from tools import build_installer_img as image, build_installer_rootfs as fs
 
@@ -285,6 +286,7 @@ class ReleaseTests(TempCase):
         super().setUp()
         adt_bytes, slots = make_valid_adt_template()
         self.put("addon/bin/coverd", mode=0o755)
+        make_supplicant(self.root / "addon", interval=30)
         self.put("core/" + release.KIT + "/fileset_segmented.py")
         self.put("core/" + release.KIT + "/unrelated.o")
         self.put("core/" + release.PROFILE, b"[kernel.prelink]\nroots=[]\n")
@@ -333,6 +335,12 @@ class ReleaseTests(TempCase):
                      "host_tools/lzfse", "host_tools/mkapfs", "host_tools/apfsck"):
             self.assertTrue((dest / name).is_file(), name)
         self.assertFalse(list(dest.rglob("unrelated.o")))
+        job = dest / "userland/addon" / prebuilt.WIFI_SUPPLICANT[-1]
+        self.assertEqual(plistlib.loads(job.read_bytes())["ThrottleInterval"], 1)
+        (self.root / "addon" / prebuilt.WIFI_SUPPLICANT[0]).unlink()
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "unixnu-wpa_supplicant"):
+            release.build_release(**dict(self.args, output=self.root / "no-supplicant"))
+        make_supplicant(self.root / "addon")
         # 跨包一致性门禁：旧版本 installer.img 或漏传 wifi-service 必须被拦截
         stale_img = self.root / "stale-installer.img"
         image.build_installer_img(self.put("Image"), stale_img, gzip_overlay=True, version="1.2.2")

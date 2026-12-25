@@ -422,13 +422,25 @@ def _prelink(plan, stage):
         raise ValueError("预链接未产生内核")
 
 
+def _requires_board_inputs(plan):
+    return bool(
+        plan.require_device_inputs
+        or (plan.root_device and plan.root_device.is_block_device())
+        or (plan.boot_device and plan.boot_device.is_block_device())
+    )
+
+
 def _compose(plan, stage):
-    """流式写 NGPUADD2，回填每个文件的压缩长度。"""
+    require_board_userland(stage / "userland")
+    if _requires_board_inputs(plan):
+        device_firmware.require_wifi_firmware(stage / "vendor/addon")
+    _compose_components(plan.inputs, stage)
+
+
+def _compose_components(inputs, stage):
+    """校验组件签名，流式写 NGPUADD2 并合并对应的 trustcache。"""
     import zlib
 
-    require_board_userland(stage / "userland")
-    if plan.require_device_inputs:
-        device_firmware.require_wifi_firmware(stage / "vendor/addon")
     entries = {}
     for base in (stage / "userland/addon", stage / "vendor/addon"):
         for source in base.rglob("*"):
@@ -482,7 +494,7 @@ def _compose(plan, stage):
             out.seek(end)
         out.seek(0)
         out.write(struct.pack("<8sIIQ", b"NGPUADD2", len(entries), 0, end))
-    merge_compacted_trustcache([plan.inputs[k] for k in TRUST], hashes, stage / "trustcache")
+    merge_compacted_trustcache([inputs[k] for k in TRUST], hashes, stage / "trustcache")
 
 
 def _walk_adt(data, start, path=(), nodes=None):
@@ -661,11 +673,7 @@ def _stamp(plan, stage):
                 raise ValueError(f"ADT 身份槽位无效 {name}")
             adt[start:end] = raw
 
-    require_hw = bool(
-        plan.require_device_inputs
-        or (plan.root_device and plan.root_device.is_block_device())
-        or (plan.boot_device and plan.boot_device.is_block_device())
-    )
+    require_hw = _requires_board_inputs(plan)
     nodes = {}
     valid_adt = False
     try:

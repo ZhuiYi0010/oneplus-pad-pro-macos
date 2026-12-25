@@ -173,15 +173,16 @@ def _is_blank_zeroed_partition(node: Path, *, max_bytes: int = 128 * MIB) -> boo
     """只读核查不可挂载的 metadata 分区是否整块全为零字节（例如上一事务已执行 blkdiscard 后中断重启）。"""
     try:
         with Path(node).open("rb") as stream:
-            total = 0
-            while True:
-                chunk = stream.read(MIB)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes or any(chunk):
+            remaining = stream.seek(0, os.SEEK_END)
+            if not 0 < remaining <= max_bytes:
+                return False
+            stream.seek(0)
+            while remaining:
+                chunk = stream.read(min(remaining, MIB))
+                if not chunk or any(chunk):
                     return False
-            return total > 0
+                remaining -= len(chunk)
+            return not stream.read(1)
     except OSError:
         return False
 

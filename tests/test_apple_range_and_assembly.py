@@ -22,6 +22,7 @@ from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
 from tests.synthetic_fixtures import (
+    make_board_userland,
     make_valid_adt_template,
     make_valid_gmu_fw,
     make_valid_nt36532_fw,
@@ -307,7 +308,7 @@ class AppleTests(unittest.TestCase):
         (dirs["kernel"] / "mach.native").write_bytes(b"native")
         (userland / "addon").mkdir()
         (userland / "addon/app").write_bytes(b"app")
-        (userland / "cdhashes.json").write_text(json.dumps(["ef" * 20]))
+        make_board_userland(userland)
         release, cache, vendor = [self.base / n for n in ("release", "cache", "vendor")]
         cache.mkdir()
         vendor.mkdir()

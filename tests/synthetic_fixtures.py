@@ -1,9 +1,33 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """符合内核驱动与发布审计真实二进制协议的最小合成测试夹具。"""
 
+import json
+import plistlib
 import struct
 
-from installer import assemble, device_firmware
+from installer import assemble, device_firmware, prebuilt
+
+
+def make_supplicant(addon, *, interval=1):
+    binary, config, daemon = (addon / name for name in prebuilt.WIFI_SUPPLICANT)
+    for path in (binary, config, daemon):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"fixture-supplicant")
+    binary.chmod(0o755)
+    config.write_bytes(b"update_config=0\n")
+    daemon.write_bytes(plistlib.dumps({"Label": "org.unixnu.wifi.supplicant",
+                                      "ThrottleInterval": interval}))
+
+
+def make_board_userland(root):
+    from scripts import build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service
+    from tests.test_osk_and_bare_tablet_seed import signed_package
+
+    make_supplicant(root / "addon")
+    modules = (build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service)
+    hashes = [signed_package(module, root / name)
+              for name, module in zip(prebuilt.BOARD_PACKAGES, modules, strict=True)]
+    (root / "cdhashes.json").write_text(json.dumps(hashes), encoding="utf-8")
 
 
 def pack_adt_prop(name: str, val: bytes) -> bytes:

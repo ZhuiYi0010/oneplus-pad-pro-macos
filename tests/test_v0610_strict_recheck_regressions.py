@@ -26,6 +26,7 @@ from installer import (
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
 from tests.synthetic_fixtures import (
+    make_board_userland,
     make_valid_adt_template,
     make_valid_gmu_fw,
     make_valid_nt36532_fw,
@@ -85,9 +86,7 @@ class StrictRecheckRegressionTests(unittest.TestCase):
         )
         (stages["userland"] / "addon/bin").mkdir(parents=True)
         (stages["userland"] / "addon/bin/initd").write_bytes(b"bin")
-        (stages["userland"] / "cdhashes.json").write_text(json.dumps(["aa" * 20]), encoding="utf-8")
-        (stages["userland"] / "wifi-service").mkdir()
-        (stages["userland"] / "wifi-service/pad-wifi-service").write_bytes(b"stub")
+        make_board_userland(stages["userland"])
         prebuilt.pack_release(stages, rel_staging, version="0.6.11")
         orig_which = shutil.which
 

@@ -19,6 +19,7 @@ from installer import assemble, macos_seed, tablet_setup, wizard_controller as w
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import build_pad_osk as osk, build_pad_wifi_service as wifi_svc
 from scripts import pad_install, stage_pad_dualmode as stage
+from tests.synthetic_fixtures import make_supplicant
 from tests.test_osk_and_bare_tablet_seed import signed_package as _make_signed_package
 from tools import build_installer_img as image
 
@@ -426,6 +427,7 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
             stage_dir = Path(tmp) / "stage"
             (stage_dir / "userland/addon/bin").mkdir(parents=True)
             (stage_dir / "userland/addon/bin/coverd").write_bytes(b"coverd")
+            make_supplicant(stage_dir / "userland/addon")
             cdhashes = []
             for spec, pkg_name in (
                 (switch, "boot-switch"),
@@ -444,7 +446,7 @@ class NativeWifiMenuAndSleepTests(unittest.TestCase):
                 "from installer import assemble\n"
                 "base = struct.pack('<I16sI', 2, bytes(16), 0)\n"
                 f"stage = Path({str(stage_dir)!r})\n"
-                "assemble._compose(Mock(inputs=dict.fromkeys(assemble.TRUST, base)), stage)\n"
+                "assemble._compose(Mock(inputs=dict.fromkeys(assemble.TRUST, base), require_device_inputs=False, root_device=None, boot_device=None), stage)\n"
                 "addon = (stage / 'addon.bin').read_bytes()\n"
                 "assert b'bin/pad-wifi-service' in addon\n"
                 "assert b'Library/LaunchDaemons/org.opd2404.airportd-kick.plist' in addon\n"
@@ -567,9 +569,9 @@ BSS 11:22:33:44:55:77(on wlan0)
             for plist_rel in wifi_svc.RESOURCES:
                 self.assertEqual(files[plist_rel][0], 0o644)
 
-            (root / "userland/cdhashes.json").write_bytes(b"[]")
+            (root / "userland/cdhashes.json").write_text(json.dumps(hashes), encoding="utf-8")
             base = struct.pack("<I16sI", 2, bytes(16), 0)
-            assemble._compose(Mock(inputs=dict.fromkeys(assemble.TRUST, base)), root)
+            assemble._compose_components(dict.fromkeys(assemble.TRUST, base), root)
             cache = (root / "trustcache").read_bytes()
             count, _, _, _, offset = struct.unpack_from("<5I", cache)
             self.assertEqual(count, 4)
