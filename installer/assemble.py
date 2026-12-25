@@ -388,6 +388,43 @@ def _prelink_file(stage, relative):
     raise ValueError(f"缺少预链接文件 {relative}")
 
 
+BOARD_PRELINK_EXTRA_ROOTS = (
+    "com.apple.driver.IOBluetoothHIDDriver",
+    "com.apple.driver.AppleCredentialManager",
+    "com.apple.driver.FairPlayIOKit",
+    "com.apple.IOTextEncryptionFamily",
+    "com.apple.kec.Compression",
+    "com.apple.kext.triggers",
+    "com.apple.filesystems.smbfs",
+    "com.apple.driver.AppleUSBAudio",
+    "com.apple.driver.AppleUSBCardReader",
+    "com.apple.driver.AppleUSBMassStorageInterfaceNub",
+    "com.apple.iokit.IOSCSIMultimediaCommandsDevice",
+    "com.apple.iokit.IOSCSIReducedBlockCommandsDevice",
+    "com.apple.iokit.SCSITaskUserClient",
+    "com.apple.filesystems.cd9660",
+    "com.apple.filesystems.udf",
+    "com.apple.driver.AppleHIDALSService",
+    "com.apple.driver.AppleHIDMouse",
+    "com.apple.driver.AppleUSBHIDMouse",
+    "com.apple.driver.AppleUSBMergeNub",
+    "com.apple.driver.usb.AppleUSBHostBillboardDevice",
+    "com.apple.driver.usb.AppleUSBHostDeviceSupport",
+    "com.apple.driver.usb.AppleUSBHostiOSDevice",
+    "com.apple.driver.usb.networking",
+    "com.apple.driver.usb.cdc",
+    "com.apple.driver.usb.cdc.ecm",
+    "com.apple.driver.usb.cdc.ncm",
+    "com.apple.driver.usb.ethernet.asix",
+    "com.apple.driver.usb.realtek8153patcher",
+    "com.apple.iokit.IOUserEthernet",
+    "com.apple.macos.driver.AppleUSBEthernetHost",
+    "com.apple.driver.usb.cdc.acm",
+    "com.apple.driver.usb.serial",
+    "com.apple.iokit.IOVideoFamily",
+)
+
+
 def _prelink(plan, stage):
     cache = plan.inputs["KernelCache"]
     spec = BOARD["kernel"]["prelink"]
@@ -400,6 +437,10 @@ def _prelink(plan, stage):
     profile = _prelink_file(stage, Path("profiles/os") / BOARD["board"]["os_profile"] / "profile.toml")
     with profile.open("rb") as stream:
         defaults = tomllib.load(stream)["kernel"]["prelink"]
+    roots = list(defaults["roots"])
+    for extra_root in BOARD_PRELINK_EXTRA_ROOTS:
+        if extra_root not in roots:
+            roots.append(extra_root)
     natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
     if len(natives) != 1:
         raise ValueError("内核包需要唯一的 mach.* 原生内核")
@@ -415,7 +456,7 @@ def _prelink(plan, stage):
     cmd = [sys.executable, script, "--kernel", natives[0], "--prelinked", cache,
            "--slide=0", "--page-size", str(BOARD["arch"]["page_size"]),
            "--early-security-init", spec["early_security_init"]]
-    for name in defaults["roots"]:
+    for name in roots:
         cmd.extend(["--root", name])
     subprocess.run([*cmd, "--output", stage / "kernel.macho"], check=True, cwd=tree)
     if not (stage / "kernel.macho").is_file():

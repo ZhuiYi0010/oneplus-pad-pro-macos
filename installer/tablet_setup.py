@@ -18,7 +18,8 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import apple_inputs, assemble, baseline, device_firmware, executor, f2fs_shrink, layout, macos_seed, prebuilt
+from installer import (apple_inputs, assemble, baseline, boot_slot, device_firmware, executor,
+                       f2fs_shrink, layout, macos_seed, prebuilt)
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -489,6 +490,39 @@ class LocalDisk:
         if name not in ("metadata", "userdata"):
             raise ValueError("禁止清除该分区")
         _run("blkdiscard", self.node(name))
+
+    def mark_boot_slot_successful(self, slot: str) -> bool:
+        if not (DISK.is_block_device() and (RUN / "abl-cmdline").is_file()):
+            return False
+        norm_slot = baseline.normalize_slot(slot)
+        boot_name = f"boot_{norm_slot}"
+        part_node = self.node(boot_name)
+        esp_node = self.node("unixnu-boot")
+        parent_dev, sector, expected_part = boot_slot.resolve_sysfs_boot_partition(part_node)
+        was_ro = (_run("blockdev", "--getro", parent_dev) == "1")
+        if was_ro:
+            _run("blockdev", "--setrw", parent_dev)
+        try:
+            with closing(boot_slot.DirectSectorDisk(parent_dev, sector)) as lun_disk:
+                return boot_slot.mark_boot_slot(
+                    lun_disk,
+                    slot=norm_slot,
+                    expected_part=expected_part,
+                    backup_cb=lambda copies: boot_slot.save_copies_to_esp_image(esp_node, copies),
+                )
+        except boot_slot.BootSlotDamagedError as exc:
+            boot_slot.record_hold_on_damage(exc)
+            raise
+        except Exception as exc:
+            print(f"WARNING: 未能将 {boot_name} 标记为启动成功（{exc}）；安装已完成，若连续启动 7 次后停在 Fastboot，"
+                  f"请运行 fastboot --set-active={norm_slot} && fastboot reboot", flush=True)
+            return False
+        finally:
+            os.sync()
+            if was_ro:
+                _run("blockdev", "--setro", parent_dev)
+                if _run("blockdev", "--getro", parent_dev) != "1":
+                    raise RuntimeError(f"引导盘 {parent_dev} 只读锁恢复失败")
 
 
 @contextmanager
@@ -1259,6 +1293,10 @@ class TabletRuntime:
                                                           self.backup / boot.name, original[boot.name],
                                                           slot=self.slot))
         self._record_stage("boot_committed")
+        if hasattr(self.disk, "mark_boot_slot_successful"):
+            tx.step(f"mark_{boot_part}_successful",
+                    lambda: self.disk.mark_boot_slot_successful(self.slot))
+            self._record_stage("boot_slot_marked")
         tx.finish()
 
     def _same_transaction_params(self, incoming: dict) -> bool:

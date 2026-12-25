@@ -243,6 +243,12 @@ def generate(out):
         emit_gamut('padQdcmHdrGamut', hdr_mode)
         lines.append('static constexpr bool padQdcmAvailable = true;')
     else:
+        lines.append('static constexpr uint8_t padQdcmDitherMatrix[16] = {};')
+        for sym in ('padQdcmStdIgcR', 'padQdcmStdIgcG', 'padQdcmStdIgcB',
+                    'padQdcmHdrIgcR', 'padQdcmHdrIgcG', 'padQdcmHdrIgcB'):
+            lines.append(f'static constexpr uint16_t {sym}[257] = {{}};')
+        for sym in ('padQdcmStdGamut', 'padQdcmHdrGamut'):
+            lines.append(f'static constexpr uint16_t {sym}[4913][3] = {{}};')
         lines.append('static constexpr bool padQdcmAvailable = false;')
     out.write_text('\n'.join(lines)+'\n')
 

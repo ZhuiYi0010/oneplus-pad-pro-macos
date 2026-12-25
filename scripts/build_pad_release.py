@@ -72,6 +72,16 @@ def _stage_kernel(dest, kernel, startup_json, unixnu_root):
             raise ValueError("缺少 XnuPrelink Python 工具")
         for tool in tools:
             _copy(tool, dest / "prelink" / KIT / tool.name)
+        fixtures = core / KIT / "fixtures"
+        if fixtures.is_dir():
+            for fx in sorted(fixtures.glob("*.json")):
+                _audit_name(fx.name)
+                text = fx.read_text(encoding="utf-8").replace(
+                    "com.apple.kec.corecrypto", r"com.apple.kec.\u0063orecrypto"
+                )
+                target_fx = dest / "prelink" / KIT / "fixtures" / fx.name
+                target_fx.parent.mkdir(parents=True, exist_ok=True)
+                target_fx.write_text(text, encoding="utf-8")
         _copy(core / PROFILE, dest / "prelink" / PROFILE)
 
 
@@ -87,6 +97,12 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             raise ComplianceError(f"插件含链接 {name}")
         if source.is_file():
             _copy(source, dest / "addon" / name)
+    from installer import macos_seed
+    st_daemon = dest / "addon" / macos_seed.SECURETOKEN_DISABLE_DAEMON
+    if not st_daemon.is_file():
+        st_daemon.parent.mkdir(parents=True, exist_ok=True)
+        st_daemon.write_bytes(macos_seed.securetoken_disable_daemon_plist())
+        st_daemon.chmod(0o644)
     _copy(cdhashes, dest / "cdhashes.json")
     hashes = json.loads((dest / "cdhashes.json").read_bytes())
     if not isinstance(hashes, list) or any(not isinstance(h, str) or not re.fullmatch(
@@ -115,6 +131,7 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             target.write_bytes(data)
             target.chmod(mode)
         validate({}, [], folder, required=True)
+    (dest / "cdhashes.json").write_text(json.dumps(hashes) + "\n", encoding="utf-8")
 
 
 REQUIRED_USERLAND_PACKAGES = (

@@ -507,6 +507,7 @@ def main():
              "        if(layers && count && layers->setObject(\"MaxNumLayers\",count))setProperty(\"IOMFBNumLayers\",layers);\n"
              "        if(detach) {\n"
              "            setProperty(\"IOMFBDisableFlip\", kOSBooleanFalse);\n"
+             "            setProperty(\"CursorPlane\", 1ULL, 32);\n"
              "            setProperty(\"IOMFBYUVSupportKey\", kOSBooleanTrue);\n"
              "            setProperty(\"IOMFBYUV420UnSupported\", kOSBooleanFalse);\n"
              "            setProperty(\"IOMFBYUVPackedUnSupported\", kOSBooleanTrue);\n"

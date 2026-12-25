@@ -482,6 +482,13 @@ def _install(tx):
         _need(t.read_gpt() == _raw(plan.gpt), "提交前 GPT 不匹配")
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, hooked, boot_hash, stock,
                                                            original[stock.name], slot=slot))
+        if hasattr(t, "mark_boot_slot_successful"):
+            def _mark_install_slot():
+                try:
+                    t.mark_boot_slot_successful(slot, backup_dir=folder)
+                except TypeError:
+                    t.mark_boot_slot_successful(slot)
+            tx.step(f"mark_{boot_part}_successful", _mark_install_slot)
     return tx.finish()
 
 
@@ -558,6 +565,13 @@ def _update(tx):
     tx.step("reset_guard", reset_guard)
     if update_boot:
         tx.step(f"commit_{boot_part}", lambda: _commit_boot(t, new, updated, old, original, slot=slot))
+    if hasattr(t, "mark_boot_slot_successful"):
+        def _mark_update_slot():
+            try:
+                t.mark_boot_slot_successful(slot, backup_dir=work / "backup")
+            except TypeError:
+                t.mark_boot_slot_successful(slot)
+        tx.step(f"mark_{boot_part}_successful", _mark_update_slot)
     return tx.finish()
 
 

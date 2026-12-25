@@ -24,9 +24,9 @@ V2_OS_VERSION = (16 << 25) | ((2026 - 2000) << 4) | 8
 SUMS = "PREBUILT-SHA256SUMS"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
-    "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "device_firmware",
-                  "executor", "f2fs_shrink", "host", "layout", "macos_seed", "prebuilt", "state",
-                  "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
+    "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "boot_slot",
+                  "device_firmware", "executor", "f2fs_shrink", "host", "layout", "macos_seed",
+                  "prebuilt", "state", "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
                 "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion",
                 "build_pad_osk", "build_pad_wifi_service"),

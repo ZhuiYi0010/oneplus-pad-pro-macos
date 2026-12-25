@@ -36,3 +36,7 @@ upstream-macos-materialize-library-apple.patch
 opd2404-repair-roleaccount-staging.patch
 upstream-native-rodata-segment.patch
 opd2404-pmap-batch-wimg-flush.patch
+upstream-jetsam-thread-wake-guard.patch
+upstream-kqueue-wl-discover-only.patch
+upstream-prelinked-corecrypto-start.patch
+upstream-rootvnode-union-refcount.patch

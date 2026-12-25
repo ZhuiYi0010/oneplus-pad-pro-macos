@@ -23,6 +23,7 @@ mkdir -p /run/caihong
 DISK=/dev/sda
 restart() {
     sync
+    while [ -f /run/installer-hold ]; do sleep 60; done
     blockdev --setro "$DISK" 2>/dev/null || :
     if [ -f /run/installer-host ] || [ ! -f /run/caihong/wifi ]; then
         reboot-bootloader || reboot -f bootloader

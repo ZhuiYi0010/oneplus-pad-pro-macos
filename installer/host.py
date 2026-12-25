@@ -13,8 +13,8 @@ import time
 from uuid import uuid4
 
 from scripts import pad_device_identity
-from . import boot_guard
-from .baseline import android_ota_snapshot_pending, inspect_android_ota_snapshot
+from . import boot_guard, boot_slot
+from .baseline import android_ota_snapshot_pending, inspect_android_ota_snapshot, normalize_slot
 from .layout import GIB, SECTOR, START, region_sizes
 from .state import file_sha256
 
@@ -616,3 +616,82 @@ class HostTransport:
     def switch(self, target, no_reboot):
         command = "sh -s -- next " + target + (" --no-reboot" if no_reboot else "")
         self._shell(command, input=SWITCH.read_bytes().replace(b"\r\n", b"\n"))
+
+    def mark_boot_slot_successful(self, slot: str, *, backup_dir: Path | None = None) -> bool:
+        self.require_recovery()
+        norm_slot = normalize_slot(slot)
+        boot_name = f"boot_{norm_slot}"
+        node = self._check_target(boot_name)
+        part_dev = Path(node).name
+        m = re.fullmatch(r"(sd[a-z]+)(\d+)", part_dev)
+        if not m:
+            print(f"WARNING: 跳过 {boot_name} 启动成功标记（非标准 UFS 分区节点 {node}）", flush=True)
+            return False
+        parent_name, fallback_partn = m[1], int(m[2])
+        parent_dev = f"/dev/block/{parent_name}"
+
+        class _AdbSectorDisk:
+            def __init__(self, host_tx, dev_path: str, sector_bytes: int):
+                self.tx = host_tx
+                self.dev = dev_path
+                self.sector = sector_bytes
+
+            def read(self, lba: int, count: int) -> bytes:
+                data = self.tx._shell(
+                    f"dd if={self.dev} bs={self.sector} skip={lba} count={count} status=none"
+                )
+                if len(data) != count * self.sector:
+                    raise ValueError(f"远端扇区 {lba} 读取不完整")
+                return data
+
+            def write(self, lba: int, data: bytes) -> None:
+                if not data or len(data) % self.sector != 0:
+                    raise ValueError("远端扇区写入长度未对齐")
+                count = len(data) // self.sector
+                self.tx._shell(
+                    f"dd of={self.dev} bs={self.sector} seek={lba} count={count} conv=notrunc,fsync status=none",
+                    input=data,
+                )
+
+            def flush(self) -> None:
+                self.tx._shell("sync")
+
+        try:
+            uevent = dict(
+                line.split("=", 1)
+                for line in self._text(f"cat /sys/class/block/{part_dev}/uevent").splitlines()
+                if "=" in line
+            )
+            part_num = int(uevent.get("PARTN") or fallback_partn)
+            sector = int(self._text(f"cat /sys/class/block/{parent_name}/queue/logical_block_size"))
+            start_512 = int(self._text(f"cat /sys/class/block/{part_dev}/start"))
+            size_512 = int(self._text(f"cat /sys/class/block/{part_dev}/size"))
+            if start_512 <= 0 or size_512 <= 0 or (start_512 * 512) % sector or (size_512 * 512) % sector:
+                raise ValueError(f"{part_dev} 扇区边界未按 {sector} 对齐")
+            first_lba = (start_512 * 512) // sector
+            last_lba = first_lba + (size_512 * 512) // sector - 1
+
+            def _save_host_backup(copies):
+                if backup_dir is None:
+                    return
+                dst = Path(backup_dir) / "boot-lun-gpt"
+                dst.mkdir(parents=True, exist_ok=True)
+                for lba, blob in (run for copy in copies for run in copy.runs()):
+                    p = dst / f"sector-{lba}.bin"
+                    p.write_bytes(blob)
+                    if p.read_bytes() != blob:
+                        raise ValueError(f"主机端 GPT 扇区备份 {p.name} 校验失败")
+
+            remote_disk = _AdbSectorDisk(self, parent_dev, sector)
+            return boot_slot.mark_boot_slot(
+                remote_disk,
+                slot=norm_slot,
+                expected_part=(part_num, first_lba, last_lba),
+                backup_cb=_save_host_backup,
+            )
+        except boot_slot.BootSlotDamagedError:
+            raise
+        except Exception as exc:
+            print(f"WARNING: 未能将 {boot_name} 标记为启动成功（{exc}）；安装已完成，若连续启动 7 次后停在 Fastboot，"
+                  f"请运行 fastboot --set-active={norm_slot} && fastboot reboot", flush=True)
+            return False
