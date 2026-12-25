@@ -2428,6 +2428,16 @@ static void padEnsureBoardDevicesStarted(void)
     for (unsigned index = 0; arm_vm_outside_range(index, &base, &end); ++index) {
         padOutsideEligibleBytes += end - base;
     }
+    // A750 startup shares RPMh with Wi-Fi and is independent of storage tracing.
+    unsigned gpuClocks = 0;
+    if (PE_parse_boot_argn("opd2404-a750-clock-observe", &gpuClocks, sizeof(gpuClocks)) && gpuClocks == 1) {
+        __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
+        thread_t gpuThread = THREAD_NULL;
+        if (kernel_thread_start(padObserveA750Clocks, nullptr, &gpuThread) == KERN_SUCCESS)
+            thread_deallocate(gpuThread);
+        else
+            __atomic_store_n(&padA750Clocks.status, -3, __ATOMIC_RELEASE);
+    }
     unsigned wifi = 0;
     if ((PE_get_default("opd2404-wifi-pcie", &wifi, sizeof(wifi)) ||
          PE_parse_boot_argn("opd2404-wifi-pcie", &wifi, sizeof(wifi))) &&
@@ -2486,11 +2496,6 @@ extern "C" void native_ufs_pad_start_boot_trace(void)
     padTraceFirst = traceFirst;
     __atomic_store_n(&padTraceToken, sample->token, __ATOMIC_RELEASE);
     memcpy(sample->magic, "PADBTR01", sizeof(sample->magic));
-    unsigned gpuClocks = 0;
-    const bool observeGpu = PE_parse_boot_argn("opd2404-a750-clock-observe", &gpuClocks, sizeof(gpuClocks))
-        && gpuClocks == 1;
-    if (observeGpu)
-        __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
     padEnsureWatchdogStarted();
     padEnsureBoardDevicesStarted();
     padSampleBootTrace(sample, 1);
@@ -2505,13 +2510,6 @@ extern "C" void native_ufs_pad_start_boot_trace(void)
          PE_parse_boot_argn("opd2404-panel-register-trace", &panelTrace, sizeof(panelTrace))) &&
         panelTrace == 1 && kernel_thread_start(padWatchPanelRegisters, nullptr, &thread) == KERN_SUCCESS)
         thread_deallocate(thread);
-    thread = THREAD_NULL;
-    if (observeGpu) {
-        if (kernel_thread_start(padObserveA750Clocks, nullptr, &thread) == KERN_SUCCESS)
-            thread_deallocate(thread);
-        else
-            __atomic_store_n(&padA750Clocks.status, -3, __ATOMIC_RELEASE);
-    }
     thread = THREAD_NULL;
     if (PadGunyahWatchdog::diagnosticWindowSeconds() &&
         kernel_thread_start(padWatchDisplayWait, nullptr, &thread) == KERN_SUCCESS)

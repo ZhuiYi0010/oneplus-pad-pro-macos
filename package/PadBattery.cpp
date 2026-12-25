@@ -143,6 +143,13 @@ class CaihongBattery : public IOPMPowerSource {
         OSSafeReleaseNULL(key);
         OSSafeReleaseNULL(s);
     }
+    void clearReading(const char *name) {
+        if (properties && properties->getObject(name)) {
+            properties->removeObject(name);
+            settingsChangedSinceUpdate = true;
+        }
+        removeProperty(name);
+    }
 public:
     void attachPack(const int32_t *v, uint32_t valid) {
         if (pack0) { pack0->refresh(v, valid); return; }
@@ -178,18 +185,23 @@ public:
         if (fullCap) {
             number("AppleRawMaxCapacity", fullCap);
             number("NominalChargeCapacity", fullCap);
+        } else {
+            clearReading("AppleRawMaxCapacity");
+            clearReading("NominalChargeCapacity");
         }
         if (designCap) number("DesignCapacity", designCap);
+        else clearReading("DesignCapacity");
         if (fullCap && designCap) {
             uint64_t pct = (static_cast<uint64_t>(v[Full]) * 100ULL + static_cast<uint64_t>(v[DesignCapacity]) / 2ULL) /
                            static_cast<uint64_t>(v[DesignCapacity]);
             if (pct > 100) pct = 100;
             number("MaximumCapacityPercent", static_cast<uint32_t>(pct));
-        }
+        } else clearReading("MaximumCapacityPercent");
         // PMIC GLINK reports centi-Celsius (e.g. 2300 = 23.00 C); IOPMPowerSource expects deci-Kelvin (2962 = 296.2 K).
-        if (v[Temperature] >= -4000 && v[Temperature] <= 12000)
+        if ((valid & (1u << Temperature)) && v[Temperature] >= -4000 && v[Temperature] <= 12000)
             number("Temperature", static_cast<uint32_t>((v[Temperature] + 27315) / 10));
-        if (valid & (1u << UsbLimit)) setExternalChargeCapable(online && v[UsbLimit] > 0);
+        else clearReading("Temperature");
+        setExternalChargeCapable(online && (valid & (1u << UsbLimit)) && v[UsbLimit] > 0);
         number("BatteryPackCount", 1);
         const char *battSerial = padBatterySerial();
         string("Serial", battSerial);
@@ -228,14 +240,9 @@ public:
         const bool haveChg = opd2404_charger_state(&chg);
         if (online) {
             const uint32_t usbMv = (valid & (1u << UsbVoltage)) && v[UsbVoltage] > 0
-                ? static_cast<uint32_t>(v[UsbVoltage] / 1000) : 5000u;
-            uint32_t usbMa = (valid & (1u << UsbLimit)) && v[UsbLimit] > 0
-                ? static_cast<uint32_t>(v[UsbLimit] / 1000) : 500u;
-            if ((valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0) {
-                const uint32_t curMa = static_cast<uint32_t>(v[UsbCurrent] / 1000);
-                if (curMa > usbMa) usbMa = curMa;
-            }
-            const uint32_t watts = static_cast<uint32_t>((static_cast<uint64_t>(usbMv) * usbMa + 500000ULL) / 1000000ULL);
+                ? static_cast<uint32_t>(v[UsbVoltage] / 1000) : 0;
+            const uint32_t usbMa = (valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0
+                ? static_cast<uint32_t>(v[UsbCurrent] / 1000) : 0;
             const char *desc = "USB Power Adapter";
             if (haveChg) {
                 switch (chg.mode) {
@@ -254,9 +261,10 @@ public:
                 auto putU32 = [&](const char *k, uint32_t val) {
                     if (OSNumber *n = OSNumber::withNumber(val, 32)) { ad->setObject(k, n); n->release(); }
                 };
-                putU32("Watts", watts ? watts : 1u);
-                putU32("AdapterVoltage", usbMv);
-                putU32("Current", usbMa);
+                if (usbMv) putU32("AdapterVoltage", usbMv);
+                if (usbMa) putU32("Current", usbMa);
+                if (usbMv && usbMa)
+                    putU32("Watts", static_cast<uint32_t>((static_cast<uint64_t>(usbMv) * usbMa + 500000ULL) / 1000000ULL));
                 ad->setObject("IsWireless", kOSBooleanFalse);
                 if (OSString *s = OSString::withCString(desc)) {
                     ad->setObject("Name", s);
@@ -268,8 +276,7 @@ public:
                 ad->release();
             }
         } else {
-            const OSSymbol *adKey = OSSymbol::withCString("AdapterDetails");
-            if (adKey) { removeProperty(adKey); adKey->release(); }
+            clearReading("AdapterDetails");
         }
         if (haveChg) {
             if (OSDictionary *cc = OSDictionary::withCapacity(28)) {
@@ -306,7 +313,7 @@ public:
                 setProperty("CaihongCharger", cc);
                 cc->release();
             }
-        }
+        } else removeProperty("CaihongCharger");
         updateStatus();
         attachPack(v, valid);
     }
