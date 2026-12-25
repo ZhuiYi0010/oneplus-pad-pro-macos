@@ -69,6 +69,11 @@ def stage_osk_into_addon(files, extra_cdhashes, osk_dir, required=False):
     return _stage_signed(files, extra_cdhashes, osk_dir, required, osk, (osk.PLIST,))
 
 
+def stage_wifi_service_into_addon(files, extra_cdhashes, wifi_service_dir, required=False):
+    import build_pad_wifi_service as wifi_svc
+    return _stage_signed(files, extra_cdhashes, wifi_service_dir, required, wifi_svc, wifi_svc.RESOURCES)
+
+
 def upgrade_nvram_proxy(data):
     """Expand volatile CHRP NVRAM bank to 32 KiB with both common and system partitions.
 
@@ -177,6 +182,8 @@ def main() -> None:
     ap.add_argument("--require-companion", action="store_true")
     ap.add_argument("--osk", type=Path, default=ROOT / "out/power-caihong/pad-osk")
     ap.add_argument("--require-osk", action="store_true")
+    ap.add_argument("--wifi-service", type=Path, default=ROOT / "out/power-caihong/wifi-service")
+    ap.add_argument("--require-wifi-service", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
@@ -344,6 +351,9 @@ def main() -> None:
         osk = stage_osk_into_addon(files, extra_cdhashes, args.osk, args.require_osk)
         if osk:
             payload.update(osk_sha256=osk["sha256"], osk_cdhash=osk["cdhash"])
+        wifi_service = stage_wifi_service_into_addon(files, extra_cdhashes, args.wifi_service, args.require_wifi_service)
+        if wifi_service:
+            payload.update(wifi_service_sha256=wifi_service["sha256"], wifi_service_cdhash=wifi_service["cdhash"])
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")

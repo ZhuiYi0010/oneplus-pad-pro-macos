@@ -2,12 +2,13 @@
 #ifdef XNU_PAD_IRIS33
 #include "PadPlatformLock.h"
 #endif
+#include "PadWifiSleep.h"
 struct PadWifiRail { const char *name; uint32_t millivolts; };
 struct PadWifiPhyWord { uint32_t offset, value, delay; };
 #include "PadWifiProfile.inc"
 
 struct PadWifiPower {
-    unsigned attempts, step, rails, phy, ltssm, root;
+    unsigned attempts, step, rails, phy, ltssm, root, suspends;
     uint32_t core, domain, clocks, endpoint, bar, version, bhi, ee, bank, slot;
     uint32_t sidRoot, sidRadio, sidConfig;
 };
@@ -272,11 +273,72 @@ extern "C" unsigned opd2404_wifi_power_report(char *text, size_t room)
     const unsigned ready = __atomic_load_n(&padWifiPowerReady, __ATOMIC_ACQUIRE);
     const PadWifiPower w = padWifiPower;
     const int n = snprintf(text + used, room - used,
-        "OPD2404 WiFi power: ready=%u attempts=%u step=%u rails=%u gdsc=%08x,%08x clocks=%x phy=%x root=%08x ltssm=%x ep=%08x bar=%08x mhi=%08x bhi=%x ee=%x bank=%u slot=%u sid=%08x,%08x,%08x\n",
-        ready, w.attempts, w.step, w.rails, w.core, w.domain, w.clocks, w.phy, w.root, w.ltssm,
+        "OPD2404 WiFi power: ready=%u attempts=%u suspends=%u step=%u rails=%u gdsc=%08x,%08x clocks=%x phy=%x root=%08x ltssm=%x ep=%08x bar=%08x mhi=%08x bhi=%x ee=%x bank=%u slot=%u sid=%08x,%08x,%08x\n",
+        ready, w.attempts, w.suspends, w.step, w.rails, w.core, w.domain, w.clocks, w.phy, w.root, w.ltssm,
         w.endpoint, w.bar, w.version, w.bhi, w.ee, w.bank, w.slot, w.sidRoot, w.sidRadio, w.sidConfig);
     if (n > 0 && static_cast<size_t>(n) < room - used) used += static_cast<unsigned>(n);
     return used;
+}
+
+namespace {
+struct PadWifiSuspendCtx {
+    uintptr_t bases[7];
+};
+static uint32_t padWifiSuspendRead(void *raw, int space, uint32_t offset)
+{
+    auto *ctx = static_cast<PadWifiSuspendCtx *>(raw);
+    if (space < 0 || space >= 7 || !ctx->bases[space]) return 0xffffffffu;
+    return read32(ctx->bases[space], offset);
+}
+static void padWifiSuspendWrite(void *raw, int space, uint32_t offset, uint32_t value)
+{
+    auto *ctx = static_cast<PadWifiSuspendCtx *>(raw);
+    if (space < 0 || space >= 7 || !ctx->bases[space]) return;
+    write32(ctx->bases[space], offset, value);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void padWifiSuspendSleep(void *, uint32_t ms)
+{
+    if (ms) IOSleep(ms);
+}
+} // namespace
+
+extern "C" bool opd2404_wifi_suspend_pci(void)
+{
+    auto cfg  = padMapA750Mmio(0x60100000, 0x1000, true);
+    auto dbi  = padMapA750Mmio(0x60000000, 0x1000, true);
+    auto parf = padMapA750Mmio(0x01c00000, 0x3000, true);
+    auto gcc  = padMapA750Mmio(0x00100000, 0x70000, true);
+    auto ref  = padMapA750Mmio(0x01ff1000, 0x1000, true);
+    auto gpio = padMapA750Mmio(0x0f110000, 0x1000, true);
+    auto pins = padMapA750Mmio(0x0f15e000, 0x3000, true);
+    if (!gcc || !ref || !gpio || !pins || !parf || !dbi) return false;
+
+    PadWifiSuspendCtx ctx{};
+    ctx.bases[kOpdWifiMmioCfg]    = cfg ? cfg->getVirtualAddress() : 0;
+    ctx.bases[kOpdWifiMmioDbi]    = dbi->getVirtualAddress();
+    ctx.bases[kOpdWifiMmioParf]   = parf->getVirtualAddress();
+    ctx.bases[kOpdWifiMmioGcc]    = gcc->getVirtualAddress();
+    ctx.bases[kOpdWifiMmioRef]    = ref->getVirtualAddress();
+    ctx.bases[kOpdWifiMmioWlanEn] = gpio->getVirtualAddress();
+    ctx.bases[kOpdWifiMmioPerst]  = pins->getVirtualAddress();
+
+    static const opd2404_wifi_pci_hw_ops ops = {
+        padWifiSuspendRead,
+        padWifiSuspendWrite,
+        padWifiSuspendSleep,
+    };
+    const bool endpointLive = (padWifiPower.step >= 10 && padWifiPower.ltssm == 0x11 && cfg != nullptr);
+    const bool ok = opd2404_wifi_pci_suspend_sequence(&ops, &ctx, endpointLive);
+    padWifiPower.core = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
+    padWifiPower.domain = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PHY_GDSC_OFF);
+    padWifiPower.clocks = 0;
+    padWifiPower.ltssm = 0;
+    padWifiPower.step = 0;
+    ++padWifiPower.suspends;
+    IOLog("OPD2404 WiFi suspend: ok=%d suspends=%u gdsc=%08x,%08x\n",
+          ok ? 1 : 0, padWifiPower.suspends, padWifiPower.core, padWifiPower.domain);
+    return ok;
 }
 
 extern "C" bool opd2404_wifi_retrain_pci(void)

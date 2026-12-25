@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.opd2404.airportd-kick</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/private/var/ngpu/bin/pad-wifi-service</string>
+        <string>kick</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/private/var/log/opd2404-airportd-kick.log</string>
+    <key>StandardErrorPath</key>
+    <string>/private/var/log/opd2404-airportd-kick.log</string>
+</dict>
+</plist>

@@ -197,7 +197,23 @@ if mainline_source.count(old_join_pick) != 1:
 board_mainline = output / "opd2404" / mainline_path.name
 board_mainline.write_text(mainline_source.replace(old_join_pick, new_join_pick, 1))
 
-# OPD2404 / WCN7850 live PHY mode, channel width, wiphy channels & country code (nw_wifi.c):
+# OPD2404 / WCN7850 MHI re-entry fix across s2idle suspend/resume & PCIe retrain (nw_mhi.c):
+# Upstream nw_mhi_pre_load() guarded the 200 ms post-reset settle and pre-image mhi_init_mmio()
+# behind `static int done`, causing the second nw_wifi_start() after PCIe power-cycle to offer
+# the BHI image immediately without MHI context registers programmed and fail firmware boot.
+mhi_path = Path("src/nw_mhi.c")
+mhi_source = (module / mhi_path).read_text()
+old_mhi_pre_load = """void nw_mhi_pre_load(struct mhi_controller *c) {
+  static int done; if (done) return; done = 1;
+  lx_delay_ms(NW_BOOT_SETTLE_MS);"""
+new_mhi_pre_load = """void nw_mhi_pre_load(struct mhi_controller *c) {
+  lx_delay_ms(NW_BOOT_SETTLE_MS);"""
+if mhi_source.count(old_mhi_pre_load) != 1:
+    raise SystemExit("Review nw_mhi.c nw_mhi_pre_load re-entry guard")
+board_mhi = output / "opd2404" / mhi_path.name
+board_mhi.write_text(mhi_source.replace(old_mhi_pre_load, new_mhi_pre_load, 1))
+
+# OPD2404 / WCN7850 live PHY mode, channel width, GI, wiphy channels & country code (nw_wifi.c):
 wifi_c_path = Path("src/nw_wifi.c")
 wifi_c_source = (module / wifi_c_path).read_text()
 old_link_state_tail = """  struct nw_wifi_status updated; nw_wifi_status_get(&updated);
@@ -209,6 +225,7 @@ new_link_state_tail = """  __atomic_store_n(&opd2404_phy_flags, (u32)info.txrate
   __atomic_store_n(&opd2404_phy_bw, (u32)info.txrate.bw, __ATOMIC_RELAXED);
   __atomic_store_n(&opd2404_phy_nss, (u32)info.txrate.nss, __ATOMIC_RELAXED);
   __atomic_store_n(&opd2404_phy_mcs, (u32)info.txrate.mcs, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_gi, (u32)info.txrate.he_gi, __ATOMIC_RELAXED);
   struct nw_wifi_status updated; nw_wifi_status_get(&updated);
   snprintf(text, size, "freq %u rssi %d tx %u.%u Mbps flags %x mcs %u nss %u bw-code %u gi %u",
            state.freq_mhz, updated.signal_dbm, rate / 10, rate % 10, info.txrate.flags, info.txrate.mcs,
@@ -219,6 +236,9 @@ void opd2404_wifi_phy_info(uint32_t *flags, uint32_t *bw, uint32_t *nss, uint32_
   if (bw)    *bw    = __atomic_load_n(&opd2404_phy_bw, __ATOMIC_RELAXED);
   if (nss)   *nss   = __atomic_load_n(&opd2404_phy_nss, __ATOMIC_RELAXED);
   if (mcs)   *mcs   = __atomic_load_n(&opd2404_phy_mcs, __ATOMIC_RELAXED);
+}
+uint32_t opd2404_wifi_phy_gi(void) {
+  return __atomic_load_n(&opd2404_phy_gi, __ATOMIC_RELAXED);
 }
 unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, unsigned max_count) {
   if (!out_mhz || !max_count || !g_hw || !g_hw->wiphy) return 0;
@@ -243,7 +263,7 @@ int opd2404_wifi_set_country(const char cc[2]) {
   return regulatory_hint(g_hw->wiphy, alpha2);
 }"""
 old_link_state_head = "void nw_wifi_link_state(char *text, int size) {"
-new_link_state_head = "static u32 opd2404_phy_flags, opd2404_phy_bw, opd2404_phy_nss, opd2404_phy_mcs;\nvoid nw_wifi_link_state(char *text, int size) {"
+new_link_state_head = "static u32 opd2404_phy_flags, opd2404_phy_bw, opd2404_phy_nss, opd2404_phy_mcs, opd2404_phy_gi;\nvoid nw_wifi_link_state(char *text, int size) {"
 if wifi_c_source.count(old_link_state_head) != 1 or wifi_c_source.count(old_link_state_tail) != 1:
     raise SystemExit("Review nw_wifi.c link_state block")
 board_wifi_c = output / "opd2404" / wifi_c_path.name
@@ -276,13 +296,15 @@ overrides = (
     f"        src = Path({str(board_dp_rx)!r})\n"
     f"    elif src == module / {mainline_path.as_posix()!r}:\n"
     f"        src = Path({str(board_mainline)!r})\n"
+    f"    elif src == module / {mhi_path.as_posix()!r}:\n"
+    f"        src = Path({str(board_mhi)!r})\n"
     f"    elif src == module / {wifi_c_path.as_posix()!r}:\n"
     f"        src = Path({str(board_wifi_c)!r})\n"
 )
 source = source.replace(job, overrides + job)
 source = source.replace(
     "keep.add('_nw_wifi_set_platform')",
-    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country'})",
+    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country'})",
 )
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))
 sys.path.insert(0, str(root / "sources/UniXNU/scripts"))

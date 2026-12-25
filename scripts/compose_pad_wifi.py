@@ -37,6 +37,19 @@ def compose(device: Path, output: Path):
                       "    const uint32_t w = gCfg[(o & ~3u) / 4];")
     cfg = cfg.replace("    if (size == 4)", "    if ((size != 1 && size != 2 && size != 4) || o > 4096u-size || (o & (size-1))) return -1;\n    if (size == 4)")
     control = part("struct ControlClient {", "void wifiStack(volatile")
+    control += (
+        "\nvoid controlKickClient() {\n"
+        "    if (!gControlLock) return;\n"
+        "    IOLockLock(gControlLock);\n"
+        "    const bool active = gControlRef != nullptr && gControlClient != nullptr;\n"
+        "    const uint32_t unit = active ? gControlClient->unit : 0;\n"
+        "    IOLockUnlock(gControlLock);\n"
+        "    if (active) {\n"
+        "        uint8_t bye = 0;\n"
+        "        (void)ctl_enqueuedata(gControlRef, unit, &bye, sizeof(bye), CTL_DATA_EOR);\n"
+        "    }\n"
+        "}\n"
+    )
     (output / "PadAth12kCallbacks.inc").write_text(arena + alloc + firmware + cfg + control)
     (output / "WifiFirmware.c").write_text(network_source(device, "WifiFirmware.c"))
     # The donor's optional scheduler diagnostics depend on its BootUiTraceProbe.

@@ -78,6 +78,8 @@ def _bootstrap_options(sub):
     sub.add_argument("--port", help="安装器串口")
     sub.add_argument("--wifi-ssid")
     sub.add_argument("--wifi-psk")
+    sub.add_argument("--wifi-security", choices=("open", "wpa2-psk", "wpa3-sae"),
+                     help="预置给新 macOS 系统的 Wi-Fi 安全类型（默认按密码自动识别）")
     sub.add_argument("--account-user", default=macos_seed.DEFAULT_USER)
     sub.add_argument("--account-password", default=macos_seed.DEFAULT_PASSWORD)
     sub.add_argument("--no-auto-login", action="store_true")
@@ -222,8 +224,18 @@ def plan_bootstrap(args, info):
     if args.action not in tablet_setup.ACTIONS:
         raise ValueError("未知操作")
     if args.action == "install" and not wizard:
-        macos_seed.normalize_settings(dict(user=args.account_user, password=args.account_password,
-                                           auto_login=not args.no_auto_login))
+        seed_check = dict(
+            user=args.account_user,
+            password=args.account_password,
+            auto_login=not args.no_auto_login,
+        )
+        if args.wifi_ssid:
+            seed_check.update(
+                wifi_ssid=args.wifi_ssid,
+                wifi_psk=args.wifi_psk or "",
+                wifi_security=getattr(args, "wifi_security", None) or "",
+            )
+        macos_seed.normalize_settings(seed_check)
     if args.action == "restore" and args.keep_android_data:
         raise ValueError("恢复原厂布局需要清空数据")
     if args.action == "upgrade" and args.erase_userdata:
@@ -639,6 +651,10 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     if args.action == "install":
         params.update(account_user=args.account_user, account_password=args.account_password,
                       auto_login=not args.no_auto_login)
+        if not plan["wifi"] and args.wifi_ssid:
+            params.update(wifi_ssid=args.wifi_ssid, wifi_psk=args.wifi_psk or "")
+            if getattr(args, "wifi_security", None):
+                params["wifi_security"] = args.wifi_security
     if plan["wifi"]:
         ssid = args.wifi_ssid or (None if args.yes else input("Wi-Fi 名称  ").strip())
         if not ssid:
@@ -649,6 +665,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         tablet_setup.wifi_config(ssid, psk)
         params.update(wifi_ssid=ssid, wifi_psk=psk, proxy=args.tablet_proxy,
                       ipsw=args.ipsw, release_base=args.release_base)
+        if getattr(args, "wifi_security", None):
+            params["wifi_security"] = args.wifi_security
     digest, uploads = _cache_inputs(args, plan)
     extra = prepare_encrypted_userdata_online(info, args, plan, adb=adb)
     extra_files = None

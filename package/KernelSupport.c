@@ -114,6 +114,11 @@ extern int opd2404_pogo_set_power(int32_t) __attribute__((weak_import));
 extern unsigned opd2404_bluetooth_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_wifi_power_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_wifi_sysctl_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_wifi_get_power_explicit(void) __attribute__((weak_import));
+extern int opd2404_wifi_set_power_explicit(int) __attribute__((weak_import));
+extern int opd2404_wifi_get_ready(void) __attribute__((weak_import));
+extern int opd2404_wifi_get_airportd_pid(void) __attribute__((weak_import));
+extern uint32_t opd2404_wifi_get_airportd_reqs(void) __attribute__((weak_import));
 extern unsigned opd2404_watchdog_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_watchdog_arm_sec(int) __attribute__((weak_import));
 extern int opd2404_watchdog_trigger_test(int) __attribute__((weak_import));
@@ -206,6 +211,47 @@ pad_pogo_power SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_pogo_power, "I", "OPD2404 pogo keyboard VCC power enable (1=wired auto, 0=detached/BLE)");
+
+static int
+pad_wifi_power_explicit SYSCTL_HANDLER_ARGS
+{
+    int value = opd2404_wifi_get_power_explicit ? opd2404_wifi_get_power_explicit() : 0;
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (value != 0 && value != 1) return EINVAL;
+    if (!opd2404_wifi_set_power_explicit) return ENODEV;
+    return opd2404_wifi_set_power_explicit(value);
+}
+SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_power_explicit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_power_explicit, "I", "OPD2404 Wi-Fi desktop menu power-off handoff gate (0=boot-on guard, 1=explicit)");
+
+static int
+pad_wifi_ready SYSCTL_HANDLER_ARGS
+{
+    int value = opd2404_wifi_get_ready ? opd2404_wifi_get_ready() : 0;
+    return SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_ready, "I", "OPD2404 Wi-Fi Apple80211 interface readiness (0/1)");
+
+static int
+pad_wifi_airportd_pid SYSCTL_HANDLER_ARGS
+{
+    int value = opd2404_wifi_get_airportd_pid ? opd2404_wifi_get_airportd_pid() : 0;
+    return SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_airportd_pid, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_airportd_pid, "I", "Last airportd PID observed querying OPD2404 Apple80211");
+
+static int
+pad_wifi_airportd_reqs SYSCTL_HANDLER_ARGS
+{
+    uint32_t value = opd2404_wifi_get_airportd_reqs ? opd2404_wifi_get_airportd_reqs() : 0u;
+    return SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_airportd_reqs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_airportd_reqs, "IU", "Total Apple80211 requests issued by airportd");
 
 static int
 pad_bluetooth_status SYSCTL_HANDLER_ARGS

@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OPD2404 native macOS Wi-Fi userland coordination service:
+//   - `kick`: verifies airportd adoption of en0 once per boot (restarting airportd if needed)
+//             and triggers the optional first-boot Known Network importer (`org.opd2404.wifi-join`).
+//   - `controls`: hands off the boot-ON power guard (`machdep.opd2404_wifi_power_explicit=1`)
+//                 once a real console desktop user and SCDynamicStore AirPort state are stable.
+//   - `join`: imports an optional root-only installer profile (`/private/var/db/opd2404-wifi/profile`)
+//             into macOS System.keychain + CoreWLAN Known Networks without overwriting user edits.
+
+#import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <CoreWLAN/CoreWLAN.h>
+#import <Security/Security.h>
+#import <IOKit/IOKitLib.h>
+
+#include "DesktopGate.h"
+#include "WifiProfile.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <syslog.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static const char kKickReceiptPath[] = "/private/var/run/opd2404-airportd-kick";
+
+struct apple80211_wire_req {
+    char name[16];
+    int32_t type;
+    int32_t value;
+    uint32_t length;
+    uint32_t pad;
+    uint64_t data;
+};
+_Static_assert(sizeof(struct apple80211_wire_req) == 40 &&
+               offsetof(struct apple80211_wire_req, data) == 32,
+               "Apple80211 ioctl request ABI");
+
+static void secure_wipe(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) *p++ = 0u;
+}
+
+static int read_sysctl_int(const char *name, int *out)
+{
+    int val = 0;
+    size_t sz = sizeof(val);
+    if (sysctlbyname(name, &val, &sz, NULL, 0) != 0 || sz != sizeof(val)) return -1;
+    if (out) *out = val;
+    return 0;
+}
+
+static int write_sysctl_int(const char *name, int val)
+{
+    return sysctlbyname(name, NULL, NULL, &val, sizeof(val));
+}
+
+static int read_boot_uuid(char out[64])
+{
+    size_t sz = 64;
+    memset(out, 0, 64);
+    if (sysctlbyname("kern.bootsessionuuid", out, &sz, NULL, 0) != 0) return -1;
+    if (sz < 36 || out[0] == '\0') return -1;
+    out[63] = '\0';
+    return 0;
+}
+
+static CFStringRef copy_wifi_bsd_name(void)
+{
+    const char *classes[] = { "ShengEthernet", "IO80211Controller" };
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(classes[i]));
+        if (!svc) continue;
+        CFTypeRef prop = IORegistryEntrySearchCFProperty(
+            svc, kIOServicePlane, CFSTR("BSD Name"), kCFAllocatorDefault, kIORegistryIterateRecursively);
+        IOObjectRelease(svc);
+        if (prop && CFGetTypeID(prop) == CFStringGetTypeID()) {
+            return (CFStringRef)prop;
+        }
+        if (prop) CFRelease(prop);
+    }
+    return CFSTR("en0");
+}
+
+static int raw_apple80211(int type, void *data, uint32_t length, int is_set)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return errno;
+    struct apple80211_wire_req req;
+    memset(&req, 0, sizeof(req));
+    req.type = type;
+    req.length = length;
+    req.data = (uintptr_t)data;
+
+    CFStringRef bsd = copy_wifi_bsd_name();
+    Boolean ok = bsd && CFStringGetCString(bsd, req.name, sizeof(req.name), kCFStringEncodingASCII);
+    if (bsd) CFRelease(bsd);
+    if (!ok) strlcpy(req.name, "en0", sizeof(req.name));
+
+    const unsigned long cmd = is_set ? 0x802869c8UL : 0xc02869c9UL;
+    int err = ioctl(fd, cmd, &req) ? errno : 0;
+    close(fd);
+    return err;
+}
+
+static pid_t find_daemon_pid(const char *target_name)
+{
+    const int est = proc_listallpids(NULL, 0);
+    if (est <= 0) return 0;
+    const int cap = est + 64;
+    pid_t *pids = (pid_t *)calloc((size_t)cap, sizeof(pid_t));
+    if (!pids) return 0;
+    const int bytes = proc_listallpids(pids, cap * (int)sizeof(pid_t));
+    const int count = bytes > 0 ? (bytes / (int)sizeof(pid_t)) : 0;
+    pid_t found = 0;
+    for (int i = 0; i < count && i < cap; ++i) {
+        if (pids[i] <= 0) continue;
+        char name[64] = {0};
+        if (proc_name(pids[i], name, sizeof(name)) > 0 && strcmp(name, target_name) == 0) {
+            found = pids[i];
+            break;
+        }
+    }
+    free(pids);
+    return found;
+}
+
+static int run_launchctl(const char *arg1, const char *arg2, const char *arg3)
+{
+    const char *argv[5] = { "/bin/launchctl", arg1, arg2, arg3, NULL };
+    pid_t pid = 0;
+    if (posix_spawn(&pid, "/bin/launchctl", NULL, NULL, (char *const *)argv, environ) != 0) {
+        return -1;
+    }
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+
+static int check_kick_receipt(const char *boot_uuid)
+{
+    int fd = open(kKickReceiptPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    char buf[80] = {0};
+    ssize_t n = -1;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && (st.st_mode & 077) == 0) {
+        n = read(fd, buf, sizeof(buf) - 1);
+    }
+    close(fd);
+    if (n <= 0) return 0;
+    const size_t want = strlen(boot_uuid);
+    return (size_t)n == want + 1 && buf[want] == '\n' && memcmp(buf, boot_uuid, want) == 0;
+}
+
+static int write_kick_receipt(const char *boot_uuid)
+{
+    char tmp_path[] = "/private/var/run/opd2404-airportd-kick.XXXXXX";
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) return -1;
+    (void)fchmod(fd, 0600);
+    char line[80];
+    int len = snprintf(line, sizeof(line), "%s\n", boot_uuid);
+    if (len <= 0 || write(fd, line, (size_t)len) != len) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    close(fd);
+    if (rename(tmp_path, kKickReceiptPath) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    return 0;
+}
+
+static int wait_for_airportd_adoption(unsigned seconds, pid_t *adopted_out)
+{
+    for (unsigned i = 0; i < seconds; ++i) {
+        pid_t live_pid = find_daemon_pid("airportd");
+        int kern_pid = 0;
+        if (live_pid > 0 &&
+            read_sysctl_int("machdep.opd2404_wifi_airportd_pid", &kern_pid) == 0 &&
+            kern_pid == (int)live_pid) {
+            if (adopted_out) *adopted_out = live_pid;
+            return 1;
+        }
+        sleep(1);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand 1: `kick`
+// ---------------------------------------------------------------------------
+static int cmd_kick(void)
+{
+    if (geteuid() != 0) return 1;
+    char boot[64];
+    if (read_boot_uuid(boot) != 0) return 1;
+    if (check_kick_receipt(boot)) return 0;
+
+    int ready = 0;
+    for (unsigned i = 0; i < 180; ++i) {
+        if (read_sysctl_int("machdep.opd2404_wifi_ready", &ready) == 0 && ready == 1) {
+            break;
+        }
+        sleep(1);
+    }
+    if (ready != 1) {
+        fprintf(stderr, "pad-wifi-service kick: Wi-Fi driver did not become ready within 180s\n");
+        return 0;
+    }
+
+    pid_t adopted_pid = 0;
+    const char *mode = "observed";
+    if (!wait_for_airportd_adoption(12, &adopted_pid)) {
+        pid_t cur = find_daemon_pid("airportd");
+        if (cur > 0) {
+            mode = "restarted";
+            (void)run_launchctl("kickstart", "-k", "system/com.apple.airportd");
+        } else {
+            mode = "started";
+            (void)run_launchctl("kickstart", "system/com.apple.airportd", NULL);
+        }
+        if (!wait_for_airportd_adoption(30, &adopted_pid)) {
+            fprintf(stderr, "pad-wifi-service kick: airportd adoption timed out (mode=%s)\n", mode);
+            return 1;
+        }
+    }
+
+    if (write_kick_receipt(boot) != 0) return 1;
+    fprintf(stdout, "pad-wifi-service kick: complete mode=%s airportd_pid=%d\n", mode, (int)adopted_pid);
+    fflush(stdout);
+
+    for (unsigned i = 0; i < 15; ++i) {
+        if (run_launchctl("kickstart", "system/org.opd2404.wifi-join", NULL) == 0) {
+            break;
+        }
+        sleep(1);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand 2: `controls`
+// ---------------------------------------------------------------------------
+struct desktop_sample {
+    uid_t uid;
+    int desktop;
+    int published;
+    int power_on;
+};
+
+static struct desktop_sample sample_desktop_state(SCDynamicStoreRef store)
+{
+    struct desktop_sample s = { 0, 0, 0, 0 };
+    gid_t gid = 0;
+    CFStringRef user = SCDynamicStoreCopyConsoleUser(store, &s.uid, &gid);
+    s.desktop = user && s.uid >= 501 &&
+                !CFEqual(user, CFSTR("loginwindow")) &&
+                !CFEqual(user, CFSTR("_mbsetupuser"));
+    if (user) CFRelease(user);
+
+    CFStringRef bsd = copy_wifi_bsd_name();
+    CFStringRef key = bsd ? CFStringCreateWithFormat(
+        NULL, NULL, CFSTR("State:/Network/Interface/%@/AirPort"), bsd) : NULL;
+    CFPropertyListRef val = key ? SCDynamicStoreCopyValue(store, key) : NULL;
+    if (key) CFRelease(key);
+    if (bsd) CFRelease(bsd);
+    s.published = val && CFGetTypeID(val) == CFDictionaryGetTypeID() &&
+                  CFDictionaryGetCount((CFDictionaryRef)val) > 0;
+    if (val) CFRelease(val);
+
+    uint32_t power[6] = {0};
+    s.power_on = (raw_apple80211(19, power, sizeof(power), 0) == 0 &&
+                  power[0] == 1u && power[1] == 1u && power[2] == 1u);
+    return s;
+}
+
+static int explicit_gate_armed(void)
+{
+    int val = 0;
+    return read_sysctl_int("machdep.opd2404_wifi_power_explicit", &val) == 0 && val == 1;
+}
+
+static int cmd_controls(int probe_only)
+{
+    SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("Opd2404WifiControls"), NULL, NULL);
+    if (!store) return 1;
+
+    if (probe_only) {
+        struct desktop_sample s = sample_desktop_state(store);
+        printf("console_desktop=%s\nsc_published=%s\nraw_power_on=%s\nguard_armed=%s\n",
+               s.desktop ? "yes" : "no",
+               s.published ? "yes" : "no",
+               s.power_on ? "yes" : "no",
+               explicit_gate_armed() ? "yes" : "no");
+        CFRelease(store);
+        return 0;
+    }
+
+    if (geteuid() != 0) {
+        CFRelease(store);
+        return 1;
+    }
+
+    openlog("pad-wifi-controls", LOG_PID, LOG_DAEMON);
+    struct opd2404_wifi_desktop_gate gate = { 0u, 0u };
+    for (;;) {
+        if (explicit_gate_armed()) break;
+        struct desktop_sample s = sample_desktop_state(store);
+        if (opd2404_wifi_desktop_ready(&gate, (uint32_t)s.uid, s.desktop, s.published, s.power_on)) {
+            struct desktop_sample again = sample_desktop_state(store);
+            if (again.desktop && again.published && again.power_on &&
+                (uint32_t)again.uid == gate.prior_uid) {
+                if (write_sysctl_int("machdep.opd2404_wifi_power_explicit", 1) == 0 &&
+                    explicit_gate_armed()) {
+                    syslog(LOG_NOTICE, "OPD2404 Wi-Fi desktop handoff complete; menu bar power toggle unlocked");
+                    break;
+                }
+            }
+            gate.stable = 0u;
+        }
+        sleep(2);
+    }
+    closelog();
+    CFRelease(store);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand 3: `join` (First-boot optional profile -> System.keychain & CoreWLAN)
+// ---------------------------------------------------------------------------
+extern OSStatus CWAddNetworkProfile(CWNetworkProfile *, SFAuthorization *);
+extern OSStatus CWKeychainFindWiFiPassword(CWKeychainDomain, NSData *, NSString **);
+extern OSStatus SecTrustedApplicationCreateApplicationGroup(
+    const char *, SecCertificateRef, SecTrustedApplicationRef *);
+
+@interface CWFNetworkProfile : NSObject
+@property (readonly) NSData *SSID;
+@property (readonly) uint64_t supportedSecurityTypes;
+@property (readonly, getter=isSystemMode) BOOL systemMode;
+@property (readonly, getter=isAutoJoinDisabled) BOOL autoJoinDisabled;
+@property (readonly) NSDate *networkDisabledUntilDate;
+@property (readonly) NSString *identifier;
+- (instancetype)initWithExternalForm:(NSDictionary *)form;
+@end
+
+@interface CWNetworkProfile (Opd2404CoreWiFi)
+- (CWFNetworkProfile *)coreWiFiNetworkProfile;
+@end
+
+@interface CWFKeyValueStore : NSObject
+- (instancetype)initWithType:(NSInteger)type identifier:(NSString *)identifier;
+- (void)activate;
+- (NSDictionary *)dictionaryRepresentation;
+@end
+
+enum saved_state {
+    kSavedReady = 0,
+    kSavedUnavailable = 1,
+    kSavedPreserved = 2,
+};
+
+enum known_state {
+    kKnownUnavailable = 0,
+    kKnownAbsent = 1,
+    kKnownMatches = 2,
+    kKnownPreserve = 3,
+};
+
+static int safe_open_profile(const char *path)
+{
+    char dir[1024];
+    const size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(dir)) return -1;
+    memcpy(dir, path, len + 1);
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir) return -1;
+    *slash = '\0';
+
+    struct stat ds;
+    if (lstat(dir, &ds) != 0) return errno == ENOENT ? -2 : -1;
+    if (!S_ISDIR(ds.st_mode) || ds.st_uid != 0 || (ds.st_mode & 077) != 0) {
+        fprintf(stderr, "pad-wifi-service join: directory must be root-owned mode 0700\n");
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? -2 : -1;
+    struct stat fs;
+    if (fstat(fd, &fs) != 0 || !S_ISREG(fs.st_mode) || fs.st_uid != 0 ||
+        (fs.st_mode & 077) != 0 || fs.st_size <= 0 || fs.st_size > 4096) {
+        fprintf(stderr, "pad-wifi-service join: profile must be root-owned mode 0600 regular file <= 4096B\n");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static enum known_state inspect_known_networks(NSDictionary *records, NSData *ssid, uint64_t mask, BOOL exact)
+{
+    if (!records) return kKnownUnavailable;
+    Class cls = NSClassFromString(@"CWFNetworkProfile");
+    if (!cls) return kKnownUnavailable;
+
+    NSUInteger count = 0;
+    BOOL matches = NO;
+    for (NSString *key in records) {
+        if (![key hasPrefix:@"wifi.network.ssid."] || ![records[key] isKindOfClass:NSDictionary.class]) {
+            continue;
+        }
+        CWFNetworkProfile *prof = [[cls alloc] initWithExternalForm:records[key]];
+        if (![prof.SSID isEqualToData:ssid]) continue;
+        ++count;
+        const uint64_t sec = prof.supportedSecurityTypes;
+        matches = [prof.identifier isEqualToString:key] &&
+                  prof.isSystemMode &&
+                  !prof.isAutoJoinDisabled &&
+                  [prof.networkDisabledUntilDate timeIntervalSinceNow] <= 0 &&
+                  (exact ? (sec == mask) : ((sec & mask) == mask));
+    }
+    if (count == 0) return kKnownAbsent;
+    return (count == 1 && matches) ? kKnownMatches : kKnownPreserve;
+}
+
+static CWFKeyValueStore *open_known_store(void)
+{
+    Class cls = NSClassFromString(@"CWFKeyValueStore");
+    if (!cls) return nil;
+    CWFKeyValueStore *store = [[cls alloc] initWithType:1 identifier:@"com.apple.wifi.known-networks"];
+    [store activate];
+    return store;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static OSStatus create_airport_keychain_item(SecKeychainRef keychain, NSData *ssid, NSData *password)
+{
+    const char *apps[] = { NULL, "/usr/libexec/airportd" };
+    NSMutableArray *trusted = [NSMutableArray array];
+    for (size_t i = 0; i < sizeof(apps) / sizeof(apps[0]); ++i) {
+        SecTrustedApplicationRef app = NULL;
+        OSStatus st = SecTrustedApplicationCreateFromPath(apps[i], &app);
+        if (st != errSecSuccess) return st;
+        [trusted addObject:CFBridgingRelease(app)];
+    }
+    SecTrustedApplicationRef group = NULL;
+    OSStatus st = SecTrustedApplicationCreateApplicationGroup("AirPort", NULL, &group);
+    if (st != errSecSuccess) return st;
+    [trusted addObject:CFBridgingRelease(group)];
+
+    SecAccessRef access = NULL;
+    st = SecAccessCreate(CFSTR("AirPort"), (__bridge CFArrayRef)trusted, &access);
+    if (st != errSecSuccess) return st;
+
+    static const char kSvc[] = "AirPort";
+    static const char kDesc[] = "AirPort network password";
+    SecKeychainAttribute attrs[] = {
+        { kSecServiceItemAttr, (UInt32)(sizeof(kSvc) - 1), (void *)kSvc },
+        { kSecAccountItemAttr, (UInt32)ssid.length, (void *)ssid.bytes },
+        { kSecLabelItemAttr, (UInt32)ssid.length, (void *)ssid.bytes },
+        { kSecDescriptionItemAttr, (UInt32)(sizeof(kDesc) - 1), (void *)kDesc },
+    };
+    SecKeychainAttributeList list = {
+        (UInt32)(sizeof(attrs) / sizeof(attrs[0])),
+        attrs,
+    };
+    st = SecKeychainItemCreateFromContent(
+        kSecGenericPasswordItemClass, &list,
+        (UInt32)password.length, password.bytes,
+        keychain, access, NULL);
+    CFRelease(access);
+    return st;
+}
+
+static enum saved_state ensure_system_keychain_password(NSData *ssid, NSString *password)
+{
+    if (SecKeychainSetUserInteractionAllowed(false) != errSecSuccess) return kSavedUnavailable;
+    SecKeychainRef keychain = NULL;
+    if (SecKeychainOpen("/Library/Keychains/System.keychain", &keychain) != errSecSuccess) {
+        return kSavedUnavailable;
+    }
+    OSStatus st = SecKeychainUnlock(keychain, 0, NULL, false);
+    NSString *stored = nil;
+    if (st == errSecSuccess) {
+        st = CWKeychainFindWiFiPassword(kCWKeychainDomainSystem, ssid, &stored);
+    }
+    if (st == errSecAuthFailed || st == errSecInteractionNotAllowed) {
+        SecKeychainItemRef item = NULL;
+        OSStatus meta = SecKeychainFindGenericPassword(
+            keychain, 7, "AirPort", (UInt32)ssid.length, ssid.bytes, NULL, NULL, &item);
+        if (item) CFRelease(item);
+        CFRelease(keychain);
+        return meta == errSecSuccess ? kSavedPreserved : kSavedUnavailable;
+    }
+    if (st == errSecItemNotFound) {
+        NSData *pwData = [password dataUsingEncoding:NSUTF8StringEncoding];
+        if (!pwData) {
+            CFRelease(keychain);
+            return kSavedUnavailable;
+        }
+        st = create_airport_keychain_item(keychain, ssid, pwData);
+        if (st == errSecSuccess || st == errSecDuplicateItem) {
+            st = CWKeychainFindWiFiPassword(kCWKeychainDomainSystem, ssid, &stored);
+        }
+    }
+    CFRelease(keychain);
+    if (st != errSecSuccess) return kSavedUnavailable;
+    return [stored isEqualToString:password] ? kSavedReady : kSavedPreserved;
+}
+#pragma clang diagnostic pop
+
+static enum saved_state provision_known_network(const struct opd2404_wifi_profile *p)
+{
+    NSData *ssid = [NSData dataWithBytes:p->ssid length:p->ssid_len];
+    CWMutableNetworkProfile *mutableProfile = [CWMutableNetworkProfile networkProfile];
+    mutableProfile.ssidData = ssid;
+    mutableProfile.security = (p->security == Opd2404WifiSecSae) ? kCWSecurityWPA3Personal
+                            : (p->psk_len > 0) ? kCWSecurityWPA2Personal
+                            : kCWSecurityNone;
+    CWFNetworkProfile *native = [mutableProfile coreWiFiNetworkProfile];
+    if (!native) return kSavedUnavailable;
+
+    const uint64_t submitted = native.supportedSecurityTypes;
+    const uint64_t compat = (p->security == Opd2404WifiSecSae) ? 0x40ULL
+                          : (p->psk_len > 0) ? 0x10ULL
+                          : submitted;
+    if (![native.SSID isEqualToData:ssid] || !compat || (submitted & compat) != compat) {
+        return kSavedUnavailable;
+    }
+
+    CWFKeyValueStore *store = open_known_store();
+    enum known_state known = inspect_known_networks([store dictionaryRepresentation], ssid, compat, NO);
+    if (known == kKnownUnavailable) return kSavedUnavailable;
+    if (known == kKnownPreserve) return kSavedPreserved;
+
+    if (p->psk_len > 0) {
+        NSString *pw = [[NSString alloc] initWithBytes:p->psk length:p->psk_len encoding:NSUTF8StringEncoding];
+        if (!pw) return kSavedUnavailable;
+        enum saved_state cred = ensure_system_keychain_password(ssid, pw);
+        if (cred != kSavedReady) return cred;
+    }
+
+    if (known == kKnownMatches) return kSavedReady;
+    if (CWAddNetworkProfile(mutableProfile, nil) != errSecSuccess) return kSavedUnavailable;
+
+    store = open_known_store();
+    for (unsigned i = 0; i < 8; ++i) {
+        if (inspect_known_networks([store dictionaryRepresentation], ssid, submitted, YES) == kKnownMatches) {
+            return kSavedReady;
+        }
+        if (i < 7) sleep(1);
+    }
+    return kSavedUnavailable;
+}
+
+static int cmd_join(const char *profile_path)
+{
+    if (geteuid() != 0) return 1;
+    const int fd = safe_open_profile(profile_path);
+    if (fd == -2) {
+        // No installer Wi-Fi profile seeded; silent success.
+        return 0;
+    }
+    if (fd < 0) return 1;
+
+    char boot[64];
+    if (read_boot_uuid(boot) != 0 || !check_kick_receipt(boot)) {
+        close(fd);
+        return 1;
+    }
+
+    uint8_t raw[4097];
+    memset(raw, 0, sizeof(raw));
+    const ssize_t got = pread(fd, raw, sizeof(raw), 0);
+    close(fd);
+    if (got <= 0 || got == (ssize_t)sizeof(raw)) {
+        secure_wipe(raw, sizeof(raw));
+        return 1;
+    }
+
+    struct opd2404_wifi_profile prof;
+    const char *problem = opd2404_wifi_profile_parse(raw, (uint32_t)got, &prof);
+    secure_wipe(raw, sizeof(raw));
+    if (problem) {
+        fprintf(stderr, "pad-wifi-service join: rejected profile (%s)\n", problem);
+        opd2404_wifi_profile_wipe(&prof);
+        return 1;
+    }
+
+    alarm(180);
+    @autoreleasepool {
+        NSString *bsdName = CFBridgingRelease(copy_wifi_bsd_name());
+        CWInterface *iface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:bsdName];
+        if (iface && !iface.powerOn) {
+            opd2404_wifi_profile_wipe(&prof);
+            return 0;
+        }
+
+        enum saved_state st = provision_known_network(&prof);
+        if (st == kSavedUnavailable) {
+            // System.keychain may still be initializing on first boot; retry once after 10s.
+            sleep(10);
+            st = provision_known_network(&prof);
+        }
+        fprintf(stdout, "pad-wifi-service join: known-network state=%s\n",
+                st == kSavedReady ? "verified" : (st == kSavedPreserved ? "preserved" : "unavailable"));
+        fflush(stdout);
+
+        if (st != kSavedPreserved && iface) {
+            NSData *wantSsid = [NSData dataWithBytes:prof.ssid length:prof.ssid_len];
+            // Wait up to 12s for airportd native Auto-Join before issuing one CoreWLAN fallback join.
+            for (unsigned w = 0; w < 12; ++w) {
+                if ([iface.ssidData isEqualToData:wantSsid]) {
+                    opd2404_wifi_profile_wipe(&prof);
+                    return 0;
+                }
+                sleep(1);
+            }
+            NSError *scanErr = nil;
+            NSSet<CWNetwork *> *nets = [iface scanForNetworksWithSSID:wantSsid error:&scanErr];
+            CWNetwork *best = nil;
+            for (CWNetwork *cand in nets) {
+                if (!best || cand.rssiValue > best.rssiValue) best = cand;
+            }
+            if (best) {
+                NSString *pw = prof.psk_len
+                    ? [[NSString alloc] initWithBytes:prof.psk length:prof.psk_len encoding:NSUTF8StringEncoding]
+                    : nil;
+                NSError *joinErr = nil;
+                BOOL ok = [iface associateToNetwork:best password:pw error:&joinErr];
+                fprintf(stdout, "pad-wifi-service join: fallback associate=%s err=%ld\n",
+                        ok ? "ok" : "failed", (long)(joinErr ? joinErr.code : 0));
+                fflush(stdout);
+            }
+        }
+    }
+
+    opd2404_wifi_profile_wipe(&prof);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "kick") == 0) {
+        return cmd_kick();
+    }
+    if (argc >= 2 && strcmp(argv[1], "controls") == 0) {
+        const int probe = (argc == 3 && strcmp(argv[2], "--probe") == 0);
+        return cmd_controls(probe);
+    }
+    if (argc >= 2 && strcmp(argv[1], "join") == 0) {
+        const char *path = (argc >= 3) ? argv[2] : OPD2404_WIFI_PROFILE_PATH;
+        return cmd_join(path);
+    }
+    fprintf(stderr, "usage: pad-wifi-service <kick|controls [--probe]|join [profile]>\n");
+    return 2;
+}

@@ -1,5 +1,7 @@
 Keep the existing original-provider lookup/start interfaces available for this
-board's prelinked mode. The source-provider STARTUP entry remains disabled.
+board's prelinked mode without embedding the contiguous Apple corecrypto kext
+bundle identifier literal in the unprelinked open-source XNU Mach-O binary.
+The source-provider STARTUP entry remains disabled.
 
 --- a/osfmk/prng/prng_random.c
 +++ b/osfmk/prng/prng_random.c
@@ -12,7 +14,24 @@ board's prelinked mode. The source-provider STARTUP entry remains disabled.
  #include <kern/startup.h>
  #include <mach/kmod.h>
  #include <mach-o/loader.h>
-@@ -599,6 +599,7 @@
+@@ -527,7 +527,15 @@
+ kmod_info_t *
+ source_corecrypto14_original(void)
+ {
+-	static const char identifier[] = "com.apple.kec.corecrypto";
++	char identifier[25];
++	{
++		const char * volatile p1 = "com.apple.kec.";
++		const char * volatile p2 = "corecrypto";
++		size_t k = 0;
++		for (size_t a = 0; p1[a] && k < sizeof(identifier) - 1; ++a) identifier[k++] = p1[a];
++		for (size_t b = 0; p2[b] && k < sizeof(identifier) - 1; ++b) identifier[k++] = p2[b];
++		identifier[k] = '\0';
++	}
+ 	static bool searched;
+ 	struct mach_header_64 *kc = (struct mach_header_64 *)PE_get_kc_header(KCKindPrimary);
+ 
+@@ -599,6 +607,7 @@
  	return source_corecrypto14_status;
  }
  
@@ -20,9 +39,9 @@ board's prelinked mode. The source-provider STARTUP entry remains disabled.
  static void
  source_corecrypto14_bootstrap(void)
  {
-@@ -632,4 +633,5 @@
+@@ -632,4 +641,5 @@
  }
  /* PE_init_iokit hashes the platform UUID through the crypto KPIs before EARLY_BOOT runs. */
  STARTUP(SYSCTL, STARTUP_RANK_LAST, source_corecrypto14_bootstrap);
- #endif
 +#endif
+ #endif

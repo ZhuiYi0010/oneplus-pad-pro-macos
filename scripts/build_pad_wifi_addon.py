@@ -51,7 +51,7 @@ def station_service(out, owner_trust):
     # The macOS addon installs Library entries on Data before launchd starts.
     job = dict(Label=identifier, ProgramArguments=["/private/var/ngpu/bin/unixnu-wpa_supplicant", "-Dsheng",
                "-ien0", "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"],
-               RunAtLoad=True, KeepAlive=True, ThrottleInterval=3, UserName="root", Umask=0o77,
+               RunAtLoad=True, KeepAlive=True, ThrottleInterval=1, UserName="root", Umask=0o77,
                ProcessType="Interactive")
     entries = [("bin/unixnu-wpa_supplicant", 0o755, binary.read_bytes()),
                ("etc/wifi/wpa_supplicant.conf", 0o644, b"ap_scan=1\n"),

@@ -51,8 +51,50 @@ HITOOLBOX = "Library/Preferences/com.apple.HIToolbox.plist"
 ACCESS = "Library/Preferences/com.apple.universalaccess.plist"
 WALLPAPER = "file:///System/Library/Desktop%20Pictures/Mac%20Blue.heic"
 WALLPAPER_INDEX = "Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+WIFI_PROFILE_DIR = "private/var/db/opd2404-wifi"
+WIFI_PROFILE = WIFI_PROFILE_DIR + "/profile"
 SYMLINK = 0o120755
 KCPASSWORD_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
+
+
+def format_wifi_profile(ssid, psk=None, security=None):
+    """生成受 root:wheel 0600 保护的首启 Wi-Fi 凭据描述；未提供 SSID 时返回 None。"""
+    if ssid is None or ssid == "":
+        if psk:
+            raise ValueError("设置 Wi-Fi 密码时必须同时提供 Wi-Fi 名称")
+        return None
+    if not isinstance(ssid, str) or any(ch in ssid for ch in ("\0", "\r", "\n")):
+        raise ValueError("Wi-Fi 名称不能包含空字符或换行符")
+    ssid_bytes = ssid.encode("utf-8")
+    if not 1 <= len(ssid_bytes) <= 32:
+        raise ValueError("Wi-Fi 名称长度需为 1 至 32 字节")
+    psk_str = "" if psk is None else psk
+    if not isinstance(psk_str, str) or any(ch in psk_str for ch in ("\0", "\r", "\n")):
+        raise ValueError("Wi-Fi 密码不能包含空字符或换行符")
+    psk_bytes = psk_str.encode("utf-8")
+
+    sec = (security or "").strip().lower()
+    if not sec:
+        sec = "wpa2-psk" if psk_bytes else "open"
+    if sec not in ("open", "wpa2-psk", "wpa3-sae"):
+        raise ValueError("Wi-Fi 安全类型仅支持 open、wpa2-psk 或 wpa3-sae")
+    if sec == "open":
+        if psk_bytes:
+            raise ValueError("开放网络不能设置 Wi-Fi 密码")
+        return f"ssid={ssid}\nsecurity=open\n".encode("utf-8")
+    if sec == "wpa3-sae":
+        if not 8 <= len(psk_bytes) <= 64 or any(b < 0x20 or b == 0x7F for b in psk_bytes):
+            raise ValueError("WPA3-SAE 密码长度需为 8 至 64 字节且不含控制字符")
+        if len(psk_bytes) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", psk_str):
+            raise ValueError("WPA3-SAE 需提供原始密码而非 64 位十六进制 PMK")
+        return f"ssid={ssid}\nsecurity=wpa3-sae\npsk={psk_str}\n".encode("utf-8")
+    # wpa2-psk
+    if len(psk_bytes) == 64:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", psk_str):
+            raise ValueError("64 字节 WPA2 密钥必须为十六进制字符串")
+    elif not (8 <= len(psk_bytes) <= 63 and all(0x20 <= b <= 0x7E for b in psk_bytes)):
+        raise ValueError("WPA2-PSK 密码需为 8 至 63 个可打印 ASCII 字符或 64 位十六进制密钥")
+    return f"ssid={ssid}\nsecurity=wpa2-psk\npsk={psk_str}\n".encode("utf-8")
 
 
 def normalize_settings(raw=None):
@@ -64,9 +106,20 @@ def normalize_settings(raw=None):
     settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True,
                     accessibility_keyboard=True, skip_setup=True, language=language,
                     locale="en_US" if language == "en" else DEFAULT_LOCALE, time_zone=DEFAULT_TIMEZONE)
-    if raw.keys() - settings.keys():
+    allowed = set(settings) | {"wifi_ssid", "wifi_psk", "wifi_security"}
+    if raw.keys() - allowed:
         raise ValueError("未知的账户设置")
-    settings.update(raw)
+    wifi_ssid = raw.get("wifi_ssid") or ""
+    wifi_psk = raw.get("wifi_psk") or ""
+    wifi_security = raw.get("wifi_security") or ""
+    format_wifi_profile(wifi_ssid, wifi_psk, wifi_security)
+    for k, v in raw.items():
+        if k in settings:
+            settings[k] = v
+    if wifi_ssid:
+        settings["wifi_ssid"] = wifi_ssid
+        settings["wifi_psk"] = wifi_psk
+        settings["wifi_security"] = wifi_security
     patterns = {
         "user": r"[a-z_][a-z0-9_-]{0,30}",
         "language": r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?",
@@ -212,6 +265,14 @@ def generate_seed_entries(settings, originals=None, *, now=None):
     if login or LOGIN in originals:
         yield LOGIN, _binary(login), 0o644, 0, 0
 
+    wifi_blob = format_wifi_profile(
+        settings.get("wifi_ssid", ""),
+        settings.get("wifi_psk", ""),
+        settings.get("wifi_security", ""),
+    )
+    if wifi_blob is not None:
+        yield WIFI_PROFILE, wifi_blob, 0o600, 0, 0
+
 
 def _ownership(requested):
     return os.name == "posix" and os.geteuid() == 0 and requested is not False
@@ -333,13 +394,15 @@ def apply_links(mount, *, apply_ownership=None):
 
 
 def _make_parents(root, path, home, ownership):
+    wifi_dir = root / WIFI_PROFILE_DIR
     for parent in reversed(path.relative_to(root).parents):
         folder = root / parent
         if folder.exists():
             continue
         folder.mkdir()
         user = folder.is_relative_to(home)
-        folder.chmod(0o700 if user else 0o755)
+        private_root = (folder == wifi_dir)
+        folder.chmod(0o700 if (user or private_root) else 0o755)
         if ownership:
             os.chown(folder, 501 if user else 0, 20 if user else 0)
 

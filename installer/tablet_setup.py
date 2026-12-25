@@ -54,9 +54,25 @@ def wifi_config(ssid, psk=None):
     return f"network={{\n ssid={ssid.encode().hex()}\n scan_ssid=1\n {auth}\n}}\n".encode()
 
 
+def _parse_seeded_wifi_profile(raw_bytes):
+    """从内存暂存的 profile 字节提取 (ssid, psk, security)。"""
+    values = {}
+    for line in raw_bytes.decode("utf-8").splitlines():
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        values[k] = v
+    ssid = values.get("ssid", "")
+    psk = values.get("psk", "")
+    sec = values.get("security", "")
+    macos_seed.format_wifi_profile(ssid, psk, sec)
+    return ssid, psk, sec
+
+
 def connect_wifi(ssid, psk=None, *, runner=subprocess.run, interface="wlan0", directory=RUN):
     """WCN7850 由基础系统加载。SSID 和密钥不经过 shell 或进程参数。"""
     content = wifi_config(ssid, psk)
+    profile_blob = macos_seed.format_wifi_profile(ssid, psk)
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
         config = Path(tmp.name)
@@ -69,6 +85,11 @@ def connect_wifi(ssid, psk=None, *, runner=subprocess.run, interface="wlan0", di
                         ["wpa_supplicant", "-B", "-D", "nl80211", "-i", interface, "-c", str(config)],
                         dhcp):
             runner(command, check=True, timeout=90)
+        if profile_blob is not None:
+            seed_path = Path(directory) / "wifi-seed.profile"
+            atomic_write(seed_path, profile_blob)
+            with suppress(OSError):
+                seed_path.chmod(0o600)
     finally:
         config.unlink(missing_ok=True)
 
@@ -593,6 +614,15 @@ class TabletRuntime:
             }
             if "time_zone" in params and params["time_zone"]:
                 seed_raw["time_zone"] = params["time_zone"]
+            if params.get("wifi_ssid"):
+                seed_raw["wifi_ssid"] = params["wifi_ssid"]
+                seed_raw["wifi_psk"] = params.get("wifi_psk") or ""
+                seed_raw["wifi_security"] = params.get("wifi_security") or ""
+            elif (RUN / "wifi-seed.profile").is_file():
+                with suppress(OSError, UnicodeDecodeError, ValueError):
+                    w_ssid, w_psk, w_sec = _parse_seeded_wifi_profile((RUN / "wifi-seed.profile").read_bytes())
+                    if w_ssid:
+                        seed_raw.update(wifi_ssid=w_ssid, wifi_psk=w_psk, wifi_security=w_sec)
             self.seed_settings = macos_seed.normalize_settings(seed_raw)
         erase = params.get("erase_userdata", False)
         keep = params.get("keep_android_data", erase is not True)

@@ -99,7 +99,7 @@ Windows 电脑无需安装 Linux 或配置 APFS 驱动，即可通过 [install-w
 
 - **欢迎与设备概览**：自动展示机型、内存/闪存、电量与当前分区状态，一键选择安装、无损升级、恢复原厂或进入 Fastboot；
 - **存储与数据策略**：可切换“保留原有 Android 数据（无损缩容）”或“清空重分盘”，并直观调节 Android 与 macOS 各自容量；
-- **网络与内置触控虚拟键盘**：支持扫描周边 Wi-Fi 列表、通过内置屏幕全键盘直接输入 Wi-Fi 密码和局域网 HTTP 代理地址，或一键切至“等待电脑 USB 推送”（当电脑端脚本通过 USB 连接时，向导会自动切换为电脑接管提示页）；
+- **网络与内置触控虚拟键盘**：支持扫描周边 Wi-Fi 列表、通过内置屏幕全键盘直接输入 Wi-Fi 密码和局域网 HTTP 代理地址，或一键切至“等待电脑 USB 推送”（当电脑端脚本通过 USB 连接时，向导会自动切换为电脑接管提示页）；首次装机期间已连接或命令行指定的 Wi-Fi 凭据会自动安全移交并在首次启动时注册为 macOS 系统已知网络，进入桌面后即可直接自动连网并通过右上角原生 Wi-Fi 菜单自由切换网络；
 - **无实体键盘裸机首启与初始账户配置**：确认页内置初始 macOS 管理员账户设置卡片（默认用户名 `pad`、密码 `oneplus`、默认开启自动登录），可直接用触控虚拟键盘修改账户名/密码或切换登录方式；安装器在初始化 Data 卷时自动跳过设置助理，预置简体中文界面、北京时间与简体中文拼音输入法，并在登录界面与桌面双会话默认启用系统原生屏幕软键盘；
 - **电脑端代理缓存 + USB 推送（默认，推荐国内网络环境）**：
   Windows 脚本自动继承系统代理或 `-Proxy` 参数，在电脑端完成 GitHub 预编译包与苹果官方镜像成员的断点续传缓存和哈希校验，再通过 USB 串口流式推送至平板内存安装器执行组装与写入。
@@ -309,4 +309,4 @@ python3 scripts/pad_install.py restore-android \
 面向维护者或自行在 Linux 上构建发布资产的用户，仓库提供两套可复现打包工具（均执行零 Apple 合规检查）：
 
 - **ARM64 内存安装器根文件系统构建**：使用 [pins/installer-rootfs.lock.toml](../pins/installer-rootfs.lock.toml) 与 [tools/build_installer_rootfs.py](../tools/build_installer_rootfs.py) 无 root 权限解包锁定版 Ubuntu 24.04 ARM64 软件包、交叉编译静态 ARM64 安装向导前端与切换工具，并在打包前执行纯 Python ELF 依赖完整性门禁；
-- **一键发布目录打包与合规审计**：使用 [scripts/build_pad_release.py](../scripts/build_pad_release.py) 将 `Stage 0`、UEFI、未预链接原生 16 KiB 内核与预链接套件、用户态组件（含 `coverd`、`boot-switch`、`PadCompanion`、`pad-osk`）及 `installer.img` 打包为标准 `out/release/v<VERSION>/` 目录并通过 `PREBUILT-SHA256SUMS` 与零 Apple 审计。
+- **一键发布目录打包与合规审计**：使用 [scripts/build_pad_release.py](../scripts/build_pad_release.py) 将 `Stage 0`、UEFI、未预链接原生 16 KiB 内核与预链接套件、用户态组件（含 `coverd`、`boot-switch`、`PadCompanion`、`pad-osk`、`pad-wifi-service`）及 `installer.img` 打包为标准 `out/release/v<VERSION>/` 目录并通过 `PREBUILT-SHA256SUMS` 与零 Apple 审计。

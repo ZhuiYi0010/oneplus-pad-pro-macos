@@ -434,11 +434,12 @@ def _compose(plan, stage):
                 entries[name] = source
     hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
     from scripts.stage_pad_dualmode import (stage_boot_switch_into_addon, stage_companion_into_addon,
-                                            stage_osk_into_addon)
+                                            stage_osk_into_addon, stage_wifi_service_into_addon)
     modes = {}
     for package, verify in (("boot-switch", stage_boot_switch_into_addon),
                             ("pad-companion", stage_companion_into_addon),
-                            ("pad-osk", stage_osk_into_addon)):
+                            ("pad-osk", stage_osk_into_addon),
+                            ("wifi-service", stage_wifi_service_into_addon)):
         folder = stage / "userland" / package
         if folder.is_dir():
             verified = {}

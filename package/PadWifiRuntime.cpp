@@ -27,6 +27,10 @@ extern "C" void sheng_wifi_wake(void);
 extern "C" void nwk_nw_wifi_rx_state(char *, int);
 extern "C" void nwk_nw_wifi_ring_state(char *, int);
 extern "C" void opd2404_wifi_notify_link_lost(int) __attribute__((weak_import));
+extern "C" void opd2404_wifi_net_will_sleep(void) __attribute__((weak_import));
+extern "C" void opd2404_wifi_net_did_wake(void) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_net_try_fast_reconnect(void) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_suspend_pci(void) __attribute__((weak_import));
 extern "C" bool opd2404_wifi_retrain_pci(void) __attribute__((weak_import));
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
@@ -61,6 +65,8 @@ char startupMessage[144];
 char dpRxState[240], dpTxReasons[160], dpRingState[200], dpLinkState[128];
 char dpFailDump[640], dpStallDump[640];
 unsigned stallRecoveries, bootRetries;
+volatile uint32_t gSleepReq, gSleepAck;
+unsigned sleepCycles, wakeRecoveries, fwFaultRecoveries;
 constexpr unsigned kBootMsgCap = 64;
 struct BootMessage { unsigned seq; char line[128]; };
 BootMessage bootMessages[kBootMsgCap]{};
@@ -180,7 +186,21 @@ void msiProgramAndAttach() {
         }
         gMsiAttachRc = armcpu_spi_attach(32u + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
         gMsiLineAttached = (gMsiAttachRc == 0);
+    } else if (armcpu_spi_mask) {
+        (void)armcpu_spi_mask(32u + kMsiSpi, false);
     }
+}
+
+void msiSuspendAndMask() {
+    if (gMsiDbi) {
+        gMsiDbi[kMsiEnable0 / 4] = 0u;
+        gMsiDbi[kMsiMask0 / 4] = 0xffffffffu;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    if (gMsiLineAttached && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(32u + kMsiSpi, true);
+    }
+    gMsiAttached = false;
 }
 
 void maybeActivateMsiMode() {
@@ -243,6 +263,21 @@ extern "C" int opd2404_wifi_is_up(void) {
     nw_wifi_status_get(&station);
     return station.state == NW_STA_UP ? 1 : 0;
 }
+extern "C" void opd2404_wifi_system_will_sleep(void) {
+    if (__atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE) < 3) return;
+    __atomic_store_n(&gSleepReq, 1u, __ATOMIC_RELEASE);
+    sheng_wifi_wake();
+    for (unsigned waited = 0; waited < 5000; waited += 5) {
+        if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) != 0u) return;
+        IOSleep(5);
+    }
+    IOLog("OPD2404 ath12k: timed out waiting for worker suspend acknowledgement\n");
+}
+extern "C" void opd2404_wifi_system_did_wake(void) {
+    __atomic_store_n(&gSleepReq, 0u, __ATOMIC_RELEASE);
+    thread_wakeup(event_t(&gSleepReq));
+    sheng_wifi_wake();
+}
 static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsigned maxRecentLogs) {
     const unsigned stage = __atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE);
     if (!stage) return 0;
@@ -277,7 +312,8 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         " ioctl=%u userclient=%u api_scans=%u assoc_ok=%u assoc_err=%u assoc_errno=%d wakes=%u idle_polls=%u active_polls=%u country_ok=%u country_err=%u country_len=%u"
         " linked_short=%u linked_long=%u dhcp_request=%u dhcp_renew_rebind=%u dhcp_ack=%u dhcp_nak=%u"
         " last_renew_ms=%llu last_ack_ms=%llu input_handed=%u input_accounted=%llu input_stalls=%u stall_rec=%u boot_retries=%u"
-        " msi=(att=%u mode=%u cnt=%u bits=%#x rc=%d storm=%u)\n"
+        " msi=(att=%u mode=%u cnt=%u bits=%#x rc=%d storm=%u)"
+        " sleep=(cyc=%u wake_ok=%u fw_rec=%u)\n"
         "OPD2404 ath12k dp: rx=[%s] tx=[%s] ring=[%s] link=[%s]\n"
         "%s%s"
         "OPD2404 ath12k startup: %s\n", stage, runtimeResult, nw_wifi_stats.stage, nw_wifi_stats.last_err,
@@ -305,6 +341,9 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED),
         __atomic_load_n(&gMsiBits, __ATOMIC_RELAXED),
         gMsiAttachRc, gMsiStorm ? 1u : 0u,
+        __atomic_load_n(&sleepCycles, __ATOMIC_RELAXED),
+        __atomic_load_n(&wakeRecoveries, __ATOMIC_RELAXED),
+        __atomic_load_n(&fwFaultRecoveries, __ATOMIC_RELAXED),
         rx, tx, ring, link, failDump, stallDump, message);
     if (n <= 0 || size_t(n) >= room) return 0;
     unsigned used = n;
@@ -388,87 +427,117 @@ extern "C" void opd2404_wifi_start() {
     }
     constexpr unsigned kMaxBootAttempts = 3;
     constexpr uint64_t kBootTimeoutMs = 25000;
-    bool published = false;
-    for (unsigned attempt = 1; attempt <= kMaxBootAttempts && !published; ++attempt) {
-        if (attempt > 1) {
-            __atomic_add_fetch(&bootRetries, 1u, __ATOMIC_RELAXED);
-            setStage(2); // Keep sysctl off BAR0 while PCIe0 resets.
-            gCfg[1] = (gCfg[1] & 0xffff) & ~4u;
-            __asm__ volatile("dsb sy" ::: "memory");
-            if (!opd2404_wifi_retrain_pci || !opd2404_wifi_retrain_pci()) {
-                IOLog("OPD2404 ath12k: boot retry %u PCIe retrain failed\n", attempt);
+    auto bringUpRadio = [&](bool isResume) -> bool {
+        bool ready = false;
+        for (unsigned attempt = 1; attempt <= kMaxBootAttempts && !ready; ++attempt) {
+            if (isResume || attempt > 1) {
+                if (attempt > 1) __atomic_add_fetch(&bootRetries, 1u, __ATOMIC_RELAXED);
+                setStage(2); // Keep sysctl off BAR0 while PCIe0 resets/retrains.
+                if (!isResume || attempt > 1) {
+                    const uint32_t ep = gCfg[0];
+                    if (ep == 0x110717cbu) {
+                        gCfg[1] = (gCfg[1] & 0xffffu) & ~4u;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                    }
+                }
+                if (!opd2404_wifi_retrain_pci || !opd2404_wifi_retrain_pci()) {
+                    IOLog("OPD2404 ath12k: %s attempt %u PCIe retrain failed\n",
+                          isResume ? "resume" : "boot", attempt);
+                    continue;
+                }
+            }
+            if (!arenaInit() || gCfg[0] != 0x110717cb || (gCfg[4] & ~15u) != 0x60400000 ||
+                (gCfg[1] & 6) != 2 || !findCaps()) {
+                IOLog("OPD2404 ath12k: %s attempt %u preflight failed ep=%08x bar=%08x cmd=%04x\n",
+                      isResume ? "resume" : "boot", attempt, gCfg[0], gCfg[4], gCfg[1] & 0xffff);
                 continue;
             }
-        }
-        if (!arenaInit() || gCfg[0] != 0x110717cb || (gCfg[4] & ~15u) != 0x60400000 ||
-            (gCfg[1] & 6) != 2 || !findCaps()) {
-            IOLog("OPD2404 ath12k: attempt %u preflight failed ep=%08x bar=%08x cmd=%04x\n",
-                  attempt, gCfg[0], gCfg[4], gCfg[1] & 0xffff);
-            continue;
-        }
-        bhiOffset = registers[0x28 / 4];
-        if (!bhiOffset || (bhiOffset & 3) || bhiOffset > 0x200000 - 0x40) {
-            IOLog("OPD2404 ath12k: attempt %u invalid bhiOffset=0x%x\n", attempt, bhiOffset);
-            continue;
-        }
-        // Stage 18 of board bring-up owns a 128 MiB stage-1 DMA window. All MSI
-        // writes land in the reserved first page while the driver polls its rings.
-        gCfg[1] = (gCfg[1] & 0xffff) | 6;
-        __asm__ volatile("dsb sy" ::: "memory");
-        if ((gCfg[1] & 6) != 6) {
-            IOLog("OPD2404 ath12k: attempt %u failed to enable bus master cmd=%04x\n", attempt, gCfg[1] & 0xffff);
-            continue;
-        }
-        board.msi_cap = gMsiCap;
-        gMsiAttached = false;
-        nw_wifi_stats.stage = 0;
-        nw_wifi_stats.last_err = 0;
-        setStage(3);
-        runtimeResult = nw_wifi_start(&platform, &board);
-        if (runtimeResult) {
-            gCfg[1] = (gCfg[1] & 0xffff) & ~4u;
-            __asm__ volatile("dsb sy" ::: "memory");
-            IOLog("OPD2404 ath12k: attempt %u nw_wifi_start failed err=%d ee=%x bhi=%x\n",
-                  attempt, runtimeResult, bootRegs[(bhiOffset + 0x28) / 4], bootRegs[(bhiOffset + 0x2c) / 4]);
-            continue;
-        }
-        setStage(4);
-        nw_wifi_irq_mode(0);
-        const uint64_t bootStartMs = pNow();
-        while (!published) {
-            const int busy = nw_wifi_step();
-            if (nw_wifi_stats.stage >= 4) {
-                nw_wifi_status st{}; nw_wifi_status_get(&st);
-                sheng_wifi_net_start(st.mac);
-                nw_wifi_scan(nullptr, 0);
-                published = true;
-                IOLog("OPD2404 ath12k: published on attempt %u (%llu ms) mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
-                      attempt, (unsigned long long)(pNow() - bootStartMs),
-                      st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
-                break;
+            bhiOffset = registers[0x28 / 4];
+            if (!bhiOffset || (bhiOffset & 3) || bhiOffset > 0x200000 - 0x40) {
+                IOLog("OPD2404 ath12k: %s attempt %u invalid bhiOffset=0x%x\n",
+                      isResume ? "resume" : "boot", attempt, bhiOffset);
+                continue;
             }
-            const uint64_t elapsed = pNow() - bootStartMs;
-            const uint32_t curEe = bootRegs[(bhiOffset + 0x28) / 4];
-            // MHI EE 4 = RDDM (crash dump), EE >= 8 = dead/unmapped link (0xffffffff).
-            const bool fwDead = elapsed >= 5000 && (curEe == 4 || curEe >= 8);
-            if (elapsed >= kBootTimeoutMs || fwDead) {
-                IOLog("OPD2404 ath12k: attempt %u bringup %s after %llu ms (driver=%u err=%d ee=%x bhi=%x)\n",
-                      attempt, fwDead ? "firmware fault" : "timed out",
-                      (unsigned long long)elapsed, nw_wifi_stats.stage, nw_wifi_stats.last_err,
-                      curEe, bootRegs[(bhiOffset + 0x2c) / 4]);
-                nw_wifi_stop();
+            // Stage 18 of board bring-up owns a 128 MiB stage-1 DMA window. All MSI
+            // writes land in the reserved first page while the driver polls its rings.
+            gCfg[1] = (gCfg[1] & 0xffff) | 6;
+            __asm__ volatile("dsb sy" ::: "memory");
+            if ((gCfg[1] & 6) != 6) {
+                IOLog("OPD2404 ath12k: %s attempt %u failed to enable bus master cmd=%04x\n",
+                      isResume ? "resume" : "boot", attempt, gCfg[1] & 0xffff);
+                continue;
+            }
+            board.msi_cap = gMsiCap;
+            gMsiAttached = false;
+            gMsiStorm = false;
+            __atomic_store_n(&gMsiCount, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gMsiBits, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gMsiPending, 0u, __ATOMIC_RELEASE);
+            nw_wifi_stats.stage = 0;
+            nw_wifi_stats.last_err = 0;
+            setStage(3);
+            runtimeResult = nw_wifi_start(&platform, &board);
+            if (runtimeResult) {
                 gCfg[1] = (gCfg[1] & 0xffff) & ~4u;
                 __asm__ volatile("dsb sy" ::: "memory");
-                break;
+                IOLog("OPD2404 ath12k: %s attempt %u nw_wifi_start failed err=%d ee=%x bhi=%x\n",
+                      isResume ? "resume" : "boot", attempt, runtimeResult,
+                      bootRegs[(bhiOffset + 0x28) / 4], bootRegs[(bhiOffset + 0x2c) / 4]);
+                continue;
             }
-            if (busy) {
-                thread_yield_to_preemption();
-            } else {
-                __atomic_add_fetch(&activePolls, 1u, __ATOMIC_RELAXED);
-                waitForRadio(1);
+            setStage(4);
+            nw_wifi_irq_mode(0);
+            const uint64_t bootStartMs = pNow();
+            while (!ready) {
+                if (!isResume && __atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE) != 0u) {
+                    nw_wifi_stop();
+                    controlKickClient();
+                    return false;
+                }
+                const int busy = nw_wifi_step();
+                if (nw_wifi_stats.stage >= 4) {
+                    nw_wifi_status st{}; nw_wifi_status_get(&st);
+                    if (!isResume) {
+                        sheng_wifi_net_start(st.mac);
+                        nw_wifi_scan(nullptr, 0);
+                    } else {
+                        msiProgramAndAttach();
+                        if (opd2404_wifi_net_did_wake) opd2404_wifi_net_did_wake();
+                    }
+                    ready = true;
+                    IOLog("OPD2404 ath12k: %s on attempt %u (%llu ms) mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                          isResume ? "resumed" : "published", attempt,
+                          (unsigned long long)(pNow() - bootStartMs),
+                          st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
+                    break;
+                }
+                const uint64_t elapsed = pNow() - bootStartMs;
+                const uint32_t curEe = bootRegs[(bhiOffset + 0x28) / 4];
+                // MHI EE 4 = RDDM (crash dump), EE >= 8 = dead/unmapped link (0xffffffff).
+                const bool fwDead = elapsed >= 5000 && (curEe == 4 || curEe >= 8);
+                if (elapsed >= kBootTimeoutMs || fwDead) {
+                    IOLog("OPD2404 ath12k: %s attempt %u bringup %s after %llu ms (driver=%u err=%d ee=%x bhi=%x)\n",
+                          isResume ? "resume" : "boot", attempt, fwDead ? "firmware fault" : "timed out",
+                          (unsigned long long)elapsed, nw_wifi_stats.stage, nw_wifi_stats.last_err,
+                          curEe, bootRegs[(bhiOffset + 0x2c) / 4]);
+                    nw_wifi_stop();
+                    controlKickClient();
+                    gCfg[1] = (gCfg[1] & 0xffff) & ~4u;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    break;
+                }
+                if (busy) {
+                    thread_yield_to_preemption();
+                } else {
+                    __atomic_add_fetch(&activePolls, 1u, __ATOMIC_RELAXED);
+                    waitForRadio(1);
+                }
             }
         }
-    }
+        return ready;
+    };
+
+    bool published = bringUpRadio(false);
     if (!published) {
         IOLog("OPD2404 ath12k: failed to publish after %u attempts (stage=%u driver=%u err=%d)\n",
               kMaxBootAttempts, __atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE),
@@ -484,15 +553,103 @@ extern "C" void opd2404_wifi_start() {
     unsigned upStartFrames = 0, upStartDhcpReq = 0;
     unsigned stallStage = 0;
     uint64_t stallDeadline = 0;
+    uint64_t postWakeReconnectAt = 0;
+    unsigned postWakeReconnectTries = 0;
+    unsigned consecutiveDeadEe = 0;
     int prevResult = 0;
     msiProgramAndAttach();
     for (;;) {
+        if (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE) != 0u) {
+            IOLog("OPD2404 ath12k: suspending wireless stack and PCIe0 for system sleep\n");
+            setStage(2);
+            if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
+            msiSuspendAndMask();
+            if (published) {
+                nw_wifi_stop();
+                controlKickClient();
+                published = false;
+            }
+            if (opd2404_wifi_suspend_pci) (void)opd2404_wifi_suspend_pci();
+            __atomic_add_fetch(&sleepCycles, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gSleepAck, 1u, __ATOMIC_RELEASE);
+
+            while (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE) != 0u) {
+                assert_wait_timeout(event_t(&gSleepReq), THREAD_UNINT, 250, NSEC_PER_MSEC);
+                if (__atomic_load_n(&gSleepReq, __ATOMIC_ACQUIRE) == 0u) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                    break;
+                }
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+
+            __atomic_store_n(&gSleepAck, 0u, __ATOMIC_RELEASE);
+            IOLog("OPD2404 ath12k: resuming wireless stack and retraining PCIe0 after wake\n");
+            stallStage = 0;
+            prevUp = false;
+            consecutiveDeadEe = 0;
+            published = bringUpRadio(true);
+            if (published) {
+                __atomic_add_fetch(&wakeRecoveries, 1u, __ATOMIC_RELAXED);
+                postWakeReconnectAt = pNow() + 3500;
+                postWakeReconnectTries = 0;
+            } else {
+                IOLog("OPD2404 ath12k: post-wake bringup did not complete; waiting for next cycle\n");
+            }
+            quietSince = 0;
+            nextDpSnap = 0;
+            continue;
+        }
+
+        if (!published) {
+            waitForRadio(250);
+            continue;
+        }
+
         maybeActivateMsiMode();
         const int busy = nw_wifi_step();
         if (published) {
             const uint64_t nowSnap = pNow();
+            if (postWakeReconnectAt && nowSnap >= postWakeReconnectAt) {
+                bool done = false;
+                if (opd2404_wifi_net_try_fast_reconnect) {
+                    done = opd2404_wifi_net_try_fast_reconnect();
+                }
+                if (done || ++postWakeReconnectTries >= 4u) {
+                    postWakeReconnectAt = 0;
+                } else {
+                    (void)nw_wifi_scan(nullptr, 0);
+                    postWakeReconnectAt = nowSnap + 3000;
+                }
+            }
             if (nowSnap >= nextDpSnap) {
                 nextDpSnap = nowSnap + 500;
+                const uint32_t liveEe = bootRegs[(bhiOffset + 0x28) / 4];
+                if (liveEe == 4u || liveEe == 0xffffffffu) {
+                    if (++consecutiveDeadEe >= 2u &&
+                        __atomic_load_n(&fwFaultRecoveries, __ATOMIC_RELAXED) < 8u) {
+                        IOLog("OPD2404 ath12k: runtime firmware/link fault (ee=0x%x), self-healing\n", liveEe);
+                        consecutiveDeadEe = 0;
+                        setStage(2);
+                        if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
+                        msiSuspendAndMask();
+                        nw_wifi_stop();
+                        controlKickClient();
+                        published = false;
+                        if (opd2404_wifi_suspend_pci) (void)opd2404_wifi_suspend_pci();
+                        IOSleep(50);
+                        published = bringUpRadio(true);
+                        if (published) {
+                            __atomic_add_fetch(&fwFaultRecoveries, 1u, __ATOMIC_RELAXED);
+                            postWakeReconnectAt = pNow() + 3500;
+                            postWakeReconnectTries = 0;
+                        }
+                        stallStage = 0;
+                        prevUp = false;
+                        continue;
+                    }
+                } else {
+                    consecutiveDeadEe = 0;
+                }
                 snapshotDpState();
                 nw_wifi_status st{}; nw_wifi_status_get(&st);
                 if (st.result != 0 && st.result != prevResult && !dpFailDump[0]) {

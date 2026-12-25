@@ -25,6 +25,8 @@ param(
     [int]$DataGib = 0,
     [string]$WifiSsid = "",
     [string]$WifiPsk = "",
+    [ValidateSet("", "open", "wpa2-psk", "wpa3-sae")]
+    [string]$WifiSecurity = "",
     [string]$TabletProxy = "",
     [string]$AccountUser = "",
     [string]$AccountPassword = "",
@@ -249,6 +251,7 @@ if ($AndroidGib -gt 0){ $argsList += @("--android-gib", [string]$AndroidGib) }
 if ($DataGib -gt 0)   { $argsList += @("--data-gib", [string]$DataGib) }
 if ($WifiSsid)        { $argsList += @("--wifi-ssid", $WifiSsid) }
 if ($WifiPsk)         { $argsList += @("--wifi-psk", $WifiPsk) }
+if ($WifiSecurity)    { $argsList += @("--wifi-security", $WifiSecurity) }
 if ($TabletProxy)     { $argsList += @("--tablet-proxy", $TabletProxy) }
 if ($AccountUser)     { $argsList += @("--account-user", $AccountUser) }
 if ($AccountPassword) { $argsList += @("--account-password", $AccountPassword) }
