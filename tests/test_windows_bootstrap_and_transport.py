@@ -205,7 +205,7 @@ class BootstrapTests(TemporaryCase):
     def setUp(self):
         super().setUp()
         self.serial = "TEST-PAD"
-        self.props = {"ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_a",
+        self.props = {"ro.build.version.sdk": "35", "ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_a",
                       "ro.boot.flash.locked": "0"}
         self.mem_kb = 16 * 1024 * 1024
         self.battery = "level: 60\nstatus: 3"

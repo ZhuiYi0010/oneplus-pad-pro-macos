@@ -11,6 +11,16 @@ from installer import assemble, device_firmware, prebuilt
 BOOT_TOML = b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\nargs = "opd2404-a750-clock-observe=1"\n'
 
 
+def zap_nodes(size=8192, *, enabled=True, no_map=True):
+    region = {"phandle": struct.pack(">I", 17),
+              "reg": struct.pack(">QQ", device_firmware.PAD_ZAP_PHYSICAL_BASE, size)}
+    if no_map:
+        region["no-map"] = b""
+    return [("reserved-memory/memory@9b09a000", region),
+            ("gpu@100000/zap-shader", {"memory-region": struct.pack(">I", 17),
+                                       "status": b"okay\0" if enabled else b"disabled\0"})]
+
+
 def installer_tools(directory, *, omit=()):
     from tools.build_installer_img import COMMON_TOOLS, INSTALL_TOOLS
     tool = directory / "stub-arm64"

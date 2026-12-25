@@ -370,14 +370,29 @@ def validate_a750_zap_firmware(payload: bytes, *,
         )
 
 
-def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int] | None:
-    """若本机设备树含有 GPU zap-shader 节点及关联 reserved-memory，提取其 (physical_base, physical_bytes)。"""
+def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int]:
+    """核实本机 GPU zap-shader 的专用 reserved-memory 并提取 (physical_base, physical_bytes)。"""
     nodes = dict(_iter_fdt_nodes(fdt_bytes))
-    refs = [props.get("memory-region") for path, props in nodes.items()
-            if path.rsplit("/", 1)[-1].split("@")[0] == "zap-shader"
-            and props.get("status", b"okay").rstrip(b"\0") in (b"ok", b"okay")]
-    if not refs:
-        return None
+    refs = []
+    for path, props in nodes.items():
+        if path.rsplit("/", 1)[-1].split("@")[0] != "zap-shader":
+            continue
+        if props.get("status", b"okay").rstrip(b"\0") not in (b"ok", b"okay"):
+            continue
+        parent = path.rpartition("/")[0]
+        gpu = nodes.get(parent, {})
+        compatible = gpu.get("compatible", b"").split(b"\0")
+        if "compatible" in gpu:
+            if b"qcom,adreno-gpu-gen7-9-1" not in compatible:
+                continue
+        elif parent.rsplit("/", 1)[-1].split("@")[0] not in ("gpu", "kgsl-3d0"):
+            continue
+        ancestor = parent
+        while ancestor:
+            if nodes.get(ancestor, {}).get("status", b"okay").rstrip(b"\0") not in (b"ok", b"okay"):
+                raise ValueError("ZAP 的 GPU 或上层节点已被禁用")
+            ancestor = ancestor.rpartition("/")[0]
+        refs.append(props.get("memory-region"))
     if len(refs) != 1 or not refs[0] or len(refs[0]) != 4 or int.from_bytes(refs[0], "big") in (0, 0xffffffff):
         raise ValueError("无法唯一确定 zap-shader 的 memory-region")
     matches = [(path, props) for path, props in nodes.items()
@@ -385,6 +400,8 @@ def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int] | None:
     if len(matches) != 1 or matches[0][0].rpartition("/")[0] != "/reserved-memory":
         raise ValueError("ZAP 引用没有唯一的 /reserved-memory 子节点")
     _, region = matches[0]
+    if region.get("no-map") != b"" or "reusable" in region:
+        raise ValueError("ZAP 缺少专用的 no-map 预留区")
     if (region.get("status", b"okay").rstrip(b"\0") not in (b"ok", b"okay")
             or any(region.get(k, refs[0]) != refs[0] for k in ("phandle", "linux,phandle"))):
         raise ValueError("ZAP 预留区被禁用或引用冲突")
@@ -440,15 +457,19 @@ def memory_envelope(banks, *, require_hw=True):
 
 
 
+def _validate_staged_zap(live_fdt, blob):
+    if live_fdt is None:
+        validate_a750_zap_firmware(blob, max_relocated_bytes=PAD_ZAP_PHYSICAL_BYTES)
+    else:
+        verify_live_fdt_zap_compatibility(live_fdt, blob)
+
+
 def verify_live_fdt_zap_compatibility(fdt_bytes: bytes | None, zap_payload: bytes) -> None:
     """结合本机运行设备树 reserved-memory、内核编译常量与当前 ZAP 固件载荷核对三方一致性。"""
     validate_a750_zap_firmware(zap_payload, max_relocated_bytes=PAD_ZAP_PHYSICAL_BYTES)
     if not fdt_bytes:
-        return
-    res = parse_fdt_zap_reservation(fdt_bytes)
-    if res is None:
-        return
-    fdt_base, fdt_bytes_len = res
+        raise ValueError("缺少实时设备树，不能确认 GPU ZAP 预留区")
+    fdt_base, fdt_bytes_len = parse_fdt_zap_reservation(fdt_bytes)
     if fdt_base != PAD_ZAP_PHYSICAL_BASE or fdt_bytes_len < PAD_ZAP_PHYSICAL_BYTES:
         raise ValueError(
             f"本机设备树 ZAP 物理预留区 ({fdt_base:#x}+{fdt_bytes_len:#x}) 与当前内核驱动构建配置 "
@@ -509,7 +530,11 @@ def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None
     if len(dtbo_bytes) < 40:
         raise ValueError("DTBO 数据过短")
     magic, = struct.unpack_from(">I", dtbo_bytes, 0)
+    live_bid = _extract_fdt_board_id_word(live_fdt_bytes)
     if magic == FDT_MAGIC:
+        candidate = _extract_fdt_board_id_word(dtbo_bytes)
+        if live_bid is not None and candidate not in (None, 0, live_bid):
+            raise ValueError("触控 FDT 板号与本机不匹配")
         found = _extract_nt36532_from_fdt(dtbo_bytes)
         if found is not None:
             return found
@@ -521,29 +546,39 @@ def extract_nt36532_from_dtbo(dtbo_bytes: bytes, *, live_fdt_bytes: bytes | None
         raise ValueError("Android DTBO 表头无效")
     if entries_off + count * entry_size > total:
         raise ValueError("Android DTBO 条目表越界")
-    live_bid = _extract_fdt_board_id_word(live_fdt_bytes)
     scored_entries: list[tuple[int, int, bytes]] = []
     for idx in range(count):
         e_pos = entries_off + idx * entry_size
-        length, offset, entry_id, entry_rev = struct.unpack_from(">IIII", dtbo_bytes, e_pos)
+        length, offset, entry_id, _entry_rev = struct.unpack_from(">IIII", dtbo_bytes, e_pos)
         if not length or offset + length > total:
             continue
         blob_slice = dtbo_bytes[offset:offset + length]
-        rank = 1
-        if live_bid is not None:
-            fdt_bid = _extract_fdt_board_id_word(blob_slice)
-            if entry_id == live_bid or entry_rev == live_bid or fdt_bid == live_bid:
-                rank = 0
-            elif (entry_id and entry_id != live_bid) or (fdt_bid and fdt_bid != live_bid):
-                rank = 2
-        scored_entries.append((rank, idx, blob_slice))
-    for _rank, _idx, blob_slice in sorted(scored_entries, key=lambda row: (row[0], row[1])):
+        # A revision is not a board ID. An explicit contradiction is a
+        # rejection, never a fallback after trying the right board.
         try:
-            found = _extract_nt36532_from_fdt(blob_slice)
+            fdt_bid = _extract_fdt_board_id_word(blob_slice)
         except ValueError:
             continue
-        if found is not None:
-            return found
+        ids = {value for value in (entry_id, fdt_bid) if value}
+        if live_bid is not None and ids and ids != {live_bid}:
+            continue
+        rank = 0 if live_bid is not None and live_bid in ids else 1
+        scored_entries.append((rank, idx, blob_slice))
+    for rank in (0, 1):
+        selected = None
+        for priority, _, blob_slice in scored_entries:
+            if rank != priority:
+                continue
+            try:
+                found = _extract_nt36532_from_fdt(blob_slice)
+            except ValueError:
+                continue
+            if found is not None:
+                if selected is not None and selected != found:
+                    raise ValueError("同优先级的 NT36532 固件不一致，无法确认触控板型")
+                selected = found
+        if selected is not None:
+            return selected
     raise ValueError("DTBO 表中未找到有效的 NT36532 触控固件")
 
 
@@ -819,7 +854,7 @@ def extract_nt36532_from_fwup(data: bytes) -> bytes:
 def _read_runtime_board_hints_ex(abl_cmdline_path="/run/caihong/abl-cmdline",
                                  dt_root="/proc/device-tree") -> tuple[str, bool, str | None]:
     """从本机启动参数与设备树读取真实项目号、是否显式检出及蓝牙板级扩展标识。"""
-    project_id = "23926"
+    project_id = baseline.CFG["supported_project_ids"][0]
     project_explicit = False
     board_ext: str | None = None
     with suppress(OSError):
@@ -875,10 +910,11 @@ def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
     filename_upper = parts[-1].upper() if parts else ""
     prj = (project_id or "").strip()
     dir_parts = parts[:-1]
-    explicit_other_prj = any(re.fullmatch(r"\d{5}", seg) and seg != prj for seg in dir_parts)
-    if explicit_other_prj:
+    ids = {seg for seg in dir_parts if re.fullmatch(r"\d{5,6}", seg)}
+    ids.update(re.findall(r"(?:^|[_-])(?:PRJ|PROJECT)[_-]?(\d{5,6})(?=[_.-]|$)", filename_upper))
+    if ids - {prj}:
         prj_rank = 2
-    elif prj and prj in dir_parts:
+    elif project_explicit and prj and prj in ids:
         prj_rank = 0
     else:
         prj_rank = 1
@@ -951,7 +987,7 @@ def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
         dest / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
         copied,
         dest,
-        validator=lambda blob: verify_live_fdt_zap_compatibility(live_fdt, blob),
+        validator=lambda blob: _validate_staged_zap(live_fdt, blob),
         warnings=warnings,
     )
     _copy_first_valid(
@@ -1104,7 +1140,8 @@ def validate_wifi_blob(name: str, data: bytes) -> None:
     if not 64 <= len(data) <= WIFI_MAX_BYTES or not data[:4096].strip(b"\0\xff"):
         raise ValueError(f"WCN7850 {name} 长度或内容无效")
     if not data.startswith(b"\x7fELF"):
-        if len(set(data[:4096])) < 4 or data.lstrip().startswith(b"<"):
+        if (len(set(data[:4096])) < 4 or data.lstrip().startswith(b"<")
+                or all(c in (9, 10, 13) or 32 <= c <= 126 for c in data)):
             raise ValueError(f"WCN7850 {name} 数据异常")
         return
     if data[4] not in (1, 2) or data[5:7] != b"\x01\x01":
@@ -1112,13 +1149,29 @@ def validate_wifi_blob(name: str, data: bytes) -> None:
     wide = data[4] == 2
     off, = struct.unpack_from("<Q" if wide else "<I", data, 32 if wide else 28)
     stride, count = struct.unpack_from("<HH", data, 54 if wide else 42)
-    if not count or stride < (56 if wide else 32) or off + count * stride > len(data):
+    if (off < (64 if wide else 52) or not count or stride < (56 if wide else 32)
+            or off + count * stride > len(data)):
         raise ValueError(f"WCN7850 {name} ELF 段表截断")
+    payload = False
     for i in range(count):
         at = off + i * stride
         start, size = struct.unpack_from("<Q16xQ" if wide else "<I8xI", data, at + (8 if wide else 4))
+        # A first PT_LOAD may legitimately start at offset zero.
+        payload |= bool(size and start + size > off + count * stride
+                        and int.from_bytes(data[at:at+4], "little") == 1)
         if size and start + size > len(data):
             raise ValueError(f"WCN7850 {name} ELF 数据段截断")
+
+
+    if not payload:
+        raise ValueError(f"WCN7850 {name} ELF 缺少可加载的固件段")
+
+
+def wifi_digest(files):
+    hashes = [hashlib.sha256(files[name]).digest() for name in WIFI_FIRMWARE]
+    if len(set(hashes)) != len(hashes):
+        raise ValueError("WCN7850 不同用途的固件内容重复")
+    return hashlib.sha256(b"".join(hashes)).hexdigest()
 
 
 def select_wifi_firmware(read_stock, read_upstream):
@@ -1135,20 +1188,26 @@ def select_wifi_firmware(read_stock, read_upstream):
                 continue
             selected[name] = blob
             break
+    if set(selected) == set(WIFI_FIRMWARE):
+        wifi_digest(selected)
     return selected
 
 
 def _missing_wifi_files(fw):
     root = Path(fw) / "ath12k/WCN7850/hw2.0"
     bad = []
+    files = {}
     for name in WIFI_FIRMWARE:
         p = root / name
         try:
             if not p.is_file() or p.is_symlink() or p.stat().st_size > WIFI_MAX_BYTES:
                 raise ValueError
-            validate_wifi_blob(name, p.read_bytes())
+            files[name] = p.read_bytes()
+            validate_wifi_blob(name, files[name])
         except (OSError, ValueError):
             bad.append(name)
+    if not bad:
+        wifi_digest(files)
     return bad
 
 
@@ -1226,6 +1285,8 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
     detected_prj, prj_explicit, detected_bt_ext = _read_runtime_board_hints_ex()
     effective_prj = project_id or detected_prj
     effective_prj_explicit = True if project_id else prj_explicit
+    if effective_prj_explicit and effective_prj not in baseline.CFG["supported_project_ids"]:
+        raise ValueError("固件来源项目号未获当前板级配置支持")
 
     with tempfile.TemporaryDirectory(dir=final_dest.parent, prefix=".fw-stage-") as tmp_root:
         dest = Path(tmp_root)
@@ -1331,7 +1392,7 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
                             dest / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
                             copied,
                             dest,
-                            validator=lambda blob: verify_live_fdt_zap_compatibility(live_fdt, blob),
+                            validator=lambda blob: _validate_staged_zap(live_fdt, blob),
                             warnings=warnings,
                         )
                         _copy_first_valid(
@@ -1406,6 +1467,7 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
             "project_explicit": effective_prj_explicit,
             "bt_board_ext": detected_bt_ext,
             "selected_touch_source": selected_tp_source,
+        "wifi_sha256": {name: hashlib.sha256(blob).hexdigest() for name, blob in wifi.items()},
             "sources": _visible_source_labels(labels, slot),
             "complete": _has_complete_core_files(dest),
             "files": sorted(set(copied)),
@@ -1427,6 +1489,8 @@ def _ensure_slot_staged(fw: Path, slot: str, labels: Path, *,
         # each transaction, then consume the immutable per-transaction copy.
         stage_linux_firmware(fw, slot=slot, labels_dir=labels, upstream_dir=upstream_dir, runner=runner)
         return
+    if Path("/sys/firmware/fdt").is_file() and labels == Path("/dev/disk/by-partlabel"):
+        raise ValueError("本次安装无法读取活动槽固件，拒绝复用旧缓存")
     marker = fw / STAGED_SLOT_MARKER
     if not marker.is_file():
         raise ValueError("当前固件缺少可核验的槽位来源")
@@ -1554,7 +1618,7 @@ def collect_macos_adt_firmware(*, slot=None, labels_dir="/dev/disk/by-partlabel"
         (
             "opd2404-a750-zap-fw",
             fw / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn",
-            lambda b: verify_live_fdt_zap_compatibility(live_fdt, b),
+            lambda b: _validate_staged_zap(live_fdt, b),
         ),
         (
             "opd2404-bt-rampatch",
@@ -1570,7 +1634,10 @@ def collect_macos_adt_firmware(*, slot=None, labels_dir="/dev/disk/by-partlabel"
             result[prop] = blob
 
     _, detected_bt_ext = _read_runtime_board_hints()
-    bt_nvm = _select_bluetooth_nvm(fw / "qca", board_ext=detected_bt_ext)
+    warnings = []
+    bt_nvm = _select_bluetooth_nvm(fw / "qca", board_ext=detected_bt_ext, warnings=warnings)
+    for warning in warnings:
+        print(warning, file=sys.stderr)
     if bt_nvm:
         result["opd2404-bt-nvm"] = bt_nvm
 
@@ -1617,6 +1684,8 @@ def verify_required_firmware(*, slot: str, labels_dir="/dev/disk/by-partlabel",
             f"当前活动槽位 {slot.upper()} 无法从本机分区提取必需的硬件固件，已在修改磁盘前安全终止: "
             f"{', '.join(missing)}{detail}"
         )
+    if Path(labels_dir) == Path("/dev/disk/by-partlabel"):
+        verify_live_fdt_zap_compatibility(Path("/sys/firmware/fdt").read_bytes(), blobs["opd2404-a750-zap-fw"])
     return blobs
 
 

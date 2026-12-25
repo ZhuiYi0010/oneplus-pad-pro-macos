@@ -21,6 +21,7 @@ import zipfile
 from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
+from tests.synthetic_fixtures import zap_nodes
 from tests.synthetic_fixtures import make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
@@ -401,7 +402,7 @@ class AppleTests(unittest.TestCase):
         fdt_12g = self.base / "live_12g.fdt"
         mem_reg = struct.pack(">QQQQ", 0x80000000, 0x80000000, 0x880000000, 0x280000000)
         from tests.test_boot_v2_and_device_firmware import _make_fdt
-        fdt_12g.write_bytes(_make_fdt([("memory@80000000", {"device_type": b"memory\0", "reg": mem_reg})]))
+        fdt_12g.write_bytes(_make_fdt([*zap_nodes(), ("memory@80000000", {"device_type": b"memory\0", "reg": mem_reg})]))
 
         plan = a.AssemblyPlan(
             prebuilt_dir=self.base, apple_cache_dir=cache, work_dir=self.base,
@@ -446,7 +447,7 @@ class AppleTests(unittest.TestCase):
 
         # 验证跨 4 GiB 边界的单个连续 12 GiB 内存段（0x80000000 起 12 GiB -> 上窗口 4..14 GiB = 10 GiB）
         fdt_single_span = self.base / "live_span.fdt"
-        fdt_single_span.write_bytes(_make_fdt([
+        fdt_single_span.write_bytes(_make_fdt([*zap_nodes(),
             ("memory@80000000", {"device_type": b"memory\0", "reg": struct.pack(">QQ", 0x80000000, 0x300000000)})
         ]))
         with patch.dict("os.environ", {"CAIHONG_LINUX_FW_DIR": str(fw_dir),

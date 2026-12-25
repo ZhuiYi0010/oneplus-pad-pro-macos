@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, Mock, patch
 from installer import assemble, f2fs_shrink as fs, layout, tablet_setup as tablet
 from installer.wizard_controller import WizardController
 from scripts import pad_install as cli
+from tests.synthetic_fixtures import zap_nodes
 from tests.synthetic_fixtures import installer_tools
 from tests.synthetic_fixtures import (
     make_valid_adt_template,
@@ -377,10 +378,10 @@ class OnlineBootstrapTests(TemporaryCase):
         self.fail = False
         self.su = "/debug_ramdisk/su"
         self.ota = "merge_state:absent\nstate:absent\nprobe_done:1"
-        self.live_props = "[ro.boot.flash.locked]: [0]\n[ro.boot.slot_suffix]: [_b]"
+        self.live_props = "[ro.build.version.sdk]: [35]\n[ro.boot.flash.locked]: [0]\n[ro.boot.slot_suffix]: [_b]"
         self.live_battery = "level: 88\nstatus: 3"
         self.remote_files = {
-            "/sys/firmware/fdt": _make_fdt([("memory@80000000", {
+            "/sys/firmware/fdt": _make_fdt([*zap_nodes(), ("memory@80000000", {
                 "device_type": b"memory\0", "reg": struct.pack(">QQ", 2 * GIB, 12 * GIB)})]),
             "/vendor/firmware/gmu_gen70900.bin": make_valid_gmu_fw(),
             "/vendor/firmware/gen70900_sqe.fw": make_valid_sqe_fw(),
@@ -388,7 +389,7 @@ class OnlineBootstrapTests(TemporaryCase):
             "/odm/firmware/tp/23926/FW_NT36532_HUAXING.img": make_valid_nt36532_fw(seed=7),
         }
         for name in ("amss.bin", "phy_ucode.elf", "regdb.bin", "bdwlan.elf"):
-            self.remote_files["/vendor/firmware_mnt/image/kiwi/" + name] = bytes(range(256))
+            self.remote_files["/vendor/firmware_mnt/image/kiwi/" + name] = name.encode() + bytes(range(256))
         self.part_check_out = "OK"
         self.args = cli.parser().parse_args(["bootstrap", "--serial", "mock-pad", "--mode", "tablet-wizard",
                                              "--yes", "--ipsw", "not-local.ipsw", "--installer-img", str(self.img)])
@@ -443,7 +444,8 @@ class OnlineBootstrapTests(TemporaryCase):
             target_part = cmd.split(" && dd if=", 1)[1].split(" bs=", 1)[0]
             target_path = shlex.split(target_part)[0]
             if target_path in self.remote_files:
-                return self.remote_files[target_path]
+                blob = self.remote_files[target_path]
+                return blob + f"\nSIZE={len(blob)}\n".encode() if "stat -Lc" in cmd else blob
             raise subprocess.CalledProcessError(1, cmd)
         if cmd.startswith("dd "):
             fields = dict(v.split("=", 1) for v in cmd.split()[1:5])

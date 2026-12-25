@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from scripts import pad_device_identity
 from . import boot_guard
-from .baseline import android_ota_snapshot_pending, flash_unlocked, inspect_android_ota_snapshot, ram_class
+from .baseline import android_version_fields, android_ota_snapshot_pending, flash_unlocked, inspect_android_ota_snapshot, ram_class
 from .layout import GIB, SECTOR, START, region_sizes
 from .state import file_sha256
 
@@ -57,8 +57,9 @@ _OTA_PROBE = r"""set -e
 for dm in /sys/block/dm-*; do
     [ -d "$dm" ] || continue
     name=$(cat "$dm/dm/name")
+    [ -n "$name" ] || exit 1
     case "$name" in
-        *cow*) holders=$(ls -1 "$dm/holders")
+        *[cC][oO][wW]*) holders=$(ls -1 "$dm/holders")
                if [ -n "$holders" ]; then printf 'cow:%s\n' "$name"; fi ;;
     esac
 done
@@ -478,8 +479,7 @@ class HostTransport:
                     current_slot=slot, unlocked=flash_unlocked(props.items()),
                     project_id=props.get("ro.boot.prjname") or props.get("ro.boot.project_name"),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
-                    android_api=_integer(props.get("ro.build.version.sdk", "")),
-                    os_version=props.get("ro.build.version.release"),
+                    **android_version_fields(props),
                     security_patch=props.get("ro.build.version.security_patch"),
                     rollback_index=_integer(props.get("ro.boot.rollback_index", "")))
 

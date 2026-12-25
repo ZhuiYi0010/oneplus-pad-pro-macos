@@ -232,6 +232,20 @@ def inspect_tablet_ota_snapshot_detailed(*, metadata_node=None, mapper_dir=Path(
                                          sys_block=Path("/sys/class/block"),
                                          require_metadata: bool = False) -> tuple[bool, bool, str]:
     """返回 (ota_snapshot_pending, ota_snapshot_unknown, unknown_reason)，严格区分各未知来源。"""
+    # devtmpfs need not create /dev/mapper aliases. Inspect the kernel's dm
+    # inventory independently, including maps which have no userspace alias.
+    try:
+        for dm in Path(sys_block).iterdir():
+            if not re.fullmatch(r"dm-\d+", dm.name):
+                continue
+            name = (dm / "dm/name").read_text().strip()
+            if not name:
+                return False, True, "dm_name_unknown"
+            if "cow" in name.lower() and any((dm / "holders").iterdir()):
+                return True, False, ""
+    except (OSError, UnicodeError):
+        if require_metadata or Path(sys_block).exists():
+            return False, True, "dm_probe_failed"
     if mapper_dir is not None and Path(mapper_dir).exists():
         try:
             if any(_active_cow(entry, sys_block) for entry in Path(mapper_dir).iterdir()):
@@ -302,7 +316,7 @@ def device_info(*, allow_erased_metadata: bool = False):
     args = dict(item.split("=", 1) for item in cmdline_text.split() if "=" in item)
     serial = args.get("androidboot.serialno") or args.get("oplusboot.serialno")
     try:
-        slot = baseline.parse_active_slot_from_cmdline(cmdline_text, strict=False, default="")
+        slot = baseline.parse_active_slot_from_cmdline(cmdline_text, strict=True)
     except ValueError:
         slot = ""
     project = args.get("oplusboot.prjname", args.get("androidboot.project_name"))
@@ -312,6 +326,7 @@ def device_info(*, allow_erased_metadata: bool = False):
                 and value not in layout.CFG["supported_project_ids"]):
             raise ValueError("设备项目号与板级配置不匹配")
     model = args.get("androidboot.model", "")
+    inferred = False
     if not model:
         dt = _read(Path("/proc/device-tree/model")).strip("\0")
         compat = _read(Path("/proc/device-tree/compatible")).replace("\0", " ").lower()
@@ -320,6 +335,7 @@ def device_info(*, allow_erased_metadata: bool = False):
         elif (project in layout.CFG["supported_project_ids"] or "OnePlus Pad Pro" in dt
               or "opd2404" in compat or "oneplus,caihong" in compat):
             model = "OPD2404"
+            inferred = "opd2404" not in (dt + " " + compat).lower()
     battery = Path("/sys/class/power_supply/battery")
     capacity = _read(battery / "capacity")
     disk = Path("/sys/class/block/sda")
@@ -330,7 +346,34 @@ def device_info(*, allow_erased_metadata: bool = False):
     ota_pending, ota_unknown, ota_reason = inspect_tablet_ota_snapshot_detailed(
         metadata_node=metadata, require_metadata=is_live_tablet,
     )
-    return dict(serial=serial, model=model, current_slot=slot, soc="SM8650", project_id=project,
+    handed_off = {}
+    if is_live_tablet:
+        cmdline = _read(Path("/proc/cmdline"))
+        for key in ("android_api", "os_version", "wifi_sha256", "source_model"):
+            values = [arg.partition("=")[2] for arg in cmdline.split() if arg.partition("=")[0] == "pad." + key]
+            if values:
+                if len(values) != 1 or not values[0]:
+                    raise ValueError("平板启动参数缺值或重复")
+                handed_off[key] = values[0]
+    source = handed_off.get("source_model")
+    if source:
+        if source not in layout.CFG["supported_models"] or (not inferred and model != source):
+            raise ValueError("启动参数中的机型与本机识别结果不一致")
+        model = source
+        inferred = False
+    version = baseline.android_version_fields({
+        "ro.build.version.sdk": args.get("androidboot.build.version.sdk") or args.get("oplusboot.build.version.sdk"),
+        "ro.build.version.release": args.get("androidboot.build.version.release") or args.get("oplusboot.build.version.release"),
+    })
+    supplied = baseline.android_version_fields({"ro.build.version.sdk": handed_off.get("android_api"),
+                                                "ro.build.version.release": handed_off.get("os_version")})
+    for key, value in supplied.items():
+        if value is not None:
+            if version.get(key) and version[key] != value:
+                raise ValueError("Android 基线与安装器交接记录冲突")
+            version[key] = value
+    return dict(serial=serial, model=model, current_slot=slot, soc="SM8650", project_id=project, **version,
+                source_model=None if inferred else model, wifi_sha256=handed_off.get("wifi_sha256"),
                 ota_snapshot_pending=ota_pending,
                 ota_snapshot_unknown=ota_unknown,
                 ota_unknown_reason=ota_reason,
@@ -934,6 +977,7 @@ class TabletRuntime:
         files = {name: {"size": (self.backup / name).stat().st_size,
                         "sha256": file_sha256(self.backup / name)} for name in names}
         return dict(action=self.action, serial=self.device["serial"], slot=self.slot,
+                    model=self.device.get("source_model"), project_id=self.device.get("project_id"),
                     disk_guid=self.before.disk_guid, original_gpt=executor._gpt_hash(self.before),
                     planned_gpt=executor._gpt_hash(self.after), files=files,
                     v2_esp_lba=(self.after if self.action == "install" else self.before)
@@ -1251,6 +1295,15 @@ class TabletRuntime:
             self.fw_blobs = device_firmware.verify_required_firmware(
                 slot=self.slot, labels_dir=LABELS, linux_fw_dir=fw)
             device_firmware.copy_verified_addon(self.backup / "addon", fw, self.slot)
+            if isinstance(self.disk, LocalDisk):
+                device_firmware.verify_live_fdt_zap_compatibility(
+                    Path("/sys/firmware/fdt").read_bytes(), self.fw_blobs["opd2404-a750-zap-fw"])
+                expected = self.device.get("wifi_sha256")
+                if expected:
+                    wifi = self.backup / "addon/firmware/ath12k/WCN7850/hw2.0"
+                    files = {name: (wifi / name).read_bytes() for name in device_firmware.WIFI_FIRMWARE}
+                    if device_firmware.wifi_digest(files) != expected:
+                        raise ValueError("平板选用的无线固件与本次预缩容记录不一致")
         self.release = self.work / "release"
         self.cache = self.work / "apple"
         self.release.mkdir(parents=True)

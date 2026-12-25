@@ -467,6 +467,29 @@ def _get(obj, name, default=None):
     return obj.get(name, default) if isinstance(obj, dict) else getattr(obj, name, default)
 
 
+def android_version_fields(props, *, required=False):
+    api = str(props.get("ro.build.version.sdk") or "").strip()
+    release = str(props.get("ro.build.version.release") or "").strip()
+    if required and not (api or release):
+        raise ValueError("无法确认 Android 系统版本，已中止操作")
+    if ((api and not re.fullmatch(r"[1-9][0-9]{0,2}", api))
+            or (release and not re.fullmatch(r"[1-9][0-9]?(?:\.[0-9]+)*", release))):
+        raise ValueError("Android 系统版本格式无效")
+    api = int(api) if api else None
+    major = int(release.split(".")[0]) if release else None
+    if api and major and ((api in (34, 35, 36) or major in (14, 15, 16)) and api != major + 20):
+        raise ValueError("Android API 与系统版本冲突")
+    return dict(android_api=api, os_version=release or None)
+
+
+def check_android_version(fields):
+    version = android_version_fields({"ro.build.version.sdk": fields.get("android_api"),
+                                      "ro.build.version.release": fields.get("os_version")})
+    if ((version["android_api"] or BASELINE_MIN_ANDROID_API) < BASELINE_MIN_ANDROID_API
+            or (_major(version) or 15) < 15):
+        raise ValueError("需要 Android 15 或更高版本，请先升级原厂系统")
+
+
 def _major(obj):
     value = _get(obj, "android_major") or _get(obj, "os_version")
     return int(str(value).split(".")[0]) if value else None
@@ -498,6 +521,10 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
     if get("unlocked") is not True:
         return BaselineResult("BLOCKED_LOCKED", "请确认引导加载程序已解锁")
     api = get("android_api") or get("api_level")
+    try:
+        check_android_version(dict(android_api=api, os_version=get("android_major") or get("os_version")))
+    except ValueError as exc:
+        return BaselineResult("BLOCKED_BASELINE", str(exc))
     current = _major(device_state) or ({35: 15, 36: 16}.get(api))
     if package_info is not None:
         old, new = get("rollback_index"), _get(package_info, "rollback_index")
@@ -511,8 +538,6 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
             return BaselineResult("BLOCKED_INCOMPLETE", "请提供完整镜像并读取设备回滚索引、系统版本和补丁日期")
         if major < 15:
             return BaselineResult("BLOCKED_BASELINE", "固件包需要 Android 15 或更高版本")
-    if (api is not None and int(api) < BASELINE_MIN_ANDROID_API) or (current and current < 15):
-        return BaselineResult("BLOCKED_BASELINE", "请通过 ColorOS 本地安装升级到 Android 15 或更高版本")
     return BaselineResult("READY", f"建议使用 ColorOS {RECOMMENDED_ANDROID_MAJOR} 和 GKI v4")
 
 

@@ -759,6 +759,8 @@ def _stamp(plan, stage, *, verified_fw=None):
             missing_fw = [key for key in required_fw if key not in fw_blobs]
             if missing_fw:
                 raise ValueError(f"缺少平板本机必需固件，无法生成完整启动设备树: {', '.join(missing_fw)}")
+            live = Path(os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"))
+            device_firmware.verify_live_fdt_zap_compatibility(live.read_bytes(), fw_blobs["opd2404-a750-zap-fw"])
 
     policy = plan.apple_cache_dir / "root-policies.bin"
     if plan.preserve_previous_efi:

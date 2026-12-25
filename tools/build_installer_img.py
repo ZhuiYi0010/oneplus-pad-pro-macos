@@ -32,6 +32,7 @@ RUNTIME = {
                 "build_pad_osk", "build_pad_wifi_service"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
+HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model"}
 PRIVATE_PARTS = {".git", "__pycache__", "evidence", "private", "device.local.json", "device.json", "local.toml"}
 
 
@@ -220,10 +221,11 @@ def _members(data, *, extract=None):
 
 # Check the actual files used by init, not just the overlay manifest.
 COMMON_TOOLS = ("bin/busybox", "usr/bin/python3.12", "bin/mcopy", "bin/mmd", "bin/mdir",
-                "bin/losetup", "bin/blkdiscard", "bin/pad-installer-ui", "bin/reboot-bootloader")
+                "bin/losetup", "bin/blkdiscard", "bin/pad-installer-ui", "bin/reboot-bootloader",
+                "bin/boot-switch", "bin/sgdisk", "bin/blkid", "bin/fsck.fat")
 INSTALL_TOOLS = ("bin/pad-f2fs-online-shrink", "bin/mkapfs", "bin/apfsck", "bin/mke2fs",
                  "bin/fsck.f2fs", "bin/resize.f2fs", "bin/dmsetup", "bin/mkfs.fat",
-                 "bin/zstd", "bin/lzfse", "bin/iw", "bin/wpa_supplicant")
+                 "bin/zstd", "bin/lzfse", "bin/iw", "bin/wpa_supplicant", "bin/e2fsck", "bin/wipefs")
 
 
 def _inspect_members(data):
@@ -296,8 +298,8 @@ def inspect_installer_img(path, *, action=None):
                 raise ValueError(f"安装器覆盖层缺少运行时模块 /{rel}")
     if action is not None:
         cmdline = _read_v2_cmdline(header) if version == 2 else header[44:1580].split(b"\0", 1)[0].decode()
-        if any(arg.partition("=")[0] == "pad.f2fs_shrunk" for arg in cmdline.split()):
-            raise ValueError("基础镜像不得预置 F2FS 预缩容凭证")
+        if any(arg.partition("=")[0] in HANDOFF_KEYS for arg in cmdline.split()):
+            raise ValueError("基础镜像不得预置本次设备检查参数")
         required = COMMON_TOOLS + (() if action == "restore" else INSTALL_TOOLS)
         for name in required:
             mode, size = files.get(name, (0, 0))
@@ -361,8 +363,9 @@ def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline:
         ramdisk = ramdisk + bytes(-len(ramdisk) % 4) + extra_slice
     existing = (bytes(header[44:1580]).split(b"\0", 1)[0].decode()
                 if version == 4 else _read_v2_cmdline(header))
-    if sum(arg.partition("=")[0] == "pad.f2fs_shrunk" for arg in (existing + " " + extra_text).split()) > 1:
-        raise ValueError("启动参数包含重复的预缩容凭证")
+    keys = [arg.partition("=")[0] for arg in (existing + " " + extra_text).split()]
+    if any(keys.count(key) > 1 for key in HANDOFF_KEYS):
+        raise ValueError("启动参数包含重复的预缩容凭证或设备信息")
     if version == 4:
         cmdline = (existing + " " + extra_text).strip().encode() if extra_text else existing.encode()
         if len(cmdline) >= 1536:

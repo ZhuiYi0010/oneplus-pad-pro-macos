@@ -121,9 +121,10 @@ def _fastboot_info(serial, runner, model=None):
 
 
 def _check_device(info, *, action=None):
+    baseline.check_android_version(info)
     if info.get("project_id") and str(info["project_id"]).strip() not in layout.CFG["supported_project_ids"]:
         raise ValueError("设备项目号与板级配置不匹配")
-    if info["model"] not in ("OPD2404", "OPD2403"):
+    if info["model"] not in layout.CFG["supported_models"]:
         raise ValueError("仅支持 OPD2404 和 OPD2403")
     if info.get("mode") in ("device", "recovery") and info.get("ram_gib") is None:
         raise ValueError("无法读取平板运行内存容量，已中止操作以保护数据")
@@ -211,7 +212,8 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     if len(projects) > 1:
         raise ValueError("Android 的设备项目号相互冲突")
     project_raw = next(iter(projects), props.get("ro.separate.soft") or "")
-    return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked,
+    version = baseline.android_version_fields(props, required=mode == "device" and args.action != "restore")
+    return _check_device(dict(serial=serial, mode=mode, unlocked=unlocked, **version,
                               ram_gib=ram_gib,
                               ota_snapshot_pending=ota_pending,
                               ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
@@ -399,7 +401,7 @@ def _run_online_resize(image, blocks, root, push, node):
             root(f"rm -f {remote}")
 
 
-def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, extra_files=None) -> None:
+def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, extra_files=None) -> str:
     """在执行任何在线 F2FS 缩容前，用与平板端和内核驱动完全一致的规则校验本机设备树内存图与全部必需固件。"""
     try:
         part_state = root(f"test -e /dev/block/by-name/super -a -e /dev/block/by-name/dtbo_{slot} && echo OK")
@@ -461,7 +463,7 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
     ).splitlines()
     raw_prj = str(info.get("project_id") or "").strip()
     prj_explicit = bool(info.get("project_explicit", bool(raw_prj)))
-    prj = raw_prj or "23926"
+    prj = raw_prj or layout.CFG["supported_project_ids"][0]
     tp_candidates = sorted(
         (line.strip() for line in tp_listing if line.strip()),
         key=lambda p: device_firmware.score_nt36532_candidate_path(
@@ -494,6 +496,7 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
             raise ValueError(f"在线预缩容前固件预检未通过（NT36532 触控固件: {exc}），已保持原盘不动") from exc
     if not tp_ok:
         raise ValueError("在线预缩容前固件预检未通过（未找到可用的 NT36532 触控固件），已保持原盘不动")
+    return device_firmware.wifi_digest(wifi)
 
 
 def _new_recovery_dir(plan):
@@ -569,6 +572,7 @@ def _backup_online(plan, info, table, root, read, target):
     executor._backup(AndroidReader(), folder, current, table, None)
     executor._verify_backup(AndroidReader(), folder, current, table)
     record = dict(action="online-shrink", serial=info["serial"], slot=slot, disk_guid=table.disk_guid,
+                  model=info.get("model"), project_id=info.get("project_id"),
                   original_gpt=executor._gpt_hash(table), target_bytes=target,
                   manifest_sha256=file_sha256(folder / "manifest.json"), stages=[])
 
@@ -581,13 +585,13 @@ def _backup_online(plan, info, table, root, read, target):
     return stage, folder
 
 
-def _preflight_online_boot(image, extras, stage, stock):
+def _preflight_online_boot(image, extras, stage, stock, evidence):
     from tools.boot_hook import hook_boot_image
     # Exact stock size and the largest legal receipt, before any filesystem change.
     with tempfile.TemporaryDirectory() as tmp:
         token = f2fs_shrink.format_pre_shrunk_token(2**64 - 1, 2**64 - 1, "f" * 64)
         clone_with_extra_cmdline(image, Path(tmp) / "candidate.img",
-                                 f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token}", extra_files=extras)
+                                 f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token} {evidence}", extra_files=extras)
     hooked = hook_boot_image(stage0_path=stage / "boot/stage0.bin", uefi_path=stage / "boot/uefi.bin",
                              android_path=stock, boot_bytes=stock.stat().st_size)
     if len(hooked) != stock.stat().st_size or executor._stock(hooked) != stock.read_bytes():
@@ -630,10 +634,21 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
 
     def read_remote_file(remote_path: str, *, max_bytes: int = 2 << 20) -> bytes:
         quoted = host.shlex.quote(remote_path)
-        command = f"test -r {quoted} && dd if={quoted} bs=65536 count={max(1, max_bytes // 65536)} 2>/dev/null"
+        # An exact-size prefix is not evidence that the file ended there.
+        command = f"test -r {quoted} && dd if={quoted} bs=65536 count={max_bytes // 65536 + 1} 2>/dev/null"
+        regular = remote_path.startswith(("/vendor/", "/odm/"))
+        if regular:
+            command += f" && printf '\\nSIZE=' && stat -Lc %s {quoted}"
         res = adb(["adb", "-s", serial, "shell", "-T", host.root_command(su, command)],
                   capture_output=True, check=False, timeout=30)
-        return res.stdout if res.returncode == 0 else b""
+        if res.returncode:
+            return b""
+        data = res.stdout
+        if regular:
+            data, sep, size = data.rpartition(b"\nSIZE=")
+            if not sep or not size.strip().isdigit() or int(size) != len(data):
+                return b""
+        return data if len(data) <= max_bytes else b""
 
     raw = root("readlink -f /dev/block/by-name/userdata")
     if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", raw):
@@ -646,7 +661,11 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     if raw_uevent and "PARTNAME=userdata" not in raw_uevent:
         raise ValueError("userdata 分区标签不符")
     slot = baseline.normalize_slot(info["current_slot"])
-    _verify_online_required_firmware(slot, info, root, read_remote_file, plan.get("extra_files"))
+    def verify_firmware():
+        return _verify_online_required_firmware(slot, info, root, read_remote_file, plan.get("extra_files"))
+
+    wifi_id = verify_firmware()
+    evidence = "pad.wifi_sha256=" + wifi_id
 
     holders = root(f"ls -1 /sys/class/block/{Path(raw).name}/holders").split()
     if len(holders) != 1 or not re.fullmatch(r"dm-[0-9]+", holders[0]):
@@ -734,9 +753,19 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                                 raise ValueError(f"{component} 的 AEA 头与实际归档不一致")
                 assemble._compose_components(paths, stage, install_id="-")
             checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
-            _preflight_online_boot(plan["image"], plan.get("extra_files"), stage, folder / f"boot_{slot}.img")
+            _preflight_online_boot(plan["image"], plan.get("extra_files"), stage, folder / f"boot_{slot}.img",
+                                   (evidence + " " + _version_args(info)).strip())
+        if verify_firmware() != wifi_id:
+            raise ValueError("预缩容前 WCN7850 固件已变化")
         # 下载期间可能出现电量下降、槽位切换或新的 OTA 快照，执行首次在线缩容前实时全量复核。
         props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", shell("getprop")))
+        live_version = baseline.android_version_fields(props, required=True)
+        baseline.check_android_version(live_version)
+        if any(info.get(k) and info[k] != live_version[k] for k in live_version):
+            raise ValueError("Android 底包版本在预检后改变或丢失")
+        live_model = props.get("ro.product.model") or props.get("ro.product.vendor.model")
+        if live_model and live_model != info["model"]:
+            raise ValueError("缩容前设备型号已改变")
         if any(props.get(k) and props[k] not in layout.CFG["supported_project_ids"]
                for k in ("ro.boot.prjname", "ro.boot.project_name")):
             raise ValueError("缩容前设备项目号与板级配置不匹配")
@@ -797,7 +826,14 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     token = f2fs_shrink.format_pre_shrunk_token(shrunk, used, digest)
     if blocks is not None:
         checkpoint_stage("volume_verified")
-    return f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token}"
+    return f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token} {evidence}"
+
+
+def _version_args(info):
+    fields = {key: info.get(key) for key in ("android_api", "os_version")}
+    if info.get("model") in layout.CFG["supported_models"]:
+        fields["source_model"] = info["model"]
+    return " ".join(f"pad.{key}={value}" for key, value in fields.items() if value)
 
 
 def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=None):
@@ -894,6 +930,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     plan.pop("extra_files", None)
     plan.pop("root_uploads", None)
     plan.pop("apple_paths", None)
+    extra = " ".join(filter(None, (extra, _version_args(info)))) or None
     _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra, extra_files=extra_files)
     if args.mode == "tablet-wizard":
         print("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")

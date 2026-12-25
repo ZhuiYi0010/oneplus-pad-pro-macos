@@ -298,6 +298,9 @@ def _external_gpt_plan(t, folder, record):
     action = record.get("action")
     _need(action in ("install", "restore") and info.get("serial") == record.get("serial")
           and record.get("slot") == normalize_slot(info["current_slot"]), "外置事务设备、槽位或操作不匹配")
+    for key in ("model", "project_id"):
+        live = info.get("source_model", info.get("model")) if key == "model" else info.get(key)
+        _need(not record.get(key) or not live or str(live) == str(record[key]), "外置事务机型或项目号不匹配")
     _preflight(info, expected_slot=record["slot"], allow_erased_metadata=action == "restore")
     if action == "restore":
         _need(info.get("ota_unknown_reason") == "metadata_blank" and info.get("ota_snapshot_unknown")
