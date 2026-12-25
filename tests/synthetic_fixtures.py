@@ -1,9 +1,108 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """符合内核驱动与发布审计真实二进制协议的最小合成测试夹具。"""
 
+from functools import cache
+import json
+import plistlib
 import struct
 
-from installer import assemble, device_firmware
+from installer import assemble, device_firmware, prebuilt
+
+
+BOOT_TOML = b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\nargs = "opd2404-a750-clock-observe=1"\n'
+
+
+def wifi_kernel():
+    # Minimal header and linked-unit identifiers, with no executable payload.
+    return (struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0x80000002, 2, 0, 0, 0, 0)
+            + b"".join(prebuilt.WIFI_KERNEL_MARKERS))
+
+
+def zap_nodes(size=8192, *, enabled=True, no_map=True):
+    region = {"phandle": struct.pack(">I", 17),
+              "reg": struct.pack(">QQ", device_firmware.PAD_ZAP_PHYSICAL_BASE, size)}
+    if no_map:
+        region["no-map"] = b""
+    return [("reserved-memory/memory@9b09a000", region),
+            ("gpu@100000/zap-shader", {"memory-region": struct.pack(">I", 17),
+                                       "status": b"okay\0" if enabled else b"disabled\0"})]
+
+
+def installer_tools(directory, *, omit=()):
+    from tools.build_installer_img import COMMON_TOOLS, INSTALL_TOOLS
+    tool = directory / "stub-arm64"
+    tool.write_bytes(b"synthetic-tool:recover-gpt")
+    return [f"{tool}:{name}" for name in (*COMMON_TOOLS, *INSTALL_TOOLS) if name not in omit]
+
+
+@cache
+def _fixture_signer():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    return rsa.generate_private_key(public_exponent=65537, key_size=3072)
+
+
+def make_policy_anchor():
+    public = _fixture_signer().public_key().public_numbers()
+    return b"VROOTKEY" + public.n.to_bytes(384, "big") + public.e.to_bytes(3, "big")
+
+
+def make_root_policy(*, external_dir=None, image_size=4096):
+    """Ephemeral, process-local fixture. Only the synthetic kernel trusts it."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    import hashlib
+    from uuid import UUID
+    from installer import root_policy
+    data = bytearray(32 + len(root_policy.NAMES) * 16)
+    for index, name in enumerate(root_policy.NAMES):
+        root = assemble.BOARD["root"]
+        blocks = (image_size + 4095) // 4096
+        table = bytes([index + 1]) * (32 * blocks)
+        entry = struct.pack("<8s4I2Q16s32s32s32sQ", b"VROOT01", 1, 160, 4096, 0, image_size, blocks,
+                            UUID(root[name.lower() + "_volume_uuid"]).bytes,
+                            bytes.fromhex(root[name.lower() + "_image_sha256"]),
+                            hashlib.sha256(table).digest(), hashlib.sha256(make_policy_anchor()).digest(), 1)
+        entry += _fixture_signer().sign(entry, padding.PKCS1v15(), hashes.SHA256())
+        if external_dir is None:
+            entry += table
+        else:
+            (external_dir / (name + ".vroot")).write_bytes(table)
+        struct.pack_into("<QQ", data, 32 + index * 16, len(data), len(entry))
+        data.extend(entry)
+    struct.pack_into("<8sQQQ", data, 0, b"VROOTB01", 1, 3, len(data))
+    return bytes(data)
+
+
+def make_supplicant(addon, *, interval=1):
+    binary, config, daemon = (addon / name for name in prebuilt.WIFI_SUPPLICANT)
+    for path in (binary, config, daemon):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    from unittest.mock import patch
+    from scripts import build_pad_boot_switch as switch
+    from tests.test_boot_handoff_policy import signed_fixture
+
+    ident = "org.unixnu.wifi.supplicant"
+    with patch.object(switch, "IDENT", ident):
+        content, digest = signed_fixture(b"opd2404-join-akm-v1;opd2404-wifi-v2-supplicant")
+    binary.write_bytes(content)
+    binary.chmod(0o755)
+    config.write_bytes(b"ap_scan=1\n")
+    daemon.write_bytes(plistlib.dumps(dict(
+        Label=ident, ThrottleInterval=interval, RunAtLoad=True, KeepAlive=True,
+        ProgramArguments=["/private/var/ngpu/bin/unixnu-wpa_supplicant", "-Dsheng", "-ien0",
+                          "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"])))
+    return digest
+
+
+def make_board_userland(root):
+    from scripts import build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service
+    from tests.test_osk_and_bare_tablet_seed import signed_package
+
+    supplicant = make_supplicant(root / "addon")
+    modules = (build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service)
+    hashes = [signed_package(module, root / name)
+              for name, module in zip(prebuilt.BOARD_PACKAGES, modules, strict=True)]
+    (root / "cdhashes.json").write_text(json.dumps(hashes + [supplicant]), encoding="utf-8")
 
 
 def pack_adt_prop(name: str, val: bytes) -> bytes:
@@ -38,8 +137,8 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
 
     adt = bytearray()
     offsets: dict[str, list[int]] = {"bt_mac": []}
-    # root node (2 children: chosen, arm-io)
-    adt.extend(struct.pack("<II", len(root_props), 2))
+    # root node (3 children: chosen, arm-io, defaults)
+    adt.extend(struct.pack("<II", len(root_props), 3))
     for key, val in root_props:
         val_off = len(adt) + 36
         adt.extend(pack_adt_prop(key, val))
@@ -71,6 +170,9 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
         adt.extend(pack_adt_prop(key, val))
         if key == "local-mac-address":
             offsets["bt_mac"].append(val_off)
+    adt.extend(struct.pack("<II", 2, 0))
+    adt.extend(pack_adt_prop("name", b"defaults\0"))
+    adt.extend(pack_adt_prop("opd2404-wifi-pcie", struct.pack("<I", 4)))
     return bytes(adt), offsets
 
 

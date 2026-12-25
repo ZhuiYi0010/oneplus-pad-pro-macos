@@ -18,7 +18,9 @@ from unittest.mock import MagicMock, Mock, patch
 
 from installer import layout, prebuilt, tablet_server, tablet_setup, usb_transport
 from scripts import pad_install as cli
-from tests.synthetic_fixtures import make_valid_adt_template
+from tests.synthetic_fixtures import installer_tools
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy, wifi_kernel
+from tests.synthetic_fixtures import BOOT_TOML, make_board_userland, make_valid_adt_template
 from tools import build_installer_img as builder
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +38,7 @@ class TemporaryCase(unittest.TestCase):
         dtb = self.base / "board.dtb"
         dtb.write_bytes(b"\xd0\x0d\xfe\xed" + bytes(512))
         path = self.base / "installer.img"
+        kwargs.setdefault("extra_bin", installer_tools(self.base))
         builder.build_installer_img(kernel, path, dtb=dtb, **kwargs)
         return path
 
@@ -199,20 +202,43 @@ class ImageTests(TemporaryCase):
 
 
 class BootstrapTests(TemporaryCase):
+    def image(self, **kwargs):
+        kwargs.setdefault("version", "0.3.0")
+        return super().image(**kwargs)
+
     def setUp(self):
         super().setUp()
         self.serial = "TEST-PAD"
-        self.props = {"ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_a",
+        self.props = {"ro.build.version.sdk": "35", "ro.product.model": "OPD2404", "ro.boot.slot_suffix": "_a",
                       "ro.boot.flash.locked": "0"}
         self.mem_kb = 16 * 1024 * 1024
         self.battery = "level: 60\nstatus: 3"
         self.calls = []
         self.channel = MagicMock()
-        self.channel.command.side_effect = lambda cmd: {
-            "ping": "pong", "info": json.dumps({"serial": self.serial})}.get(cmd, "{}")
+        self.channel.command.side_effect = self.tablet_command
+        self.enterContext(patch.object(cli, "_fetch_upstream_wcn7850", return_value={}))
         self.factory = MagicMock()
         self.factory.return_value.__enter__.return_value = self.channel
         self.cache = self.base / "cache"
+
+    def tablet_command(self, cmd, *, download=None, size=None):
+        verb, _, value = cmd.partition(" ")
+        if verb == "unlock-disk":
+            self.action = json.loads(value)["action"]
+        if verb == "recovery-index":
+            names = (*cli.executor.GPT_FILES, *cli.executor.slot_boot_files("a"))
+            payloads = {name: name.encode() for name in names}
+            sums = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+            payloads["manifest.json"] = json.dumps(dict(serial=self.serial, disk_guid="demo",
+                                                         slot="a", sha256=sums)).encode()
+            self.payloads = payloads
+            files = {name: dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                     for name, data in payloads.items()}
+            return json.dumps(dict(serial=self.serial, action=self.action, slot="a", disk_guid="demo", files=files))
+        if verb == "recovery-file":
+            self.assertEqual(size, len(self.payloads[value]))
+            download.write(self.payloads[value])
+        return {"ping": "pong", "info": json.dumps({"serial": self.serial})}.get(cmd, "{}")
 
     def tool(self, argv, **kwargs):
         self.assertEqual(argv[1:3], ["-s", self.serial])
@@ -228,7 +254,7 @@ class BootstrapTests(TemporaryCase):
         elif tail == ["shell", "id -u"]:
             out = "0"
         elif tail[0] == "shell" and "/metadata/ota/state" in tail[-1]:
-            out = "state:absent\nprobe_done:1"
+            out = "merge_state:absent\nstate:absent\nprobe_done:1"
         elif tail == ["shell", "readlink -f /dev/block/by-name/userdata"]:
             out = "/dev/block/sda14"
         elif tail[:2] == ["shell", "-T"] and "dd if=/dev/block/sda14" in tail[-1]:
@@ -286,11 +312,15 @@ class BootstrapTests(TemporaryCase):
         boot_stage = self.base / "boot_stage"
         stage.mkdir()
         boot_stage.mkdir()
-        (stage / "component").write_bytes(b"payload")
+        (stage / "mach.native").write_bytes(wifi_kernel() + make_policy_anchor())
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
+        (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
+        (boot_stage / "root-policies.bin").write_bytes(make_root_policy())
         (boot_stage / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
-        return prebuilt.pack_release({"boot": boot_stage, "kernel": stage, "userland": stage}, folder,
+        userland = self.base / "board-userland"
+        make_board_userland(userland)
+        return prebuilt.pack_release({"boot": boot_stage, "kernel": stage, "userland": userland}, folder,
                                      version=kwargs["version"], installer_img=image)
 
     def test_host_usb(self):
@@ -303,13 +333,15 @@ class BootstrapTests(TemporaryCase):
         self.assertTrue(apple.call_args.kwargs["host"])
         self.assertEqual(self.calls[-1][3], "boot")
         commands = [c.args[0].split()[0] for c in self.channel.command.call_args_list]
-        self.assertEqual(commands, ["ping", "info", "unlock-disk", "run-assemble", "run-apply", "lock-disk"])
+        self.assertEqual(commands, ["ping", "info", "unlock-disk", "recovery-index",
+                                    *(["recovery-file"] * 6), "run-assemble", "run-apply", "lock-disk"])
         self.assertTrue(self.channel.send_file.called)
         self.channel.send_window.assert_called_once_with(root, "apple/OS.raw.dmg", 0,
                                                          hashlib.sha256(b"raw").hexdigest())
 
     def test_tablet_wifi_handoff(self):
-        with (patch.object(prebuilt, "download_release", side_effect=self.release) as download,
+        with (patch.object(cli, "prepare_encrypted_userdata_online", return_value=None),
+              patch.object(prebuilt, "download_release", side_effect=self.release) as download,
               patch.object(tablet_setup, "fetch_apple") as apple):
             self.execute("--yes", "--mode", "tablet-wifi", "--wifi-ssid", "测试网络", "--wifi-psk",
                          "secret-value", "--tablet-proxy", "http://proxy.lan:7897")
@@ -334,10 +366,17 @@ class BootstrapTests(TemporaryCase):
         self.channel.command.assert_called_with("lock-disk")
 
     def test_wifi_runner_and_safety(self):
-        runner = Mock()
-        tablet_setup.connect_wifi("网络", "secret-value", runner=runner, directory=self.base)
-        self.assertEqual([call.args[0][0] for call in runner.call_args_list], ["ip", "wpa_supplicant", "udhcpc"])
-        self.assertNotIn("secret-value", str(runner.call_args_list))
+        runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="  SSID: 网络\n  inet 192.0.2.4/24".encode()))
+        start = Mock()
+        start.return_value.poll.return_value = None
+        with (patch.object(tablet_setup, "_wifi_process", None),
+              patch.object(tablet_setup, "_dhcp_process", None)):
+            tablet_setup.connect_wifi("网络", "secret-value", runner=runner, start=start, directory=self.base)
+        self.assertEqual([call.args[0][0] for call in runner.call_args_list], ["ip", "ip", "iw", "ip"])
+        self.assertEqual([c.args[0][0] for c in start.call_args_list], ["wpa_supplicant", "udhcpc"])
+        self.assertIn("-f", start.call_args.args[0])
+        self.assertNotIn("-q", start.call_args.args[0])
+        self.assertNotIn("secret-value", str(runner.call_args_list) + str(start.call_args_list))
         self.assertEqual(tablet_setup.kernel_option("pad.http_proxy", "pad.http_proxy=http://lan:80 x=1"),
                          "http://lan:80")
         sectors = 60_817_408

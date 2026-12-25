@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from installer import device_firmware as df, tablet_setup
 from scripts import build_pad_release as release, pad_install as cli
+from tests.synthetic_fixtures import installer_tools
 from tests.synthetic_fixtures import (
     make_valid_gmu_fw,
     make_valid_nt36532_fw,
@@ -39,7 +40,9 @@ def _make_fdt(nodes: list[tuple[str, dict[str, bytes]]]) -> bytes:
     body = bytearray()
     body.extend(struct.pack(">I", 1) + _fdt_pad4(b"\0"))
     for node_name, props in nodes:
-        body.extend(struct.pack(">I", 1) + _fdt_pad4(node_name.encode("ascii") + b"\0"))
+        path = node_name.split("/")
+        for part in path:
+            body.extend(struct.pack(">I", 1) + _fdt_pad4(part.encode("ascii") + b"\0"))
         for key, value in props.items():
             body.extend(struct.pack(">III", 3, len(value), str_off(key)))
             body.extend(_fdt_pad4(value))
@@ -47,7 +50,7 @@ def _make_fdt(nodes: list[tuple[str, dict[str, bytes]]]) -> bytes:
         body.extend(struct.pack(">I", 1) + _fdt_pad4(b"child@0\0"))
         body.extend(struct.pack(">III", 3, 2, str_off("reg")) + _fdt_pad4(b"\0\0"))
         body.extend(struct.pack(">I", 2))
-        body.extend(struct.pack(">I", 2))
+        body.extend(struct.pack(">I", 2) * len(path))
     body.extend(struct.pack(">I", 2))
     body.extend(struct.pack(">I", 9))
 
@@ -156,7 +159,7 @@ class BootV2Tests(unittest.TestCase):
         extra.write_bytes(b"\x7fELF_SAMPLE_BINARY")
         meta = builder.build_installer_img(
             self.kernel, out, dtb=self.dtb, gzip_overlay=True,
-            cmdline="rdinit=/init console=tty0", extra_bin=[extra], header_version=2,
+            cmdline="rdinit=/init console=tty0", extra_bin=[extra, *installer_tools(self.root, omit={"bin/pad-f2fs-online-shrink"})], header_version=2,
         )
         self.assertEqual(meta["header_version"], 2)
         self.assertEqual(meta["header_size"], 1660)
@@ -177,7 +180,7 @@ class BootV2Tests(unittest.TestCase):
         out2 = self.root / "installer2.img"
         builder.build_installer_img(
             self.kernel, out2, dtb=self.dtb, gzip_overlay=True,
-            cmdline="rdinit=/init console=tty0", extra_bin=[extra], header_version=2,
+            cmdline="rdinit=/init console=tty0", extra_bin=[extra, *installer_tools(self.root, omit={"bin/pad-f2fs-online-shrink"})], header_version=2,
         )
         self.assertEqual(raw, out2.read_bytes())
 
@@ -338,16 +341,16 @@ class DeviceFirmwareTests(unittest.TestCase):
 
         modem_mnt = self.root / "modem_mnt"
         (modem_mnt / "image/kiwi").mkdir(parents=True)
-        (modem_mnt / "image/kiwi/bdwlan.elf").write_bytes(b"BOARD")
-        (modem_mnt / "image/kiwi/regdb.bin").write_bytes(b"REGDB")
-        (modem_mnt / "image/kiwi/amss20.bin").write_bytes(b"AMSS20")
-        (modem_mnt / "image/kiwi/amss.bin").write_bytes(b"AMSS_STOCK")
-        (modem_mnt / "image/kiwi/phy_ucode.elf").write_bytes(b"PHY")
+        (modem_mnt / "image/kiwi/bdwlan.elf").write_bytes(b"BOARD" + bytes(range(256)))
+        (modem_mnt / "image/kiwi/regdb.bin").write_bytes(b"REGDB" + bytes(range(256)))
+        (modem_mnt / "image/kiwi/amss20.bin").write_bytes(b"AMSS20" + bytes(range(256)))
+        (modem_mnt / "image/kiwi/amss.bin").write_bytes(b"AMSS_STOCK" + bytes(range(256)))
+        (modem_mnt / "image/kiwi/phy_ucode.elf").write_bytes(b"PHY" + bytes(range(256)))
 
         upstream = self.root / "upstream"
         upstream.mkdir()
-        (upstream / "fw_amss").write_bytes(b"AMSS_UPSTREAM")
-        (upstream / "fw_m3").write_bytes(b"M3_UPSTREAM")
+        (upstream / "fw_amss").write_bytes(b"AMSS_UPSTREAM" + bytes(range(256)))
+        (upstream / "fw_m3").write_bytes(b"M3_UPSTREAM" + bytes(range(256)))
         (upstream / "fw_b2").write_bytes(b"BOARD2_UPSTREAM")
 
         @contextmanager
@@ -367,12 +370,12 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertEqual((dest / "novatek/DT-novatek-nt36532.bin").read_bytes(), fw_bytes)
         self.assertEqual((dest / "qcom/gen70900_sqe.fw").read_bytes(), sqe_valid)
         self.assertEqual((dest / "qcom/sm8650/Oneplus/caihong/gen70900_zap.mbn").read_bytes(), zap_valid)
-        self.assertEqual((dest / "ath12k/WCN7850/hw2.0/board.bin").read_bytes(), b"BOARD")
-        self.assertEqual((dest / "ath12k/WCN7850/hw2.0/caihong/amss.bin").read_bytes(), b"AMSS_UPSTREAM")
+        self.assertEqual((dest / "ath12k/WCN7850/hw2.0/board.bin").read_bytes(), b"BOARD" + bytes(range(256)))
+        self.assertEqual((dest / "ath12k/WCN7850/hw2.0/caihong/amss.bin").read_bytes(), b"AMSS_UPSTREAM" + bytes(range(256)))
         self.assertEqual((dest / "ath12k/WCN7850/hw2.0/board-2.bin").read_bytes(), b"BOARD2_UPSTREAM")
 
         addon = self.root / "addon"
-        mac_report = df.stage_macos_vendor_addon(addon, slot="b", labels_dir=labels, linux_fw_dir=dest)
+        mac_report = df.copy_verified_addon(addon, dest, "b")
         self.assertIn("firmware/qcom/sm8650/caihong/vpu33_4v.mbn", mac_report["files"])
         self.assertIn("firmware/ath12k/WCN7850/hw2.0/board.bin", mac_report["files"])
         self.assertEqual((addon / "firmware/ath12k/WCN7850/hw2.0/join.txt").read_bytes(), b"\n\n")

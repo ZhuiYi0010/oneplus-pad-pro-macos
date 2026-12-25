@@ -95,7 +95,8 @@ namespace {
 constexpr unsigned kIOAVElementID    = 16;
 constexpr unsigned kIOAVElementScore = 24;
 constexpr uint64_t kExtColorID       = 200;
-constexpr uint64_t kExtColorIDMax    = 205;
+// DP currently sends 24 bpp RGB without HDR metadata.
+constexpr uint64_t kExtColorIDMax    = kExtColorID + 1;
 constexpr uint64_t kExtTimingBase    = 2000;
 constexpr size_t   kMacApiPowerOff        = 0x8c;
 constexpr size_t   kControllerPowerOffset = 0x21d4;
@@ -547,8 +548,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         if (!name[0]) strlcpy(name, "External Display", sizeof(name));
 
         OSObject *color = native_legacy_ioav_color(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
-        OSArray *colors = OSArray::withCapacity(6);
-        OSArray *timingColors = OSArray::withCapacity(6);
+        OSArray *colors = OSArray::withCapacity(2);
+        OSArray *timingColors = OSArray::withCapacity(2);
         OSArray *timings = OSArray::withCapacity(modeCount);
         OSDictionary *attributes = OSDictionary::withCapacity(16);
         OSDictionary *product = OSDictionary::withCapacity(8);
@@ -570,25 +571,12 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
             };
             setElemId(color, kExtColorID, static_cast<uint32_t>(kExtColorID));
             if (!colors->setObject(color) || !timingColors->setObject(color)) break;
-            struct ExtColorSpec { uint64_t id; uint32_t depth, eotf, colorimetry; };
-            static constexpr ExtColorSpec kExtColors[5] = {
-                {kExtColorID + 1u,  8u, 0u, 10u}, // sRGB 8b SDR
-                {kExtColorID + 2u,  8u, 0u, 14u}, // Display P3 8b SDR
-                {kExtColorID + 3u, 10u, 0u, 14u}, // Display P3 10b SDR/EDR
-                {kExtColorID + 4u, 10u, 2u, 14u}, // Display P3 10b HDR10 PQ
-                {kExtColorID + 5u, 10u, 3u,  9u}, // BT.2020 10b HLG
-            };
-            bool colorsOk = true;
-            for (unsigned i = 0; i < 5u; ++i) {
-                OSObject *el = native_legacy_ioav_color(2u, kExtColors[i].depth, 0u, 0u,
-                                                        kExtColors[i].eotf, kExtColors[i].colorimetry,
-                                                        false, nullptr, nullptr, nullptr, nullptr);
-                if (!el) { colorsOk = false; break; }
-                setElemId(el, kExtColors[i].id, static_cast<uint32_t>(kExtColors[i].id));
-                const bool ok = colors->setObject(el) && timingColors->setObject(el);
-                el->release();
-                if (!ok) { colorsOk = false; break; }
-            }
+            OSObject *srgb = native_legacy_ioav_color(2u, 8u, 0u, 0u, 0u, 10u, false,
+                                                        nullptr, nullptr, nullptr, nullptr);
+            if (!srgb) break;
+            setElemId(srgb, kExtColorIDMax, static_cast<uint32_t>(kExtColorIDMax));
+            const bool colorsOk = colors->setObject(srgb) && timingColors->setObject(srgb);
+            srgb->release();
             if (!colorsOk) break;
 
             bool timingsOk = true;
@@ -639,8 +627,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                 !putPoint(chromaticity, "Blue", 9830, 3932) ||
                 !putNumber(white, "Gamma", 144179)) break;
 
-            if (!attributes->setObject("SupportsPQEOTF", kOSBooleanTrue) ||
-                !attributes->setObject("SupportsHLGEOTF", kOSBooleanTrue) ||
+            if (!attributes->setObject("SupportsPQEOTF", kOSBooleanFalse) ||
+                !attributes->setObject("SupportsHLGEOTF", kOSBooleanFalse) ||
                 !attributes->setObject("ProductAttributes", product) ||
                 !attributes->setObject("Chromaticity", chromaticity) ||
                 !attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanTrue) ||
@@ -919,11 +907,7 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         uint8_t flip = 0u;
         (void)pad_dpu::decodeIomfbTransform(layer0Flags, flip);
         const uint8_t srcTr = extReadTransfer(surface, fmt);
-        const uint8_t dstTr = (activeColorID == kExtColorID + 4u)
-            ? static_cast<uint8_t>(pad_dpu::Transfer::Pq)
-            : (activeColorID == kExtColorID + 5u)
-                ? static_cast<uint8_t>(pad_dpu::Transfer::Hlg)
-                : static_cast<uint8_t>(pad_dpu::Transfer::Sdr);
+        const uint8_t dstTr = static_cast<uint8_t>(pad_dpu::Transfer::Sdr);
 
         if (allowDirect) {
             const int slotIdx = mapDirectSlot(surface, memory);

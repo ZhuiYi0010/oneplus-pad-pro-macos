@@ -572,7 +572,8 @@ extern "C" int opd2404_bt_modem_set(int mask, int bits) {
 extern "C" void opd2404_bluetooth_start() {
     if(__atomic_exchange_n(&started,1,__ATOMIC_ACQ_REL)) return;
     thread_t t=THREAD_NULL;
-    if(kernel_thread_start(worker,nullptr,&t)==KERN_SUCCESS)thread_deallocate(t);
+    if (kernel_thread_start(worker, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+    else __atomic_store_n(&started, 0, __ATOMIC_RELEASE);
 }
 extern "C" unsigned opd2404_bluetooth_report(char *out,size_t room) {
     if(!GET(stage)) return 0;

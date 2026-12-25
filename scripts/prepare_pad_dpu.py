@@ -2,6 +2,7 @@
 """Extract the bound CSOT panel's modes, DCS programs and DPU topology."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -190,7 +191,9 @@ def generate(out):
 
     # Extract factory CSOT NT36532 QDCM calibration (StandardP3 & D65-HDR IGC,
     # 17^3 3D Gamut LUTs, and LUMA 4x4 Bayer dither matrix) from stock Android.
-    if QDCM.is_file():
+    # A stale private dump in out/ must never change a portable release.
+    if os.environ.get("UNIXNU_PAD_QDCM_PROJECT") == "23926":
+        require(QDCM.is_file(), "missing local 23926 panel calibration")
         def decode_qdcm(hex_str):
             raw = bytearray(bytes.fromhex(hex_str))
             if raw[:2] == b'"{':

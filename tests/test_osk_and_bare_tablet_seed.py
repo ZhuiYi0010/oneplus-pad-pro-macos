@@ -88,7 +88,8 @@ int main(void) {
 def signed_package(module, folder):
     """用真实 CodeDirectory 和分页摘要构造可由生产校验器验证的最小签名包。"""
     with patch.object(switch, "IDENT", module.IDENT):
-        binary, cdhash = signed_fixture()
+        marker = b"opd2404-wifi-v2-service" if module.IDENT == "org.opd2404.wifi-service" else b""
+        binary, cdhash = signed_fixture(marker)
     files = {module.BINARY: binary}
     if hasattr(module, "RESOURCES"):
         for rel in module.RESOURCES:
@@ -228,9 +229,9 @@ class TabletTests(unittest.TestCase):
             stage_osk_into_addon(files, hashes, package, required=True)
         self.assertEqual(hashes, [digest])
         self.assertEqual(files[osk.BINARY][0], 0o755)
-        (self.root / "userland/cdhashes.json").write_bytes(b"[]")
+        (self.root / "userland/cdhashes.json").write_text(json.dumps(hashes), encoding="utf-8")
         base = struct.pack("<I16sI", 2, bytes(16), 0)
-        assemble._compose(Mock(inputs=dict.fromkeys(assemble.TRUST, base)), self.root)
+        assemble._compose_components(dict.fromkeys(assemble.TRUST, base), self.root)
         cache = (self.root / "trustcache").read_bytes()
         count, _, _, _, offset = struct.unpack_from("<5I", cache)
         self.assertEqual(count, 4)

@@ -9,6 +9,8 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <string.h>
 #include "PadBattery.h"
 
@@ -99,7 +101,7 @@ public:
         removeProperty("CycleCount");
         setProperty("BatteryInstalled", v[Present] == 1);
         setProperty("FullyCharged", v[Present] == 1 && v[Status] == 4);
-        setProperty("PermanentFailureStatus", 0ULL, 32);
+        removeProperty("PermanentFailureStatus");
         if (OSDictionary *bd = OSDictionary::withCapacity(10)) {
             auto putU32 = [&](const char *k, uint32_t val) {
                 if (OSNumber *n = OSNumber::withNumber(val, 32)) { bd->setObject(k, n); n->release(); }
@@ -143,7 +145,30 @@ class CaihongBattery : public IOPMPowerSource {
         OSSafeReleaseNULL(key);
         OSSafeReleaseNULL(s);
     }
+    void clearReading(const char *name) {
+        if (properties && properties->getObject(name)) {
+            properties->removeObject(name);
+            settingsChangedSinceUpdate = true;
+        }
+        removeProperty(name);
+    }
 public:
+    void markSample(bool current) {
+        setProperty("PMICSampleValid", current);
+        if (pack0) pack0->setProperty("PMICSampleValid", current);
+        if (!current) {
+            const char *const fields[] = {"Voltage", "Amperage", "InstantAmperage", "AverageCurrent",
+                "Temperature", "AdapterDetails", "BatteryData", "CaihongCharger",
+                "CurrentCapacity", "AppleRawCurrentCapacity", "RemainingCapacity", "AppleRawMaxCapacity",
+                "NominalChargeCapacity", "DesignCapacity", "MaximumCapacityPercent", "ExternalConnected",
+                "ExternalChargeCapable", "AppleRawExternalConnected", "IsCharging", "FullyCharged"};
+            for (const char *field : fields) {
+                clearReading(field);
+                if (pack0) pack0->removeProperty(field);
+            }
+            updateStatus();
+        }
+    }
     void attachPack(const int32_t *v, uint32_t valid) {
         if (pack0) { pack0->refresh(v, valid); return; }
         auto *p = new AppleSmartBatteryPack;
@@ -178,18 +203,24 @@ public:
         if (fullCap) {
             number("AppleRawMaxCapacity", fullCap);
             number("NominalChargeCapacity", fullCap);
+        } else {
+            clearReading("AppleRawMaxCapacity");
+            clearReading("NominalChargeCapacity");
         }
         if (designCap) number("DesignCapacity", designCap);
+        else clearReading("DesignCapacity");
         if (fullCap && designCap) {
             uint64_t pct = (static_cast<uint64_t>(v[Full]) * 100ULL + static_cast<uint64_t>(v[DesignCapacity]) / 2ULL) /
                            static_cast<uint64_t>(v[DesignCapacity]);
             if (pct > 100) pct = 100;
             number("MaximumCapacityPercent", static_cast<uint32_t>(pct));
-        }
+        } else clearReading("MaximumCapacityPercent");
         // PMIC GLINK reports centi-Celsius (e.g. 2300 = 23.00 C); IOPMPowerSource expects deci-Kelvin (2962 = 296.2 K).
-        if (v[Temperature] >= -4000 && v[Temperature] <= 12000)
+        if ((valid & (1u << Temperature)) && v[Temperature] >= -4000 && v[Temperature] <= 12000)
             number("Temperature", static_cast<uint32_t>((v[Temperature] + 27315) / 10));
-        if (valid & (1u << UsbLimit)) setExternalChargeCapable(online && v[UsbLimit] > 0);
+        else clearReading("Temperature");
+        setExternalChargeCapable(online && (valid & (1u << UsbLimit)) && v[UsbLimit] > 0);
+        // IOPM counts the logical power source exposed by this driver.
         number("BatteryPackCount", 1);
         const char *battSerial = padBatterySerial();
         string("Serial", battSerial);
@@ -212,30 +243,14 @@ public:
             if (bdKey) { setPSProperty(bdKey, bd); bdKey->release(); }
             bd->release();
         }
-        if (OSDictionary *chargerData = OSDictionary::withCapacity(2)) {
-            if (OSNumber *ncr = OSNumber::withNumber(0ULL, 32)) {
-                chargerData->setObject("NotChargingReason", ncr);
-                ncr->release();
-            }
-            const OSSymbol *cdKey = OSSymbol::withCString("ChargerData");
-            if (cdKey) {
-                setPSProperty(cdKey, chargerData);
-                cdKey->release();
-            }
-            chargerData->release();
-        }
+        // PMIC does not report a reason code. Leave ChargerData absent.
         PadChargerState chg{};
         const bool haveChg = opd2404_charger_state(&chg);
         if (online) {
             const uint32_t usbMv = (valid & (1u << UsbVoltage)) && v[UsbVoltage] > 0
-                ? static_cast<uint32_t>(v[UsbVoltage] / 1000) : 5000u;
-            uint32_t usbMa = (valid & (1u << UsbLimit)) && v[UsbLimit] > 0
-                ? static_cast<uint32_t>(v[UsbLimit] / 1000) : 500u;
-            if ((valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0) {
-                const uint32_t curMa = static_cast<uint32_t>(v[UsbCurrent] / 1000);
-                if (curMa > usbMa) usbMa = curMa;
-            }
-            const uint32_t watts = static_cast<uint32_t>((static_cast<uint64_t>(usbMv) * usbMa + 500000ULL) / 1000000ULL);
+                ? static_cast<uint32_t>(v[UsbVoltage] / 1000) : 0;
+            const uint32_t usbMa = (valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0
+                ? static_cast<uint32_t>(v[UsbCurrent] / 1000) : 0;
             const char *desc = "USB Power Adapter";
             if (haveChg) {
                 switch (chg.mode) {
@@ -254,9 +269,10 @@ public:
                 auto putU32 = [&](const char *k, uint32_t val) {
                     if (OSNumber *n = OSNumber::withNumber(val, 32)) { ad->setObject(k, n); n->release(); }
                 };
-                putU32("Watts", watts ? watts : 1u);
-                putU32("AdapterVoltage", usbMv);
-                putU32("Current", usbMa);
+                if (usbMv) putU32("AdapterVoltage", usbMv);
+                if (usbMa) putU32("Current", usbMa);
+                if (usbMv && usbMa)
+                    putU32("Watts", static_cast<uint32_t>((static_cast<uint64_t>(usbMv) * usbMa + 500000ULL) / 1000000ULL));
                 ad->setObject("IsWireless", kOSBooleanFalse);
                 if (OSString *s = OSString::withCString(desc)) {
                     ad->setObject("Name", s);
@@ -268,8 +284,7 @@ public:
                 ad->release();
             }
         } else {
-            const OSSymbol *adKey = OSSymbol::withCString("AdapterDetails");
-            if (adKey) { removeProperty(adKey); adKey->release(); }
+            clearReading("AdapterDetails");
         }
         if (haveChg) {
             if (OSDictionary *cc = OSDictionary::withCapacity(28)) {
@@ -306,9 +321,10 @@ public:
                 setProperty("CaihongCharger", cc);
                 cc->release();
             }
-        }
+        } else removeProperty("CaihongCharger");
         updateStatus();
         attachPack(v, valid);
+        markSample(true);
     }
 };
 OSDefineMetaClassAndStructors(CaihongBattery, IOPMPowerSource)
@@ -316,27 +332,51 @@ OSDefineMetaClassAndStructors(CaihongBattery, IOPMPowerSource)
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pad_battery_class_init() __asm__("__GLOBAL__sub_I_PadBattery.cpp");
 
-static volatile int32_t gLastVoltageUv = 0;
-static volatile int32_t gLastCurrentUa = 0;
+// One PMIC writer. Refuse torn, failed and stale samples, including across sleep.
+static uint64_t gPowerSampleTime, gPowerSampleValues;
+static uint32_t gPowerSampleSequence;
 
-extern "C" void opd2404_battery_power_sample(int32_t *outVoltageUv, int32_t *outCurrentUa)
+static void publishPowerSample(int32_t uv, int32_t ua)
 {
-    if (outVoltageUv) *outVoltageUv = __atomic_load_n(&gLastVoltageUv, __ATOMIC_RELAXED);
-    if (outCurrentUa) *outCurrentUa = __atomic_load_n(&gLastCurrentUa, __ATOMIC_RELAXED);
+    const uint64_t when = uv > 0 ? mach_continuous_time() : 0;
+    __atomic_add_fetch(&gPowerSampleSequence, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gPowerSampleValues, (uint64_t(uint32_t(uv)) << 32) | uint32_t(ua), __ATOMIC_RELAXED);
+    __atomic_store_n(&gPowerSampleTime, when, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gPowerSampleSequence, 1u, __ATOMIC_RELEASE);
+}
+
+extern "C" bool opd2404_battery_power_sample(int32_t *outVoltageUv, int32_t *outCurrentUa)
+{
+    const uint32_t seq = __atomic_load_n(&gPowerSampleSequence, __ATOMIC_ACQUIRE);
+    const uint64_t when = __atomic_load_n(&gPowerSampleTime, __ATOMIC_RELAXED);
+    const uint64_t values = __atomic_load_n(&gPowerSampleValues, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!when || (seq & 1) || seq != __atomic_load_n(&gPowerSampleSequence, __ATOMIC_RELAXED)) return false;
+    uint64_t age;
+    absolutetime_to_nanoseconds(mach_continuous_time() - when, &age);
+    if (age > 30000000000ull) return false;
+    if (outVoltageUv) *outVoltageUv = int32_t(values >> 32);
+    if (outCurrentUa) *outCurrentUa = int32_t(values);
+    return true;
 }
 
 // Called only on the PMIC transport thread.
 extern "C" void opd2404_touch_power_connected(bool) __attribute__((weak_import));
 extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
 {
+    static CaihongBattery *battery;
     const int32_t *v = r->value;
     if ((r->valid & 0xff) != 0xff || unsigned(v[Capacity]) > 10000 ||
         unsigned(v[Online]) > 1 || unsigned(v[Present]) > 1 || unsigned(v[Status]) > 4 ||
-        v[Voltage] <= 0 || v[Charge] < 0) return false;
-    __atomic_store_n(&gLastVoltageUv, v[Voltage], __ATOMIC_RELAXED);
-    __atomic_store_n(&gLastCurrentUa, v[Current], __ATOMIC_RELAXED);
+        v[Voltage] <= 0 || v[Charge] < 0) {
+        publishPowerSample(0, 0);
+        opd2404_smc_update(PadBatteryReading{});
+        if (battery) battery->markSample(false);
+        return false;
+    }
+    publishPowerSample(v[Voltage], v[Current]);
+    opd2404_smc_update(*r);
     if (opd2404_touch_power_connected) opd2404_touch_power_connected(v[Online] != 0);
-    static CaihongBattery *battery;
     static bool registeredClass;
     static bool failedRegistration;
     if (!registeredClass) {
@@ -350,7 +390,6 @@ extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
         }
         registeredClass = true;
     }
-    opd2404_smc_update(*r);
     if (battery) { battery->refresh(v, r->valid); return true; }
     CaihongBattery *source = new CaihongBattery;
     if (!source) return false;

@@ -7,6 +7,8 @@
 #include <mach/kmod.h>
 #include <stddef.h>
 #include "PadBattery.h"
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 
 extern "C" volatile int32_t opd2404_thermal_now[8] __attribute__((weak_import));
 
@@ -41,6 +43,29 @@ int32_t gaugeCurrentMa;
 uint32_t gaugeFullMah;
 uint32_t gaugeRemMah;
 int32_t gaugeTempDeciC;
+uint32_t gaugeSeq;
+uint64_t gaugeTime;
+struct GaugeSample {
+    uint32_t flags, full, remaining;
+    int32_t current, temperature;
+};
+static GaugeSample readSample() {
+    const auto seq = __atomic_load_n(&gaugeSeq, __ATOMIC_ACQUIRE);
+    if (seq & 1u) return {};
+    const auto when = __atomic_load_n(&gaugeTime, __ATOMIC_RELAXED);
+    const GaugeSample sample{
+        __atomic_load_n(&gauge, __ATOMIC_RELAXED),
+        __atomic_load_n(&gaugeFullMah, __ATOMIC_RELAXED),
+        __atomic_load_n(&gaugeRemMah, __ATOMIC_RELAXED),
+        __atomic_load_n(&gaugeCurrentMa, __ATOMIC_RELAXED),
+        __atomic_load_n(&gaugeTempDeciC, __ATOMIC_RELAXED)
+    };
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!when || seq != __atomic_load_n(&gaugeSeq, __ATOMIC_RELAXED)) return {};
+    uint64_t age;
+    absolutetime_to_nanoseconds(mach_continuous_time() - when, &age);
+    return age <= 30000000000ull ? sample : GaugeSample{};
+}
 uint32_t smcUnknownCount;
 uint32_t smcUnknownKeys[8];
 uint32_t smcUnknownHead;
@@ -96,7 +121,8 @@ class AppleSMCClient : public IOUserClient {
             out->attributes = key.attributes;
             if (cmd == 9) return kIOReturnSuccess;
             if (size != key.size) return kIOReturnBadArgument;
-            const uint32_t value = __atomic_load_n(&gauge, __ATOMIC_ACQUIRE);
+            const auto sample = readSample();
+            const uint32_t value = sample.flags;
             if (name == code("#KEY")) out->bytes[3] = keyCount;
             else if (name == code("RPlt")) {
                 out->bytes[0] = 'j'; out->bytes[1] = '4'; out->bytes[2] = '1'; out->bytes[3] = '3';
@@ -126,15 +152,16 @@ class AppleSMCClient : public IOUserClient {
                     out->bytes[1] = uint8_t(value >> 8);
                 } else out->result = 0xb8;
             } else if (name == code("B0AC")) {
-                const int16_t ma = int16_t(__atomic_load_n(&gaugeCurrentMa, __ATOMIC_RELAXED));
+                const int16_t ma = int16_t(sample.current);
                 out->bytes[0] = uint8_t(uint16_t(ma));
                 out->bytes[1] = uint8_t(uint16_t(ma) >> 8);
             } else if (name == code("B0FC")) {
-                const uint16_t mah = uint16_t(__atomic_load_n(&gaugeFullMah, __ATOMIC_RELAXED));
+                if (!sample.full) return kIOReturnNotReady;
+                const uint16_t mah = uint16_t(sample.full);
                 out->bytes[0] = uint8_t(mah);
                 out->bytes[1] = uint8_t(mah >> 8);
             } else if (name == code("B0RM")) {
-                const uint16_t mah = uint16_t(__atomic_load_n(&gaugeRemMah, __ATOMIC_RELAXED));
+                const uint16_t mah = uint16_t(sample.remaining);
                 out->bytes[0] = uint8_t(mah);
                 out->bytes[1] = uint8_t(mah >> 8);
             } else if (name == code("B0CT")) {
@@ -142,7 +169,8 @@ class AppleSMCClient : public IOUserClient {
                 out->bytes[1] = 0u;
             } else if (name == code("TB0T")) {
                 // PMIC GLINK reports battery temperature in centi-degrees C (e.g. 2300 = 23.00 C).
-                const int32_t centiC = __atomic_load_n(&gaugeTempDeciC, __ATOMIC_RELAXED);
+                const int32_t centiC = sample.temperature;
+                if (centiC < -4000 || centiC > 12000) return kIOReturnNotReady;
                 const int16_t sp78 = int16_t((centiC * 256) / 100);
                 out->bytes[0] = uint8_t(uint16_t(sp78) >> 8);
                 out->bytes[1] = uint8_t(uint16_t(sp78));
@@ -218,12 +246,19 @@ void opd2404_smc_publish() {
 }
 
 void opd2404_smc_update(const PadBatteryReading &r) {
+    __atomic_add_fetch(&gaugeSeq, 1u, __ATOMIC_ACQ_REL);
+    if ((r.valid & 0xffu) != 0xffu) {
+        __atomic_store_n(&gaugeTime, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&gauge, 0u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gaugeSeq, 1u, __ATOMIC_RELEASE);
+        return;
+    }
     unsigned mv = unsigned(r.value[Voltage]) / 1000;
     if (!r.value[Present] || mv > 65535) mv = 0;
     int32_t ma = r.value[Current] / 1000;
     if (ma < -32768) ma = -32768;
     if (ma > 32767) ma = 32767;
-    uint32_t fullMah = r.value[Full] > 0 ? uint32_t(r.value[Full] / 1000) : 9510u;
+    uint32_t fullMah = (r.valid & (1u << Full)) && r.value[Full] > 0 ? uint32_t(r.value[Full] / 1000) : 0u;
     if (fullMah > 65535u) fullMah = 65535u;
     uint32_t remMah = r.value[Charge] > 0 ? uint32_t(r.value[Charge] / 1000) : 0u;
     if (remMah > 65535u) remMah = 65535u;
@@ -233,11 +268,14 @@ void opd2404_smc_update(const PadBatteryReading &r) {
     __atomic_store_n(&gaugeTempDeciC, r.value[Temperature], __ATOMIC_RELAXED);
     uint32_t snapshot = (1u << 17) | (uint32_t(r.value[Online]) << 16) | mv;
     __atomic_store_n(&gauge, snapshot, __ATOMIC_RELEASE);
+    __atomic_store_n(&gaugeTime, mach_continuous_time(), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gaugeSeq, 1u, __ATOMIC_RELEASE);
     opd2404_smc_publish();
 }
 
 extern "C" unsigned opd2404_smc_report(char *out, size_t room) {
-    const uint32_t v = __atomic_load_n(&gauge, __ATOMIC_ACQUIRE);
+    const auto sample = readSample();
+    const uint32_t v = sample.flags;
     const uint32_t unk = __atomic_load_n(&smcUnknownCount, __ATOMIC_RELAXED);
     char klist[64] = "";
     size_t kpos = 0;
@@ -251,15 +289,13 @@ extern "C" unsigned opd2404_smc_report(char *out, size_t room) {
         klist[kpos++] = char(k & 0xffu);
         klist[kpos] = '\0';
     }
-    const int32_t centiC = __atomic_load_n(&gaugeTempDeciC, __ATOMIC_RELAXED);
+    const int32_t centiC = sample.temperature >= -4000 && sample.temperature <= 12000 ? sample.temperature : 0;
     const int32_t absCenti = centiC < 0 ? -centiC : centiC;
     int n = snprintf(
         out, room,
         "OPD2404 smc: keys=%u valid=%u chce=%u b0av=%umV b0ac=%dmA b0fc=%umAh b0rm=%umAh tb0t=%d.%02dC unk_cnt=%u unk=[%s]\n",
         keyCount, (v >> 17) & 1u, (v >> 16) & 1u, v & 0xffffu,
-        __atomic_load_n(&gaugeCurrentMa, __ATOMIC_RELAXED),
-        __atomic_load_n(&gaugeFullMah, __ATOMIC_RELAXED),
-        __atomic_load_n(&gaugeRemMah, __ATOMIC_RELAXED),
+        sample.current, sample.full, sample.remaining,
         centiC / 100, absCenti % 100,
         unk, klist);
     return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0u;

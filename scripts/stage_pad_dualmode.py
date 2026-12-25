@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import plistlib
 import re
 import secrets
 import shutil
@@ -47,6 +48,21 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
     from build_pad_boot_switch import verify_macho_cdhash
     if verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT)["cdhash"] != cdhash.lower():
         raise ValueError(f"{directory.name} 签名与清单不匹配")
+    if spec.IDENT == "org.opd2404.wifi-service":
+        if (set(staged) != {spec.BINARY, *resources} or
+                b"opd2404-wifi-v2-service\0" not in staged[spec.BINARY][1]):
+            raise ValueError("首连服务与当前安装器和驱动协议不匹配，请重建")
+        program = "/private/var/ngpu/" + spec.BINARY
+        for path, action in ((spec.PLIST_KICK, "kick"), (spec.PLIST_CONTROLS, "controls"),
+                             (spec.PLIST_JOIN, "join")):
+            job = plistlib.loads(staged[path][1])
+            autostart = action != "join"
+            if (not isinstance(job, dict) or job.get("Label") != Path(path).stem
+                    or job.get("Program", program) != program
+                    or job.get("ProgramArguments") != [program, action]
+                    or job.get("RunAtLoad", False) is not autostart
+                    or job.get("KeepAlive", False) != ({"SuccessfulExit": False} if autostart else False)):
+                raise ValueError(f"无线启动任务与首连流程不符 {path}")
     files.update(staged)
     if not any(h.lower() == cdhash.lower() for h in extra_cdhashes):
         extra_cdhashes.append(cdhash)
@@ -55,7 +71,7 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
 
 def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
     import build_pad_boot_switch as switch
-    return _stage_signed(files, extra_cdhashes, boot_switch_dir, required, switch, (switch.PLIST,))
+    return _stage_signed(files, extra_cdhashes, boot_switch_dir, required, switch, (switch.PLIST, switch.BOOTD))
 
 
 def stage_companion_into_addon(files, extra_cdhashes, companion_dir, required=False):
@@ -497,9 +513,10 @@ def main() -> None:
         adt_path.write_bytes(adt_data)
         vroot_name = PAYLOAD + ".vroot"
         if args.root_policies:
+            sys.path.insert(0, str(ROOT))
+            from installer import root_policy
             rp_bytes = args.root_policies.read_bytes()
-            if rp_bytes[:8] != b"VROOTB01" or int.from_bytes(rp_bytes[24:32], "little") != len(rp_bytes):
-                raise ValueError(f"Invalid VROOTB01 bundle: {args.root_policies}")
+            root_policy.inspect_bundle(rp_bytes)
             (tree / vroot_name).write_bytes(rp_bytes)
 
         config_name = "EFI/UniXNU/unixnu.toml"

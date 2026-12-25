@@ -143,9 +143,14 @@ def update_boot(adb, folder, checkpoint=None, boot_build=None, artifact_dir=None
     image, digest, payload = verified_boot_image(checkpoint, boot_build)
     size = 1 << 30
     target = adb.shell(root_command('readlink -f /dev/block/by-name/unixnu-boot')).strip()
-    require(target.startswith('/dev/block/'), f'unexpected unixnu-boot block device: {target}')
+    require(re.fullmatch(r'/dev/block/sda[1-9][0-9]*', target), f'unexpected unixnu-boot block device: {target}')
     boot_name = Path(target).name
-    checks = (f'[ "$(getprop ro.serialno)" = {shlex.quote(adb.serial)} ]; '
+    sysfs = f"/sys/class/block/{boot_name}"
+    start = int(adb.shell(root_command(f"cat {sysfs}/start")))
+    require(start > 0, "invalid ESP start")
+    checks = (f'grep -qx PARTNAME=unixnu-boot {sysfs}/uevent; '
+              f'[ "$(cat {sysfs}/start)" = {start} ]; '
+              f'[ "$(getprop ro.serialno)" = {shlex.quote(adb.serial)} ]; '
               f'[ "$(readlink -f /dev/block/by-name/unixnu-boot)" = {shlex.quote(target)} ]; '
               f'[ "$(blockdev --getsize64 {shlex.quote(target)})" = {size} ]; '
               f'[ -z "$(ls /sys/class/block/{boot_name}/holders)" ]; '
@@ -163,6 +168,7 @@ def update_boot(adb, folder, checkpoint=None, boot_build=None, artifact_dir=None
     require(actual == digest, 'updated Boot partition readback differs from the source image')
     artifact_dir.mkdir(parents=True, exist_ok=True)
     progress = dict(serial=adb.serial, target=target, bytes=size, readback_verified=True,
+                    target_partlabel="unixnu-boot", target_start_bytes=start * 512,
                     sha256=digest, kernel_sha256=payload['payload']['payload_kernel_sha256'], checkpoint=checkpoint)
     (artifact_dir / 'boot-update.json').write_text(json.dumps(progress, indent=2) + '\n')
     print('Updated Boot partition passed SHA-256 readback.', flush=True)

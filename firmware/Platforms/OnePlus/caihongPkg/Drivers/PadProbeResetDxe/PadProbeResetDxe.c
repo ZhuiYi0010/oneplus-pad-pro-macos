@@ -1752,7 +1752,43 @@ typedef struct {
 } PAD_PIL_PROTOCOL;
 
 STATIC BOOLEAN
-DetectEntrySlotB (VOID)
+ParseChargerSlot (CONST CHAR8 *Args, UINTN Length, BOOLEAN *SlotB)
+{
+  STATIC CONST CHAR8 *CONST Keys[] = {
+    "androidboot.slot_suffix=", "oplusboot.slot_suffix=", "androidboot.slot=", "oplusboot.slot="
+  };
+  CHAR8 Selected = 0;
+  if (Length == 0 || Args[Length - 1] != '\0') {
+    return FALSE;
+  }
+  for (UINTN Pos = 0; Pos < Length - 1; ) {
+    if (Args[Pos] == '\0') { return FALSE; }
+    if (Args[Pos] == ' ' || Args[Pos] == '\t') { ++Pos; continue; }
+    UINTN Start = Pos;
+    while (Pos < Length - 1 && Args[Pos] != ' ' && Args[Pos] != '\t') {
+      if (Args[Pos] == '\0') { return FALSE; }
+      ++Pos;
+    }
+    for (UINTN Index = 0; Index < ARRAY_SIZE (Keys); ++Index) {
+      UINTN Size = AsciiStrLen (Keys[Index]);
+      if (Pos - Start < Size || CompareMem (Args + Start, Keys[Index], Size) != 0) {
+        continue;
+      }
+      UINTN Value = Start + Size;
+      if (Value < Pos && Args[Value] == '_') { ++Value; }
+      if (Pos - Value != 1 || (Args[Value] != 'a' && Args[Value] != 'b') ||
+          (Selected != 0 && Selected != Args[Value])) {
+        return FALSE;
+      }
+      Selected = Args[Value];
+    }
+  }
+  *SlotB = Selected == 'b';
+  return Selected != 0;
+}
+
+STATIC BOOLEAN
+DetectEntrySlot (BOOLEAN *SlotB)
 {
   CONST EFI_HOB_GUID_TYPE *Hob = GetFirstGuidHob (&gSiliciumEntryArgHobGuid);
   if (Hob == NULL || GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (UINT64)) {
@@ -1772,10 +1808,7 @@ DetectEntrySlotB (VOID)
   if (Prop == NULL || PropLen <= 0) {
     return FALSE;
   }
-  CONST CHAR8 *Args = (CONST CHAR8 *)Prop->Data;
-  return AsciiStrStr (Args, "slot_suffix=_b") != NULL ||
-         AsciiStrStr (Args, "androidboot.slot=b") != NULL ||
-         AsciiStrStr (Args, "oplusboot.slot=b") != NULL;
+  return ParseChargerSlot ((CONST CHAR8 *)Prop->Data, (UINTN)PropLen, SlotB);
 }
 
 STATIC VOID
@@ -1785,12 +1818,12 @@ StartChargerAdsp (VOID)
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
   BOOLEAN Found = FALSE;
-  CONST BOOLEAN SlotB = DetectEntrySlotB ();
-  CONST CHAR16 *Candidates[2] = {
-    SlotB ? L"modem_b" : L"modem_a",
-    SlotB ? L"modem_a" : L"modem_b"
-  };
-  CONST CHAR16 *MatchedLabel = Candidates[0];
+  BOOLEAN SlotB;
+  if (!DetectEntrySlot (&SlotB)) {
+    DEBUG ((DEBUG_WARN, "OPD2404 charger PIL: missing or conflicting slot, skipping ADSP\n"));
+    return;
+  }
+  CONST CHAR16 *MatchedLabel = SlotB ? L"modem_b" : L"modem_a";
   PAD_PIL_PROTOCOL *Pil = NULL;
   EFI_STATUS Status = gBS->LocateProtocol (&PilGuid, NULL, (VOID **)&Pil);
   if (EFI_ERROR (Status) || Pil == NULL || Pil->ProcessPilImageExt == NULL) {
@@ -1800,31 +1833,28 @@ StartChargerAdsp (VOID)
   // This is called at TPL_APPLICATION, after BDS connected the UFS filesystems.
   Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles);
   if (EFI_ERROR (Status)) { return; }
-  for (UINTN Pass = 0; Pass < 2 && !Found; ++Pass) {
-    for (UINTN Index = 0; Index < Count && !Found; ++Index) {
-      EFI_PARTITION_INFO_PROTOCOL *Part;
-      EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-      EFI_FILE_PROTOCOL *Root;
-      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Part)) ||
-          Part->Type != PARTITION_TYPE_GPT || StrnCmp (Part->Info.Gpt.PartitionName, Candidates[Pass], 36) ||
-          EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
-          EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
-      UINT32 Dtb, Image;
-      Found = ReadFilePrefix (Root, L"\\image\\adsp_dtb.mdt", &Dtb, sizeof (Dtb)) && Dtb == 0x464c457f &&
-              ReadFilePrefix (Root, L"\\image\\adsp.mdt", &Image, sizeof (Image)) && Image == 0x464c457f;
-      if (Found) {
-        MatchedLabel = Candidates[Pass];
-      }
-      Root->Close (Root);
-    }
+  for (UINTN Index = 0; Index < Count && !Found; ++Index) {
+    EFI_PARTITION_INFO_PROTOCOL *Part;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
+    EFI_FILE_PROTOCOL *Root;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Part)) ||
+        Part->Type != PARTITION_TYPE_GPT || StrnCmp (Part->Info.Gpt.PartitionName, MatchedLabel, 36) ||
+        EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
+        EFI_ERROR (Fs->OpenVolume (Fs, &Root))) { continue; }
+    UINT32 Dtb, Image;
+    Found = ReadFilePrefix (Root, L"\\image\\adsp_dtb.mdt", &Dtb, sizeof (Dtb)) && Dtb == 0x464c457f &&
+            ReadFilePrefix (Root, L"\\image\\adsp.mdt", &Image, sizeof (Image)) && Image == 0x464c457f;
+    Root->Close (Root);
   }
   gBS->FreePool (Handles);
   DEBUG ((DEBUG_WARN, "OPD2404 charger PIL: %s firmware=%u rev=%lx\n", MatchedLabel, Found, Pil->Revision));
   ReadPadUfsBoot ();
   if (Found) {
     RefreshWatchdog ();
+    // The protocol selects its own source. Never claim the probed file
+    // is the image it loaded, or accept the other slot as evidence.
     Status = Pil->ProcessPilImageExt (L"FULL_ADSP");
-    DEBUG ((DEBUG_WARN, "OPD2404 charger PIL: FULL_ADSP returned %r\n", Status));
+    DEBUG ((DEBUG_WARN, "OPD2404 charger PIL: FULL_ADSP source=platform-selected returned %r\n", Status));
     ReadPadUfsBoot ();
   }
 }

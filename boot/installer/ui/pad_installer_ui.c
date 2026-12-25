@@ -53,6 +53,8 @@ struct pad_canvas {
 
 static struct pad_canvas    g_cv;
 static struct pad_ui_state  g_st;
+static unsigned wifi_security;
+static const char *const security_ids[] = {"", "wpa2-psk", "wpa3-sae", "open"};
 static struct pad_ui_button g_btns[PAD_UI_MAX_BUTTONS];
 static int                  g_btn_count;
 
@@ -246,6 +248,15 @@ static void draw_header(const char *subtitle)
 
 static void render_welcome(void)
 {
+    if (strcmp(g_st.layout, "install_pending") == 0) {
+        draw_header(L("新装分区表写入未完成", "Interrupted partition update"));
+        draw_card_btn("act_recover", 160, 320, 1280, 340,
+                      L("恢复分区表", "Repair GPT"),
+                      L("已核验本机原厂备份与新布局", "Stock backup and target layout verified"),
+                      0, 1, COL_ACCENT);
+        draw_pill_btn("btn_reboot_fb", 2240, 1880, 520, 108, L("重启至 Fastboot", "Reboot Fastboot"), 1, 1);
+        return;
+    }
     char sub[256];
     const char *slot_str = (g_st.slot[0] == 'b' || g_st.slot[0] == 'B')
         ? L("B 槽", "Slot B")
@@ -292,7 +303,7 @@ static void render_storage(void)
     draw_header(L("步骤 1 / 3 · 存储分配与 Android 数据策略", "Step 1 / 3 · Storage & Android Data"));
 
     draw_card_btn("mode_keep", 160, 260, 1280, 260,
-                  L("保留原有 Android 数据（无损缩容）", "Keep Android Data (Lossless Shrink)"),
+                  L("保留 Android 数据并缩容", "Keep Android Data and Shrink"),
                   g_st.f2fs_locked
                       ? L("检测到 Android 元数据加密未解锁，为保护数据需先解锁或改选清空",
                           "Android metadata encryption locked; unlock in Recovery or select wipe")
@@ -385,10 +396,12 @@ static void render_network(void)
     for (int i = 0; i < g_st.wifi_count && i < PAD_UI_MAX_WIFI; ++i) {
         char id[32];
         snprintf(id, sizeof(id), "wifi_%d", i);
-        int selected = (strcmp(g_st.selected_ssid, g_st.wifi_list[i].ssid) == 0);
+        int selected = (strcmp(g_st.selected_ssid, g_st.wifi_list[i].ssid) == 0 &&
+                        wifi_security == g_st.wifi_list[i].security);
         snprintf(label, sizeof(label), "%s  (%d%%)%s",
                  g_st.wifi_list[i].ssid, g_st.wifi_list[i].signal,
-                 g_st.wifi_list[i].secure ? L(" · 加密", " · Lock") : "");
+                 g_st.wifi_list[i].security == 2 ? " · WPA3" :
+                 g_st.wifi_list[i].secure ? " · WPA2" : L(" · 开放", " · Open"));
         draw_card_btn(id, 160, 340 + i * 136, 1260, 116, label, NULL, selected, 1, COL_ACCENT);
     }
 
@@ -397,11 +410,13 @@ static void render_network(void)
 
     snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 名称", "SSID"),
              g_st.selected_ssid[0] ? g_st.selected_ssid : L("点选左侧或轻触手动输入", "Pick on left or tap to enter"));
-    draw_card_btn("field_ssid", 1560, 340, 1280, 132, label, NULL,
+    draw_card_btn("field_ssid", 1560, 340, 822, 132, label, NULL,
                   g_st.active_field == FIELD_SSID, 1, COL_ACCENT);
+    const char *security_labels[] = {L("安全类型 · 自动", "Security · Auto"), "WPA2", "WPA3-SAE", L("开放", "Open")};
+    draw_pill_btn("btn_security", 2400, 350, 440, 112, security_labels[wifi_security], 0, 1);
 
     snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 密码", "Password"),
-             g_st.psk_buf[0] ? g_st.psk_buf : L("轻触输入（开放网络留空）", "Tap to enter (blank if open)"));
+             g_st.psk_buf[0] ? "********" : L("轻触输入（开放网络留空）", "Tap to enter (blank if open)"));
     draw_card_btn("field_psk", 1560, 500, 1280, 132, label, NULL,
                   g_st.active_field == FIELD_PSK, 1, COL_ACCENT);
 
@@ -416,7 +431,10 @@ static void render_network(void)
                   L("等待电脑 USB 推送", "Use PC USB Push"), 0, 1);
 
     if (g_st.wifi_status[0] && strcmp(g_st.wifi_status, "idle") != 0) {
-        draw_text_px(sx(1560), sy(988), sx(2840), g_st.wifi_status, 0, COL_AMBER, COL_BG);
+        const char *status = !strcmp(g_st.wifi_status, "choose_security")
+            ? L("同名网络，请选择 WPA2 或 WPA3", "Select WPA2 or WPA3 for this network")
+            : g_st.wifi_status;
+        draw_text_px(sx(1560), sy(988), sx(2840), status, 0, COL_AMBER, COL_BG);
     }
 
     if (g_st.active_field != FIELD_NONE) {
@@ -428,6 +446,18 @@ static void render_network(void)
 
 static void render_confirm(void)
 {
+    if (strcmp(g_st.action, "recover-gpt") == 0) {
+        draw_header(L("确认继续写入新装分区表", "Confirm GPT repair"));
+        draw_text_centered_px(sx(160), sy(540), sx(2680), sy(100),
+            L("写入并核验分区表。本次不会清空数据或改写引导。",
+              "Repair and verify GPT only. This step will not erase data or write boot images."), 1, COL_FG, COL_BG);
+        draw_text_centered_px(sx(160), sy(760), sx(2680), sy(100),
+            L("安装可能已改写数据。请先检查引导，暂不能启动 macOS。",
+              "An earlier install may have changed data. Verify boot separately before starting macOS."), 0, COL_AMBER, COL_BG);
+        draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回", "Back"), 0, 1);
+        draw_pill_btn("btn_confirm", 2240, 1880, 520, 108, L("确认恢复 GPT", "Repair GPT"), 1, 1);
+        return;
+    }
     char line[512];
     int is_install = (strcmp(g_st.action, "install") == 0);
     draw_header(L("步骤 3 / 3 · 确认操作摘要", "Step 3 / 3 · Review & Confirm"));
@@ -440,7 +470,7 @@ static void render_confirm(void)
     draw_text_px(sx(320), sy(290), sx(2680), line, 1, COL_FG, COL_SURFACE);
 
     snprintf(line, sizeof(line), "%s：%s", L("Android 数据", "Android Data"),
-             g_st.keep_android ? L("保留原有数据（无损缩容）", "Keep existing data (lossless shrink)")
+             g_st.keep_android ? L("保留数据并缩容", "Keep data and shrink")
                                : L("清空用户数据重新分盘", "Erase user data"));
     draw_text_px(sx(320), sy(410), sx(2680), line, 0, g_st.keep_android ? COL_SUCCESS : COL_AMBER, COL_SURFACE);
 
@@ -482,8 +512,8 @@ static void render_confirm(void)
         render_virtual_keyboard();
     } else {
         draw_text_px(sx(320), sy(is_install ? 1240 : 940), sx(2680),
-                     L("提示：开始写入前会自动备份原厂分区表与启动分区；过程中请勿断电或拔线。",
-                       "Note: Stock GPT and boot partitions are backed up before any write. Keep power connected."),
+                     L("先另存个人数据和原厂备份。向导的临时记录重启后失效，请勿断电。",
+                       "Back up files and stock images separately. Temporary logs expire on reboot. Keep power connected."),
                      0, COL_AMBER, COL_BG);
 
         draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回修改", "Back"), 0, 1);
@@ -530,6 +560,14 @@ static void render_progress(void)
 
 static void render_done(void)
 {
+    if (strcmp(g_st.action, "recover-gpt") == 0) {
+        draw_header(L("分区表已恢复并核验", "GPT repair verified"));
+        draw_text_centered_px(sx(160), sy(640), sx(2680), sy(100),
+            L("引导未改写。请先检查分区与引导，后续可选择升级或恢复原厂。",
+              "Boot image unchanged. Check partitions and boot before upgrading or restoring."), 1, COL_FG, COL_BG);
+        draw_pill_btn("btn_back", 240, 1880, 520, 108, L("返回菜单", "Back to Home"), 0, 1);
+        return;
+    }
     draw_header(L("操作已完成", "Completed"));
     draw_round_box_px(sx(400), sy(480), sx(2200), sy(720), COL_SURFACE, COL_SUCCESS, COL_BG, 1);
     draw_text_centered_px(sx(400), sy(600), sx(2200), sy(100),
@@ -661,8 +699,12 @@ static void parse_wifi_array(const char *line)
         json_get_str(p, "ssid", item->ssid, sizeof(item->ssid));
         json_get_int(p, "signal", &item->signal);
         json_get_int(p, "secure", &item->secure);
+        char mode[16] = {0};
+        json_get_str(p, "security", mode, sizeof(mode));
+        item->security = !strcmp(mode, "wpa3-sae") ? 2u : item->secure ? 1u : 3u;
         if (item->ssid[0]) {
             if (!g_st.selected_ssid[0]) {
+                wifi_security = item->security;
                 snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", item->ssid);
             }
             ++g_st.wifi_count;
@@ -675,7 +717,7 @@ static void parse_wifi_array(const char *line)
 
 static void activate_button(const char *id)
 {
-    char buf[512], e1[128], e2[128], e3[128];
+    char buf[768], e1[128], e2[160], e3[384];
 
     if (strcmp(id, "btn_lang") == 0) {
         g_st.lang = (g_st.lang == UI_LANG_ZH) ? UI_LANG_EN : UI_LANG_ZH;
@@ -683,6 +725,7 @@ static void activate_button(const char *id)
         return;
     }
     if (strcmp(id, "act_install") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"install\"}"); return; }
+    if (strcmp(id, "act_recover") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"recover-gpt\"}"); return; }
     if (strcmp(id, "act_upgrade") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"upgrade\"}"); return; }
     if (strcmp(id, "act_restore") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"restore\"}"); return; }
     if (strcmp(id, "act_reboot_fb") == 0 || strcmp(id, "btn_reboot_fb") == 0) {
@@ -734,9 +777,18 @@ static void activate_button(const char *id)
         return;
     }
     if (strcmp(id, "btn_scan") == 0) { emit_json("{\"event\":\"scan_wifi\"}"); return; }
+    if (strcmp(id, "btn_security") == 0) {
+        wifi_security = (wifi_security + 1) % 4;
+        render_all();
+        return;
+    }
     if (strncmp(id, "wifi_", 5) == 0) {
         int idx = atoi(id + 5);
         if (idx >= 0 && idx < g_st.wifi_count) {
+            if (strcmp(g_st.selected_ssid, g_st.wifi_list[idx].ssid) != 0 ||
+                wifi_security != g_st.wifi_list[idx].security)
+                memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
+            wifi_security = g_st.wifi_list[idx].security;
             snprintf(g_st.selected_ssid, sizeof(g_st.selected_ssid), "%s", g_st.wifi_list[idx].ssid);
             render_all();
         }
@@ -763,7 +815,8 @@ static void activate_button(const char *id)
         json_escape(g_st.selected_ssid, e1, sizeof(e1));
         json_escape(g_st.psk_buf, e2, sizeof(e2));
         json_escape(g_st.proxy_buf, e3, sizeof(e3));
-        snprintf(buf, sizeof(buf), "{\"event\":\"join_wifi\",\"ssid\":\"%s\",\"psk\":\"%s\",\"proxy\":\"%s\"}", e1, e2, e3);
+        snprintf(buf, sizeof(buf), "{\"event\":\"join_wifi\",\"ssid\":\"%s\",\"psk\":\"%s\",\"security\":\"%s\",\"proxy\":\"%s\"}",
+                 e1, e2, security_ids[wifi_security], e3);
         emit_json(buf);
         return;
     }

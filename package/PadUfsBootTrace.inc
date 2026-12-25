@@ -3,6 +3,7 @@
 #include <stdarg.h>
 #include <arm/pmap_public.h>
 #include <kern/backtrace.h>
+#include <kern/thread_call.h>
 #include <sys/msgbuf.h>
 #include "PadGunyahWatchdog.h"
 #include "PadQualcommScm.h"
@@ -1987,7 +1988,6 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
         __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED)));
 }
 
-extern "C" int opd2404_wifi_is_up(void) __attribute__((weak_import));
 
 static void padClearQcomDloadCookie()
 {
@@ -2245,26 +2245,8 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                     break;
                 }
             }
-            // 4. Check Wi-Fi link-loss recovery (only after Wi-Fi was previously UP, >= 60s continuously down)
-            {
-                static bool padWatchdogWifiEverUp = false;
-                static uint32_t padWatchdogWifiDownTicks = 0;
-                if (&opd2404_wifi_is_up) {
-                    if (opd2404_wifi_is_up()) {
-                        padWatchdogWifiEverUp = true;
-                        padWatchdogWifiDownTicks = 0;
-                    } else if (padWatchdogWifiEverUp) {
-                        if (++padWatchdogWifiDownTicks >= 15) {
-                            uint32_t s = 0, d = 0;
-#if defined(XNU_PAD_A750_GRAPHICS)
-                            if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) (void)native_adreno_fences(&s, &d);
-#endif
-                            padWatchdogDumpAndReset("wifi-down-60s", s, d, padWatchdogWifiDownTicks * 4000ULL);
-                            break;
-                        }
-                    }
-                }
-            }
+            // Wi-Fi can be intentionally off or out of range. Only the radio
+            // worker owns link recovery; network availability is not liveness.
             // 5. Check DPU unrecoverable panel/latch stall (awake only; >= 24s continuous stall
             //    or >= 12s after both padRestorePanel and padColdBringup failed)
             {
@@ -2456,9 +2438,63 @@ static void padEnsureWatchdogStarted(void)
     opd2404_start_watchdog_service();
 }
 
+// Only retry failure to create a thread. Once launched, each worker owns
+// its own error recovery and must never be started a second time.
+static bool padStartBoardWorker(thread_continue_t entry, const char *name)
+{
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        thread_t worker = THREAD_NULL;
+        if (kernel_thread_start(entry, nullptr, &worker) == KERN_SUCCESS) {
+            thread_deallocate(worker);
+            return true;
+        }
+        if (attempt < 3) IOSleep(10u << attempt);
+    }
+    IOLog("OPD2404 failed to create %s worker after retries\n", name);
+    return false;
+}
+
+// The initial launch is serialized by padBoardDevicesStarted. Keep only failed
+// workers on this single, statically allocated retry call. No allocator or
+// successful thread launch is needed to schedule recovery from low memory.
+static thread_call_t padWorkerRetry;
+static constexpr unsigned kRetryA750 = 1u, kRetryWifi = 2u;
+static unsigned padPendingWorkers;
+static unsigned padRetryUnscheduled;
+
+static void padRetryBoardWorkers(thread_call_param_t, thread_call_param_t)
+{
+    unsigned pending = padPendingWorkers;
+    if (pending & kRetryA750) {
+        __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
+        if (padStartBoardWorker(padObserveA750Clocks, "A750"))
+            pending &= ~kRetryA750;
+        else
+            __atomic_store_n(&padA750Clocks.status, -3, __ATOMIC_RELEASE);
+    }
+    if ((pending & kRetryWifi) && padStartBoardWorker(padWifiPowerThread, "WiFi"))
+        pending &= ~kRetryWifi;
+    padPendingWorkers = pending;
+    if (pending) {
+        uint64_t deadline;
+        clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
+        if (!padWorkerRetry)
+            padWorkerRetry = thread_call_allocate(padRetryBoardWorkers, nullptr);
+        if (padWorkerRetry)
+            thread_call_enter_delayed(padWorkerRetry, deadline);
+        else {
+            // A later board callback may retry even allocation of the timer.
+            printf("OPD2404: unable to allocate board retry call (pending %u)\n", pending);
+            __atomic_store_n(&padRetryUnscheduled, 1u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 static void padEnsureBoardDevicesStarted(void)
 {
     if (__atomic_exchange_n(&padBoardDevicesStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        if (__atomic_exchange_n(&padRetryUnscheduled, 0u, __ATOMIC_ACQ_REL))
+            padRetryBoardWorkers(nullptr, nullptr);
         return;
     }
     pmap_paddr_t base, end;
@@ -2466,17 +2502,24 @@ static void padEnsureBoardDevicesStarted(void)
     for (unsigned index = 0; arm_vm_outside_range(index, &base, &end); ++index) {
         padOutsideEligibleBytes += end - base;
     }
+    // A750 startup shares RPMh with Wi-Fi and is independent of storage tracing.
+    unsigned gpuClocks = 0;
+    if (PE_parse_boot_argn("opd2404-a750-clock-observe", &gpuClocks, sizeof(gpuClocks)) && gpuClocks == 1) {
+        padPendingWorkers |= kRetryA750;
+    }
     unsigned wifi = 0;
     if ((PE_get_default("opd2404-wifi-pcie", &wifi, sizeof(wifi)) ||
          PE_parse_boot_argn("opd2404-wifi-pcie", &wifi, sizeof(wifi))) &&
         (wifi >= 1 && wifi <= 4)) {
-        padObserveWifiPcie();
+#if defined(XNU_PAD_WIFI_STACK)
+        // Mode 4 observes the root port only after registering the power worker.
+        if (wifi != 4)
+#endif
+            padObserveWifiPcie();
     }
-    if (wifi >= 2 && wifi <= 4) {
-        thread_t wifiThread = THREAD_NULL;
-        if (kernel_thread_start(padWifiPowerThread, nullptr, &wifiThread) == KERN_SUCCESS) {
-            thread_deallocate(wifiThread);
-        }
+    if (wifi >= 2 && wifi <= 4) padPendingWorkers |= kRetryWifi;
+    if (padPendingWorkers) {
+        padRetryBoardWorkers(nullptr, nullptr);
     }
     opd2404_touch_start();
 #ifdef XNU_PAD_IRIS33
@@ -2524,11 +2567,6 @@ extern "C" void native_ufs_pad_start_boot_trace(void)
     padTraceFirst = traceFirst;
     __atomic_store_n(&padTraceToken, sample->token, __ATOMIC_RELEASE);
     memcpy(sample->magic, "PADBTR01", sizeof(sample->magic));
-    unsigned gpuClocks = 0;
-    const bool observeGpu = PE_parse_boot_argn("opd2404-a750-clock-observe", &gpuClocks, sizeof(gpuClocks))
-        && gpuClocks == 1;
-    if (observeGpu)
-        __atomic_store_n(&padA750Clocks.status, 1, __ATOMIC_RELEASE);
     padEnsureWatchdogStarted();
     padEnsureBoardDevicesStarted();
     padSampleBootTrace(sample, 1);
@@ -2543,13 +2581,6 @@ extern "C" void native_ufs_pad_start_boot_trace(void)
          PE_parse_boot_argn("opd2404-panel-register-trace", &panelTrace, sizeof(panelTrace))) &&
         panelTrace == 1 && kernel_thread_start(padWatchPanelRegisters, nullptr, &thread) == KERN_SUCCESS)
         thread_deallocate(thread);
-    thread = THREAD_NULL;
-    if (observeGpu) {
-        if (kernel_thread_start(padObserveA750Clocks, nullptr, &thread) == KERN_SUCCESS)
-            thread_deallocate(thread);
-        else
-            __atomic_store_n(&padA750Clocks.status, -3, __ATOMIC_RELEASE);
-    }
     thread = THREAD_NULL;
     if (PadGunyahWatchdog::diagnosticWindowSeconds() &&
         kernel_thread_start(padWatchDisplayWait, nullptr, &thread) == KERN_SUCCESS)

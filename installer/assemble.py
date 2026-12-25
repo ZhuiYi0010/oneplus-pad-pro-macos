@@ -18,12 +18,12 @@ import tempfile
 import tomllib
 import uuid
 
-from . import device_firmware, macos_seed
+from . import device_firmware, macos_seed, root_policy
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
 from .layout import BOARD, CFG, SECTOR
-from .prebuilt import extract_archive, verify_release_dir
+from .prebuilt import audit_boot_config, extract_archive, require_board_userland, verify_release_dir, wifi_kernel_identity
 from .state import atomic_write, file_sha256, work_lock
 
 MIB = 1 << 20
@@ -425,6 +425,38 @@ BOARD_PRELINK_EXTRA_ROOTS = (
 )
 
 
+def validate_prelink_inputs(stage):
+    kit = _prelink_file(stage, "kits/XnuPrelink/fileset_segmented.py").parent
+    for script in kit.rglob("*.py"):
+        try:
+            compile(script.read_bytes(), str(script), "exec", dont_inherit=True)
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"预链接脚本无法解析 {script.name}") from exc
+    profile = _prelink_file(stage, Path("profiles/os") / BOARD["board"]["os_profile"] / "profile.toml")
+    with profile.open("rb") as stream:
+        defaults = tomllib.load(stream)["kernel"]["prelink"]
+    natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
+    if len(natives) != 1:
+        raise ValueError("内核包需要唯一的 mach.* 原生内核")
+    roots = defaults.get("roots")
+    if not isinstance(roots, list) or not roots or not all(isinstance(r, str) and r.strip() for r in roots):
+        raise ValueError("预链接配置缺少有效的 roots")
+    record = stage / "kernel/startup.o.json"
+    data = json.loads(record.read_text(encoding="utf-8").rstrip().removesuffix(","))
+    args = data.get("arguments") if isinstance(data, dict) else None
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        raise ValueError("startup.o.json 缺少有效的编译参数")
+    required = {"-mkernel", "-fptrauth-function-pointer-type-discrimination", "-fptrauth-block-descriptor-pointers"}
+    defines = {arg[2:] for arg in args if arg.startswith("-D")}
+    defines.update(value for flag, value in zip(args, args[1:]) if flag == "-D")
+    if (not required <= set(args) or "XNU_BOARD_OPD2404=1" not in defines
+            or not any(arg.startswith("--target=arm64e-apple-") for arg in args)):
+        raise ValueError("startup.o.json 与本板 arm64e 内核编译参数不匹配")
+    with natives[0].open("rb") as source:
+        wifi_kernel_identity(source)
+    return kit, list(dict.fromkeys([*roots, *BOARD_PRELINK_EXTRA_ROOTS])), natives[0]
+
+
 def _prelink(plan, stage):
     cache = plan.inputs["KernelCache"]
     spec = BOARD["kernel"]["prelink"]
@@ -433,17 +465,7 @@ def _prelink(plan, stage):
         cache = decode_kernelcache(cache.read_bytes(), stage / "kernelcache.decompressed", expected_sha256=pin)
     elif file_sha256(cache) != pin:
         raise ValueError("KernelCache 与板级摘要不匹配")
-    kit = _prelink_file(stage, "kits/XnuPrelink/fileset_segmented.py").parent
-    profile = _prelink_file(stage, Path("profiles/os") / BOARD["board"]["os_profile"] / "profile.toml")
-    with profile.open("rb") as stream:
-        defaults = tomllib.load(stream)["kernel"]["prelink"]
-    roots = list(defaults["roots"])
-    for extra_root in BOARD_PRELINK_EXTRA_ROOTS:
-        if extra_root not in roots:
-            roots.append(extra_root)
-    natives = [p for p in (stage / "kernel").rglob("mach.*") if p.is_file()]
-    if len(natives) != 1:
-        raise ValueError("内核包需要唯一的 mach.* 原生内核")
+    kit, roots, native = validate_prelink_inputs(stage)
     # 板级脚本以自身位置定位工具与编译记录，隔离复制以免改写源码树。
     tree = stage / "prelink"
     script = tree / spec["tool"]
@@ -453,7 +475,7 @@ def _prelink(plan, stage):
     record = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
     record.parent.mkdir(parents=True)
     shutil.copyfile(stage / "kernel/startup.o.json", record)
-    cmd = [sys.executable, script, "--kernel", natives[0], "--prelinked", cache,
+    cmd = [sys.executable, script, "--kernel", native, "--prelinked", cache,
            "--slide=0", "--page-size", str(BOARD["arch"]["page_size"]),
            "--early-security-init", spec["early_security_init"]]
     for name in roots:
@@ -463,8 +485,24 @@ def _prelink(plan, stage):
         raise ValueError("预链接未产生内核")
 
 
+def _requires_board_inputs(plan):
+    return bool(
+        plan.require_device_inputs
+        or (plan.root_device and plan.root_device.is_block_device())
+        or (plan.boot_device and plan.boot_device.is_block_device())
+    )
+
+
 def _compose(plan, stage):
-    """流式写 NGPUADD2，回填每个文件的压缩长度。"""
+    require_board_userland(stage / "userland")
+    if _requires_board_inputs(plan):
+        device_firmware.require_wifi_firmware(stage / "vendor/addon")
+    settings = getattr(plan, "seed_settings", {})
+    _compose_components(plan.inputs, stage, install_id=settings.get("wifi_install_id") or "-")
+
+
+def _compose_components(inputs, stage, *, install_id=None):
+    """校验组件签名，流式写 NGPUADD2 并合并对应的 trustcache。"""
     import zlib
 
     entries = {}
@@ -476,6 +514,7 @@ def _compose(plan, stage):
                     raise ValueError(f"插件条目冲突或为链接 {name}")
                 entries[name] = source
     hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
+    listed = {h.lower() for h in hashes}
     from scripts.stage_pad_dualmode import (stage_boot_switch_into_addon, stage_companion_into_addon,
                                             stage_osk_into_addon, stage_wifi_service_into_addon)
     modes = {}
@@ -486,7 +525,9 @@ def _compose(plan, stage):
         folder = stage / "userland" / package
         if folder.is_dir():
             verified = {}
-            verify(verified, hashes, folder, required=True)
+            report = verify(verified, hashes, folder, required=True)
+            if report["cdhash"].lower() not in listed:
+                raise ValueError(f"{package} 缺少签名摘要")
             for name, (mode, _) in verified.items():
                 if name in modes:
                     raise ValueError(f"插件条目重复 {name}")
@@ -494,6 +535,16 @@ def _compose(plan, stage):
                 modes[name] = mode
     if not entries:
         raise ValueError("缺少插件目录")
+    # Upgrade keeps Data. Always replace the boot-side marker, including
+    # when this installation carries no first-boot Wi-Fi profile.
+    if install_id is not None:
+        name = "etc/wifi/install-id"
+        if name in entries:
+            raise ValueError("无线安装标识必须由本次组装生成")
+        marker = stage / "wifi-install-id"
+        marker.write_bytes((install_id + "\n").encode("ascii"))
+        entries[name] = marker
+        modes[name] = 0o644
     with (stage / "addon.bin").open("wb") as out:
         out.write(bytes(24))
         for name, source in sorted(entries.items()):
@@ -516,8 +567,10 @@ def _compose(plan, stage):
             out.write(struct.pack("<IIQQ", len(raw), mode, source.stat().st_size, length))
             out.seek(end)
         out.seek(0)
+        if end > root_policy.MAX_ADDON:
+            raise ValueError("运行时插件超过 DarwinBoot 的 64 MiB 读取上限")
         out.write(struct.pack("<8sIIQ", b"NGPUADD2", len(entries), 0, end))
-    merge_compacted_trustcache([plan.inputs[k] for k in TRUST], hashes, stage / "trustcache")
+    merge_compacted_trustcache([inputs[k] for k in TRUST], hashes, stage / "trustcache")
 
 
 def _walk_adt(data, start, path=(), nodes=None):
@@ -626,27 +679,11 @@ def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict, *, require_h
         if require_hw:
             raise ValueError(f"解析本机设备树物理内存布局失败: {exc}") from exc
         return
-    # 支持跨 4 GiB 边界的单个连续大内存段及非连续多高段，拒绝重叠段与巨型未映射空洞
-    upper_segments = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
-    if not upper_segments:
-        if require_hw:
-            raise ValueError("本机设备树未报告 4 GiB 以上的高地址物理内存段")
+    # 低段可独立映射，高地址引导窗口必须连续。dram-size 描述地址跨度。
+    envelope = device_firmware.memory_envelope(banks, require_hw=require_hw)
+    if envelope is None:
         return
-    total_ram = sum(s for _b, s in banks)
-    upper_ram = sum(end - start for start, end in upper_segments)
-    if require_hw and (total_ram < (10 << 30) or upper_ram < (8 << 30)):
-        raise ValueError(f"本机设备树可用物理内存总量不足 12 GiB 档位要求: {total_ram / (1 << 30):.2f} GiB")
-    low = min(b for b, _s in banks)
-    upper_start = min(seg[0] for seg in upper_segments)
-    high = max(seg[1] for seg in upper_segments)
-    window = high - upper_start
-    if window < upper_ram or (window - upper_ram) > (2 << 30):
-        raise ValueError(
-            f"本机高地址物理内存窗口跨度 ({window / (1 << 30):.2f} GiB) 与实际物理容量 "
-            f"({upper_ram / (1 << 30):.2f} GiB) 存在异常空洞，无法安全生成连续 DarwinBoot 窗口"
-        )
-    if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
-        raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
+    low, high, window = envelope
     mem_targets = (
         ("dram-base", low),
         ("dram-size", high - low),
@@ -691,7 +728,7 @@ def _read_existing_adt_chip_id(previous_adt_path: Path) -> str | None:
     return ecid
 
 
-def _stamp(plan, stage):
+def _stamp(plan, stage, *, verified_fw=None):
     """先按模板写入设备身份并按本机真实硬件注入内存跨度与专有固件，升级时继承旧 ESP 既有芯片标识与根策略。"""
     boot = stage / "boot"
     adt = bytearray((boot / "kernel.macho.adt").read_bytes())
@@ -712,11 +749,7 @@ def _stamp(plan, stage):
                 raise ValueError(f"ADT 身份槽位无效 {name}")
             adt[start:end] = raw
 
-    require_hw = bool(
-        plan.require_device_inputs
-        or (plan.root_device and plan.root_device.is_block_device())
-        or (plan.boot_device and plan.boot_device.is_block_device())
-    )
+    require_hw = _requires_board_inputs(plan)
     nodes = {}
     valid_adt = False
     try:
@@ -735,14 +768,22 @@ def _stamp(plan, stage):
         _apply_live_memory_envelope(adt, chosen_props, require_hw=require_hw)
         _set_adt_property(adt, (), "serial-number", plan.identity["board_serial"].encode("ascii") + b"\x00")
         _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(plan.identity["unique_chip_id"]))
-        fw_blobs = device_firmware.collect_macos_adt_firmware(
-            slot=plan.slot,
-            labels_dir=os.environ.get("CAIHONG_PARTLABELS_DIR", "/dev/disk/by-partlabel"),
-            linux_fw_dir=os.environ.get("CAIHONG_LINUX_FW_DIR", "/run/fw"),
-            reference_utc=plan.reference_utc,
-            reference_utc_anchor=plan.reference_utc_anchor,
-            live_fdt_path=os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"),
-        )
+        if verified_fw is not None:
+            fw_blobs = dict(verified_fw)
+            fw_blobs.pop("opd2404-rtc-calibration", None)
+            rtc = device_firmware.collect_rtc_calibration_blob(
+                reference_utc=plan.reference_utc, reference_utc_anchor=plan.reference_utc_anchor)
+            if rtc:
+                fw_blobs["opd2404-rtc-calibration"] = rtc
+        else:
+            fw_blobs = device_firmware.collect_macos_adt_firmware(
+                slot=plan.slot,
+                labels_dir=os.environ.get("CAIHONG_PARTLABELS_DIR", "/dev/disk/by-partlabel"),
+                linux_fw_dir=os.environ.get("CAIHONG_LINUX_FW_DIR", "/run/fw"),
+                reference_utc=plan.reference_utc,
+                reference_utc_anchor=plan.reference_utc_anchor,
+                live_fdt_path=os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"),
+            )
         for prop_name, blob in sorted(fw_blobs.items()):
             _set_adt_property(adt, ("chosen",), prop_name, blob)
         if require_hw:
@@ -755,6 +796,8 @@ def _stamp(plan, stage):
             missing_fw = [key for key in required_fw if key not in fw_blobs]
             if missing_fw:
                 raise ValueError(f"缺少平板本机必需固件，无法生成完整启动设备树: {', '.join(missing_fw)}")
+            live = Path(os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"))
+            device_firmware.verify_live_fdt_zap_compatibility(live.read_bytes(), fw_blobs["opd2404-a750-zap-fw"])
 
     policy = plan.apple_cache_dir / "root-policies.bin"
     if plan.preserve_previous_efi:
@@ -767,15 +810,19 @@ def _stamp(plan, stage):
             _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(existing_ecid))
         elif ecid_status == "invalid":
             raise ValueError("已安装的旧版 EFI/UniXNU/Payloads/kernel.macho.adt 损坏或芯片标识全零，已中止升级以防止静默变更设备身份")
+        elif ecid_status == "absent_prop" and require_hw:
+            raise ValueError("旧版 ADT 缺少 unique-chip-id，无法安全继承设备身份")
         elif ecid_status == "absent_file" and require_hw:
             raise ValueError("已安装的旧版 EFI 缺少 UniXNU/Payloads/kernel.macho.adt，无法核实既有设备身份")
         # 升级不改根窗口，保留与当前窗口匹配的策略。
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
     (stage / "board.adt").write_bytes(adt)
-    with policy.open("rb") as stream:
-        header = stream.read(32)
-    if header[:8] != b"VROOTB01" or int.from_bytes(header[24:32], "little") != policy.stat().st_size:
-        raise ValueError("根策略头无效")
+    objects = root_policy.load(policy, check_tables=not plan.preserve_previous_efi,
+                               kernel=stage / "kernel.macho")
+    if not plan.preserve_previous_efi:
+        for window in getattr(plan, "windows", ()):
+            if objects[window.name][0] != window.size:
+                raise ValueError(f"{window.name} 长度与根策略不匹配")
     shutil.copyfile(policy, stage / "root.vroot")
 
 
@@ -795,7 +842,7 @@ def _fat(plan, stage, target):
     build_boot_fat_tree(tree, kernel_path=stage / "kernel.macho", adt_path=stage / "board.adt",
                         addon_path=stage / "addon.bin", trustcache_path=stage / "trustcache",
                         vroot_path=stage / "root.vroot", previous_efi_dir=previous,
-                        unixnu_toml_text=(boot / "unixnu.toml").read_text(encoding="utf-8"))
+                        unixnu_toml_text=audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8")))
     with target.open("xb") as out:
         out.truncate(CFG["boot_gib"] << 30)
     subprocess.run(["mkfs.fat", "-F", "32", "-S", str(SECTOR), "-n", BOARD["payload"]["volume"],
@@ -880,7 +927,8 @@ class _LocalRunner:
         elif step == "hook_boot_a":
             from tools.boot_hook import hook_boot_image
             image = hook_boot_image(stage0_path=stage / "boot/stage0.bin", uefi_path=stage / "boot/uefi.bin",
-                                    android_path=stage / "vendor" / filename)
+                                    android_path=stage / "vendor" / filename,
+                                    boot_bytes=(stage / "vendor" / filename).stat().st_size)
             atomic_write(self.candidate(boot_part, plan.work_dir / filename), image)
             self.outputs["boot_image"] = self.outputs[boot_part]
         else:

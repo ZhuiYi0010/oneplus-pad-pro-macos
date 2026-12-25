@@ -116,11 +116,14 @@ def main():
     board_queue = DEVICE / "package/PadLegacySwapQueue.inc"
     display_source = (display_source[:queue_start] + board_queue.read_text().rstrip()
                       + display_source[queue_end:])
-    # Publish the real CSOT NT36532 Display P3 primaries, PQ/HLG HDR EOTF support,
-    # and wide-color default (DefaultColorSpaceIsSRGB=false) to macOS.
+    # The generic and uncalibrated paths only expose sRGB SDR.
+    wide = "padQdcmAvailable" if os.environ.get("UNIXNU_PAD_DIRECT_UFS") == "1" else "false"
     for previous, selected in (
         ('!attributes->setObject("SupportsPQEOTF",kOSBooleanFalse)',
-         '!attributes->setObject("SupportsPQEOTF",kOSBooleanTrue) || !attributes->setObject("SupportsHLGEOTF",kOSBooleanTrue)'),
+         f'!attributes->setObject("SupportsPQEOTF",{wide} ? kOSBooleanTrue : kOSBooleanFalse) || '
+         f'!attributes->setObject("SupportsHLGEOTF",{wide} ? kOSBooleanTrue : kOSBooleanFalse)'),
+        ('!attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse)',
+         f'!attributes->setObject("DefaultColorSpaceIsSRGB",{wide} ? kOSBooleanFalse : kOSBooleanTrue)'),
         # The surface format supplies the stride. The BO registry supplies
         # the actual layout, including a separate WC allocation when needed.
         ("// 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows\n"
@@ -790,12 +793,13 @@ def main():
             ('if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
              '               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;',
              'auto pQ16=[](uint32_t v){return uint32_t((uint64_t(v)*65536ull+25000ull)/50000ull);};\n'
-             '            if(!putPoint(chromaticity,"Red",pQ16(padPanelPrimaries[2]),pQ16(padPanelPrimaries[3])) ||\n'
-             '               !putPoint(chromaticity,"Green",pQ16(padPanelPrimaries[4]),pQ16(padPanelPrimaries[5])) ||\n'
-             '               !putPoint(chromaticity,"Blue",pQ16(padPanelPrimaries[6]),pQ16(padPanelPrimaries[7])) || !putNumber(white,"Gamma",144179))break;'),
+             '            if(!putPoint(chromaticity,"Red",(padQdcmAvailable ? pQ16(padPanelPrimaries[2]) : 41943u),(padQdcmAvailable ? pQ16(padPanelPrimaries[3]) : 21627u)) ||\n'
+             '               !putPoint(chromaticity,"Green",(padQdcmAvailable ? pQ16(padPanelPrimaries[4]) : 19661u),(padQdcmAvailable ? pQ16(padPanelPrimaries[5]) : 39322u)) ||\n'
+             '               !putPoint(chromaticity,"Blue",(padQdcmAvailable ? pQ16(padPanelPrimaries[6]) : 9830u),(padQdcmAvailable ? pQ16(padPanelPrimaries[7]) : 3932u)) || !putNumber(white,"Gamma",144179))break;'),
             ('if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;',
-             'if (IOReturn crc=padSelectColorId(colorID)) return crc;\n'
-             '        if (IOReturn rc=padSelectTimingId(timingID)) return rc;'),
+             'if (!padSupportsColorId(colorID)) return kIOReturnBadArgument;\n'
+             '        if (IOReturn rc=padSelectTimingId(timingID)) return rc;\n'
+             '        if (IOReturn crc=padSelectColorId(colorID)) return crc;'),
         ):
             if display_source.count(old) != 1:
                 raise SystemExit("Review the IOAV panel timing contract: " + old)

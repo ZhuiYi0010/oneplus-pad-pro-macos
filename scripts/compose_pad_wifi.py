@@ -41,12 +41,15 @@ def compose(device: Path, output: Path):
         "\nvoid controlKickClient() {\n"
         "    if (!gControlLock) return;\n"
         "    IOLockLock(gControlLock);\n"
-        "    const bool active = gControlRef != nullptr && gControlClient != nullptr;\n"
+        "    nw_control_stats stats{};\n"
+        "    nw_wifi_control_stats_get(&stats);\n"
+        "    const bool active = gControlRef && gControlClient && stats.active_session != gControlClient->session;\n"
         "    const uint32_t unit = active ? gControlClient->unit : 0;\n"
         "    IOLockUnlock(gControlLock);\n"
         "    if (active) {\n"
         "        uint8_t bye = 0;\n"
-        "        (void)ctl_enqueuedata(gControlRef, unit, &bye, sizeof(bye), CTL_DATA_EOR);\n"
+        "        if (ctl_enqueuedata(gControlRef, unit, &bye, sizeof(bye), CTL_DATA_EOR))\n"
+        "            native_wifi_logf(3, \"wifi: stale control client, retry on next session check\");\n"
         "    }\n"
         "}\n"
     )
@@ -66,16 +69,18 @@ def compose(device: Path, output: Path):
     if net.count(dhcp_log) != 1:
         raise ValueError("Review the donor DHCP message decoder")
     net = net.replace(dhcp_log,
-                      '  if (bl >= 240 && b[236] == 99 && b[237] == 130 && b[238] == 83 && b[239] == 99\n'
+                      '  if (bl >= 240 && b[1] == 1 && b[2] == 6 && !memcmp(b + 28, gMac, 6)\n'
+                      '      && b[236] == 99 && b[237] == 130 && b[238] == 83 && b[239] == 99\n'
                       '      && ((out && sp == 68 && dp == 67 && b[0] == 1) || (!out && sp == 67 && dp == 68 && b[0] == 2)))\n'
-                      '    opd2404_wifi_dhcp(out, msg, (b[12] | b[13] | b[14] | b[15]) != 0);\n' + dhcp_log)
+                      '    opd2404_wifi_dhcp(out, msg, (b[12] | b[13] | b[14] | b[15]) != 0,\n'
+                      '        uint32_t(b[4]) << 24 | uint32_t(b[5]) << 16 | uint32_t(b[6]) << 8 | b[7]);\n' + dhcp_log)
     sample = '  lastIn = stats.packets_in; lastFrames = gRxFrames;'
     if net.count(sample) != 1:
         raise ValueError("Review the en0 input accounting sample")
     net = net.replace(sample, sample + '\n  opd2404_wifi_input_progress(lastFrames, lastIn, !moving && offered && !stalled);')
     net = ('#include <stdint.h>\n'
            'extern "C" void opd2404_wifi_request_observed(bool, bool, bool, int);\n'
-           'extern "C" void opd2404_wifi_dhcp(bool, unsigned, bool);\n'
+           'extern "C" void opd2404_wifi_dhcp(bool, unsigned, bool, uint32_t);\n'
            'extern "C" void opd2404_wifi_input_progress(unsigned, uint64_t, bool);\n'
            'extern "C" void opd2404_wifi_country_get(unsigned, int);\n' +
            net.replace(dispatch, dispatch +

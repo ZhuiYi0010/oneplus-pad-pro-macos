@@ -49,6 +49,7 @@ struct pad_wifi_item {
     char ssid[64];
     int  signal;
     int  secure;
+    unsigned security;
 };
 
 struct pad_ui_button {
