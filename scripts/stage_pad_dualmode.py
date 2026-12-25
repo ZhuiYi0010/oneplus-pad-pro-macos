@@ -50,7 +50,7 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
         raise ValueError(f"{directory.name} 签名与清单不匹配")
     if spec.IDENT == "org.opd2404.wifi-service":
         if (set(staged) != {spec.BINARY, *resources} or
-                b"opd2404-wifi-v2-service\0" not in staged[spec.BINARY][1]):
+                b"opd2404-wifi-v3-service\0" not in staged[spec.BINARY][1]):
             raise ValueError("首连服务与当前安装器和驱动协议不匹配，请重建")
         program = "/private/var/ngpu/" + spec.BINARY
         for path, action in ((spec.PLIST_KICK, "kick"), (spec.PLIST_CONTROLS, "controls"),

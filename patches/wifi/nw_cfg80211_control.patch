@@ -6,7 +6,7 @@
  static uint64_t owner, generation = 1;
 +/* A transport attachment is not a usable supplicant until INFO succeeds. */
 +static u64 informed_owner;
-+static const char opd2404_control_abi[] __attribute__((used)) = "opd2404-wifi-v2-control";
++static const char opd2404_control_abi[] __attribute__((used)) = "opd2404-wifi-v3-control";
 +u64 opd2404_wifi_control_ready(void) {
 +  return __atomic_load_n(&informed_owner, __ATOMIC_ACQUIRE);
 +}

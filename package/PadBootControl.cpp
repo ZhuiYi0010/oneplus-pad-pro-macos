@@ -3,6 +3,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
@@ -139,10 +140,13 @@ static int pad_boot_next SYSCTL_HANDLER_ARGS
 static int firstDarwin = -1; // guarded by guardBusy
 static void rememberHandoff(const boot_guard_state &state, int error)
 {
-    if (firstDarwin < 0 && !error)
-        firstDarwin = state.slot == 1 && state.sequence == 2 &&
+    if (firstDarwin < 0 && !error) {
+        uint32_t recorded = 0;
+        firstDarwin = PE_parse_boot_argn("pad-attempt", &recorded, sizeof(recorded)) &&
+            recorded == 1 && state.slot == 1 && state.sequence == 2 &&
             !state.g.launcher && state.g.boot_bin == 1 && state.g.macos == 1 &&
             !state.g.linux_os;
+    }
 }
 
 static int pad_first_darwin SYSCTL_HANDLER_ARGS

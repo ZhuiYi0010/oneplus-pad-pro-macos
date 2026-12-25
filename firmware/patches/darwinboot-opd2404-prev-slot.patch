@@ -31,7 +31,7 @@
  {
    EFI_STATUS                      Status;
    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
-@@ -1203,6 +1215,15 @@
+@@ -1203,6 +1215,18 @@
  #elif PAD_PROBE_UFS_FAT
    PublishPadHandoff ();
  #endif
@@ -42,12 +42,15 @@
 +  Status = PadBootBridgeRecordDarwinAttempt (UsedPrev);
 +  if (EFI_ERROR (Status)) {
 +    DEBUG ((DEBUG_WARN, "macos_nvram: %r\n", Status));
++  } else if (AsciiStrLen (Args->CommandLine) + sizeof (" pad-attempt=1") <= sizeof (Args->CommandLine)) {
++    // Mark only this handoff. An old NVRAM record alone cannot authorize first join.
++    CopyMem (Args->CommandLine + AsciiStrLen (Args->CommandLine), " pad-attempt=1", sizeof (" pad-attempt=1"));
 +  }
 +#endif
    for (Attempt = 0; Attempt < 3; Attempt++) {
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
-@@ -1261,6 +1282,42 @@
+@@ -1261,6 +1285,42 @@
    return Status;
  }
  

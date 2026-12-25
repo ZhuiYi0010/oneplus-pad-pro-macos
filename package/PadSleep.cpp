@@ -50,7 +50,7 @@ extern "C" void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
 extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
-static const char opd2404_sleep_abi[] __attribute__((used)) = "opd2404-wifi-v2-sleep";
+static const char opd2404_sleep_abi[] __attribute__((used)) = "opd2404-wifi-v3-sleep";
 extern "C" int opd2404_wifi_system_will_sleep(void) __attribute__((weak_import));
 extern "C" void opd2404_wifi_system_did_wake(bool slept) __attribute__((weak_import));
 extern "C" void opd2404_rpmh_prepare_sleep_cx(void) __attribute__((weak_import));

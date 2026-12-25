@@ -283,8 +283,8 @@ static inline bool opd2404_wifi_passive(uint8_t flags)
 static inline uint32_t opd2404_wifi_freq_to_channel(uint16_t mhz)
 {
     if (mhz == 2484u) return 14u;
-    if (mhz >= 2412u && mhz < 2484u) return (uint32_t)(mhz - 2407u) / 5u;
-    if (mhz >= 5000u && mhz <= 5895u) return (uint32_t)(mhz - 5000u) / 5u;
+    if (mhz >= 2412u && mhz <= 2472u && (mhz - 2407u) % 5u == 0) return (uint32_t)(mhz - 2407u) / 5u;
+    if (mhz > 5000u && mhz <= 5895u && mhz % 5u == 0) return (uint32_t)(mhz - 5000u) / 5u;
     return 0u;
 }
 

@@ -263,7 +263,10 @@ static inline void opd2404_wifi_session_on_connect_fail(
 }
 
 enum opd2404_wifi_wake_step {
-    kOpdWifiWakeDone = 0,        // Authorized (NW_STA_UP), cancelled, powered off, or no verified session
+    kOpdWifiWakeDone = 0,        // Legacy driver
+    kOpdWifiWakeCancelled = 4,
+    kOpdWifiWakeExhausted = 5,
+    kOpdWifiWakeLinked = 6,
     kOpdWifiWakeBusy = 1,        // Scan or authentication in progress: wait without consuming scan budget
     kOpdWifiWakeNeedScan = 2,    // Supplementary scan queued by the network worker
     kOpdWifiWakeStartedJoin = 3, // Target SSID found and connect queued: continue monitoring until NW_STA_UP

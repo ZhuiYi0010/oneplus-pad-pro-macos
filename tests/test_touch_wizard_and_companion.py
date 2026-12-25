@@ -189,6 +189,7 @@ class TouchWizardTests(unittest.TestCase):
         confirm = self.send("join_wifi", ssid="HiddenLab_5G", psk="hiddenpass")
         self.assertEqual(confirm["screen"], "confirm")
         self.assertEqual(confirm["ssid"], "HiddenLab_5G")
+        self.assertEqual(confirm["selected_ssid"], "HiddenLab_5G")
         self.connect.assert_called_with("HiddenLab_5G", "hiddenpass")
         from scripts import build_pad_bluetooth
         import inspect

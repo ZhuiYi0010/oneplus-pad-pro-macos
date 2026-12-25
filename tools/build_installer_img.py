@@ -212,7 +212,7 @@ def _members(data, *, extract=None):
             if name.is_absolute() or ".." in name.parts or _private(name):
                 raise ValueError(f"根文件系统含私有路径 {name}")
             selected = str(name) in extract if isinstance(extract, set) else str(name) == extract
-            payload = data[pos:pos + size] if selected else size
+            payload = data[pos:pos + size] if selected or stat.S_ISLNK(mode) else size
             pos = start + _align(pos + size - start, 4)
             if str(name) == "TRAILER!!!":
                 break
@@ -228,15 +228,53 @@ INSTALL_TOOLS = ("bin/pad-f2fs-online-shrink", "bin/mkapfs", "bin/apfsck", "bin/
                  "bin/zstd", "bin/lzfse", "bin/iw", "bin/wpa_supplicant", "bin/e2fsck", "bin/wipefs")
 
 
-def _inspect_members(data):
+_BUSYBOX = ("sh mount umount mkdir ln cat sed sleep sync stty watchdog blockdev dd gzip gunzip "
+            "sha256sum cp mv rm reboot poweroff insmod ip udhcpc chown chmod env grep kill ps dmesg "
+            "touch mktemp find sort head tail tr wc cut readlink ls df free date awk stat").split()
+_TOOL_TARGETS = {f"bin/{name}": "bin/busybox" for name in _BUSYBOX}
+_TOOL_TARGETS.update({"bin/python3": "usr/bin/python3.12", "usr/bin/python3": "usr/bin/python3.12",
+                      "bin/mkfs.ext4": "bin/mke2fs", "bin/fsck.ext4": "bin/e2fsck",
+                      "bin/mdel": "bin/mcopy", "bin/mdeltree": "bin/mcopy"})
+COMMON_TOOLS += tuple(f"bin/{name}" for name in _BUSYBOX) + ("bin/mdel", "bin/mdeltree", "bin/python3")
+INSTALL_TOOLS += ("bin/mkfs.ext4", "bin/fsck.ext4")
+
+
+def _executable(files, entry):
+    name, seen = entry, set()
+    while name not in seen and len(seen) < 40:
+        seen.add(name)
+        mode, value = files.get(name, (0, 0))
+        if stat.S_ISREG(mode):
+            return bool(value and mode & 0o111 and
+                        (entry == name or _TOOL_TARGETS.get(entry) == name))
+        if not stat.S_ISLNK(mode) or not value or b"\0" in value:
+            return False
+        link = PurePosixPath(value.decode("utf-8"))
+        parts = [] if link.is_absolute() else list(PurePosixPath(name).parent.parts)
+        for part in link.parts:
+            if part == "..":
+                if not parts:
+                    return False
+                parts.pop()
+            elif part != "/":
+                parts.append(part)
+        name = "/".join(parts)
+    return False
+
+
+def _inspect_members(data, expected_version=None):
     modules = {f"opt/caihong/{folder}/{name}.py" for folder, names in RUNTIME.items() for name in names}
     scripts = {"init": "init", "etc/udhcpc.script": "udhcpc.script",
                "usr/share/udhcpc/default.script": "udhcpc.script"}
     files, contents = {}, {}
     ui = "bin/pad-installer-ui"
-    for name, (mode, value) in _members(data, extract=modules | scripts.keys() | {ui}):
+    identity = {"opt/caihong/board.toml", "opt/caihong/VERSION"}
+    for name, (mode, value) in _members(data, extract=modules | scripts.keys() | identity | {ui}):
+        if name in identity:
+            contents[name] = value
+            value = len(value)
         if name == ui:
-            contents[ui] = b"recover-gpt" in value
+            contents[ui] = all(token in value for token in (b"recover-gpt", b"rollback_pending", b"selected_ssid"))
             value = len(value)
         if name in scripts:
             contents[name] = value
@@ -254,8 +292,13 @@ def _inspect_members(data):
             contents[name] = value
             value = len(value)
         files[name] = mode, value
+    if expected_version is not None and contents.get("opt/caihong/VERSION", b"").decode().strip() != expected_version:
+        raise ValueError("安装镜像内置版本与发布版本不一致")
+    board = tomllib.loads(contents.get("opt/caihong/board.toml", b"").decode()).get("board", {})
+    if not isinstance(board, dict) or (board.get("name"), board.get("soc")) != ("opd2404", "SM8650"):
+        raise ValueError("安装镜像板型与 OPD2404 不一致")
     if ui in contents and not contents[ui]:
-        raise ValueError("平板安装界面缺少新装断电恢复入口，请重建静态程序")
+        raise ValueError("平板安装界面缺少恢复入口或状态字段，请重建静态程序")
     # The public version alone does not identify the installer/driver ABI.
     # Check the effective bytes after all concatenated overlays were applied.
     for name in sorted(modules | scripts.keys()):
@@ -272,7 +315,7 @@ def _inspect_members(data):
     return files
 
 
-def inspect_installer_img(path, *, action=None):
+def inspect_installer_img(path, *, action=None, expected_version=None):
     path = Path(path)
     total_size = path.stat().st_size
     with path.open("rb") as stream:
@@ -289,7 +332,7 @@ def inspect_installer_img(path, *, action=None):
             if total_size != offset + _align(ramdisk) + _align(signature):
                 raise ValueError("镜像长度或页对齐错误")
             stream.seek(offset)
-            files = _inspect_members(stream.read(ramdisk))
+            files = _inspect_members(stream.read(ramdisk), expected_version)
             result = dict(header_version=version, header_size=length, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, files=sorted(files))
         elif version == 2:
@@ -307,7 +350,7 @@ def inspect_installer_img(path, *, action=None):
             if stream.read(4) != b"\xd0\x0d\xfe\xed":
                 raise ValueError("v2 镜像缺少有效的 FDT 魔数")
             stream.seek(ramdisk_offset)
-            files = _inspect_members(stream.read(ramdisk))
+            files = _inspect_members(stream.read(ramdisk), expected_version)
             result = dict(header_version=2, header_size=header_size, page_size=PAGE,
                           kernel_size=kernel, ramdisk_size=ramdisk, dtb_size=dtb_size,
                           files=sorted(files))
@@ -332,8 +375,9 @@ def inspect_installer_img(path, *, action=None):
             raise ValueError("基础镜像不得预置本次设备检查参数")
         required = COMMON_TOOLS + (() if action == "restore" else INSTALL_TOOLS)
         for name in required:
-            mode, size = files.get(name, (0, 0))
-            if not stat.S_ISREG(mode) or not size or not mode & 0o111:
+            if name == "bin/python3" and name not in files and _executable(files, "usr/bin/python3"):
+                continue
+            if not _executable(files, name):
                 raise ValueError(f"安装镜像缺少有效的可执行工具 /{name}")
     return result
 

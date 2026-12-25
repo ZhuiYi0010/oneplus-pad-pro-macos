@@ -68,6 +68,7 @@ function Show-Usage {
 }
 
 function Find-Python {
+    param([switch]$RequireCrypto)
     $candidates = @(
         @{ Exe = "python"; Prefix = @() },
         @{ Exe = "py"; Prefix = @("-3") }
@@ -80,6 +81,10 @@ function Find-Python {
             if ($LASTEXITCODE -eq 0 -and $verText) {
                 $parts = $verText.Trim().Split(".")
                 if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11)) {
+                    if ($RequireCrypto) {
+                        & $cmd.Source @($item.Prefix + @("-c", "from cryptography.hazmat.primitives.asymmetric import padding, rsa")) 2>$null
+                        if ($LASTEXITCODE -ne 0) { continue }
+                    }
                     return @{ Exe = $cmd.Source; Prefix = $item.Prefix; Version = $verText.Trim() }
                 }
             }
@@ -215,6 +220,13 @@ if (-not $Action) {
 }
 
 Write-Host ""
+if ($Action -in @("install", "upgrade") -and -not $TabletWifi -and -not $LaunchWizard -and -not $DryRun) {
+    $py = Find-Python -RequireCrypto
+    if (-not $py) {
+        Write-Host "校验完整发布包需要 Python 3.11 或更高版本及 cryptography。请在所用解释器中安装该依赖。" -ForegroundColor Red
+        exit 1
+    }
+}
 Write-Host "Python 版本：$($py.Version)"
 if ($effectiveProxy) {
     Write-Host "下载代理：$effectiveProxy"
