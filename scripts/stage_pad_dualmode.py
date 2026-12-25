@@ -95,6 +95,11 @@ def stage_powerd_into_addon(files, extra_cdhashes, powerd_dir, required=False):
     return _stage_signed(files, extra_cdhashes, powerd_dir, required, powerd, (powerd.PLIST,))
 
 
+def stage_torch_into_addon(files, extra_cdhashes, torch_dir, required=False):
+    import build_pad_torch as torch
+    return _stage_signed(files, extra_cdhashes, torch_dir, required, torch, ())
+
+
 def upgrade_nvram_proxy(data):
     """Expand volatile CHRP NVRAM bank to 32 KiB with both common and system partitions.
 
@@ -207,6 +212,8 @@ def main() -> None:
     ap.add_argument("--require-wifi-service", action="store_true")
     ap.add_argument("--powerd", type=Path, default=ROOT / "out/power-caihong/pad-powerd")
     ap.add_argument("--require-powerd", action="store_true")
+    ap.add_argument("--torch", type=Path, default=ROOT / "out/power-caihong/pad-torch")
+    ap.add_argument("--require-torch", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
@@ -380,6 +387,9 @@ def main() -> None:
         powerd = stage_powerd_into_addon(files, extra_cdhashes, args.powerd, args.require_powerd)
         if powerd:
             payload.update(powerd_sha256=powerd["sha256"], powerd_cdhash=powerd["cdhash"])
+        torch = stage_torch_into_addon(files, extra_cdhashes, args.torch, args.require_torch)
+        if torch:
+            payload.update(torch_sha256=torch["sha256"], torch_cdhash=torch["cdhash"])
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")

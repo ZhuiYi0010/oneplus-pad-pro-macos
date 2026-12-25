@@ -1034,7 +1034,8 @@ def unpack_install_assets(release, manifest, stage):
     from tools import boot_hook
     from scripts.stage_pad_dualmode import (
         stage_boot_switch_into_addon, stage_companion_into_addon,
-        stage_osk_into_addon, stage_powerd_into_addon, stage_wifi_service_into_addon,
+        stage_osk_into_addon, stage_powerd_into_addon, stage_torch_into_addon,
+        stage_wifi_service_into_addon,
     )
 
     for kind in ("kernel", "userland", "boot"):
@@ -1059,7 +1060,10 @@ def unpack_install_assets(release, manifest, stage):
         report = verifier(verified, cdhashes, userland / name, required=True)
         if not verified or report["cdhash"].lower() not in listed:
             raise ValueError(f"用户态组件 {name} 缺少签名摘要")
-    for name, verifier in (("pad-powerd", stage_powerd_into_addon),):
+    for name, verifier in (
+        ("pad-powerd", stage_powerd_into_addon),
+        ("pad-torch", stage_torch_into_addon),
+    ):
         if (userland / name).is_dir():
             verified = {}
             report = verifier(verified, cdhashes, userland / name, required=True)

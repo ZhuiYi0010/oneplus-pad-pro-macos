@@ -29,7 +29,7 @@ RUNTIME = {
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
                 "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion",
-                "build_pad_osk", "build_pad_wifi_service", "build_pad_powerd"),
+                "build_pad_osk", "build_pad_wifi_service", "build_pad_powerd", "build_pad_torch"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
 HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model",
