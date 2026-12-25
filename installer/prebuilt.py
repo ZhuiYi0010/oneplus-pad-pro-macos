@@ -310,6 +310,42 @@ def audit_prebuilt_archive(archive_path, *, kind=None):
         pass
 
 
+WIFI_ABI = "opd2404-wifi-v2"
+WIFI_KERNEL_MARKERS = tuple(f"{WIFI_ABI}-{unit}".encode() + b"\0" for unit in
+                            ("mainline", "control", "ethernet", "net", "runtime", "sleep")) + (
+                                b"opd2404_first_darwin\0",)
+
+
+def wifi_kernel_identity(stream):
+    """Measure the native Mach-O, including the independent linked board units."""
+    missing = set(WIFI_KERNEL_MARKERS)
+    digest = hashlib.sha256()
+    overlap = max(map(len, missing)) - 1
+    tail = b""
+    header = stream.read(32)
+    if (len(header) != 32 or header[:8] != b"\xcf\xfa\xed\xfe\x0c\0\0\x01"
+            or header[8] != 2 or header[12:16] != b"\x02\0\0\0"):
+        raise ComplianceError("无线内核需要 arm64e Mach-O 可执行文件")
+    digest.update(header)
+    while block := stream.read(1 << 20):
+        digest.update(block)
+        data = tail + block
+        missing = {marker for marker in missing if marker not in data}
+        tail = data[-overlap:]
+    if missing:
+        raise ComplianceError("请用当前无线栈重建内核，缺少 " +
+                              ", ".join(sorted(m[:-1].decode() for m in missing)))
+    return dict(abi=WIFI_ABI, sha256=digest.hexdigest())
+
+
+def measure_kernel(directory):
+    natives = [p for p in Path(directory).rglob("mach.*") if p.is_file()]
+    if len(natives) != 1 or natives[0].is_symlink():
+        raise ComplianceError("内核包需要唯一的原生 mach.* 文件")
+    with natives[0].open("rb") as source:
+        return wifi_kernel_identity(source)
+
+
 WIFI_SUPPLICANT = (
     "bin/unixnu-wpa_supplicant", "etc/wifi/wpa_supplicant.conf",
     "Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist",
@@ -325,8 +361,8 @@ def supplicant_cdhash(addon):
     try:
         image = binary.read_bytes()
         cdhash = verify_macho_cdhash(image, ident)["cdhash"]
-        if b"opd2404-join-akm-v1" not in image:
-            raise ValueError("请重建无线插件以支持显式 WPA2 和 SAE 选择")
+        if b"opd2404-join-akm-v1" not in image or (WIFI_ABI + "-supplicant").encode() not in image:
+            raise ValueError("请重建无线插件以匹配当前驱动和显式 WPA2、SAE 选择")
         daemon = plistlib.loads(job.read_bytes())
         body = config.read_text(encoding="utf-8")
     except (OSError, ValueError, plistlib.InvalidFileException) as exc:
@@ -352,6 +388,8 @@ def require_board_userland(directory):
         if not path.is_file() or path.is_symlink() or not path.stat().st_size:
             raise ComplianceError(f"正式用户态归档缺少必需文件 {rel}")
     digest = supplicant_cdhash(base / "addon")
+    from scripts.stage_pad_dualmode import stage_wifi_service_into_addon
+    stage_wifi_service_into_addon({}, [], base / "wifi-service", required=True)
     hashes = json.loads((base / "cdhashes.json").read_bytes())
     if (not isinstance(hashes, list) or not all(isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes)
             or digest not in {h.lower() for h in hashes}):
@@ -543,6 +581,8 @@ def pack_release(stage_dirs, output_dir, *, version=None, components=None, insta
             sums[name] = pack_archive(stage, folder / name, kind=kind)
             manifest["archives"][kind] = dict(filename=name, size=(folder / name).stat().st_size,
                                               sha256=sums[name])
+            if kind == "kernel":
+                manifest["archives"][kind]["wireless"] = measure_kernel(stage)
         if installer_img is not None:
             path = folder / INSTALLER_NAME
             shutil.copyfile(installer_img, path)
@@ -613,6 +653,9 @@ def verify_release_dir(release_dir, *, audit=True):
             raise ValueError(f"{name} SHA-256 校验失败")
     headers = []
     if audit:
+        if INSTALLER_NAME in assets:
+            from tools.build_installer_img import inspect_installer_img
+            inspect_installer_img(root / INSTALLER_NAME)
         for kind, entry in manifest["archives"].items():
             archive_file = root / entry["filename"]
             if kind == "boot":
@@ -647,8 +690,10 @@ def verify_release_dir(release_dir, *, audit=True):
                 with _audited(archive_file, kind) as (archive, members), tempfile.TemporaryDirectory() as tmp:
                     # Verify the archived modes and bytes, even on a host whose
                     # native filesystem does not preserve Unix execute bits.
+                    from scripts import build_pad_wifi_service as service
                     needed = {"cdhashes.json", *("addon/" + rel for rel in WIFI_SUPPLICANT),
-                              *(pkg + "/report.json" for pkg in BOARD_PACKAGES)}
+                              *(pkg + "/report.json" for pkg in BOARD_PACKAGES),
+                              *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
                     selected = {m.name: m for m in members if m.isfile() and m.name in needed}
                     if selected.keys() != needed:
                         raise ComplianceError("正式用户态归档缺少必需文件 " + ", ".join(sorted(needed - selected.keys())))
@@ -662,20 +707,25 @@ def verify_release_dir(release_dir, *, audit=True):
                         if os.name != "nt":
                             dest.chmod(member.mode & 0o755)
                     require_board_userland(tmp)
-            elif kind != "kernel" or "boot" not in manifest["archives"]:
+            elif kind != "kernel":
                 audit_prebuilt_archive(archive_file, kind=kind)
-        if headers and "kernel" in manifest["archives"]:
-            # Keep only the three signed headers while switching archives.
-            kernel_file = root / manifest["archives"]["kernel"]["filename"]
+        if "kernel" in manifest["archives"]:
+            # Audit wireless identity and the policy anchors in one opened archive.
+            kernel = manifest["archives"]["kernel"]
+            kernel_file = root / kernel["filename"]
             with _audited(kernel_file, "kernel") as (archive, members):
                 native = [m for m in members if m.isfile() and PurePosixPath(m.name).name.startswith("mach.")]
                 if len(native) != 1:
                     raise ComplianceError("归档需要唯一的 mach.* 目标内核")
-                try:
-                    with archive.extractfile(native[0]) as stream:
-                        root_policy.verify_kernel(headers, stream)
-                except ValueError as exc:
-                    raise ComplianceError(str(exc)) from exc
+                with archive.extractfile(native[0]) as stream:
+                    if wifi_kernel_identity(stream) != kernel.get("wireless"):
+                        raise ComplianceError("无线内核能力或原生内核摘要与清单不匹配")
+                if headers:
+                    try:
+                        with archive.extractfile(native[0]) as stream:
+                            root_policy.verify_kernel(headers, stream)
+                    except ValueError as exc:
+                        raise ComplianceError(str(exc)) from exc
     return manifest
 
 

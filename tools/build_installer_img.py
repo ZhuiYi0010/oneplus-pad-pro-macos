@@ -230,8 +230,17 @@ INSTALL_TOOLS = ("bin/pad-f2fs-online-shrink", "bin/mkapfs", "bin/apfsck", "bin/
 
 def _inspect_members(data):
     modules = {f"opt/caihong/{folder}/{name}.py" for folder, names in RUNTIME.items() for name in names}
-    files = {}
-    for name, (mode, value) in _members(data, extract=modules):
+    scripts = {"init": "init", "etc/udhcpc.script": "udhcpc.script",
+               "usr/share/udhcpc/default.script": "udhcpc.script"}
+    files, contents = {}, {}
+    ui = "bin/pad-installer-ui"
+    for name, (mode, value) in _members(data, extract=modules | scripts.keys() | {ui}):
+        if name == ui:
+            contents[ui] = b"recover-gpt" in value
+            value = len(value)
+        if name in scripts:
+            contents[name] = value
+            value = len(value)
         if name in modules:
             try:
                 code = compile(value, name, "exec", dont_inherit=True)
@@ -242,8 +251,24 @@ def _inspect_members(data):
                     raise ValueError("无线服务缺少组件定义")
             except (SyntaxError, ValueError) as exc:
                 raise ValueError(f"安装器模块无法解析 /{name}") from exc
+            contents[name] = value
             value = len(value)
         files[name] = mode, value
+    if ui in contents and not contents[ui]:
+        raise ValueError("平板安装界面缺少新装断电恢复入口，请重建静态程序")
+    # The public version alone does not identify the installer/driver ABI.
+    # Check the effective bytes after all concatenated overlays were applied.
+    for name in sorted(modules | scripts.keys()):
+        if name in scripts:
+            path = ROOT / "boot/installer" / scripts[name]
+            if ROOT == Path("/opt/caihong"):
+                path = Path("/") / name
+        else:
+            path = ROOT / name.removeprefix("opt/caihong/")
+        mode = files.get(name, (0, 0))[0]
+        if (not stat.S_ISREG(mode) or (name in scripts and not mode & 0o111) or
+                contents.get(name, b"").replace(b"\r\n", b"\n") != path.read_bytes().replace(b"\r\n", b"\n")):
+            raise ValueError(f"安装器覆盖层缺少或不匹配当前运行时模块 /{name}，请重建镜像")
     return files
 
 

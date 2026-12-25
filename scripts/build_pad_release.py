@@ -70,6 +70,7 @@ def _stage_kernel(dest, kernel, startup_json, unixnu_root):
     if not kernel.name.startswith("mach."):
         raise ValueError("需要未预链接的 mach.* 原生内核")
     _copy(kernel, dest / kernel.name)
+    prebuilt.measure_kernel(dest)
     _copy(startup_json, dest / "startup.o.json")
     if unixnu_root:
         core = Path(unixnu_root)

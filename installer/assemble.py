@@ -23,7 +23,7 @@ from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _g
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
 from .layout import BOARD, CFG, SECTOR
-from .prebuilt import audit_boot_config, extract_archive, require_board_userland, verify_release_dir
+from .prebuilt import audit_boot_config, extract_archive, require_board_userland, verify_release_dir, wifi_kernel_identity
 from .state import atomic_write, file_sha256, work_lock
 
 MIB = 1 << 20
@@ -415,8 +415,8 @@ def validate_prelink_inputs(stage):
     if (not required <= set(args) or "XNU_BOARD_OPD2404=1" not in defines
             or not any(arg.startswith("--target=arm64e-apple-") for arg in args)):
         raise ValueError("startup.o.json 与本板 arm64e 内核编译参数不匹配")
-    if not natives[0].stat().st_size:
-        raise ValueError("原生内核为空")
+    with natives[0].open("rb") as source:
+        wifi_kernel_identity(source)
     return kit, roots, natives[0]
 
 

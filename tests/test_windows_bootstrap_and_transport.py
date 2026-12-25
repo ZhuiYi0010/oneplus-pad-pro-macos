@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, Mock, patch
 from installer import layout, prebuilt, tablet_server, tablet_setup, usb_transport
 from scripts import pad_install as cli
 from tests.synthetic_fixtures import installer_tools
-from tests.synthetic_fixtures import make_policy_anchor, make_root_policy
+from tests.synthetic_fixtures import make_policy_anchor, make_root_policy, wifi_kernel
 from tests.synthetic_fixtures import BOOT_TOML, make_board_userland, make_valid_adt_template
 from tools import build_installer_img as builder
 
@@ -312,7 +312,7 @@ class BootstrapTests(TemporaryCase):
         boot_stage = self.base / "boot_stage"
         stage.mkdir()
         boot_stage.mkdir()
-        (stage / "mach.native").write_bytes(make_policy_anchor())
+        (stage / "mach.native").write_bytes(wifi_kernel() + make_policy_anchor())
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)

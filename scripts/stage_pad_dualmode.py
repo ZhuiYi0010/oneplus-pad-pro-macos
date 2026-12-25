@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import plistlib
 import re
 import secrets
 import shutil
@@ -47,6 +48,21 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
     from build_pad_boot_switch import verify_macho_cdhash
     if verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT)["cdhash"] != cdhash.lower():
         raise ValueError(f"{directory.name} 签名与清单不匹配")
+    if spec.IDENT == "org.opd2404.wifi-service":
+        if (set(staged) != {spec.BINARY, *resources} or
+                b"opd2404-wifi-v2-service\0" not in staged[spec.BINARY][1]):
+            raise ValueError("首连服务与当前安装器和驱动协议不匹配，请重建")
+        program = "/private/var/ngpu/" + spec.BINARY
+        for path, action in ((spec.PLIST_KICK, "kick"), (spec.PLIST_CONTROLS, "controls"),
+                             (spec.PLIST_JOIN, "join")):
+            job = plistlib.loads(staged[path][1])
+            autostart = action != "join"
+            if (not isinstance(job, dict) or job.get("Label") != Path(path).stem
+                    or job.get("Program", program) != program
+                    or job.get("ProgramArguments") != [program, action]
+                    or job.get("RunAtLoad", False) is not autostart
+                    or job.get("KeepAlive", False) != ({"SuccessfulExit": False} if autostart else False)):
+                raise ValueError(f"无线启动任务与首连流程不符 {path}")
     files.update(staged)
     if not any(h.lower() == cdhash.lower() for h in extra_cdhashes):
         extra_cdhashes.append(cdhash)

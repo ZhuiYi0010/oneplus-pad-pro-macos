@@ -21,7 +21,7 @@ import zipfile
 from installer import apple_inputs as apple
 from installer import assemble as a
 from installer.prebuilt import pack_release
-from tests.synthetic_fixtures import zap_nodes
+from tests.synthetic_fixtures import zap_nodes, wifi_kernel
 from tests.synthetic_fixtures import make_policy_anchor, make_root_policy
 from tests.synthetic_fixtures import BOOT_TOML
 from tests.synthetic_fixtures import (
@@ -220,7 +220,7 @@ class AppleTests(unittest.TestCase):
         stage.mkdir()
         boot_stage.mkdir()
         cache.mkdir()
-        (stage / "mach.native").write_bytes(make_policy_anchor())
+        (stage / "mach.native").write_bytes(wifi_kernel() + make_policy_anchor())
         adt_tpl, slots = make_valid_adt_template()
         (boot_stage / "kernel.macho.adt").write_bytes(adt_tpl)
         (boot_stage / "unixnu.toml").write_bytes(BOOT_TOML)
@@ -313,7 +313,7 @@ class AppleTests(unittest.TestCase):
         (boot / "identity-offsets.json").write_text(json.dumps(slots))
         (boot / "unixnu.toml").write_bytes(BOOT_TOML)
         (boot / "root-policies.bin").write_bytes(make_root_policy())
-        (dirs["kernel"] / "mach.native").write_bytes(make_policy_anchor())
+        (dirs["kernel"] / "mach.native").write_bytes(wifi_kernel() + make_policy_anchor())
         (userland / "addon").mkdir()
         (userland / "addon/app").write_bytes(b"app")
         make_board_userland(userland)

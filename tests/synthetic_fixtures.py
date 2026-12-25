@@ -12,6 +12,12 @@ from installer import assemble, device_firmware, prebuilt
 BOOT_TOML = b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\nargs = "opd2404-a750-clock-observe=1"\n'
 
 
+def wifi_kernel():
+    # Minimal header and linked-unit identifiers, with no executable payload.
+    return (struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0x80000002, 2, 0, 0, 0, 0)
+            + b"".join(prebuilt.WIFI_KERNEL_MARKERS))
+
+
 def zap_nodes(size=8192, *, enabled=True, no_map=True):
     region = {"phandle": struct.pack(">I", 17),
               "reg": struct.pack(">QQ", device_firmware.PAD_ZAP_PHYSICAL_BASE, size)}
@@ -25,7 +31,7 @@ def zap_nodes(size=8192, *, enabled=True, no_map=True):
 def installer_tools(directory, *, omit=()):
     from tools.build_installer_img import COMMON_TOOLS, INSTALL_TOOLS
     tool = directory / "stub-arm64"
-    tool.write_bytes(b"synthetic-tool")
+    tool.write_bytes(b"synthetic-tool:recover-gpt")
     return [f"{tool}:{name}" for name in (*COMMON_TOOLS, *INSTALL_TOOLS) if name not in omit]
 
 
@@ -77,7 +83,7 @@ def make_supplicant(addon, *, interval=1):
 
     ident = "org.unixnu.wifi.supplicant"
     with patch.object(switch, "IDENT", ident):
-        content, digest = signed_fixture(b"opd2404-join-akm-v1")
+        content, digest = signed_fixture(b"opd2404-join-akm-v1;opd2404-wifi-v2-supplicant")
     binary.write_bytes(content)
     binary.chmod(0o755)
     config.write_bytes(b"ap_scan=1\n")
