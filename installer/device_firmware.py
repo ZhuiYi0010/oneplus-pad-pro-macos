@@ -929,6 +929,11 @@ def _project_value(raw):
     raise ValueError("设备树项目号编码无效")
 
 
+def dt_identity(model, compatible):
+    """Match the installer-supplied DT root, independently of ABL identity."""
+    return hashlib.sha256(model.rstrip(b"\0") + b"\0" + compatible.rstrip(b"\0")).hexdigest()
+
+
 def resolve_project(text, properties):
     values = {v for k, _, v in (token.partition("=") for token in text.split()) if k in PROJECT_KEYS and v}
     for key in PROJECT_PROPS:
@@ -999,6 +1004,13 @@ def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
     return (prj_rank, panel_rank, source_rank, posix_path)
 
 
+def choose_touch_firmware(candidates):
+    best = min(candidates, key=lambda item: item[0])
+    if any(score[:3] == best[0][:3] and payload != best[1] for score, payload, _ in candidates):
+        raise TouchConflict("同一项目、面板和来源存在多份不同的 NT36532 固件")
+    return best
+
+
 def _copy_first_valid(candidates: tuple[Path, ...], dst: Path, copied: list[str], root: Path, *,
                       validator=None, warnings: list[str] | None = None) -> bool:
     if dst.is_file():
@@ -1032,7 +1044,7 @@ def _copy_first_existing(candidates: tuple[Path, ...], dst: Path, copied: list[s
 
 
 def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
-                              project_id: str = "23926",
+                              project_id: str | None = None,
                               project_explicit: bool = True,
                               source_name: str = "vendor",
                               tp_pool: list[tuple[tuple[int, int, int, str], bytes, str]] | None = None,
@@ -1101,7 +1113,7 @@ def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
         if tp_pool is not None:
             tp_pool.extend(local_candidates)
         elif local_candidates:
-            best_score, best_payload, _best_rel = min(local_candidates, key=lambda row: row[0])
+            best_score, best_payload, _best_rel = choose_touch_firmware(local_candidates)
             _write_bytes(dest / "novatek/odm-nt36532.bin", best_payload, copied, dest)
     for bt_dir in (fw, mnt / "bt_firmware", mnt / "bt_firmware/image"):
         if not bt_dir.is_dir():
@@ -1395,7 +1407,7 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
     final_dest.parent.mkdir(parents=True, exist_ok=True)
     labels = Path(labels_dir)
     upstream = _resolve_upstream_dir(upstream_dir)
-    slot = baseline.normalize_slot(slot) if slot else detect_active_slot()
+    slot = baseline.normalize_slot(slot) if slot else detect_active_slot(strict=True)
     detected_prj, prj_explicit, detected_bt_ext = _read_runtime_board_hints_ex()
     if prj_explicit and project_id and detected_prj != project_id:
         raise ValueError("固件项目号与本机不一致")
@@ -1468,7 +1480,7 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
 
         selected_tp_source: str | None = None
         if tp_pool:
-            _, best_tp_payload, best_tp_rel = min(tp_pool, key=lambda row: row[0])
+            _, best_tp_payload, best_tp_rel = choose_touch_firmware(tp_pool)
             _write_bytes(dest / "novatek/odm-nt36532.bin", best_tp_payload, copied, dest)
             selected_tp_source = best_tp_rel
         elif live_fdt_touch is not None:

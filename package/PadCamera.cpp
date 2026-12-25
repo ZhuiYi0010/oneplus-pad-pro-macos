@@ -1050,6 +1050,7 @@ static int32_t afApplyPosLocked(uint16_t pos)
 
 static void afProbeAndInitLocked()
 {
+    if (!gCam.rearPresent) return;
     // Giantec GT9772 VCM actuator on CCI0 M1 (8-bit 0x18 -> 7-bit 0x0c, alt GT9772H 0x1c -> 0x0e).
     static const uint8_t kCandidates[] = { 0x0cu, 0x0eu, 0x18u };
     uint8_t sidFound = 0;
@@ -2119,6 +2120,10 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
 {
     if (!gCam.lock || camIdx >= kOpdCamCount) return EINVAL;
     IOLockLock(gCam.lock);
+    if (!opd2404_camera_is_present(camIdx)) {
+        IOLockUnlock(gCam.lock);
+        return ENODEV;
+    }
     if (gCam.streamActive) {
         if (gCam.streamCamIdx == camIdx) {
             IOLockUnlock(gCam.lock);
@@ -2351,6 +2356,10 @@ extern "C" int opd2404_camera_set_focus(int pos)
     if (pos < -1 || pos > 1023) return EINVAL;
     if (!gCam.lock) return ENODEV;
     IOLockLock(gCam.lock);
+    if (!gCam.rearPresent || !gCam.afPresent) {
+        IOLockUnlock(gCam.lock);
+        return ENODEV;
+    }
     if (pos == -1) {
         __atomic_store_n(&gCam.afAutoMode, 1u, __ATOMIC_RELEASE);
         gCam.afCdafState = 0u;

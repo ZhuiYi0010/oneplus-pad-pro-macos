@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import tomllib
 import xml.etree.ElementTree as ET
 
 
@@ -191,8 +192,12 @@ def write_zap_inputs(out, board):
         raise SystemExit("The signed ZAP firmware differs from the bound tablet's readback")
     layout = board["zap_layout"]
     reservation, = board["resources"]["zap"]["regions"]
-    if (layout["physical_base"], layout["physical_bytes"]) != (reservation["base"], reservation["bytes"]):
-        raise ValueError("The signed ZAP image has a different stock reservation")
+    cfg = tomllib.loads((ROOT / "board.toml").read_text(encoding="utf-8"))["installer"]
+    expected = cfg["zap_base"], cfg["zap_bytes"]
+    if ((layout["physical_base"], layout["physical_bytes"]) != expected or
+            reservation["base"] != expected[0] or reservation["bytes"] < expected[1]):
+        raise ValueError("The signed ZAP inputs do not match the board's reserved window")
+    reservation = dict(base=expected[0], bytes=expected[1])
     meta = layout["metadata"]
     load = layout["load"]
     if (meta["header_bytes"] + meta["hash_bytes"] != meta["bytes"] or

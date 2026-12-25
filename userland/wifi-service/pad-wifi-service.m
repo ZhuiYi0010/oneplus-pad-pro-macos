@@ -38,7 +38,7 @@
 #include <time.h>
 #include <unistd.h>
 
-__attribute__((used)) static const char kWifiServiceABI[] = "opd2404-wifi-v2-service";
+__attribute__((used)) static const char kWifiServiceABI[] = "opd2404-wifi-v2-service-r2";
 
 extern char **environ;
 
@@ -167,20 +167,32 @@ static int run_launchctl(const char *arg1, const char *arg2, const char *arg3)
     return WEXITSTATUS(status);
 }
 
-static int check_boot_receipt(const char *path, const char *boot_uuid)
+// A negative status is an I/O failure. A well-formed mismatch is final.
+static int boot_receipt_status(const char *path, const char *boot_uuid)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return 0;
+    if (fd < 0) return -1;
     struct stat st;
     char buf[80] = {0};
-    ssize_t n = -1;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 && (st.st_mode & 077) == 0) {
-        n = read(fd, buf, sizeof(buf) - 1);
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
     }
+    if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 077) != 0 ||
+        st.st_size <= 0 || (size_t)st.st_size >= sizeof(buf)) {
+        close(fd);
+        return 0;
+    }
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
-    if (n <= 0) return 0;
+    if (n != st.st_size) return -1;
     const size_t want = strlen(boot_uuid);
     return (size_t)n == want + 1 && buf[want] == '\n' && memcmp(buf, boot_uuid, want) == 0;
+}
+
+static int check_boot_receipt(const char *path, const char *boot_uuid)
+{
+    return boot_receipt_status(path, boot_uuid) == 1;
 }
 
 static int write_boot_receipt(const char *path, const char *boot_uuid)
@@ -530,15 +542,20 @@ static int current_install_seed(void)
     // Fresh Data and the boot addon carry the same random identifier.
     // Upgrade replaces the addon marker even if an older seed survived.
     int fd = open(kBootInstallPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return 0;
+    if (fd < 0) return -1;
     struct stat st;
     char id[34] = {0};
-    int valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
-                !(st.st_mode & 022) && st.st_size == 33 && read(fd, id, sizeof(id)) == 33;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    int valid = S_ISREG(st.st_mode) && st.st_uid == 0 && !(st.st_mode & 022) && st.st_size == 33;
+    ssize_t n = valid ? read(fd, id, sizeof(id)) : 0;
     close(fd);
+    if (valid && n != 33) return -1;
     if (!valid || id[32] != '\n' || strspn(id, "0123456789abcdef") != 32) return 0;
     id[32] = 0;
-    return check_boot_receipt(kSeedInstallPath, id);
+    return boot_receipt_status(kSeedInstallPath, id);
 }
 
 static int check_seed_lifetime(const char *boot, int first_check)
@@ -563,7 +580,11 @@ static int check_seed_lifetime(const char *boot, int first_check)
         close(fd);
         return -2;
     }
-    const int bound = !retired && current_install_seed();
+    const int bound = retired ? 0 : current_install_seed();
+    if (bound < 0) {
+        close(fd);
+        return -2;
+    }
     if (bound && first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
         if (write_boot_receipt(kSeedReceiptPath, boot) != 0) {
             close(fd);
@@ -571,7 +592,12 @@ static int check_seed_lifetime(const char *boot, int first_check)
         }
     }
     int result = 0;
-    if (!bound || uptime.tv_sec >= 600 || !check_boot_receipt(kSeedReceiptPath, boot)) {
+    const int receipt = bound ? boot_receipt_status(kSeedReceiptPath, boot) : 0;
+    if (receipt < 0) {
+        close(fd);
+        return -2;
+    }
+    if (!receipt) {
         if (write_boot_receipt(kMigrationStatusPath, "manual-join-required") != 0)
             fprintf(stderr, "pad-wifi-service join: cannot save expiry status\n");
         result = consume_and_shred_profile(OPD2404_WIFI_PROFILE_PATH, fd) == 0 ? 1 : -1;

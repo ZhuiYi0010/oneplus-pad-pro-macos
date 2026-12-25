@@ -31,7 +31,7 @@ def zap_nodes(size=8192, *, enabled=True, no_map=True):
 def installer_tools(directory, *, omit=()):
     from tools.build_installer_img import COMMON_TOOLS, INSTALL_TOOLS, SHELL_COMMANDS, INSTALL_COMMANDS
     tool = directory / "stub-arm64"
-    tool.write_bytes(b"synthetic-tool:recover-gpt")
+    tool.write_bytes(b"synthetic-tool:recover-gpt install_unverified recovery_hold act_reboot_android")
     commands = ["bin/" + name for name in SHELL_COMMANDS + INSTALL_COMMANDS]
     return [f"{tool}:{name}" for name in (*COMMON_TOOLS, *INSTALL_TOOLS, *commands) if name not in omit]
 

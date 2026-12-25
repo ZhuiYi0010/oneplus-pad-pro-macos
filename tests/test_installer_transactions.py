@@ -282,6 +282,67 @@ class Transactions(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b'{"serial":"different"}')
         self.assertEqual(self.t.events, [])
 
+    def test_restore_rechecks_stock_boot_and_current_version_even_in_preview(self):
+        self.install()
+        self.t.events.clear()
+        self.t.info.update(android_api=35, os_version="15")
+        for execute in (False, True):
+            with self.assertRaisesRegex(ValueError, "版本"):
+                self.restore(execute=execute)
+        self.t.info.update(android_api=36, os_version="16")
+        self.t.parts["boot_a"] = self.original[:-1] + bytes([self.original[-1] ^ 1])
+        with self.assertRaises(ValueError):
+            self.restore()
+        self.assertEqual(self.t.events, [])
+
+    def test_ctrl_c_restores_partial_esp_and_stale_completion_never_writes(self):
+        self.install()
+        saved = self.t.parts["unixnu-boot"]
+        self.opts["esp_image"].write_bytes(b"new!")
+        write = self.t.write_partition
+        writes = []
+
+        def partial(name, path):
+            writes.append(name)
+            if writes == ["unixnu-boot"]:
+                self.t.parts[name] = path.read_bytes()[:2] + saved[2:]
+                raise KeyboardInterrupt
+            return write(name, path)
+
+        with patch.object(self.t, "write_partition", partial), self.assertRaises(KeyboardInterrupt):
+            e.cmd_update(self.t, self.opts)
+        self.assertEqual(self.t.parts["unixnu-boot"], saved)
+        e.cmd_update(self.t, self.opts)
+        self.t.events.clear()
+        self.t.parts["unixnu-boot"] = b"????"
+        with self.assertRaisesRegex(ValueError, "历史记录"):
+            e.cmd_update(self.t, self.opts)
+        self.assertEqual(self.t.events, [])
+
+    def test_confirm_after_slot_commit_on_full_journal(self):
+        self.install()
+        self.opts["esp_image"].write_bytes(b"new!")
+        self.opts["stage0"].write_bytes(b"ABCD" + self.opts["stage0"].read_bytes()[4:])
+        opts = dict(self.opts, update_boot=True)
+        calls = []
+        self.t.mark_boot_slot_successful = lambda slot, **kw: not calls.append(slot)
+        save = e.InstallState.save
+
+        def interrupted(state, folder):
+            if "complete" in state.completed_steps:
+                raise OSError("journal full")
+            save(state, folder)
+
+        with patch.object(e.InstallState, "save", interrupted), self.assertRaises(e.UpdateRollbackError):
+            e.cmd_update(self.t, opts)
+        self.assertEqual(self.t.parts["unixnu-boot"], b"new!")
+        committed = self.t.parts.copy()
+        self.t.events.clear()
+        e.cmd_update(self.t, opts)
+        self.assertEqual(calls, ["a", "a"])
+        self.assertEqual(self.t.parts, committed)
+        self.assertEqual(self.t.events, [])
+
     def test_update_rollback(self):
         self.install()
         self.t.events.clear()

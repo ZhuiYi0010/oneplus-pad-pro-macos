@@ -7,7 +7,7 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.6.16-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![version](https://img.shields.io/badge/version-0.6.17-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
@@ -15,7 +15,7 @@
 
 > **预览版**：涉及分区调整与底层引导操作存在数据丢失风险，操作前请务必全量备份平板数据，并阅读文末[免责声明](#免责声明)。
 
-当前已完整实机验证的机型为 **一加平板 Pro 国行版（`OPD2404`，16 GB + 512 GB，骁龙 8 Gen 3 / `SM8650`）**；同型号其他内存与存储配置及海外版 **OnePlus Pad 2（`OPD2403`）** 可按机型和项目号进入兼容性检查。0.6.16 的跨机型结果来自离线验证，仍需分别核对实机引导、面板和固件。
+当前已完整实机验证的机型为 **一加平板 Pro 国行版（`OPD2404`，16 GB + 512 GB，骁龙 8 Gen 3 / `SM8650`）**；同型号其他内存与存储配置及海外版 **OnePlus Pad 2（`OPD2403`）** 可按机型和项目号进入兼容性检查。0.6.17 源码增加了安装事务核验与应急导出，需重新构建配套产物。跨机型结果来自离线验证，各配置仍需单独核对实机引导、面板和固件。
 
 ## 亮点
 

@@ -343,7 +343,8 @@ def device_info(*, allow_erased_metadata: bool = False):
     handed_off = {}
     if is_live_tablet:
         cmdline = _read(Path("/proc/cmdline"))
-        for key in ("android_api", "os_version", "wifi_sha256", "source_model", "firmware_sha256", "project_id"):
+        for key in ("android_api", "os_version", "wifi_sha256", "source_model", "firmware_sha256",
+                    "project_id", "template_sha256"):
             values = [arg.partition("=")[2] for arg in cmdline.split() if arg.partition("=")[0] == "pad." + key]
             if values:
                 if len(values) != 1 or not values[0]:
@@ -360,10 +361,14 @@ def device_info(*, allow_erased_metadata: bool = False):
     source = handed_off.get("source_model")
     if source:
         models.add(source)
-    # Only the explicitly shared template can disagree with the host SKU.
-    if (source and dt_models == {"OPD2404"} and "ONEPLUS PAD PRO OPD2404" in dt
-            and "ONEPLUS,OPD2404" in dt and "QCOM,SM8650" in dt):
-        dt_models.clear()
+    # Only ignore a shared board name if the host measured that same
+    # model + compatible pair in the DTB of the exact installer image.
+    template = handed_off.get("template_sha256")
+    if template and source and dt_models.issubset(layout.CFG["supported_models"]):
+        identity = device_firmware.dt_identity(Path("/proc/device-tree/model").read_bytes(),
+                                               Path("/proc/device-tree/compatible").read_bytes())
+        if identity == template:
+            dt_models.clear()
     if len(models) > 1 or (models and (not models.issubset(layout.CFG["supported_models"])
                                       or (dt_models and models != dt_models))):
         raise ValueError("启动参数中的机型与本机识别结果不一致")
@@ -491,8 +496,10 @@ INSTALL_RECEIPT = executor.INSTALL_RECEIPT
 
 
 def verify_tablet_install(disk, info, table):
-    disk.check_esp_mapping(table)
-    executor.verify_installed_boot(disk, info, table, disk.node("unixnu-boot"), require_hook=True)
+    if not callable(getattr(disk, "check_esp_mapping", None)):
+        raise ValueError("无法核实已安装启动卷映射")
+    node = disk.check_esp_mapping(table)
+    executor.verify_installed_boot(disk, info, table, node, require_hook=True)
 
 
 def read_interrupted_install(disk, info, raw):

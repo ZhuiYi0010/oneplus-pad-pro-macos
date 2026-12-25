@@ -10,6 +10,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 
+extern "C" volatile uint32_t opd2404_thermal_stage __attribute__((weak_import));
 extern "C" volatile int32_t opd2404_thermal_now[8] __attribute__((weak_import));
 
 namespace {
@@ -129,19 +130,24 @@ class AppleSMCClient : public IOUserClient {
                 // Already zero-initialized
             } else if (name == code("TPCD") || name == code("TG0D")) {
                 const unsigned idx = (name == code("TPCD")) ? 4u : 5u; // cpuss or gpu in milli-C
-                int32_t mc = (&opd2404_thermal_now) ? __atomic_load_n(&opd2404_thermal_now[idx], __ATOMIC_ACQUIRE) : 45000;
-                if (mc < -40000 || mc > 125000) mc = 45000;
+                if (!&opd2404_thermal_now || !&opd2404_thermal_stage ||
+                    __atomic_load_n(&opd2404_thermal_stage, __ATOMIC_ACQUIRE) != 2u)
+                    return kIOReturnNotReady;
+                const int32_t mc = __atomic_load_n(&opd2404_thermal_now[idx], __ATOMIC_ACQUIRE);
+                if (mc < -40000 || mc > 125000) return kIOReturnNotReady;
                 const int16_t sp78 = int16_t((mc * 256) / 1000);
                 out->bytes[0] = uint8_t(uint16_t(sp78) >> 8);
                 out->bytes[1] = uint8_t(uint16_t(sp78));
             } else if (name == code("mTPL")) {
-                int32_t maxMc = 0;
-                if (&opd2404_thermal_now) {
-                    for (unsigned i = 0; i < 6u; ++i) {
-                        const int32_t mc = __atomic_load_n(&opd2404_thermal_now[i], __ATOMIC_ACQUIRE);
-                        if (mc > maxMc && mc <= 125000) maxMc = mc;
-                    }
+                if (!&opd2404_thermal_now || !&opd2404_thermal_stage ||
+                    __atomic_load_n(&opd2404_thermal_stage, __ATOMIC_ACQUIRE) != 2u)
+                    return kIOReturnNotReady;
+                int32_t maxMc = -40001;
+                for (unsigned i = 0; i < 6u; ++i) {
+                    const int32_t mc = __atomic_load_n(&opd2404_thermal_now[i], __ATOMIC_ACQUIRE);
+                    if (mc > maxMc && mc <= 125000) maxMc = mc;
                 }
+                if (maxMc < -40000) return kIOReturnNotReady;
                 out->bytes[0] = maxMc >= 95000 ? 3u : (maxMc >= 85000 ? 2u : (maxMc >= 75000 ? 1u : 0u));
             } else if (!(value & (1u << 17))) return kIOReturnNotReady;
             else if (name == code("CHCE")) out->bytes[0] = (value >> 16) & 1;

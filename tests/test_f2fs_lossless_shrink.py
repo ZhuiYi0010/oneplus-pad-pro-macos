@@ -337,7 +337,7 @@ class BootstrapTests(TemporaryCase):
         names = ["fsck.f2fs", "resize.f2fs", "pad-installer-ui"]
         for name in names:
             source = self.base / name
-            source.write_bytes(b"recover-gpt" if name == "pad-installer-ui" else name.encode())
+            source.write_bytes(b"recover-gpt install_unverified recovery_hold act_reboot_android" if name == "pad-installer-ui" else name.encode())
             argv.extend(["--extra-bin", str(source) + (":/bin/" + name if name == names[-1] else "")])
         private = self.base / "device.local.json"
         private.write_bytes(b"PRIVATE_MARKER")

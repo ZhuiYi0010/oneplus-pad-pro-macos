@@ -33,7 +33,7 @@ RUNTIME = {
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
 HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model",
-                "pad.project_id", "pad.firmware_sha256"}
+                "pad.project_id", "pad.firmware_sha256", "pad.template_sha256"}
 PRIVATE_PARTS = {".git", "__pycache__", "evidence", "private", "device.local.json", "device.json", "local.toml"}
 
 
@@ -215,6 +215,7 @@ def _members(data, *, extract=None, links=False):
 
 
 # Check the actual files used by init, not just the overlay manifest.
+UI_CAPABILITIES = (b"recover-gpt", b"install_unverified", b"recovery_hold", b"act_reboot_android")
 COMMON_TOOLS = ("bin/busybox", "usr/bin/python3.12", "bin/mcopy", "bin/mmd", "bin/mdir",
                 "bin/losetup", "bin/blkdiscard", "bin/pad-installer-ui", "bin/reboot-bootloader",
                 "bin/boot-switch", "bin/sgdisk", "bin/blkid", "bin/fsck.fat")
@@ -292,7 +293,7 @@ def _inspect_members(data, *, action=None):
             contents[name] = value
             value = len(value)
         if name == ui:
-            contents[ui] = b"recover-gpt" in value
+            contents[ui] = all(token in value for token in UI_CAPABILITIES)
             value = len(value)
         if name in scripts:
             contents[name] = value
@@ -311,7 +312,7 @@ def _inspect_members(data, *, action=None):
             value = len(value)
         files[name] = mode, value
     if ui in contents and not contents[ui]:
-        raise ValueError("平板安装界面缺少新装断电恢复入口，请重建静态程序")
+        raise ValueError("平板安装界面缺少新装断电恢复、备份保护或原厂重启入口，请重建静态程序")
     # The public version alone does not identify the installer/driver ABI.
     # Check the effective bytes after all concatenated overlays were applied.
     for name in sorted(modules | scripts.keys()):
@@ -455,6 +456,15 @@ def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline:
         ramdisk = ramdisk + bytes(-len(ramdisk) % 4) + extra_slice
     existing = (bytes(header[44:1580]).split(b"\0", 1)[0].decode()
                 if version == 4 else _read_v2_cmdline(header))
+    if version == 2 and any(arg.startswith("pad.source_model=") for arg in extra_text.split()):
+        from installer import device_firmware
+        start = ramdisk_offset + _align(ramdisk_size)
+        tree = raw[start:start + info["dtb_size"]]
+        nodes = dict(device_firmware._iter_fdt_nodes(tree))
+        root = nodes.get("/", {})
+        if root.get("model") and root.get("compatible"):
+            template = device_firmware.dt_identity(root["model"], root["compatible"])
+            extra_text += " pad.template_sha256=" + template
     keys = [arg.partition("=")[0] for arg in (existing + " " + extra_text).split()]
     if any(keys.count(key) > 1 for key in HANDOFF_KEYS):
         raise ValueError("启动参数包含重复的预缩容凭证或设备信息")

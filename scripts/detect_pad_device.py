@@ -14,7 +14,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer.layout import MIN_SECTORS, SECTOR
+from installer import baseline
+from installer.layout import CFG, MIN_SECTORS, SECTOR
 sys.path.insert(0, str(ROOT / "scripts"))
 from pad_device_identity import (
     ensure_evidence_dir,
@@ -85,7 +86,8 @@ def main():
     allowed = supported_models(identity)
 
     props_cmd = (
-        "for k in ro.product.model ro.product.device ro.boot.serialno "
+        "for k in ro.product.model ro.product.vendor.model ro.product.device ro.boot.serialno "
+        "ro.boot.prjname ro.boot.project_name ro.separate.soft "
         "ro.boot.slot_suffix ro.boot.flash.locked ro.soc.model "
         "ro.build.display.id persist.adb.wifi.guid; do "
         "printf '%s=%s\\n' \"$k\" \"$(getprop $k)\"; done"
@@ -99,7 +101,11 @@ def main():
             k, v = line.split("=", 1)
             props[k.strip()] = v.strip()
 
-    model = props.get("ro.product.model", "")
+    hardware = baseline.android_hardware(props)
+    model = hardware["model"] or ""
+    if args.save and (model not in allowed or model not in CFG["supported_models"]
+                      or (hardware["project_id"] and hardware["project_id"] not in CFG["supported_project_ids"])):
+        raise SystemExit("Cannot bind a tablet without a supported model and matching project evidence")
     device = props.get("ro.product.device", "")
     unlocked = props.get("ro.boot.flash.locked") == "0"
     slot = props.get("ro.boot.slot_suffix", "")
@@ -156,7 +162,7 @@ def main():
                     json.dumps(
                         {
                             "observed_at": datetime.now(timezone.utc).isoformat(),
-                            "device": model or "OPD2404",
+                            "device": model,
                             "adb_serial": serial,
                             "captures": {
                                 "stock-fdt": {
@@ -200,7 +206,8 @@ def main():
         "serial": serial,
         "model": model,
         "device": device,
-        "soc": props.get("ro.soc.model", ""),
+        "soc": hardware["soc"],
+        "project_id": hardware["project_id"],
         "build": props.get("ro.build.display.id", ""),
         "slot": slot,
         "bootloader_unlocked": unlocked,
@@ -214,7 +221,7 @@ def main():
     if args.save:
         saved = save_local_identity(
             {
-                "label": model or "OPD2404",
+                "label": model,
                 "adb_serial": serial,
                 "fastboot_serial": serial,
                 "wifi_guid": props.get("persist.adb.wifi.guid") or None,

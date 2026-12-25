@@ -460,7 +460,7 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
     if missing or root(f"test -e /dev/block/by-name/modem_{slot} && echo OK").strip() != "OK":
         raise ValueError("在线预缩容前无法验证当前槽 WCN7850 固件或 modem 分区 " + ", ".join(missing))
 
-    touch = None
+    pool = []
     tp_listing = root(
         "find /odm/firmware/tp /vendor/firmware/tp -type f -name 'FW_NT36532*' 2>/dev/null || true"
     ).splitlines()
@@ -469,24 +469,19 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
     if prj and prj not in layout.CFG["supported_project_ids"]:
         raise ValueError("设备树项目号不在支持范围内")
     prj_explicit = bool(prj)
-    tp_candidates = sorted(
-        (line.strip() for line in tp_listing if line.strip()),
-        key=lambda p: device_firmware.score_nt36532_candidate_path(
-            p,
-            prj,
-            project_explicit=prj_explicit,
-            source_rank=(0 if p.startswith("/odm/") else 1),
-        ),
-    )
-    for tp_path in tp_candidates:
-        if device_firmware.score_nt36532_candidate_path(tp_path, prj, project_explicit=prj_explicit)[0] >= 2:
+    for path in tp_listing:
+        path = path.strip()
+        if not path:
             continue
-        blob = read_remote(tp_path, max_bytes=1 << 20)
-        if not blob:
+        score = device_firmware.score_nt36532_candidate_path(
+            path, prj, project_explicit=prj_explicit, source_rank=0 if path.startswith("/odm/") else 1)
+        if score[0] >= 2:
             continue
-        with suppress(ValueError):
-            touch = device_firmware.extract_nt36532_from_fwup(blob)
-            break
+        blob = read_remote(path, max_bytes=1 << 20)
+        if blob:
+            with suppress(ValueError):
+                pool.append((score, device_firmware.extract_nt36532_from_fwup(blob), path))
+    touch = device_firmware.choose_touch_firmware(pool)[1] if pool else None
     dtbo_blob = read_remote(f"/dev/block/by-name/dtbo_{slot}", max_bytes=32 << 20)
     try:
         probe = device_firmware.extract_nt36532_from_dtbo(dtbo_blob or b"", live_fdt_bytes=live_fdt)
@@ -825,7 +820,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                     if (entry["size"], entry["sha256"]) != (objects[component][0], objects[component][1].hex()):
                         raise ValueError(f"{component} 根组件与策略不匹配")
             if args.mode == "host-usb":
-                from installer import assemble, apple_inputs
+                from installer import assemble, apple_inputs, root_policy
                 paths = plan["apple_paths"]
                 for component in apple_inputs.ROOT_COMPONENTS:
                     raw = component + ".raw.dmg"
@@ -844,7 +839,11 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 payloads.clear()
                 assemble._compose_components(paths, stage, install_id="0" * 32)
                 # Use exactly the release kit and pinned input that will run on the tablet.
-                assemble._prelink(SimpleNamespace(inputs=paths), stage)
+                try:
+                    assemble._prelink(SimpleNamespace(inputs=paths), stage)
+                    root_policy.load(stage / "root-policies.bin", kernel=stage / "kernel.macho")
+                except FileNotFoundError as exc:
+                    raise ValueError(f"在线缩容前预链接失败，请检查 lzfse 和内核输入。{exc}") from exc
             else:
                 print("已核对离线预链接套件。平板下载模式尚未验证 Apple 输入、实际预链接或最终插件大小。")
             checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
@@ -904,6 +903,15 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
             raise ValueError("预缩容期间安装镜像已改变")
         if _online_boot_snapshot(slot, root, read) != boot_snapshot:
             raise ValueError("在线缩容前引导盘映射或 GPT 发生变化")
+        # The earlier backup can be stale even when the two GPTs did not change.
+        for part in executor.slot_triplet(slot):
+            original = folder / (part + ".img")
+            raw_boot = read(host.BY_NAME + part, original.stat().st_size // block)
+            if part == executor.slot_boot_partition(slot):
+                raw_boot = executor._stock(raw_boot)
+            if hashlib.sha256(raw_boot).hexdigest() != file_sha256(original):
+                raise ValueError(f"缩容前原厂引导分区发生变化 {part}")
+        del raw_boot
         checkpoint_stage("shrink_start")
         _run_online_resize(plan["image"], blocks, root, push, node)
         checkpoint_stage("resize_returned")
@@ -981,6 +989,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         print("请先独立备份个人文件。原厂 GPT 不变也不能保证数据卷可用。")
         if plan["keep_android_data"] and info["mode"] == "device":
             print("如需在线缩容，电脑会在重启平板前修改 /data。")
+            if args.mode != "host-usb":
+                print("此模式在缩容前仅核验离线套件，Apple 输入、真实预链接和最终插件大小需在平板下载后核验。")
         if args.mode == "tablet-wizard" or plan["wifi"]:
             print("向导和联网交接仅在可读取原厂分区时导出电脑备份，请核对本次打印的目录。")
     for index, step in enumerate(plan["steps"], 1):

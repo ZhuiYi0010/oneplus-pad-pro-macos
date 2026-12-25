@@ -15,6 +15,80 @@ from tests.test_installer_transactions import MemoryDevice
 
 
 class InstallGuardrails(unittest.TestCase):
+    def test_project_encodings_consensus_and_missing_project(self):
+        for raw in (struct.pack(">I", 23926), b"23926", b"23926\0"):
+            props = {"oplus,project-id": raw}
+            self.assertEqual(device_firmware.resolve_project("pad.project_id=23926", props), "23926")
+            with self.assertRaises(ValueError):
+                device_firmware.resolve_project("androidboot.prjname=18000", props)
+        self.assertIsNone(device_firmware.resolve_project("", {}))
+        score = device_firmware.score_nt36532_candidate_path(
+            "/odm/firmware/tp/23926/FW_NT36532_CSOT.bin", "23926", project_explicit=False)
+        self.assertEqual(score[0], 2)
+
+    def test_touch_candidates_consider_ancestors_and_reject_ambiguity(self):
+        one = fixtures.make_valid_nt36532_fw(seed=1)
+        two = fixtures.make_valid_nt36532_fw(seed=2)
+        nodes = [("/bus/nt36532", {"firmware-data-0": one}),
+                 ("/bus", {"status": b"disabled\0"}), ("/nt36532", {"firmware-data-0": two})]
+        with patch.object(device_firmware, "_iter_fdt_nodes", return_value=nodes):
+            self.assertEqual(device_firmware._extract_nt36532_from_fdt(b"fixture"), two)
+            nodes[1][1].clear()
+            for _ in range(2):
+                with self.assertRaises(device_firmware.TouchConflict):
+                    device_firmware.extract_nt36532_from_dtbo(b"", live_fdt_bytes=b"fixture")
+                nodes.reverse()
+
+    def test_display_profile_checks_enabled_aliases(self):
+        nodes = [("/soc/display-controller@ae00000", {"qcom,sde-ubwc-swizzle": struct.pack(">I", 4)})]
+        with patch.object(device_firmware, "_iter_fdt_nodes", return_value=nodes):
+            with self.assertRaisesRegex(ValueError, "swizzle"):
+                device_firmware.verify_display_profile(b"fixture")
+            nodes.append(("/soc", {"status": b"disabled\0"}))
+            device_firmware.verify_display_profile(b"fixture")
+
+    def test_firmware_receipt_covers_probe_and_vpu(self):
+        blobs = dict.fromkeys(device_firmware.REQUIRED_ADT, b"test")
+        wifi = {key: key.encode() for key in device_firmware.WIFI_FIRMWARE}
+        values = {device_firmware.firmware_digest(blobs, wifi)}
+        for name in (*device_firmware.REQUIRED_ADT, "opd2404-nt36532-probe-fw"):
+            values.add(device_firmware.firmware_digest(blobs | {name: b"changed"}, wifi))
+        values.add(device_firmware.firmware_digest(blobs, wifi, b"video"))
+        self.assertEqual(len(values), len(blobs) + 3)
+
+    def test_reboot_holds_are_independent(self):
+        from installer import boot_slot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(boot_slot, "HOLD_PATH", root / "boot-hold"):
+                pending = root / boot_slot.UNDO_DIR
+                pending.mkdir()
+                lock = root / boot_slot.RELOCK
+                lock.touch()
+                boot_slot.HOLD_PATH.touch()
+                for path in (pending, boot_slot.HOLD_PATH, lock):
+                    with self.assertRaises(boot_slot.BootSlotDamagedError):
+                        boot_slot.check_restart(root)
+                    path.rmdir() if path.is_dir() else path.unlink()
+                boot_slot.check_restart(root)
+
+    def test_staged_kit_does_not_fall_back_to_host(self):
+        from installer import assemble
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / "kernel/prelink/kits/XnuPrelink"
+            kit.mkdir(parents=True)
+            (kit / "fileset_segmented.py").write_text("pass\n")
+            with self.assertRaisesRegex(ValueError, "emit_prelink"):
+                assemble.validate_prelink_inputs(Path(tmp))
+
+    def test_missing_command_and_symlink_loop(self):
+        from tools import build_installer_img as image
+        files = {"bin": (0o040755, 0), "bin/sh": (0o120777, 2), "bin/busybox": (0o100755, 1)}
+        self.assertEqual(image._resolve_command(files, {"bin/sh": b"busybox"}, "bin/sh"), "bin/busybox")
+        self.assertIsNone(image._resolve_command(files, {"bin/sh": b"missing"}, "bin/sh"))
+        with self.assertRaises(ValueError):
+            image._resolve_command(files, {"bin/sh": b"sh"}, "bin/sh")
+
     def test_policy_structure_and_external_tables(self):
         with tempfile.TemporaryDirectory() as tmp:
             policy = Path(tmp) / "root-policies.bin"
