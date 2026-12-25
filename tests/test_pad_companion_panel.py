@@ -63,6 +63,36 @@ int main(void) {
     assert(opd2404_should_reverse_scroll(true, false, true) == true);
     assert(opd2404_should_reverse_scroll(false, false, true) == false);
     assert(opd2404_should_reverse_scroll(false, true, false) == true);
+
+    /* 5. SoC/GPU 温度摘要解析 */
+    const char *thermReport =
+        "OPD2404 thermal: stage=2 n=15 d0=41.2/55.0 d1=42.0/58.1 d2=46.8/63.0 "
+        "d3=43.1/60.2 cpuss=42.8/59.0 gpu=39.4/52.0 modem=-/- other=38.0/45.0 valid=1,1,1\n";
+    PadThermalSummary ts;
+    assert(opd2404_parse_thermal_summary(thermReport, &ts));
+    assert(ts.has_cpu && ts.cpu_deci_c == 468);
+    assert(ts.has_gpu && ts.gpu_deci_c == 394);
+    PadThermalSummary tsEmpty;
+    assert(!opd2404_parse_thermal_summary("OPD2404 thermal: stage=1 d0=-/- gpu=-/-", &tsEmpty));
+
+    /* 6. 磁吸手写笔电量解析 */
+    const char *penReport =
+        "OPD2404 pencil-cps8601: stage=3 present=1 hboost_rc=0 id=0x8601 pen=1 soc=85 vin=5780mV\n";
+    PadPencilSummary ps;
+    assert(opd2404_parse_pencil_summary(penReport, &ps));
+    assert(ps.present && ps.attached && ps.soc_percent == 85);
+
+    const char *penDetached =
+        "OPD2404 pencil-cps8601: stage=3 present=1 pen=0 soc=-1 vin=0mV\n";
+    assert(opd2404_parse_pencil_summary(penDetached, &ps));
+    assert(ps.present && !ps.attached && ps.soc_percent == -1);
+
+    /* 7. 语义化版本号安全比较 */
+    assert(opd2404_compare_semver("0.6.25", "v0.6.26") == -1);
+    assert(opd2404_compare_semver("0.6.25", "v0.6.25") == 0);
+    assert(opd2404_compare_semver("0.7.0", "v0.6.99") == 1);
+    assert(opd2404_compare_semver("0.6.25", "latest") == -2);
+    assert(opd2404_compare_semver("0.6", "0.6.25") == -2);
     return 0;
 }
 '''
@@ -99,6 +129,12 @@ class PadCompanionPanelTests(unittest.TestCase):
             "PAD_OSK_BIN_PATH",
             "/private/var/run/opd2404-boot.sock",
             "mach_port_deallocate",
+            "hw.opd2404_thermal_status",
+            "hw.opd2404_pencil_status",
+            "hw.opd2404_torch",
+            "actionExportDiagnostics:",
+            "actionCheckUpdates:",
+            "opd2404_compare_semver",
         ):
             self.assertIn(token, src)
         # 禁止 Objective-C 结构体属性左值赋值编译错误

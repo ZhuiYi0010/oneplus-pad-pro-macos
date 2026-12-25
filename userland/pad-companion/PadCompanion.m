@@ -82,6 +82,24 @@ static BOOL PadReadSysctlInt(const char *name, int *outVal) {
     return NO;
 }
 
+static NSString *PadReadSysctlString(const char *name, size_t maxBytes) {
+    if (!name || maxBytes < 2) return nil;
+    size_t len = 0;
+    if (sysctlbyname(name, NULL, &len, NULL, 0) != 0 || len == 0) return nil;
+    if (len > maxBytes) len = maxBytes;
+    char *buf = (char *)calloc(1, len + 1);
+    if (!buf) return nil;
+    size_t outLen = len;
+    NSString *result = nil;
+    if (sysctlbyname(name, buf, &outLen, NULL, 0) == 0) {
+        if (outLen > len) outLen = len;
+        buf[outLen] = '\0';
+        result = [NSString stringWithUTF8String:buf];
+    }
+    free(buf);
+    return result;
+}
+
 static NSString *PadBootdRequest(NSString *command, NSString **errorOut) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -440,6 +458,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) PadCpuTicks lastCpuTicks;
 @property (nonatomic, assign) int lastCpuPercent;
 @property (nonatomic, assign) CFRunLoopSourceRef scrollRunLoopSource;
+@property (nonatomic, assign) BOOL checkingUpdate;
 @end
 
 @implementation PadCompanionController {
@@ -695,7 +714,18 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 
     NSMutableArray<NSString *> *stateParts = [NSMutableArray array];
-    [stateParts addObject:[NSString stringWithFormat:PadL(@"温控 %@", @"Thermal %@"), PadThermalLabel()]];
+    NSString *thermalRaw = PadReadSysctlString("hw.opd2404_thermal_status", 2048);
+    PadThermalSummary therm;
+    if (thermalRaw && opd2404_parse_thermal_summary(thermalRaw.UTF8String, &therm)) {
+        if (therm.has_cpu) {
+            [stateParts addObject:[NSString stringWithFormat:@"CPU %.1f°C", therm.cpu_deci_c / 10.0]];
+        }
+        if (therm.has_gpu) {
+            [stateParts addObject:[NSString stringWithFormat:@"GPU %.1f°C", therm.gpu_deci_c / 10.0]];
+        }
+    } else {
+        [stateParts addObject:[NSString stringWithFormat:PadL(@"温控 %@", @"Thermal %@"), PadThermalLabel()]];
+    }
     int panelHz = 0;
     if (PadReadSysctlInt("hw.opd2404_panel_hz", &panelHz) && panelHz > 0) {
         [stateParts addObject:[NSString stringWithFormat:@"%d Hz", panelHz]];
@@ -704,6 +734,21 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [stateParts addObject:PadL(@"低电量模式", @"Low Power")];
     }
     [self.menu addItem:[self disabledInfoItem:[stateParts componentsJoinedByString:@" · "]]];
+
+    NSString *pencilRaw = PadReadSysctlString("hw.opd2404_pencil_status", 1024);
+    PadPencilSummary pen;
+    if (pencilRaw && opd2404_parse_pencil_summary(pencilRaw.UTF8String, &pen) && pen.attached) {
+        NSString *penText = (pen.soc_percent >= 0)
+            ? [NSString stringWithFormat:PadL(@"手写笔磁吸充电中 · %d%%", @"Stylus Charging · %d%%"), pen.soc_percent]
+            : PadL(@"手写笔已磁吸充电", @"Stylus Attached & Charging");
+        [self.menu addItem:[self disabledInfoItem:penText]];
+    }
+
+    int torchPct = 0;
+    if (PadReadSysctlInt("hw.opd2404_torch", &torchPct) && torchPct > 0) {
+        [self.menu addItem:[self disabledInfoItem:[NSString stringWithFormat:
+            PadL(@"后置手电筒已开启（%d%%）", @"Rear Torch Active (%d%%)"), torchPct]]];
+    }
 
     NSString *nextLabel = [NSString stringWithFormat:PadL(@"下次启动：%@", @"Next Boot: %@"),
                            [self displayNameForTarget:self.currentNextTarget]];
@@ -767,6 +812,24 @@ static NSImage *PadCreateMenuBarIcon(void) {
         clearItem.target = self;
         [self.menu addItem:clearItem];
     }
+
+    /* 四、诊断与项目更新 */
+    [self.menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *diagItem = [[NSMenuItem alloc] initWithTitle:PadL(@"导出硬件诊断报告…", @"Export Hardware Diagnostics…")
+                                                      action:@selector(actionExportDiagnostics:)
+                                               keyEquivalent:@""];
+    diagItem.target = self;
+    [self.menu addItem:diagItem];
+
+    NSMenuItem *updItem = [[NSMenuItem alloc] initWithTitle:self.checkingUpdate
+                                                                ? PadL(@"正在检查更新…", @"Checking for Updates…")
+                                                                : PadL(@"检查项目更新…", @"Check for Updates…")
+                                                     action:self.checkingUpdate ? nil : @selector(actionCheckUpdates:)
+                                              keyEquivalent:@""];
+    updItem.target = self;
+    updItem.enabled = !self.checkingUpdate;
+    [self.menu addItem:updItem];
 
     [self.menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:PadL(@"退出状态栏工具", @"Quit PadCompanion")
@@ -887,6 +950,153 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)actionRestartFastboot:(id)sender {
     (void)sender;
     [self confirmAndRestartTo:@"fastboot" title:@"Fastboot"];
+}
+
+- (void)actionExportDiagnostics:(id)sender {
+    (void)sender;
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    fmt.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *stamp = [fmt stringFromDate:[NSDate date]];
+    NSString *desktop = [NSSearchPathForDirectoriesInDomains(NSDesktopDirectory, NSUserDomainMask, YES) firstObject]
+        ?: NSTemporaryDirectory();
+    NSString *filePath = [desktop stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"OPD2404-Diag-%@.txt", stamp]];
+
+    NSMutableString *out = [NSMutableString string];
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown";
+    [out appendFormat:@"OnePlus Pad Pro (OPD2404) Hardware Diagnostics\nGenerated: %@\nPadCompanion Version: %@\nmacOS: %@\n\n",
+                      stamp, ver, [NSProcessInfo processInfo].operatingSystemVersionString];
+
+    PadBatteryMetrics bat = PadReadBatteryMetrics();
+    NSString *batLine = PadBatterySummaryText(&bat);
+    [out appendFormat:@"[Battery]\n%@\n\n", batLine ?: @"unavailable"];
+
+    static const char *const kDiagKeys[] = {
+        "hw.opd2404_thermal_status",
+        "hw.opd2404_sensors_status",
+        "hw.opd2404_pencil_status",
+        "hw.opd2404_charger_status",
+        "hw.opd2404_input_status",
+        "hw.opd2404_sleep_status",
+        "hw.opd2404_usb_status",
+        "hw.opd2404_dp_status",
+    };
+    for (size_t i = 0; i < sizeof(kDiagKeys) / sizeof(kDiagKeys[0]); ++i) {
+        NSString *val = PadReadSysctlString(kDiagKeys[i], 4096);
+        [out appendFormat:@"[%s]\n%@\n\n", kDiagKeys[i], val ?: @"(unavailable)"];
+    }
+
+    int torchPct = 0;
+    if (PadReadSysctlInt("hw.opd2404_torch", &torchPct)) {
+        [out appendFormat:@"[hw.opd2404_torch]\n%d%%\n\n", torchPct];
+    }
+
+    NSError *writeErr = nil;
+    NSData *bytes = [out dataUsingEncoding:NSUTF8StringEncoding];
+    BOOL ok = (bytes != nil) && [bytes writeToFile:filePath options:NSDataWritingAtomic error:&writeErr];
+    if (ok) {
+        [[NSFileManager defaultManager] setAttributes:@{ NSFilePosixPermissions: @(0600) }
+                                         ofItemAtPath:filePath
+                                                error:nil];
+    }
+
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+    if (ok) {
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = PadL(@"已导出硬件诊断报告", @"Diagnostics Report Exported");
+        alert.informativeText = [NSString stringWithFormat:
+            PadL(@"已保存至：\n%@\n\n报告仅包含只读硬件遥测信息，不含账号或 Wi-Fi 密码。",
+                 @"Saved to:\n%@\n\nContains read-only hardware telemetry only (no credentials)."),
+            filePath];
+        [alert addButtonWithTitle:PadL(@"在访达中显示", @"Reveal in Finder")];
+        [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:filePath]]];
+        }
+    } else {
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = PadL(@"导出诊断报告失败", @"Failed to Export Diagnostics");
+        alert.informativeText = writeErr.localizedDescription ?: @"";
+        [alert runModal];
+    }
+}
+
+- (void)actionCheckUpdates:(id)sender {
+    (void)sender;
+    if (self.checkingUpdate) return;
+    self.checkingUpdate = YES;
+
+    NSURL *apiURL = [NSURL URLWithString:@"https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases/latest"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:apiURL
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:8.0];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"OPD2404-PadCompanion" forHTTPHeaderField:@"User-Agent"];
+
+    NSString *currentVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:req
+          completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.checkingUpdate = NO;
+
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert *alert = [[NSAlert alloc] init];
+            NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+            if (error || !data || !http || http.statusCode != 200) {
+                alert.alertStyle = NSAlertStyleInformational;
+                alert.messageText = PadL(@"暂时无法获取最新版本信息", @"Unable to Check for Updates");
+                alert.informativeText = PadL(@"请检查网络连接或稍后访问项目 Releases 页面手动查看。",
+                                             @"Check your network connection or open the project Releases page manually.");
+                [alert addButtonWithTitle:PadL(@"好", @"OK")];
+                [alert runModal];
+                return;
+            }
+
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+            NSString *tag = [dict[@"tag_name"] isKindOfClass:[NSString class]] ? dict[@"tag_name"] : nil;
+            NSString *htmlUrl = [dict[@"html_url"] isKindOfClass:[NSString class]] ? dict[@"html_url"] : nil;
+            int cmp = (tag != nil) ? opd2404_compare_semver(currentVer.UTF8String, tag.UTF8String) : -2;
+
+            if (cmp == -1) {
+                alert.alertStyle = NSAlertStyleInformational;
+                alert.messageText = [NSString stringWithFormat:PadL(@"发现新版本 %@", @"Update Available: %@"), tag];
+                alert.informativeText = [NSString stringWithFormat:
+                    PadL(@"当前已安装 v%@，最新版本为 %@。可通过保留数据升级方式更新。",
+                         @"Installed: v%@, Latest: %@. You can update without erasing macOS data."),
+                    currentVer, tag];
+                [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
+                [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
+                if ([alert runModal] == NSAlertFirstButtonReturn) {
+                    NSURL *target = [NSURL URLWithString:htmlUrl ?: @"https://github.com/xin1104/oneplus-pad-pro-macos/releases"];
+                    if (target && ([target.scheme isEqualToString:@"https"])) {
+                        [[NSWorkspace sharedWorkspace] openURL:target];
+                    }
+                }
+            } else if (cmp == 0 || cmp == 1) {
+                alert.alertStyle = NSAlertStyleInformational;
+                alert.messageText = PadL(@"当前已是最新版本", @"Up to Date");
+                alert.informativeText = [NSString stringWithFormat:
+                    PadL(@"当前版本 v%@（远端最新 %@）。", @"Current version v%@ (latest %@)."),
+                    currentVer, tag];
+                [alert addButtonWithTitle:PadL(@"好", @"OK")];
+                [alert runModal];
+            } else {
+                alert.alertStyle = NSAlertStyleInformational;
+                alert.messageText = PadL(@"未能解析远端版本号", @"Could Not Parse Remote Version");
+                alert.informativeText = PadL(@"请直接前往项目页面查看发布说明。", @"Please visit the project page for release details.");
+                [alert addButtonWithTitle:PadL(@"好", @"OK")];
+                [alert runModal];
+            }
+        });
+    }];
+    [task resume];
 }
 
 - (void)actionClearNext:(id)sender {

@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define OPD2404_ROTATE_PREFS_DOMAIN "org.opd2404.rotated"
@@ -123,6 +124,148 @@ static inline bool opd2404_classify_trackpad(const char *accel_type, const char 
     }
     if (accel_type && accel_type[0] != '\0') return false;
     return continuous_scroll && has_phase;
+}
+
+typedef struct {
+    bool has_cpu;
+    int cpu_deci_c;       /* CPU 各簇中最高实时温度（十分之一摄氏度） */
+    bool has_gpu;
+    int gpu_deci_c;       /* GPU 实时温度（十分之一摄氏度） */
+} PadThermalSummary;
+
+typedef struct {
+    bool present;
+    bool attached;
+    int soc_percent;      /* 0..100，未知为 -1 */
+} PadPencilSummary;
+
+static inline bool opd2404_parse_deci_temp_token(const char *s, int *out_deci) {
+    if (!s || !out_deci || *s == '-' || *s == '\0') {
+        /* 单独的 '-' 表示无效温度，但需放行负数温度如 -5.0 */
+        if (!s || !out_deci || *s == '\0') return false;
+        if (*s == '-' && (s[1] < '0' || s[1] > '9')) return false;
+    }
+    int sign = 1;
+    if (*s == '-') {
+        sign = -1;
+        ++s;
+    }
+    if (*s < '0' || *s > '9') return false;
+    long whole = 0;
+    while (*s >= '0' && *s <= '9') {
+        whole = whole * 10 + (*s - '0');
+        if (whole > 200) return false;
+        ++s;
+    }
+    long frac = 0;
+    if (*s == '.') {
+        ++s;
+        if (*s < '0' || *s > '9') return false;
+        frac = *s - '0';
+        ++s;
+    }
+    if (*s != '/' && *s != ' ' && *s != '\n' && *s != '\0') return false;
+    int deci = (int)(whole * 10 + frac) * sign;
+    if (deci < -400 || deci > 1500) return false;
+    *out_deci = deci;
+    return true;
+}
+
+static inline bool opd2404_find_thermal_group_deci(const char *report, const char *key, int *out_deci) {
+    if (!report || !key || !out_deci) return false;
+    size_t klen = strlen(key);
+    const char *p = report;
+    while ((p = strstr(p, key)) != NULL) {
+        if ((p == report || p[-1] == ' ' || p[-1] == '\n') && p[klen] == '=') {
+            return opd2404_parse_deci_temp_token(p + klen + 1, out_deci);
+        }
+        p += klen;
+    }
+    return false;
+}
+
+/* 解析 hw.opd2404_thermal_status 中 d0..d3/cpuss/gpu 实时温度 */
+static inline bool opd2404_parse_thermal_summary(const char *report, PadThermalSummary *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!report) return false;
+
+    static const char *const cpu_keys[5] = { "d0", "d1", "d2", "d3", "cpuss" };
+    for (int i = 0; i < 5; ++i) {
+        int val = 0;
+        if (opd2404_find_thermal_group_deci(report, cpu_keys[i], &val)) {
+            if (!out->has_cpu || val > out->cpu_deci_c) {
+                out->has_cpu = true;
+                out->cpu_deci_c = val;
+            }
+        }
+    }
+    int gpu_val = 0;
+    if (opd2404_find_thermal_group_deci(report, "gpu", &gpu_val)) {
+        out->has_gpu = true;
+        out->gpu_deci_c = gpu_val;
+    }
+    return out->has_cpu || out->has_gpu;
+}
+
+/* 解析 hw.opd2404_pencil_status（如 present=1 ... pen=1 soc=85） */
+static inline bool opd2404_parse_pencil_summary(const char *report, PadPencilSummary *out) {
+    if (!out) return false;
+    out->present = false;
+    out->attached = false;
+    out->soc_percent = -1;
+    if (!report) return false;
+
+    const char *pres_p = strstr(report, "present=");
+    const char *pen_p = strstr(report, "pen=");
+    const char *soc_p = strstr(report, "soc=");
+    if (!pres_p || !pen_p || !soc_p) return false;
+
+    char *end = NULL;
+    long pres = strtol(pres_p + 8, &end, 10);
+    if (end == pres_p + 8) return false;
+    long pen = strtol(pen_p + 4, &end, 10);
+    if (end == pen_p + 4) return false;
+    long soc = strtol(soc_p + 4, &end, 10);
+    if (end == soc_p + 4) return false;
+
+    out->present = (pres != 0);
+    out->attached = (out->present && pen != 0);
+    out->soc_percent = (soc >= 0 && soc <= 100) ? (int)soc : -1;
+    return out->present;
+}
+
+static inline bool opd2404_parse_semver3(const char *s, int out[3]) {
+    if (!s || !out) return false;
+    if (*s == 'v' || *s == 'V') ++s;
+    for (int i = 0; i < 3; ++i) {
+        if (*s < '0' || *s > '9') return false;
+        long val = 0;
+        while (*s >= '0' && *s <= '9') {
+            val = val * 10 + (*s - '0');
+            if (val > 999999) return false;
+            ++s;
+        }
+        out[i] = (int)val;
+        if (i < 2) {
+            if (*s != '.') return false;
+            ++s;
+        } else {
+            if (*s != '\0' && *s != '-' && *s != '+') return false;
+        }
+    }
+    return true;
+}
+
+/* 比较语义化版本号：a < b 返回 -1，a == b 返回 0，a > b 返回 1；格式无效返回 -2 */
+static inline int opd2404_compare_semver(const char *a, const char *b) {
+    int va[3], vb[3];
+    if (!opd2404_parse_semver3(a, va) || !opd2404_parse_semver3(b, vb)) return -2;
+    for (int i = 0; i < 3; ++i) {
+        if (va[i] < vb[i]) return -1;
+        if (va[i] > vb[i]) return 1;
+    }
+    return 0;
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */
