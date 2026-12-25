@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import zlib
 
 from installer import assemble, prebuilt
 from scripts import (
@@ -140,37 +141,55 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             subprocess.run([str(exe), "off"], env=env, check=True, stdout=subprocess.PIPE)
             self.assertEqual(state.read_text(encoding="utf-8").strip(), "0")
 
-            # 2. 1 秒自动定时到期后归零熄灯
-            subprocess.run([str(exe), "on", "60", "1"], env=env, check=True, stdout=subprocess.PIPE)
+            # 2. 1 秒自动定时到期后归零熄灯（校验真实耗时与超时上限）
+            t0 = time.monotonic()
+            subprocess.run([str(exe), "on", "60", "1"], env=env, check=True, stdout=subprocess.PIPE, timeout=5.0)
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.8)
             self.assertEqual(state.read_text(encoding="utf-8").strip(), "0")
 
-            # 3. 定时中收到 SIGINT / SIGTERM 立即唤醒并安全归零熄灯
+            # 3. 定时中收到 SIGINT / SIGTERM 立即唤醒并安全归零熄灯（带 try/finally 回收兜底）
             for sig in (signal.SIGINT, signal.SIGTERM):
                 proc = subprocess.Popen([str(exe), "on", "80", "30"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    if state.exists() and state.read_text(encoding="utf-8").strip() == "80":
-                        break
-                    time.sleep(0.05)
-                self.assertEqual(state.read_text(encoding="utf-8").strip(), "80")
-                proc.send_signal(sig)
-                rc = proc.wait(timeout=3.0)
-                proc.stdout.close()
-                proc.stderr.close()
-                self.assertEqual(rc, 0)
-                self.assertEqual(state.read_text(encoding="utf-8").strip(), "0")
+                try:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if state.exists() and state.read_text(encoding="utf-8").strip() == "80":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(state.read_text(encoding="utf-8").strip(), "80")
+                    proc.send_signal(sig)
+                    rc = proc.wait(timeout=3.0)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(state.read_text(encoding="utf-8").strip(), "0")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.stderr:
+                        proc.stderr.close()
 
             # 4. 提前关闭 stdout 读取端（SIGPIPE 场景）依然安全走完倒计时并归零
             r_fd, w_fd = os.pipe()
             os.close(r_fd)
+            t1 = time.monotonic()
             try:
                 proc = subprocess.Popen([str(exe), "on", "55", "1"], env=env, stdout=w_fd, stderr=subprocess.PIPE)
             finally:
                 os.close(w_fd)
-            rc = proc.wait(timeout=5.0)
-            proc.stderr.close()
-            self.assertEqual(rc, 0)
-            self.assertEqual(state.read_text(encoding="utf-8").strip(), "0")
+            try:
+                rc = proc.wait(timeout=5.0)
+                self.assertEqual(rc, 0)
+                self.assertGreaterEqual(time.monotonic() - t1, 0.8)
+                self.assertEqual(state.read_text(encoding="utf-8").strip(), "0")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                if proc.stderr:
+                    proc.stderr.close()
 
     def test_optional_components_e2e_stage_audit_compose_and_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,15 +234,34 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             prebuilt.extract_archive(archive, unpack_stage / "userland", kind="userland")
             base = struct.pack("<I16sI", 2, bytes(16), 0)
             assemble._compose_components(dict.fromkeys(assemble.TRUST, base), unpack_stage)
+            # 解析 NGPUADD2 归档校验条目路径、权限与解压载荷完整性
             addon = (unpack_stage / "addon.bin").read_bytes()
-            for expected_entry in (
-                b"bin/pad-powerd",
-                b"Library/LaunchDaemons/org.opd2404.powerd.plist",
-                b"bin/pad-torch",
-                b"bin/pad-rotated",
-                b"Library/LaunchAgents/org.opd2404.rotated.plist",
+            magic, n_entries, _, total_len = struct.unpack_from("<8sIIQ", addon, 0)
+            self.assertEqual(magic, b"NGPUADD2")
+            self.assertEqual(total_len, len(addon))
+            parsed = {}
+            pos = 24
+            for _ in range(n_entries):
+                nlen, mode, orig_len, comp_len = struct.unpack_from("<IIQQ", addon, pos)
+                pos += 24
+                ename = addon[pos:pos + nlen - 1].decode("utf-8")
+                pos += nlen + (-nlen % 8)
+                body = zlib.decompress(addon[pos:pos + comp_len])
+                self.assertEqual(len(body), orig_len)
+                pos += comp_len + (-comp_len % 8)
+                parsed[ename] = (mode, body)
+            self.assertEqual(pos, total_len)
+
+            for expected_entry, expected_mode in (
+                ("bin/pad-powerd", 0o755),
+                ("Library/LaunchDaemons/org.opd2404.powerd.plist", 0o644),
+                ("bin/pad-torch", 0o755),
+                ("bin/pad-rotated", 0o755),
+                ("Library/LaunchAgents/org.opd2404.rotated.plist", 0o644),
             ):
-                self.assertIn(expected_entry, addon)
+                self.assertIn(expected_entry, parsed)
+                self.assertEqual(parsed[expected_entry][0], expected_mode)
+                self.assertGreater(len(parsed[expected_entry][1]), 0)
 
             cache = (unpack_stage / "trustcache").read_bytes()
             count, _, _, _, offset = struct.unpack_from("<5I", cache)
