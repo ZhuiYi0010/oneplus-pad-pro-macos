@@ -219,8 +219,11 @@ if (-not $Action) {
     }
 }
 
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8:replace"
+
 Write-Host ""
-if ($Action -in @("install", "upgrade") -and -not $TabletWifi -and -not $LaunchWizard -and -not $DryRun) {
+if ($Action -in @("install", "upgrade") -and -not $DryRun) {
     $py = Find-Python -RequireCrypto
     if (-not $py) {
         Write-Host "校验完整发布包需要 Python 3.11 或更高版本及 cryptography。请在所用解释器中安装该依赖。" -ForegroundColor Red

@@ -22,12 +22,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install ARM64 cross-compiler
+      - name: Install ARM64 cross-compiler and host test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross dosfstools mtools
+      - name: Install Python test dependencies
+        run: python3 -m pip install --no-cache-dir cryptography
       - name: Check POSIX shell script syntax
-        run: sh -n boot/installer/init boot/installer/udhcpc.script scripts/pad_remote_boot.sh userland/boot-switch/android/pad-boot-switch.sh
+        run: |
+          sh -n boot/installer/init
+          sh -n boot/installer/udhcpc.script
+          sh -n scripts/pad_remote_boot.sh
+          sh -n userland/boot-switch/android/pad-boot-switch.sh
       - name: Check freestanding C/C++ headers
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c - <<'EOF'
@@ -38,6 +44,8 @@ jobs:
           #include "boot/handoff_policy.h"
           #include "boot/ui_assets.h"
           #include "userland/osk/OskPolicy.h"
+          #include "userland/wifi-service/WifiProfile.h"
+          #include "userland/wifi-service/DesktopGate.h"
           int main(void) { return 0; }
           EOF
           g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ - <<'EOF'
@@ -47,6 +55,8 @@ jobs:
           #include "boot/handoff_policy.h"
           #include "boot/ui_assets.h"
           #include "userland/osk/OskPolicy.h"
+          #include "userland/wifi-service/WifiProfile.h"
+          #include "userland/wifi-service/DesktopGate.h"
           int main() { return 0; }
           EOF
       - name: Cross-compile Stage 0 and static ARM64 installer binaries
@@ -55,8 +65,10 @@ jobs:
           test -s /tmp/stage0-out/stage0.bin
           aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static boot/installer/ui/pad_installer_ui.c -o /tmp/pad-installer-ui-arm64
           aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static userland/boot-switch/boot-switch.c -o /tmp/boot-switch-arm64
+          aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static boot/installer/f2fs_online_shrink.c -o /tmp/pad-f2fs-online-shrink-arm64
           test -s /tmp/pad-installer-ui-arm64
           test -s /tmp/boot-switch-arm64
+          test -s /tmp/pad-f2fs-online-shrink-arm64
       - name: Build and smoke-test tablet touch installer UI
         run: |
           gcc -std=c11 -O2 -Wall -Wextra -Werror boot/installer/ui/pad_installer_ui.c -o /tmp/pad-installer-ui

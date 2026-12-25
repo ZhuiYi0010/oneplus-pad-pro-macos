@@ -120,20 +120,52 @@ static uid_t console_owner(void)
     return stat("/dev/console", &st) ? (uid_t)-1 : st.st_uid;
 }
 
-static int bootstrap_agent(const char *domain, const char *agent)
+static int run_launchctl(const char *cmd, const char *arg1, const char *arg2)
 {
+    void (*prev)(int) = signal(SIGCHLD, SIG_DFL);
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        signal(SIGCHLD, prev);
+        return -1;
+    }
     if (!pid) {
-        execl("/bin/launchctl", "launchctl", "bootstrap", domain, agent, (char *)NULL);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        if (arg2) execl("/bin/launchctl", "launchctl", cmd, arg1, arg2, (char *)NULL);
+        else execl("/bin/launchctl", "launchctl", cmd, arg1, (char *)NULL);
         _exit(127);
     }
-    return 0;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            signal(SIGCHLD, prev);
+            return -1;
+        }
+    }
+    signal(SIGCHLD, prev);
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static int bootstrap_agent(const char *domain, const char *agent)
+{
+    const char *base = strrchr(agent, '/');
+    base = base ? base + 1 : agent;
+    size_t len = strlen(base);
+    if (len > 6 && !strcmp(base + len - 6, ".plist")) len -= 6;
+    char target[128];
+    snprintf(target, sizeof(target), "%s/%.*s", domain, (int)len, base);
+    if (run_launchctl("print", target, NULL) == 0) return 0;
+    if (run_launchctl("bootstrap", domain, agent) == 0) return 0;
+    return run_launchctl("print", target, NULL);
 }
 
 static void refresh_agent(void)
 {
-    static uid_t previous;
+    static uid_t previous = (uid_t)-1;
     static int osk_done, companion_done;
     uid_t uid = console_owner();
     // 登录窗口可能先后由多个系统账号持有，统一按同一会话处理。

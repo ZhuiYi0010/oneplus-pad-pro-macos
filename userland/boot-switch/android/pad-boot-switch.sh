@@ -8,7 +8,10 @@ fail() {
 }
 
 [ "$(id -u)" = 0 ] || fail "需要 root"
-case "$(getprop ro.product.model)" in
+model=$(getprop ro.product.vendor.model)
+[ -n "$model" ] || model=$(getprop ro.product.odm.model)
+[ -n "$model" ] || model=$(getprop ro.product.model)
+case "$model" in
     OPD2404|OPD2403) ;;
     *) fail "设备型号不支持" ;;
 esac

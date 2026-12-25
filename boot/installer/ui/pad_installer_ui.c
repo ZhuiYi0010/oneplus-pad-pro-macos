@@ -313,11 +313,15 @@ static void render_storage(void)
                           "Preserves Android apps and files; shrinks free F2FS space"),
                   g_st.keep_android && !g_st.f2fs_locked, !g_st.f2fs_locked, COL_SUCCESS);
 
+    const int erase_ready = !g_st.keep_android && (!g_st.f2fs_locked || g_st.erase_selected);
     draw_card_btn("mode_erase", 1560, 260, 1280, 260,
                   L("清空 Android 数据重新分盘", "Erase Android Data & Repartition"),
-                  L("清空 Android 用户数据并自由分配双系统容量（原厂系统仍保留）",
-                    "Wipes Android user data for a clean dual-boot partition layout"),
-                  !g_st.keep_android, 1, COL_AMBER);
+                  (g_st.f2fs_locked && !g_st.erase_selected)
+                      ? L("请轻触此卡片确认清空 Android 用户数据后再继续",
+                          "Tap this card to explicitly confirm wiping Android data")
+                      : L("清空 Android 用户数据并自由分配双系统容量（原厂系统仍保留）",
+                          "Wipes Android user data for a clean dual-boot partition layout"),
+                  erase_ready, 1, COL_AMBER);
 
     /* Visual capacity bar */
     int bar_x = sx(160), bar_y = sy(620), bar_w = sx(2680), bar_h = sy(120);
@@ -346,16 +350,20 @@ static void render_storage(void)
                   L("Android +16 GB", "Android +16 GB"), 0, g_st.android_gib < g_st.max_android_gib);
 
     draw_pill_btn("btn_back", 160, 1880, 360, 108, L("上一步", "Back"), 0, 1);
-    draw_pill_btn("btn_next", 2400, 1880, 440, 108, L("下一步", "Next"), 1, 1);
+    draw_pill_btn("btn_next", 2400, 1880, 440, 108, L("下一步", "Next"), 1,
+                  g_st.keep_android || !g_st.f2fs_locked || g_st.erase_selected);
 }
+
+static const char *const k_kb_rows[4][3] = {
+    { "qwertyuiop", "asdfghjkl", "zxcvbnm.-:" },
+    { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM_/@" },
+    { "1234567890", "!@#$%^&*()", "+=[]{}?,/:" },
+    { "`~'\"\\|;<>", "-_=+*&^%$", ".,?!@#()[]" }
+};
 
 static void render_virtual_keyboard(void)
 {
-    static const char *rows_lower[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm.-:" };
-    static const char *rows_upper[3] = { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM_/@" };
-    static const char *rows_sym[3]   = { "1234567890", "!@#$%^&*()", "+=[]{}?,/:" };
-    const char **rows = (g_st.kb_layer == KB_LAYER_UPPER) ? rows_upper
-                        : ((g_st.kb_layer == KB_LAYER_SYM) ? rows_sym : rows_lower);
+    const char *const *rows = k_kb_rows[(unsigned)g_st.kb_layer < 4U ? (unsigned)g_st.kb_layer : 0U];
 
     fill_rect_px(sx(80), sy(1180), sx(2840), sy(860), COL_SURFACE);
     draw_round_box_px(sx(80), sy(1180), sx(2840), sy(860), COL_SURFACE, COL_BORDER, COL_BG, 1);
@@ -377,7 +385,8 @@ static void render_virtual_keyboard(void)
     draw_pill_btn("kb_shift", 160, 1756, 360, 148,
                   g_st.kb_layer == KB_LAYER_UPPER ? "abc" : "ABC", 0, 1);
     draw_pill_btn("kb_sym", 550, 1756, 320, 148,
-                  g_st.kb_layer == KB_LAYER_SYM ? "abc" : "123/#", 0, 1);
+                  g_st.kb_layer == KB_LAYER_SYM ? "#+\\" : (g_st.kb_layer == KB_LAYER_SYM2 ? "abc" : "123/#"),
+                  0, 1);
     draw_pill_btn("kb_space", 900, 1756, 860, 148, L("空格", "Space"), 0, 1);
     draw_pill_btn("kb_bksp", 1790, 1756, 360, 148, L("退格", "Del"), 0, 1);
     draw_pill_btn("kb_clear", 2180, 1756, 280, 148, L("清空", "Clear"), 0, 1);
@@ -893,7 +902,8 @@ static void activate_button(const char *id)
         if (strcmp(id, "kb_shift") == 0) {
             g_st.kb_layer = (g_st.kb_layer == KB_LAYER_UPPER) ? KB_LAYER_LOWER : KB_LAYER_UPPER;
         } else if (strcmp(id, "kb_sym") == 0) {
-            g_st.kb_layer = (g_st.kb_layer == KB_LAYER_SYM) ? KB_LAYER_LOWER : KB_LAYER_SYM;
+            g_st.kb_layer = (g_st.kb_layer == KB_LAYER_SYM) ? KB_LAYER_SYM2
+                            : ((g_st.kb_layer == KB_LAYER_SYM2) ? KB_LAYER_LOWER : KB_LAYER_SYM);
         } else if (strcmp(id, "kb_space") == 0 && g_st.active_field != FIELD_USER && len + 1 < cap) {
             dst[len] = ' '; dst[len + 1] = '\0';
         } else if (strcmp(id, "kb_bksp") == 0 && len > 0) {
@@ -917,10 +927,7 @@ static void activate_button(const char *id)
                 emit_json(buf);
             }
         } else if (strncmp(id, "kb_c_", 5) == 0 && len + 1 < cap) {
-            static const char *rl[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm.-:" };
-            static const char *ru[3] = { "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM_/@" };
-            static const char *rs[3] = { "1234567890", "!@#$%^&*()", "+=[]{}?,/:" };
-            const char **rows = (g_st.kb_layer == KB_LAYER_UPPER) ? ru : ((g_st.kb_layer == KB_LAYER_SYM) ? rs : rl);
+            const char *const *rows = k_kb_rows[(unsigned)g_st.kb_layer < 4U ? (unsigned)g_st.kb_layer : 0U];
             int r = 0, c = 0;
             if (sscanf(id + 5, "%d_%d", &r, &c) == 2 && r >= 0 && r < 3 && c >= 0 && c < (int)strlen(rows[r])) {
                 char ch = rows[r][c];
@@ -1049,6 +1056,7 @@ static int apply_stdin_line(const char *line)
     if (json_get_int(line, "can_restore", &v)) g_st.can_restore = v;
     if (json_get_int(line, "keep_android", &v)) g_st.keep_android = v;
     if (json_get_int(line, "f2fs_locked", &v)) g_st.f2fs_locked = v;
+    if (json_get_int(line, "erase_selected", &v)) g_st.erase_selected = v;
     if (json_get_int(line, "android_gib", &v)) g_st.android_gib = v;
     if (json_get_int(line, "macos_gib", &v)) g_st.macos_gib = v;
     if (json_get_int(line, "min_android_gib", &v)) g_st.min_android_gib = v;
@@ -1144,42 +1152,65 @@ int main(int argc, char **argv)
         }
     } else {
 #if defined(__linux__)
-        int ev_fds[8];
-        int ev_min_x[8], ev_max_x[8], ev_min_y[8], ev_max_y[8];
+        enum { MAX_EV_DEVS = 16, MAX_MT_SLOTS = 10 };
+        struct ev_dev {
+            int fd;
+            int idx;
+            int min_x, max_x, min_y, max_y;
+            int cur_slot;
+            int primary_slot;
+            int active_mask;
+            int multi_cancel;
+            int last_x, last_y, touch_down;
+        } devs[MAX_EV_DEVS];
         int ev_cnt = 0;
-        for (int i = 0; i < 32 && ev_cnt < 8; ++i) {
+        int scan_ticks = 0;
+
+        /* 启动与运行期间按需扫描输入节点，覆盖独立 VolDown/Power 节点及晚于 fb0 就绪的触摸屏 */
+        auto_scan_begin:;
+        for (int i = 0; i < 32 && ev_cnt < MAX_EV_DEVS; ++i) {
+            int already = 0;
+            for (int k = 0; k < ev_cnt; ++k) {
+                if (devs[k].idx == i) { already = 1; break; }
+            }
+            if (already) continue;
             char path[32];
             snprintf(path, sizeof(path), "/dev/input/event%d", i);
             int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0) continue;
             struct input_absinfo ax = {0}, ay = {0};
+            struct ev_dev d;
+            memset(&d, 0, sizeof(d));
+            d.fd = fd;
+            d.idx = i;
+            d.primary_slot = -1;
+            d.last_x = d.last_y = -1;
             if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) == 0 && ax.maximum > ax.minimum &&
                 ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) == 0 && ay.maximum > ay.minimum) {
-                ev_fds[ev_cnt] = fd;
-                ev_min_x[ev_cnt] = ax.minimum; ev_max_x[ev_cnt] = ax.maximum;
-                ev_min_y[ev_cnt] = ay.minimum; ev_max_y[ev_cnt] = ay.maximum;
-                ++ev_cnt;
+                d.min_x = ax.minimum; d.max_x = ax.maximum;
+                d.min_y = ay.minimum; d.max_y = ay.maximum;
+                devs[ev_cnt++] = d;
             } else if (ioctl(fd, EVIOCGABS(ABS_X), &ax) == 0 && ax.maximum > ax.minimum &&
                        ioctl(fd, EVIOCGABS(ABS_Y), &ay) == 0 && ay.maximum > ay.minimum) {
-                ev_fds[ev_cnt] = fd;
-                ev_min_x[ev_cnt] = ax.minimum; ev_max_x[ev_cnt] = ax.maximum;
-                ev_min_y[ev_cnt] = ay.minimum; ev_max_y[ev_cnt] = ay.maximum;
-                ++ev_cnt;
+                d.min_x = ax.minimum; d.max_x = ax.maximum;
+                d.min_y = ay.minimum; d.max_y = ay.maximum;
+                devs[ev_cnt++] = d;
             } else {
                 unsigned long keybits[(KEY_MAX + 1) / (8 * sizeof(long)) + 1] = {0};
+                const int bpw = (int)(8 * sizeof(long));
                 if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybits)), keybits) >= 0 &&
-                    ((keybits[KEY_VOLUMEUP / (8 * sizeof(long))] >> (KEY_VOLUMEUP % (8 * sizeof(long)))) & 1UL)) {
-                    ev_fds[ev_cnt] = fd;
-                    ev_min_x[ev_cnt] = ev_max_x[ev_cnt] = ev_min_y[ev_cnt] = ev_max_y[ev_cnt] = 0;
-                    ++ev_cnt;
+                    (((keybits[KEY_VOLUMEUP / bpw] >> (KEY_VOLUMEUP % bpw)) & 1UL) ||
+                     ((keybits[KEY_VOLUMEDOWN / bpw] >> (KEY_VOLUMEDOWN % bpw)) & 1UL) ||
+                     ((keybits[KEY_POWER / bpw] >> (KEY_POWER % bpw)) & 1UL))) {
+                    devs[ev_cnt++] = d;
                 } else {
                     close(fd);
                 }
             }
         }
+        if (scan_ticks > 0) goto after_rescan;
 
-        struct pollfd pfds[9];
-        int last_x = -1, last_y = -1, touch_down = 0;
+        struct pollfd pfds[MAX_EV_DEVS + 1];
         char inbuf[4096];
         size_t inlen = 0;
         fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
@@ -1188,13 +1219,20 @@ int main(int argc, char **argv)
             pfds[0].fd = STDIN_FILENO;
             pfds[0].events = POLLIN;
             for (int i = 0; i < ev_cnt; ++i) {
-                pfds[i + 1].fd = ev_fds[i];
+                pfds[i + 1].fd = devs[i].fd;
                 pfds[i + 1].events = POLLIN;
             }
-            if (poll(pfds, (nfds_t)(ev_cnt + 1), 250) < 0) {
+            int pr = poll(pfds, (nfds_t)(ev_cnt + 1), 250);
+            if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
+            if (++scan_ticks >= 4) {
+                scan_ticks = 1;
+                goto auto_scan_begin;
+            }
+            after_rescan:;
+            if (pr == 0) continue;
             if (pfds[0].revents & POLLIN) {
                 ssize_t n = read(STDIN_FILENO, inbuf + inlen, sizeof(inbuf) - 1 - inlen);
                 if (n <= 0) break;
@@ -1214,24 +1252,47 @@ int main(int argc, char **argv)
 
             for (int i = 0; i < ev_cnt; ++i) {
                 if (!(pfds[i + 1].revents & POLLIN)) continue;
+                struct ev_dev *d = &devs[i];
                 struct input_event ev;
-                while (read(ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                    if (ev.type == EV_ABS && ev_max_x[i] > ev_min_x[i]) {
-                        if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
-                            last_x = (int)((long long)(ev.value - ev_min_x[i]) * g_cv.w / (ev_max_x[i] - ev_min_x[i]));
+                while (read(d->fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type == EV_ABS && d->max_x > d->min_x) {
+                        if (ev.code == ABS_MT_SLOT) {
+                            d->cur_slot = (ev.value >= 0 && ev.value < MAX_MT_SLOTS) ? ev.value : 0;
+                        } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
+                            if (ev.code == ABS_X || d->primary_slot < 0 || d->cur_slot == d->primary_slot) {
+                                d->last_x = (int)((long long)(ev.value - d->min_x) * g_cv.w / (d->max_x - d->min_x));
+                            }
                         } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
-                            last_y = (int)((long long)(ev.value - ev_min_y[i]) * g_cv.h / (ev_max_y[i] - ev_min_y[i]));
+                            if (ev.code == ABS_Y || d->primary_slot < 0 || d->cur_slot == d->primary_slot) {
+                                d->last_y = (int)((long long)(ev.value - d->min_y) * g_cv.h / (d->max_y - d->min_y));
+                            }
                         } else if (ev.code == ABS_MT_TRACKING_ID) {
-                            if (ev.value >= 0) touch_down = 1;
-                            else if (touch_down && last_x >= 0 && last_y >= 0) {
-                                touch_down = 0;
-                                handle_tap_px(last_x, last_y);
+                            int bit = (d->cur_slot >= 0 && d->cur_slot < MAX_MT_SLOTS) ? (1 << d->cur_slot) : 1;
+                            if (ev.value >= 0) {
+                                if (d->active_mask == 0) {
+                                    d->primary_slot = d->cur_slot;
+                                    d->multi_cancel = 0;
+                                    d->touch_down = 1;
+                                } else if (d->cur_slot != d->primary_slot) {
+                                    d->multi_cancel = 1;
+                                }
+                                d->active_mask |= bit;
+                            } else {
+                                d->active_mask &= ~bit;
+                                if (d->active_mask == 0) {
+                                    int fire = d->touch_down && !d->multi_cancel && d->last_x >= 0 && d->last_y >= 0;
+                                    d->touch_down = 0;
+                                    d->primary_slot = -1;
+                                    d->multi_cancel = 0;
+                                    if (fire) handle_tap_px(d->last_x, d->last_y);
+                                }
                             }
                         }
                     } else if (ev.type == EV_KEY && ev.value == 0) {
-                        if (ev.code == BTN_TOUCH && touch_down && last_x >= 0 && last_y >= 0) {
-                            touch_down = 0;
-                            handle_tap_px(last_x, last_y);
+                        if (ev.code == BTN_TOUCH && d->active_mask == 0 && d->touch_down && !d->multi_cancel &&
+                            d->last_x >= 0 && d->last_y >= 0) {
+                            d->touch_down = 0;
+                            handle_tap_px(d->last_x, d->last_y);
                         } else if (ev.code == KEY_VOLUMEUP && g_btn_count > 0) {
                             g_st.focus_idx = (g_st.focus_idx + g_btn_count - 1) % g_btn_count;
                             render_all();
@@ -1242,13 +1303,16 @@ int main(int argc, char **argv)
                             activate_button(g_btns[g_st.focus_idx].id);
                         }
                     } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 1) {
-                        touch_down = 1;
+                        if (d->active_mask == 0) {
+                            d->multi_cancel = 0;
+                            d->touch_down = 1;
+                        }
                     }
                 }
             }
         }
 done:
-        for (int i = 0; i < ev_cnt; ++i) close(ev_fds[i]);
+        for (int i = 0; i < ev_cnt; ++i) close(devs[i].fd);
 #endif
     }
 

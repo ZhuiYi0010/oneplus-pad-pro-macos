@@ -8,7 +8,9 @@ fail() { echo "caihong: $*" >&2; exit 1; }
 digest() { sum=$(sha256sum "$1") || return 1; printf '%s\n' "${sum%% *}"; }
 verified() { [ "$(digest "$1")" = "$2" ] || fail "SHA-256 mismatch on $1"; }
 
-model=$(getprop ro.product.model)
+model=$(getprop ro.product.vendor.model)
+[ -n "$model" ] || model=$(getprop ro.product.odm.model)
+[ -n "$model" ] || model=$(getprop ro.product.model)
 case "$model" in OPD2404|OPD2403) ;; *) fail "unsupported tablet model: $model" ;; esac
 if [ -n "${EXPECTED_SERIAL:-}" ]; then
     [ "$(getprop ro.serialno)" = "$EXPECTED_SERIAL" ] || fail 'tablet serial mismatch'

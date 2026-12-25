@@ -826,8 +826,8 @@ def mount_super_partition_ro(super_dev: Path, partition_name: str, *,
         runner(["dmsetup", "create", "--readonly", dm_name], input=table, text=True, check=True,
                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         created = True
-        for fs_type in ("erofs", "ext4"):
-            res = runner(["mount", "-t", fs_type, "-o", "ro", str(dm_node), str(mnt)],
+        for fs_type, opts in (("erofs", "ro"), ("ext4", "ro,noload")):
+            res = runner(["mount", "-t", fs_type, "-o", opts, str(dm_node), str(mnt)],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if res.returncode == 0:
                 mounted = True

@@ -14,7 +14,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer import baseline
+from installer import baseline, device_firmware, host
 from installer.layout import CFG, MIN_SECTORS, SECTOR
 sys.path.insert(0, str(ROOT / "scripts"))
 from pad_device_identity import (
@@ -36,8 +36,8 @@ def adb_shell(serial, command, timeout=15):
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
-def adb_root_bytes(serial, command, timeout=30):
-    wrapped = f'PATH="$PATH:/debug_ramdisk" su -c {json.dumps(command)}'
+def adb_root_bytes(serial, command, su="/debug_ramdisk/su", timeout=30):
+    wrapped = host.root_command(su, command)
     result = subprocess.run(
         ["adb", "-s", serial, "exec-out", wrapped],
         capture_output=True,
@@ -88,7 +88,7 @@ def main():
     props_cmd = (
         "for k in ro.product.model ro.product.vendor.model ro.product.device ro.boot.serialno "
         "ro.boot.prjname ro.boot.project_name ro.separate.soft "
-        "ro.boot.slot_suffix ro.boot.flash.locked ro.soc.model "
+        "ro.boot.slot_suffix ro.boot.slot ro.boot.flash.locked ro.boot.vbmeta.device_state ro.soc.model "
         "ro.build.display.id persist.adb.wifi.guid; do "
         "printf '%s=%s\\n' \"$k\" \"$(getprop $k)\"; done"
     )
@@ -103,30 +103,31 @@ def main():
 
     hardware = baseline.android_hardware(props)
     model = hardware["model"] or ""
-    if args.save and (model not in allowed or model not in CFG["supported_models"]
-                      or (hardware["project_id"] and hardware["project_id"] not in CFG["supported_project_ids"])):
-        raise SystemExit("Cannot bind a tablet without a supported model and matching project evidence")
     device = props.get("ro.product.device", "")
-    unlocked = props.get("ro.boot.flash.locked") == "0"
-    slot = props.get("ro.boot.slot_suffix", "")
+    unlocked = baseline.flash_unlocked(props.items())
+    slot = props.get("ro.boot.slot_suffix", "") or props.get("ro.boot.slot", "")
 
     _, meminfo, _ = adb_shell(serial, "head -n 3 /proc/meminfo")
     ram_gib = parse_ram_gib(meminfo)
 
-    _, root_id, _ = adb_shell(serial, 'su -c "id -u" 2>/dev/null || echo no-root')
-    has_root = root_id.strip() == "0"
+    su_bin = host.detect_android_su(lambda c: adb_shell(serial, c)[1])
+    has_root = su_bin is not None
 
     storage_info = {}
     fdt_info = None
+    fdt_bytes = b""
     if has_root:
         rc_blk, blk_out, _ = adb_shell(
             serial,
-            'su -c "ud=\\$(basename \\"\\$(readlink -f /dev/block/by-name/userdata)\\"); '
-            'cat /sys/class/block/sda/queue/logical_block_size; '
-            'cat /sys/class/block/sda/size; '
-            'cat /sys/class/block/\\$ud/start; '
-            'cat /sys/class/block/\\$ud/size; '
-            'printf \'%s\\n\' \\"\\$ud\\""',
+            host.root_command(
+                su_bin,
+                'ud=$(basename "$(readlink -f /dev/block/by-name/userdata)"); '
+                'cat /sys/class/block/sda/queue/logical_block_size; '
+                'cat /sys/class/block/sda/size; '
+                'cat /sys/class/block/$ud/start; '
+                'cat /sys/class/block/$ud/size; '
+                'printf "%s\\n" "$ud"',
+            ),
         )
         if rc_blk == 0:
             lines = [x.strip() for x in blk_out.splitlines() if x.strip()]
@@ -144,39 +145,48 @@ def main():
                     "userdata_first_lba": first_lba,
                     "userdata_last_lba": last_lba,
                 }
-        rc_fdt, fdt_bytes, _ = adb_root_bytes(serial, "cat /sys/firmware/fdt")
+        rc_fdt, fdt_bytes, _ = adb_root_bytes(serial, "cat /sys/firmware/fdt", su=su_bin)
         if rc_fdt == 0 and fdt_bytes.startswith(b"\xd0\x0d\xfe\xed"):
+            fdt_root = dict(device_firmware._iter_fdt_nodes(fdt_bytes)).get("/", {})
+            resolved_prj = device_firmware.resolve_project(
+                "pad.project_id=" + str(hardware["project_id"] or ""), fdt_root
+            )
+            if resolved_prj:
+                hardware["project_id"] = resolved_prj
             fdt_sha = hashlib.sha256(fdt_bytes).hexdigest()
             fdt_info = {
                 "bytes": len(fdt_bytes),
                 "sha256": fdt_sha,
                 "markers": detect_panel_nodes(fdt_bytes),
             }
-            if args.save:
-                diag_dir = ROOT / "out/root-diagnosis"
-                diag_dir.mkdir(parents=True, exist_ok=True)
-                fdt_path = diag_dir / "stock-fdt.bin"
-                fdt_path.write_bytes(fdt_bytes)
-                ev = ensure_evidence_dir() / "root-access.json"
-                ev.write_text(
-                    json.dumps(
-                        {
-                            "observed_at": datetime.now(timezone.utc).isoformat(),
-                            "device": model,
-                            "adb_serial": serial,
-                            "captures": {
-                                "stock-fdt": {
-                                    "file": str(fdt_path.relative_to(ROOT)).replace("\\", "/"),
-                                    "bytes": len(fdt_bytes),
-                                    "sha256": fdt_sha,
-                                }
-                            },
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
+    if args.save and (model not in allowed or model not in CFG["supported_models"]
+                      or (hardware["project_id"] and hardware["project_id"] not in CFG["supported_project_ids"])):
+        raise SystemExit("Cannot bind a tablet without a supported model and matching project evidence")
+    if args.save and fdt_info and fdt_bytes:
+        diag_dir = ROOT / "out/root-diagnosis"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        fdt_path = diag_dir / "stock-fdt.bin"
+        fdt_path.write_bytes(fdt_bytes)
+        ev = ensure_evidence_dir() / "root-access.json"
+        ev.write_text(
+            json.dumps(
+                {
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "device": model,
+                    "adb_serial": serial,
+                    "captures": {
+                        "stock-fdt": {
+                            "file": str(fdt_path.relative_to(ROOT)).replace("\\", "/"),
+                            "bytes": len(fdt_bytes),
+                            "sha256": fdt_info["sha256"],
+                        }
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     board_ud = read_board_userdata()
     warnings = []

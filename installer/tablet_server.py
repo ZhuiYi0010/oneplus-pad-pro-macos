@@ -56,7 +56,24 @@ def _destination(path, offset, size):
             yield out
 
 
-def receive(reader, path, size, digest, *, offset=None, ready=None):
+RECEIVE_IDLE_TIMEOUT = 300.0
+
+
+def _read_with_idle_timeout(reader, n, timeout=RECEIVE_IDLE_TIMEOUT):
+    """在 POSIX 真实文件描述符上启用无进展空闲超时，防止主机停发导致事务锁长期挂起。"""
+    if os.name == "posix" and timeout and timeout > 0 and hasattr(reader, "fileno"):
+        try:
+            fd = reader.fileno()
+        except (OSError, ValueError, AttributeError):
+            fd = None
+        if isinstance(fd, int) and fd >= 0:
+            ready, _, _ = select.select([fd], [], [], timeout)
+            if not ready:
+                raise TimeoutError("USB 接收数据空闲超时")
+    return reader.read(n)
+
+
+def receive(reader, path, size, digest, *, offset=None, ready=None, idle_timeout=RECEIVE_IDLE_TIMEOUT):
     if size < 0 or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("文件大小或 SHA-256 格式无效")
     with _destination(path, offset, size) as out:
@@ -66,7 +83,7 @@ def receive(reader, path, size, digest, *, offset=None, ready=None):
         remaining = size
         failure = None
         while remaining:
-            chunk = reader.read(min(CHUNK, remaining))
+            chunk = _read_with_idle_timeout(reader, min(CHUNK, remaining), timeout=idle_timeout)
             if not chunk:
                 raise EOFError("接收文件中断")
             remaining -= len(chunk)

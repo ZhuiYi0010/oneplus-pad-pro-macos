@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from typing import Protocol
 
@@ -388,15 +389,25 @@ def _external_gpt_plan(t, folder, record):
     return before, target
 
 
+def _say(*parts, sep=" "):
+    text = sep.join(str(p) for p in parts)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe)
+
+
 def cmd_recover_gpt(t, opts):
     folder = Path(_opt(opts, "backup"))
     with work_lock(folder):
         record = json.loads((folder / "transaction.json").read_bytes())
         _need(isinstance(record, dict), "外置事务格式错误")
         before, target = _external_gpt_plan(t, folder, record)
-        print(f"已核对 {record['action']} 的中间状态，目标为 {detect_layout(target)}，不会继续安装或清除")
+        _say(f"已核对 {record['action']} 的中间状态，目标为 {detect_layout(target)}，不会继续安装或清除")
         if not _opt(opts, "execute", False):
-            print("只读预览，未写入分区表")
+            _say("只读预览，未写入分区表")
             return target
         _need(_external_gpt_plan(t, folder, record) == (before, target), "恢复期间磁盘状态发生变化")
         _apply(t, before, target, mixed_only=True)
@@ -405,7 +416,7 @@ def cmd_recover_gpt(t, opts):
             save_json(folder / "transaction.json", record)
         except OSError as exc:
             raise RuntimeError("GPT 已回读并刷新，电脑记录保存失败，请核对双表后再操作") from exc
-        print("已提交并复核两份 GPT，请继续核对分区和引导状态")
+        _say("已提交并复核两份 GPT，请继续核对分区和引导状态")
         return target
 
 
@@ -582,7 +593,7 @@ class _Transaction:
     def confirmed(self):
         if "complete" not in self.state.completed_steps:
             return self.finish()  # A legacy slot outcome was just repaired.
-        print(self.operation, "上次事务已完成，已复核分区表和引导文件，未重复写入")
+        _say(self.operation, "上次事务已完成，已复核分区表和引导文件，未重复写入")
         return self.state
 
     def check_outputs(self, esp_hash):
@@ -593,8 +604,8 @@ class _Transaction:
 
     def finish(self):
         self.step("complete", lambda: None)
-        with suppress(OSError):
-            print(self.operation, "完成")
+        with suppress(OSError, UnicodeEncodeError):
+            _say(self.operation, "完成")
         return self.state
 
 

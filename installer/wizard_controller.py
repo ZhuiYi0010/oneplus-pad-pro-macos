@@ -212,7 +212,7 @@ class WizardController:
                 maximum = min(maximum, (volume.total_bytes - padding) // GIB)
             self.keep_limits = (max(self.erase_limits[0], math.ceil(safe.min_android_bytes / GIB)), maximum)
             self.android = math.ceil(safe.default_android_bytes / GIB)
-        except f2fs_shrink.F2fsMetadataLockedError:
+        except (f2fs_shrink.F2fsMetadataLockedError, f2fs_shrink.F2fsInsufficientSpaceError):
             self.locked = True
             self.android = 128 if sectors * layout.SECTOR >= 400 * GIB else 64
         self.keep = not self.locked
@@ -244,6 +244,7 @@ class WizardController:
             self.scan()
             return
         self.show("storage", keep_android=int(self.keep), f2fs_locked=int(self.locked),
+                  erase_selected=int(self.erase_selected),
                   android_gib=self.android, macos_gib=self.macos, min_android_gib=low,
                   max_android_gib=high, used_android_gib=self.used)
 

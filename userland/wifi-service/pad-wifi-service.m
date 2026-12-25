@@ -647,16 +647,10 @@ static BOOL migration_allowed(CWInterface *iface, int baseline, int installer)
     int current = -1;
     if (!iface || !iface.powerOn || iface.ssidData.length || baseline < 0) return NO;
     if (installer) {
-        // Forgetting an absent/disconnected network need not cause an ioctl.
-        // Once a desktop can edit profiles, leave the choice to the user.
-        uid_t uid = 0;
-        gid_t gid = 0;
-        CFStringRef user = SCDynamicStoreCopyConsoleUser(NULL, &uid, &gid);
-        BOOL desktop = user && uid >= 501 && !CFEqual(user, CFSTR("loginwindow")) &&
-                       !CFEqual(user, CFSTR("_mbsetupuser"));
-        if (user) CFRelease(user);
+        // 一旦桌面门控开放或驱动出现过任意人工操作计数，即把网络选择权完整交还给用户；
+        // 默认自动登录进入桌面但门控尚未交接且零操作时，仍允许完成首启凭据导入。
         int handedOff = 0;
-        if (desktop || baseline != 0 ||
+        if (baseline != 0 ||
             read_sysctl_int("machdep.opd2404_wifi_power_explicit", &handedOff) != 0 || handedOff) return NO;
     }
     return read_sysctl_int("machdep.opd2404_wifi_operation", &current) == 0 && current == baseline;
@@ -855,8 +849,10 @@ static int cmd_join(const char *profile_path)
         enum saved_state st = canObserve ?
             provision_known_network(&prof, iface, initialOperation, installer_seed) : kSavedPreserved;
         if (st == kSavedUnavailable) {
-            // System.keychain may still be initializing on first boot; retry once after 10s.
+            // System.keychain 或 CoreWLAN 接口在首启瞬间可能尚未发布；等待 10s 后重新查询接口再试一次。
             sleep(10);
+            bsdName = CFBridgingRelease(copy_wifi_bsd_name());
+            iface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:bsdName];
             st = provision_known_network(&prof, iface, initialOperation, installer_seed);
         }
         fprintf(stdout, "pad-wifi-service join: known-network state=%s\n",

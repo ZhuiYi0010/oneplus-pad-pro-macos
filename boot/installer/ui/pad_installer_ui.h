@@ -33,7 +33,8 @@ enum pad_ui_lang {
 enum pad_ui_kb_layer {
     KB_LAYER_LOWER = 0,
     KB_LAYER_UPPER = 1,
-    KB_LAYER_SYM   = 2
+    KB_LAYER_SYM   = 2,
+    KB_LAYER_SYM2  = 3
 };
 
 enum pad_ui_input_field {
@@ -83,6 +84,7 @@ struct pad_ui_state {
     char action[32];
     int  keep_android;
     int  f2fs_locked;
+    int  erase_selected;
     int  android_gib;
     int  macos_gib;
     int  min_android_gib;

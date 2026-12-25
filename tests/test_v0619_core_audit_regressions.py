@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""v0.6.19 双引擎核心审查回归测试：覆盖安装主路径、首启 Wi-Fi/OSK、F2FS 下界、三方 ROM 与窄编码容错。"""
+
+import ast
+import io
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from installer import baseline, executor, f2fs_shrink as fs, host, layout
+from installer.wizard_controller import WizardController
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class CoreAuditRegressionTests(unittest.TestCase):
+    def test_pad_install_host_usb_does_not_clobber_raw_userdata_var(self):
+        # Gemini-R1-01: 确保 prepare_encrypted_userdata_online 中 host-usb 循环不再覆写 raw 块设备变量
+        src = (ROOT / "scripts/pad_install.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "prepare_encrypted_userdata_online")
+        for node in ast.walk(fn):
+            if isinstance(node, ast.For):
+                for inner in ast.walk(node):
+                    if isinstance(inner, ast.Assign):
+                        for tgt in inner.targets:
+                            if isinstance(tgt, ast.Name) and tgt.id == "raw":
+                                self.fail("for 循环内覆写了外层 userdata 块设备路径变量 raw")
+
+    def test_baseline_allows_third_party_marketing_name_but_rejects_model_conflict(self):
+        # Gemini-R1-05: 第三方魔改 ColorOS 15 ROM 将 ro.product.model 改为营销名时采纳 vendor 型号
+        hw = baseline.android_hardware({
+            "ro.product.model": "OnePlus Pad Pro",
+            "ro.product.vendor.model": "OPD2404",
+            "ro.soc.model": "SM8650",
+        })
+        self.assertEqual(hw["model"], "OPD2404")
+        # 仍严格拦截跨硬件型号混刷冲突
+        with self.assertRaises(ValueError):
+            baseline.android_hardware({"ro.product.model": "OPD2404", "ro.product.vendor.model": "OPD2403"})
+        with self.assertRaises(ValueError):
+            baseline.android_hardware({"ro.product.model": "PJD110", "ro.product.vendor.model": "OPD2404"})
+
+    def test_detect_android_su_supports_magisk_ksu_apatch_paths(self):
+        # Gemini-R1-10: 覆盖常见 Magisk/KSU/APatch su 路径
+        self.assertIn("/data/adb/ksu/bin/su", host.ANDROID_SU_CANDIDATES)
+        self.assertIn("/data/adb/ap/bin/su", host.ANDROID_SU_CANDIDATES)
+        self.assertIn("/sbin/su", host.ANDROID_SU_CANDIDATES)
+        detected = host.detect_android_su(lambda cmd: "0" if cmd.startswith("/data/adb/ksu/bin/su ") else "2000")
+        self.assertEqual(detected, "/data/adb/ksu/bin/su")
+
+    def test_f2fs_online_resize_checks_post_rounding_minimum_bound(self):
+        # Codex-R1-05: 按 F2FS 区段向下取整后若低于安全下界，必须抛出 F2fsInsufficientSpaceError
+        sb = {"block_count": (100 << 30) // 4096 + 100, "log_blocks_per_seg": 9, "segs_per_sec": 32}
+        # 区段大小 = 512 * 32 = 16384 块 = 64 MiB；目标 32 GiB，向下取整后少于 32 GiB（含余量）
+        target = 32 << 30
+        with self.assertRaises(fs.F2fsInsufficientSpaceError):
+            fs.compute_online_resize_blocks(sb, target, min_bytes=target)
+        # 目标留有 64 MiB 以上区段余地时正常返回
+        blocks = fs.compute_online_resize_blocks(sb, target + (64 << 20), min_bytes=target)
+        self.assertIsNotNone(blocks)
+
+    def test_wizard_allows_erase_mode_when_keep_space_insufficient(self):
+        # Codex-R1-07 + Gemini-R1-07: 保留空间不足时应进入存储页禁用保留，且未显式点击清空前 erase_selected=0
+        import json
+        out = io.StringIO()
+        info = dict(
+            model="OPD2404", ram_gib=16, total_sectors=123_786_240,
+            userdata_first_lba=layout.START, last_usable_lba=123_786_234,
+            unlocked=True, current_slot="a", layout="stock",
+            ota_snapshot_pending=False, ota_snapshot_unknown=False,
+        )
+        vol = fs.F2fsVolumeInfo("/dev/sda14", 4096, 1000, 400 << 30, 390 << 30, 1000, 999, 1)
+        ctrl = WizardController(
+            out,
+            device_info=lambda: info,
+            probe=lambda _p: vol,
+            bounds=lambda *_a, **_kw: (_ for _ in ()).throw(fs.F2fsInsufficientSpaceError("space")),
+        )
+        ctrl.info = info
+        ctrl.storage()
+        sent = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        storage_msgs = [m for m in sent if m.get("screen") == "storage"]
+        self.assertTrue(storage_msgs)
+        self.assertEqual(storage_msgs[-1]["f2fs_locked"], 1)
+        self.assertEqual(storage_msgs[-1]["keep_android"], 0)
+        self.assertEqual(storage_msgs[-1]["erase_selected"], 0)
+
+    def test_executor_say_survives_cp1252_stdout(self):
+        # Codex-R1-10: 模拟 cp1252 窄代码页输出中文不抛出 UnicodeEncodeError
+        buf = io.BytesIO()
+        narrow = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        with patch("sys.stdout", narrow):
+            executor._say("已核对 install 的中间状态")
+            narrow.flush()
+        self.assertIn(b"install", buf.getvalue())
+
+    def test_wifi_osk_bootd_and_ui_source_contracts(self):
+        # Gemini-R1-02 + Codex-R1-08: 首启迁移不因自动登录桌面无条件拒绝，重试重新查询接口
+        wifi_src = (ROOT / "userland/wifi-service/pad-wifi-service.m").read_text(encoding="utf-8")
+        self.assertNotIn("if (desktop || baseline != 0", wifi_src)
+        self.assertGreaterEqual(wifi_src.count("copy_wifi_bsd_name()"), 3)
+
+        # Gemini-R1-03: bootd 等待 launchctl 退出状态
+        bootd_src = (ROOT / "userland/boot-switch/boot-switch.c").read_text(encoding="utf-8")
+        self.assertIn("waitpid(pid, &status, 0)", bootd_src)
+        self.assertIn('run_launchctl("print", target, NULL)', bootd_src)
+
+        # Gemini-R1-08: pad-osk 尊重用户主动点击隐藏
+        osk_src = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
+        self.assertIn("ManualHidden", osk_src)
+
+        # Gemini-R1-04 + Codex-R1-13 + Codex-R1-14: UI 含 VolDown/Power 匹配、多点槽隔离与第二符号层
+        ui_src = (ROOT / "boot/installer/ui/pad_installer_ui.c").read_text(encoding="utf-8")
+        self.assertIn("KEY_VOLUMEDOWN / bpw", ui_src)
+        self.assertIn("KEY_POWER / bpw", ui_src)
+        self.assertIn("ABS_MT_SLOT", ui_src)
+        self.assertIn("KB_LAYER_SYM2", ui_src)
+
+
+if __name__ == "__main__":
+    unittest.main()

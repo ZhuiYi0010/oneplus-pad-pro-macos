@@ -79,10 +79,31 @@ static unsigned coverCount(void) {
     return count;
 }
 
+static bool manualHiddenPref(void) {
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    Boolean valid = false;
+    Boolean hidden = CFPreferencesGetAppBooleanValue(CFSTR("ManualHidden"), CFSTR(APP_ID), &valid);
+    return valid && hidden;
+}
+
+static void setManualHiddenPref(bool hidden) {
+    CFPreferencesSetAppValue(CFSTR("ManualHidden"), hidden ? kCFBooleanTrue : NULL, CFSTR(APP_ID));
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+}
+
 static void reconcile(void) {
     if (!gRunning) return;
+    const bool hadKeyboard = gPolicy.lastHasKeyboard;
+    const bool wasInit = gPolicy.initialized;
     PadOskDecision d = opd2404_osk_evaluate(&gPolicy, coverCount(), gExternalCount, gUa.isEnabled(),
                                            gUa.switchControl && gUa.switchControl());
+    if (wasInit && hadKeyboard != d.hasKeyboard) {
+        setManualHiddenPref(false);
+    }
+    if (d.action == PAD_OSK_SHOW && strcmp(d.reason, "closed-without-keyboard") == 0 && manualHiddenPref()) {
+        note("manual-hidden");
+        return;
+    }
     if (d.action != PAD_OSK_NONE) gUa.setEnabled(d.action == PAD_OSK_SHOW, false, true, true);
     note(d.reason);
 }
@@ -229,6 +250,7 @@ int main(int argc, char **argv) {
         if (!ready && !probe) return 1;
         if (toggle) {
             bool cur = gUa.isEnabled();
+            setManualHiddenPref(cur);
             gUa.setEnabled(!cur, false, true, true);
             return 0;
         }

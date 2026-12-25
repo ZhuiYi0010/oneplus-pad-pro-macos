@@ -503,11 +503,19 @@ def supported_soc(value):
     return not value or bool(re.fullmatch(r"SM8650(?:-[A-Z]{2})?", str(value).strip().upper()))
 
 
+_KNOWN_MARKETING_NAMES = frozenset({"oneplus pad pro", "oneplus pad 2"})
+
+
 def android_hardware(props):
     """Reject conflicting identifiers before selecting a firmware or storage profile."""
-    models = [props[k].strip() for k in ("ro.product.model", "ro.product.vendor.model") if props.get(k)]
-    if len(set(models)) > 1:
-        raise ValueError("Android 产品与厂商机型不一致")
+    prod_model = (props.get("ro.product.model") or "").strip()
+    vendor_model = (props.get("ro.product.vendor.model") or "").strip()
+    if prod_model and vendor_model and prod_model != vendor_model:
+        # 第三方精简/魔改 ColorOS 15 ROM 可能将 ro.product.model 改为营销名而保留只读 vendor 硬件型号；
+        # 仍严格拒绝不同硬件型号之间的冲突（如 OPD2404 vs OPD2403 或其他机型）。
+        if not (vendor_model in CFG["supported_models"] and prod_model.casefold() in _KNOWN_MARKETING_NAMES):
+            raise ValueError("Android 产品与厂商机型不一致")
+    model = vendor_model or prod_model or None
     projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name", "ro.separate.soft")
                 if props.get(k)}
     if len(projects) > 1:
@@ -515,7 +523,7 @@ def android_hardware(props):
     soc = props.get("ro.soc.model")
     if not supported_soc(soc):
         raise ValueError("仅支持 SM8650 平板")
-    return dict(model=models[0] if models else None, soc=soc, project_id=next(iter(projects), None))
+    return dict(model=model, soc=soc, project_id=next(iter(projects), None))
 
 
 def evaluate_baseline_and_downgrade(device_state, package_info=None):

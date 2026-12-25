@@ -35,6 +35,10 @@ class F2fsMetadataLockedError(F2fsShrinkError):
     """没有可读的明文超级块。"""
 
 
+class F2fsInsufficientSpaceError(F2fsShrinkError):
+    """保留 Android 数据后剩余空间不足以安装 macOS（清空模式仍可能满足）。"""
+
+
 @dataclass(frozen=True)
 class F2fsVolumeInfo:
     device: str
@@ -282,7 +286,7 @@ def _minimum(used):
     return max(MIN_ANDROID_BYTES, used + max(MIN_HEADROOM_BYTES, used // 10))
 
 
-def compute_online_resize_blocks(sb: dict, target_bytes: int) -> int | None:
+def compute_online_resize_blocks(sb: dict, target_bytes: int, *, min_bytes: int | None = None) -> int | None:
     if type(target_bytes) is not int or target_bytes < MIN_ANDROID_BYTES or target_bytes % F2FS_BLOCK_SIZE:
         raise F2fsShrinkError("Android 目标容量必须按 4096 字节对齐且至少为 24 GiB")
     limit_blocks = target_bytes // F2FS_BLOCK_SIZE
@@ -296,8 +300,11 @@ def compute_online_resize_blocks(sb: dict, target_bytes: int) -> int | None:
     # 内核按整区段回收空间，旧卷不足一个区段的尾数会保留。
     rem = old_blocks % blks_per_sec
     ioctl_blocks = ((limit_blocks - rem) // blks_per_sec) * blks_per_sec
-    if not 0 < ioctl_blocks < old_blocks or ioctl_blocks + rem > limit_blocks:
+    final_blocks = ioctl_blocks + rem
+    if not 0 < ioctl_blocks < old_blocks or final_blocks > limit_blocks:
         raise F2fsShrinkError("无法按 F2FS 区段对齐目标容量")
+    if min_bytes is not None and final_blocks * F2FS_BLOCK_SIZE < min_bytes:
+        raise F2fsInsufficientSpaceError("按 F2FS 区段对齐后的卷容量低于保留数据的安全下界")
     return ioctl_blocks
 
 
@@ -357,7 +364,7 @@ def compute_safe_android_bounds(total_disk_sectors: int, f2fs_info: F2fsVolumeIn
         minimum = max(minimum, (f2fs_info.total_bytes + ALIGN_8M - 1) // ALIGN_8M * ALIGN_8M)
     maximum = (usable - fixed - layout.TAIL[-1][2]) // ALIGN_8M * ALIGN_8M
     if minimum > maximum:
-        raise F2fsShrinkError("保留 Android 数据和安全余量后，剩余空间不足以安装 macOS")
+        raise F2fsInsufficientSpaceError("保留 Android 数据和安全余量后，剩余空间不足以安装 macOS")
     default = (128 if total >= 400 * layout.GIB else 64) * layout.GIB
     return AndroidSpaceBounds(minimum, maximum, min(max(default, minimum), maximum),
                               f2fs_info.used_bytes, total, fixed)

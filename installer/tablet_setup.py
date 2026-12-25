@@ -1262,6 +1262,9 @@ class TabletRuntime:
             self.failure = failed_error
         if not self.persistent_stages and not self.failure:
             return
+        # 未取得工作锁的并发竞争请求不得覆写正在运行事务的共享诊断日志。
+        if self.session is None and not self.writable and not self.persistent_stages:
+            return
         payload = {
             "action": self.action,
             "serial": (self.device or {}).get("serial"),

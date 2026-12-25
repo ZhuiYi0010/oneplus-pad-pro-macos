@@ -140,12 +140,12 @@ if [ -x /bin/pad-installer-ui ]; then
         sleep 1
     done
 fi
-if [ -x /bin/pad-installer-ui ] && [ -e /dev/fb0 ]; then
-    python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1 &
-elif grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||
+if grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||
    grep -qw 'pad\.wifi_setup=1' /run/caihong/mode 2>/dev/null; then
     touch /run/caihong/wifi
     python3 /opt/caihong/installer/tablet_setup.py </dev/null >/run/caihong/setup.log 2>&1 &
+elif [ -x /bin/pad-installer-ui ] && [ -e /dev/fb0 ]; then
+    python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1 &
 fi
 g=/sys/kernel/config/usb_gadget/caihong
 mkdir -p "$g"

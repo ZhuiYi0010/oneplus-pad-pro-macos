@@ -45,9 +45,20 @@ def root_command(su, command):
     return f"{su} -c {shlex.quote(command)}" if su else command
 
 
+ANDROID_SU_CANDIDATES = (
+    "",
+    "/debug_ramdisk/su",
+    "/sbin/su",
+    "/system/bin/su",
+    "/data/adb/ksu/bin/su",
+    "/data/adb/ap/bin/su",
+    "su",
+)
+
+
 def detect_android_su(shell):
     # 空字符串表示当前 ADB 已是根用户。只用只读命令探测，避免重试有副作用的操作。
-    for su in ("", "/debug_ramdisk/su", "su"):
+    for su in ANDROID_SU_CANDIDATES:
         try:
             if shell(root_command(su, "id -u")) == "0":
                 return su
@@ -367,6 +378,13 @@ def prepare_esp(source, output, *, previous=None, backup=None):
             for name in ("manifest.json", *GPT_FILES, *slot_boot_files(manifest_slot(manifest))):
                 if (backup / name).is_file():
                     tool("mcopy", "-o", backup / name, "::/EFI/CAIHONG/backup/")
+            lun_backup = backup / "boot-lun-gpt"
+            if lun_backup.is_dir() and not lun_backup.is_symlink():
+                files = [p for p in sorted(lun_backup.iterdir()) if p.is_file() and not p.is_symlink()]
+                if files:
+                    mkdir("::/EFI/CAIHONG/backup/boot-lun-gpt")
+                    for item in files:
+                        tool("mcopy", "-o", item, "::/EFI/CAIHONG/backup/boot-lun-gpt/")
         image.replace(output)
 
 

@@ -114,7 +114,10 @@ def _fastboot_info(serial, runner, model=None):
     with suppress(Exception):
         ram_raw = variable("ram-size")
     ram_gib = host.parse_fastboot_ram_gib(ram_raw)
-    product = variable("product")
+    fb_model = ""
+    with suppress(Exception):
+        fb_model = variable("model")
+    product = fb_model if fb_model in layout.CFG["supported_models"] else variable("product")
     if model and product and re.fullmatch(r"OPD[0-9]+", product) and product != model:
         raise ValueError("引导加载程序报告的机型与预检不一致")
     return dict(serial=serial, mode="fastboot", model=model or product,
@@ -824,10 +827,16 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     user, valid = counts
     used = valid * block
     reserved = root(f"cat /sys/fs/f2fs/{dm}/current_reserved_blocks 2>/dev/null || true")
+    reserved_cnt = int(reserved or "0") + 32768
     minimum = f2fs_shrink.compute_online_min_android_bytes(
-        sb, used, user_block_count=user, reserved_blocks=int(reserved or "0") + 32768)
+        sb, used, user_block_count=user, reserved_blocks=reserved_cnt)
     target = _online_target_bytes(table, args, minimum)
-    blocks = f2fs_shrink.compute_online_resize_blocks(sb, target)
+    # 按区段向下取整不得低于 24 GiB 硬底线，且必须保留全部有效块、预留块与至少 2 GiB 安全余量。
+    hard_min = max(
+        f2fs_shrink.MIN_ANDROID_BYTES,
+        (sb["block_count"] - user + valid + reserved_cnt) * block + f2fs_shrink.MIN_HEADROOM_BYTES // 2,
+    )
+    blocks = f2fs_shrink.compute_online_resize_blocks(sb, target, min_bytes=hard_min)
     if blocks is not None:
         boot_snapshot = _online_boot_snapshot(slot, root, read)
         release = plan["release"]
@@ -850,9 +859,9 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 from installer import assemble, apple_inputs, root_policy
                 paths = plan["apple_paths"]
                 for component in apple_inputs.ROOT_COMPONENTS:
-                    raw = component + ".raw.dmg"
+                    raw_name = component + ".raw.dmg"
                     encrypted = component + ".aea"
-                    if (raw in paths) == (encrypted in paths):
+                    if (raw_name in paths) == (encrypted in paths):
                         raise ValueError(f"预缩容前缺少唯一的根组件 {component}")
                     if encrypted in paths:
                         with paths[encrypted].open("rb") as stream:
@@ -866,11 +875,14 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 payloads.clear()
                 assemble._compose_components(paths, stage, install_id="0" * 32)
                 # Use exactly the release kit and pinned input that will run on the tablet.
-                try:
-                    assemble._prelink(SimpleNamespace(inputs=paths), stage)
-                    root_policy.load(stage / "root-policies.bin", kernel=stage / "kernel.macho")
-                except FileNotFoundError as exc:
-                    raise ValueError(f"在线缩容前预链接失败，请检查 lzfse 和内核输入。{exc}") from exc
+                if os.name == "nt" and not shutil.which("lzfse"):
+                    print("提示：当前 Windows 主机未安装 lzfse，已跳过本机预链接试跑，将在平板端 ARM64 Linux 环境执行实际预链接。")
+                else:
+                    try:
+                        assemble._prelink(SimpleNamespace(inputs=paths), stage)
+                        root_policy.load(stage / "root-policies.bin", kernel=stage / "kernel.macho")
+                    except FileNotFoundError as exc:
+                        raise ValueError(f"在线缩容前预链接失败，请检查 lzfse 和内核输入。{exc}") from exc
             else:
                 print("已核对离线预链接套件。平板下载模式尚未验证 Apple 输入、实际预链接或最终插件大小。")
             checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
@@ -1194,6 +1206,10 @@ def parser():
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            with suppress(OSError, ValueError):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     args = parser().parse_args(argv)
     try:
         if args.command == "bootstrap":
