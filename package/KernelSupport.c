@@ -1416,13 +1416,144 @@ pad_panel_auto_min_hz SYSCTL_HANDLER_ARGS
     int error = sysctl_handle_int(oidp, &val, 0, req);
     if (error || !req->newptr) return error;
     if (proc_suser(current_proc()) != 0) return EPERM;
-    if (val != 30 && val != 60) return EINVAL;
+    if (val != 30 && val != 60 && val != 120) return EINVAL;
     __atomic_store_n(&opd2404_panel_auto_min_hz, val, __ATOMIC_RELEASE);
     __atomic_store_n(&opd2404_idle_30hz, (val <= 30) ? 1 : 0, __ATOMIC_RELEASE);
     return 0;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_auto_min_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, pad_panel_auto_min_hz, "I", "OPD2404 ProMotion auto-Hz minimum idle refresh rate (30 or 60)");
+    NULL, 0, pad_panel_auto_min_hz, "I", "OPD2404 ProMotion auto-Hz minimum idle refresh rate (30, 60, or 120)");
+
+int opd2404_charge_limit_pct = 100;
+extern unsigned opd2404_sc8547_policy_report(char *out, size_t room) __attribute__((weak_import));
+extern unsigned opd2404_sc8547_report(char *out, size_t room) __attribute__((weak_import));
+
+static int
+pad_charge_limit_pct SYSCTL_HANDLER_ARGS
+{
+    int val = __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val < 60 || val > 100) return EINVAL;
+    __atomic_store_n(&opd2404_charge_limit_pct, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_charge_limit_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_charge_limit_pct, "I", "OPD2404 battery charge limit threshold (60-100%, 100=unlimited)");
+
+static int
+pad_charge_policy_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    size_t used = 0;
+    text[0] = '\0';
+    if (&opd2404_sc8547_policy_report && opd2404_sc8547_policy_report) {
+        used += opd2404_sc8547_policy_report(text + used, sizeof(text) - used);
+    } else {
+        int n = snprintf(text, sizeof(text), "charge_policy: limit=%d%% status=pending\n",
+                         __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE));
+        if (n > 0 && (size_t)n < sizeof(text)) used = (size_t)n;
+    }
+    if (&opd2404_sc8547_report && opd2404_sc8547_report && used + 1 < sizeof(text)) {
+        used += opd2404_sc8547_report(text + used, sizeof(text) - used);
+    }
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_charge_policy_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_charge_policy_status, "A", "OPD2404 dual SC8547A charge-pump policy, thermal curve, and limit status");
+
+/* 跨重启保留内存崩溃黑匣子状态记录底座（严格校验长度与校验和防越界） */
+#define OPD2404_BLACKBOX_MAGIC         0x4F504442u /* "OPDB" */
+#define OPD2404_BLACKBOX_MAX_LOG_BYTES 1024u
+
+struct opd2404_blackbox_record {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t reboot_reason;
+    uint32_t panic_code;
+    uint64_t uptime_sec;
+    uint32_t log_len;
+    uint32_t checksum;
+    char log[OPD2404_BLACKBOX_MAX_LOG_BYTES];
+};
+
+static struct opd2404_blackbox_record g_opd2404_blackbox;
+static uint32_t g_opd2404_blackbox_valid = 0;
+
+static uint32_t
+pad_blackbox_checksum(const struct opd2404_blackbox_record *rec, uint32_t clamped_len)
+{
+    uint32_t h = rec->magic ^ rec->version ^ rec->reboot_reason ^ rec->panic_code ^
+                 (uint32_t)rec->uptime_sec ^ (uint32_t)(rec->uptime_sec >> 32) ^ clamped_len;
+    for (uint32_t i = 0; i < clamped_len; ++i) {
+        h = (h * 33u) ^ (uint8_t)rec->log[i];
+    }
+    return h;
+}
+
+void opd2404_blackbox_record_summary(uint32_t reboot_reason, uint32_t panic_code,
+                                     uint64_t uptime_sec, const char *summary, size_t len);
+void
+opd2404_blackbox_record_summary(uint32_t reboot_reason, uint32_t panic_code,
+                                uint64_t uptime_sec, const char *summary, size_t len)
+{
+    struct opd2404_blackbox_record tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.magic = OPD2404_BLACKBOX_MAGIC;
+    tmp.version = 1u;
+    tmp.reboot_reason = reboot_reason;
+    tmp.panic_code = panic_code;
+    tmp.uptime_sec = uptime_sec;
+    if (summary && len > 0) {
+        if (len > OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u) {
+            len = OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u;
+        }
+        memcpy(tmp.log, summary, len);
+        tmp.log[len] = '\0';
+        tmp.log_len = (uint32_t)len;
+    }
+    tmp.checksum = pad_blackbox_checksum(&tmp, tmp.log_len);
+    g_opd2404_blackbox = tmp;
+    __atomic_store_n(&g_opd2404_blackbox_valid, 1u, __ATOMIC_RELEASE);
+}
+
+static int
+pad_crashlog_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    if (__atomic_load_n(&g_opd2404_blackbox_valid, __ATOMIC_ACQUIRE) == 0u ||
+        g_opd2404_blackbox.magic != OPD2404_BLACKBOX_MAGIC) {
+        snprintf(text, sizeof(text), "blackbox: state=clean reboot_reason=0 panic_code=0\n");
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    uint32_t safe_len = g_opd2404_blackbox.log_len;
+    if (safe_len > OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u) {
+        snprintf(text, sizeof(text), "blackbox: state=corrupt_len raw_len=%u\n", safe_len);
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    if (pad_blackbox_checksum(&g_opd2404_blackbox, safe_len) != g_opd2404_blackbox.checksum) {
+        snprintf(text, sizeof(text), "blackbox: state=corrupt_crc\n");
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    char snippet[192];
+    uint32_t copy_len = safe_len < (sizeof(snippet) - 1u) ? safe_len : (uint32_t)(sizeof(snippet) - 1u);
+    for (uint32_t i = 0; i < copy_len; ++i) {
+        unsigned char c = (unsigned char)g_opd2404_blackbox.log[i];
+        snippet[i] = (c >= 0x20u && c <= 0x7eu) ? (char)c : ' ';
+    }
+    snippet[copy_len] = '\0';
+    snprintf(text, sizeof(text),
+             "blackbox: state=valid reboot_reason=%#x panic_code=%#x uptime_s=%llu len=%u summary=\"%s\"\n",
+             g_opd2404_blackbox.reboot_reason,
+             g_opd2404_blackbox.panic_code,
+             (unsigned long long)g_opd2404_blackbox.uptime_sec,
+             safe_len,
+             snippet);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_crashlog_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_crashlog_status, "A", "OPD2404 preserved-memory crash blackbox reboot reason and diagnostic summary");
 
 static int
 pad_dpu_detach_status SYSCTL_HANDLER_ARGS

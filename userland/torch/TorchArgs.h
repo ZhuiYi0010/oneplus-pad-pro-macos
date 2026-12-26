@@ -139,4 +139,9 @@ static inline int opd2404_torch_toggle_target(int current_pct, int requested_pct
     return requested_pct;
 }
 
+/* 多定时任务归属校验：仅当当前记录的会话代次仍等于本任务代次时，才允许执行到期自动熄灯 */
+static inline bool opd2404_torch_timer_owns_session(uint64_t my_token, uint64_t current_token) {
+    return my_token != 0ULL && my_token == current_token;
+}
+
 #endif /* OPD2404_TORCH_ARGS_H */
