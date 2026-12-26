@@ -31,6 +31,7 @@
 static os_log_t gLog;
 static PadPowerGuard gGuard;
 static PadLpmState gLpm;
+static bool gDesiredLpm = false;
 static io_connect_t gRootPowerPort = IO_OBJECT_NULL;
 static IONotificationPortRef gPowerNotifyPort = NULL;
 static io_object_t gPowerNotifier = IO_OBJECT_NULL;
@@ -59,6 +60,7 @@ static bool write_sysctl_int(const char *name, int val) {
 }
 
 static void apply_lpm_state(bool enabled) {
+    gDesiredLpm = enabled;
     int curGpu = 0;
     bool haveGpu = read_sysctl_int("hw.opd2404_gpu_max_level", &curGpu);
 
@@ -149,19 +151,23 @@ static PadPowerSample read_power_sample(void) {
     return s;
 }
 
-static void trigger_protective_sleep(int percent) {
+static bool trigger_protective_sleep(int percent) {
     os_log_error(gLog, "电池电量极低（%d%%）且处于净放电状态，执行落盘并触发系统睡眠保护数据", percent);
     sync();
+    bool ok = false;
     io_connect_t port = (gRootPowerPort != IO_OBJECT_NULL) ? gRootPowerPort : IOPMFindPowerManagement(MACH_PORT_NULL);
     if (port != IO_OBJECT_NULL) {
         IOReturn rc = IOPMSleepSystem(port);
-        if (rc != kIOReturnSuccess) {
+        if (rc == kIOReturnSuccess) {
+            ok = true;
+        } else {
             os_log_error(gLog, "IOPMSleepSystem 返回错误 0x%x", rc);
         }
         if (port != gRootPowerPort) {
             IOServiceClose(port);
         }
     }
+    return ok;
 }
 
 static void poll_battery_guard(void) {
@@ -171,7 +177,8 @@ static void poll_battery_guard(void) {
         if (act == PAD_PWR_ACTION_WARN) {
             os_log(gLog, "电池电量偏低（%d%%），建议尽快连接充电器", s.percent);
         } else if (act == PAD_PWR_ACTION_SLEEP) {
-            trigger_protective_sleep(s.percent);
+            bool ok = trigger_protective_sleep(s.percent);
+            opd2404_power_on_sleep_result(&gGuard, monotonic_ms(), ok);
         }
     }
 }
@@ -278,6 +285,9 @@ int main(int argc, char **argv) {
                                                          repeats:YES
                                                            block:^(NSTimer * _Nonnull t) {
             (void)t;
+            if (opd2404_lpm_needs_retry(&gLpm, gDesiredLpm)) {
+                apply_lpm_state(gDesiredLpm);
+            }
             poll_battery_guard();
             sync_thermal_pressure();
         }];

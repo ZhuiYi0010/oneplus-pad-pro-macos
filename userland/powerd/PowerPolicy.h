@@ -17,6 +17,8 @@
 #define OPD2404_PWR_WEAK_CHARGE_MS      30000ULL
 #define OPD2404_PWR_WAKE_GRACE_MS       90000ULL
 #define OPD2404_PWR_SLEEP_COOLDOWN_MS   120000ULL
+#define OPD2404_PWR_SLEEP_RETRY_MS      15000ULL
+#define OPD2404_PWR_SLEEP_MAX_RETRIES   3u
 
 #define OPD2404_LPM_GPU_MAX_LEVEL       3
 #define OPD2404_LPM_CPU_SWEETSPOT_MHZ   1800
@@ -57,6 +59,8 @@ typedef struct {
     uint64_t last_wake_ms;
     uint64_t last_sleep_req_ms;
     bool has_sleep_req;
+    bool sleep_pending_commit;
+    uint8_t sleep_fail_streak;
     unsigned critical_streak;
     bool has_last_crit_sample;
     uint64_t last_crit_sample_ms;
@@ -92,6 +96,28 @@ static inline void opd2404_power_guard_on_wake(PadPowerGuard *g, uint64_t now_ms
     g->has_last_crit_sample = false;
     g->weak_drain_active = false;
     g->weak_drain_since_ms = 0;
+    g->sleep_pending_commit = false;
+    g->sleep_fail_streak = 0;
+}
+
+/* 回执系统休眠执行结果：成功进入 120s 冷却，失败采用受限短退避重试而非误入 120s 冷却 */
+static inline void opd2404_power_on_sleep_result(PadPowerGuard *g, uint64_t now_ms, bool succeeded) {
+    if (!g) return;
+    g->sleep_pending_commit = false;
+    g->has_sleep_req = true;
+    g->last_sleep_req_ms = now_ms;
+    if (succeeded) {
+        g->sleep_fail_streak = 0;
+        g->critical_streak = 0;
+        g->has_last_crit_sample = false;
+    } else {
+        if (g->sleep_fail_streak < OPD2404_PWR_SLEEP_MAX_RETRIES) {
+            g->sleep_fail_streak++;
+        }
+        g->critical_streak = OPD2404_PWR_CONFIRM_SAMPLES;
+        g->has_last_crit_sample = true;
+        g->last_crit_sample_ms = now_ms;
+    }
 }
 
 /* 判定当前是否处于不可维持负载的净放电状态 */
@@ -131,6 +157,8 @@ static inline enum PadPowerAction opd2404_power_step(PadPowerGuard *g, const Pad
     if (!draining) {
         g->critical_streak = 0;
         g->has_last_crit_sample = false;
+        g->sleep_pending_commit = false;
+        g->sleep_fail_streak = 0;
         if (s->percent > OPD2404_PWR_WARN_PCT) {
             g->warn_emitted = false;
         }
@@ -151,11 +179,15 @@ static inline enum PadPowerAction opd2404_power_step(PadPowerGuard *g, const Pad
         }
         bool in_wake_grace = (s->now_ms >= g->last_wake_ms) &&
                              (s->now_ms - g->last_wake_ms < OPD2404_PWR_WAKE_GRACE_MS);
+        uint64_t cooldown_ms = (g->sleep_fail_streak > 0 && g->sleep_fail_streak < OPD2404_PWR_SLEEP_MAX_RETRIES)
+                                   ? OPD2404_PWR_SLEEP_RETRY_MS
+                                   : OPD2404_PWR_SLEEP_COOLDOWN_MS;
         bool in_cooldown = g->has_sleep_req && (s->now_ms >= g->last_sleep_req_ms) &&
-                           (s->now_ms - g->last_sleep_req_ms < OPD2404_PWR_SLEEP_COOLDOWN_MS);
+                           (s->now_ms - g->last_sleep_req_ms < cooldown_ms);
         if (g->critical_streak >= OPD2404_PWR_CONFIRM_SAMPLES && !in_wake_grace && !in_cooldown) {
             g->last_sleep_req_ms = s->now_ms;
             g->has_sleep_req = true;
+            g->sleep_pending_commit = true;
             g->critical_streak = 0;
             g->has_last_crit_sample = false;
             return PAD_PWR_ACTION_SLEEP;
@@ -238,6 +270,10 @@ static inline void opd2404_lpm_commit(PadLpmState *st, const PadLpmPlan *plan, b
     st->gpu_overridden = plan->next_gpu_overridden;
     st->saved_gpu_max_level = plan->next_saved_gpu_max_level;
     st->applied_gpu_max_level = plan->next_applied_gpu_max_level;
+}
+
+static inline bool opd2404_lpm_needs_retry(const PadLpmState *st, bool desired_active) {
+    return st && (st->active != desired_active);
 }
 
 /* 计算低电量模式大核/超大核甜点频率上限（MHz）；关闭 LPM 返回 0（不限制）。 */

@@ -386,6 +386,20 @@ static IOLock *ensureSleepReqLock()
     return fresh;
 }
 
+extern "C" void opd2404_internal_panel_sleep_request(bool sleep)
+{
+    IOLock *lock = ensureSleepReqLock();
+    if (lock) IOLockLock(lock);
+    auto *display = activeLegacyDisplay;
+    auto *fn = __atomic_load_n(&gopPowerFn, __ATOMIC_ACQUIRE);
+    const bool alreadyMatches = (sleep == opd2404_gop_asleep());
+    if (!alreadyMatches && display && fn) {
+        /* Clamshell 模式仅开关内置面板，不关闭外接 DP 显示器供电 */
+        (void)fn(display, sleep ? 0UL : 1UL);
+    }
+    if (lock) IOLockUnlock(lock);
+}
+
 extern "C" void opd2404_display_sleep_request(bool sleep)
 {
     IOLock *lock = ensureSleepReqLock();
@@ -861,6 +875,65 @@ void native_legacy_display_late_probe(void) {
             {
                 const uint32_t dotsPerInch=305;
                 if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
+            }
+            // 12.1" 3K (3000x2120) 内置面板 5 档 Retina HiDPI 缩放档位（150%/175%/200%默认/225%/250%）
+            if (video.v_width == 3000u && video.v_height == 2120u) {
+                struct PadHiDpiMode {
+                    uint32_t scalePct;
+                    uint32_t logicalW;
+                    uint32_t logicalH;
+                    uint32_t pixelW;
+                    uint32_t pixelH;
+                    bool isDefault;
+                };
+                static constexpr PadHiDpiMode kPad3kHiDpiModes[5] = {
+                    { 150u, 2000u, 1413u, 4000u, 2826u, false },
+                    { 175u, 1714u, 1211u, 3428u, 2422u, false },
+                    { 200u, 1500u, 1060u, 3000u, 2120u, true  },
+                    { 225u, 1333u,  942u, 2666u, 1884u, false },
+                    { 250u, 1200u,  848u, 2400u, 1696u, false },
+                };
+                OSArray *scaleRes = OSArray::withCapacity(5);
+                OSArray *modeMeta = OSArray::withCapacity(5);
+                if (scaleRes && modeMeta) {
+                    for (unsigned i = 0; i < 5u; ++i) {
+                        const auto &m = kPad3kHiDpiModes[i];
+                        const uint32_t entry[4] = {
+                            __builtin_bswap32(m.pixelW),
+                            __builtin_bswap32(m.pixelH),
+                            __builtin_bswap32(0x00000001u), // HiDPI flag
+                            __builtin_bswap32(m.isDefault ? 0x00200000u : 0x00000000u),
+                        };
+                        if (OSData *d = OSData::withBytes(entry, sizeof(entry))) {
+                            scaleRes->setObject(d);
+                            d->release();
+                        }
+                        if (OSDictionary *dict = OSDictionary::withCapacity(6)) {
+                            auto putU32 = [&](const char *k, uint32_t v) {
+                                if (OSNumber *n = OSNumber::withNumber(v, 32)) {
+                                    dict->setObject(k, n);
+                                    n->release();
+                                }
+                            };
+                            putU32("scalePct", m.scalePct);
+                            putU32("logicalWidth", m.logicalW);
+                            putU32("logicalHeight", m.logicalH);
+                            putU32("pixelWidth", m.pixelW);
+                            putU32("pixelHeight", m.pixelH);
+                            dict->setObject("default", m.isDefault ? kOSBooleanTrue : kOSBooleanFalse);
+                            modeMeta->setObject(dict);
+                            dict->release();
+                        }
+                    }
+                    nub->setProperty("scale-resolutions", scaleRes);
+                    nub->setProperty("OPD2404HiDPIModes", modeMeta);
+                    if (OSNumber *defScale = OSNumber::withNumber(200ULL, 32)) {
+                        nub->setProperty("DefaultHiDPIScale", defScale);
+                        defScale->release();
+                    }
+                }
+                OSSafeReleaseNULL(scaleRes);
+                OSSafeReleaseNULL(modeMeta);
             }
 #endif
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);

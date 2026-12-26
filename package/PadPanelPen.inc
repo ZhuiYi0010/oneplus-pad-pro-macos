@@ -2,6 +2,7 @@
 // The integrated NT36532 digitizer has its own pen transducer beside the fingers.
 #include "PadTouchRotation.h"
 extern "C" int opd2404_touch_get_rotation(void) __attribute__((weak_import));
+extern "C" void opd2404_panel_pen_activity(bool inRange) __attribute__((weak_import));
 
 class PadPanelPen : public PadTouchPointer {
     OSDeclareDefaultStructors(PadPanelPen)
@@ -73,6 +74,7 @@ extern "C" void opd2404_pen_start(IOService *provider)
 extern "C" void opd2404_pen_reset()
 {
     panelPenTipDown = false;
+    if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(false);
     if (panelPen) panelPen->leaveRange();
 }
 
@@ -85,9 +87,11 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
     const unsigned pressure = (unsigned(p[5]) << 8) | p[6];
     if (p[0] == 0xff || (!pressure && !p[9] && !p[10])) {
         panelPenTipDown = false;
+        if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(false);
         panelPen->leaveRange();
         return;
     }
+    if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(true);
     const unsigned x = (unsigned(p[1]) << 8) | p[2], y = (unsigned(p[3]) << 8) | p[4];
     const int tiltX = int8_t(p[7]), tiltY = int8_t(p[8]);
     if (x >= 21200 || y >= 30000 || pressure >= 16384 ||

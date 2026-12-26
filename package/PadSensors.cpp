@@ -31,6 +31,7 @@ bool opd2404_adsp_qrtr_is_up(void) __attribute__((weak_import));
 int opd2404_adsp_qrtr_send(const void *data, uint32_t length) __attribute__((weak_import));
 void opd2404_adsp_glink_unknown_names(char *out, size_t room) __attribute__((weak_import));
 void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
+void opd2404_handle_lid_state(bool closed) __attribute__((weak_import));
 uint64_t opd2404_display_last_input_abs(void) __attribute__((weak_import));
 void opd2404_fastrpc_start(void) __attribute__((weak_import));
 int opd2404_fastrpc_stage(void) __attribute__((weak_import));
@@ -939,8 +940,12 @@ void pollHallGpio()
     IOLog("OPD2404 Hall: %s (chg=%u sleep_en=%d)\n",
           closed ? "closed" : "open", gSens.hallChanges, sleepEn);
     publishClamshell(closed);
-    if (sleepEn && opd2404_display_sleep_request) {
-        opd2404_display_sleep_request(closed);
+    if (sleepEn) {
+        if (&opd2404_handle_lid_state) {
+            opd2404_handle_lid_state(closed);
+        } else if (opd2404_display_sleep_request) {
+            opd2404_display_sleep_request(closed);
+        }
     }
 }
 
