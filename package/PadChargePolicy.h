@@ -16,16 +16,16 @@
 #define OPD2404_CHARGE_HYSTERESIS_PCT    3
 
 enum PadChargeProtocol {
-    PAD_CHG_PROTO_NONE     = 0,
-    PAD_CHG_PROTO_SDP      = 1,
-    PAD_CHG_PROTO_CDP      = 2,
-    PAD_CHG_PROTO_DCP      = 3,
-    PAD_CHG_PROTO_TYPEC    = 4,
-    PAD_CHG_PROTO_PD5V     = 5,
-    PAD_CHG_PROTO_PD9V     = 6,
-    PAD_CHG_PROTO_QC5V     = 7,
-    PAD_CHG_PROTO_QC9V     = 8,
-    PAD_CHG_PROTO_SVOOC_CP = 9,
+    PAD_CHARGE_PROTO_NONE     = 0,
+    PAD_CHARGE_PROTO_SDP      = 1,
+    PAD_CHARGE_PROTO_CDP      = 2,
+    PAD_CHARGE_PROTO_DCP      = 3,
+    PAD_CHARGE_PROTO_TYPEC    = 4,
+    PAD_CHARGE_PROTO_PD5V     = 5,
+    PAD_CHARGE_PROTO_PD9V     = 6,
+    PAD_CHARGE_PROTO_QC5V     = 7,
+    PAD_CHARGE_PROTO_QC9V     = 8,
+    PAD_CHARGE_PROTO_SVOOC_CP = 9,
 };
 
 enum PadChargeThermalTier {
@@ -144,16 +144,16 @@ static inline void opd2404_charge_thermal_step(int temp_deci_c, uint8_t *out_tie
 
 static inline const char *opd2404_charge_protocol_name(uint8_t proto) {
     switch (proto) {
-    case PAD_CHG_PROTO_SDP:      return "sdp";
-    case PAD_CHG_PROTO_CDP:      return "cdp";
-    case PAD_CHG_PROTO_DCP:      return "dcp";
-    case PAD_CHG_PROTO_TYPEC:    return "typec";
-    case PAD_CHG_PROTO_PD5V:     return "pd5v";
-    case PAD_CHG_PROTO_PD9V:     return "pd9v";
-    case PAD_CHG_PROTO_QC5V:     return "qc5v";
-    case PAD_CHG_PROTO_QC9V:     return "qc9v";
-    case PAD_CHG_PROTO_SVOOC_CP: return "svooc-cp";
-    default:                     return "battery";
+    case PAD_CHARGE_PROTO_SDP:      return "sdp";
+    case PAD_CHARGE_PROTO_CDP:      return "cdp";
+    case PAD_CHARGE_PROTO_DCP:      return "dcp";
+    case PAD_CHARGE_PROTO_TYPEC:    return "typec";
+    case PAD_CHARGE_PROTO_PD5V:     return "pd5v";
+    case PAD_CHARGE_PROTO_PD9V:     return "pd9v";
+    case PAD_CHARGE_PROTO_QC5V:     return "qc5v";
+    case PAD_CHARGE_PROTO_QC9V:     return "qc9v";
+    case PAD_CHARGE_PROTO_SVOOC_CP: return "svooc-cp";
+    default:                        return "battery";
     }
 }
 
@@ -172,7 +172,7 @@ static inline PadChargePolicyDecision opd2404_charge_policy_evaluate(
     opd2404_charge_thermal_step(temp_deci_c, &tier, &max_ma, &cp_ok);
     d.thermal_tier = tier;
 
-    if (!limit_allow || max_ma == 0u || protocol == PAD_CHG_PROTO_NONE) {
+    if (!limit_allow || max_ma == 0u || protocol == PAD_CHARGE_PROTO_NONE) {
         d.allow_charging = false;
         d.allow_charge_pump = false;
         d.max_current_ma = 0u;
@@ -180,9 +180,9 @@ static inline PadChargePolicyDecision opd2404_charge_policy_evaluate(
         return d;
     }
 
-    bool hv_proto = (protocol == PAD_CHG_PROTO_PD9V ||
-                     protocol == PAD_CHG_PROTO_QC9V ||
-                     protocol == PAD_CHG_PROTO_SVOOC_CP);
+    bool hv_proto = (protocol == PAD_CHARGE_PROTO_PD9V ||
+                     protocol == PAD_CHARGE_PROTO_QC9V ||
+                     protocol == PAD_CHARGE_PROTO_SVOOC_CP);
     d.allow_charging = true;
     d.allow_charge_pump = dual_cp_ready && cp_ok && hv_proto;
     if (!d.allow_charge_pump && max_ma > 3000u) {
