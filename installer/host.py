@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -418,6 +419,16 @@ class HostTransport:
             if self.su is None:
                 self.su = detect_android_su(lambda cmd: self._text(cmd, root=False))
             command = root_command(self.su, command)
+        real_adb = getattr(self._adb, "__func__", None) is HostTransport._adb
+        if os.name == "nt" and real_adb and "input" not in kwargs and "stdin" not in kwargs:
+            if "stdout" in kwargs:
+                return self._adb("exec-out", f"({command}) 2>/dev/null", stdin=subprocess.DEVNULL, **kwargs)
+            marker = b"__PAD_BIN_OK__"
+            wrapped = f"({command}) 2>/dev/null && printf '__PAD_BIN_OK__'"
+            raw = self._adb("exec-out", wrapped, stdin=subprocess.DEVNULL, **kwargs)
+            if not raw.endswith(marker):
+                raise subprocess.CalledProcessError(1, ["adb", "-s", self.serial, "exec-out", command], output=raw)
+            return raw[:-len(marker)]
         return self._adb("shell", "-T", command, **kwargs)
 
     def _text(self, command, **kwargs):

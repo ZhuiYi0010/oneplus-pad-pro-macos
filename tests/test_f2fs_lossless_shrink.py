@@ -431,8 +431,11 @@ class OnlineBootstrapTests(TemporaryCase):
         elif tail == ["reboot", "bootloader"]:
             cmd, out = "reboot", ""
         else:
-            self.assertEqual(tail[0], "shell")
+            self.assertIn(tail[0], ("shell", "exec-out"))
+            is_exec_out = tail[0] == "exec-out"
             cmd = tail[-1]
+            if is_exec_out and cmd.startswith("(") and cmd.endswith(") 2>/dev/null"):
+                cmd = cmd[1:-len(") 2>/dev/null")]
             if cmd == "id -u":
                 out = "2000"
             elif cmd == "getprop":
@@ -447,11 +450,22 @@ class OnlineBootstrapTests(TemporaryCase):
                     self.assertEqual(cmd, "id -u")
                     raise subprocess.CalledProcessError(1, argv)
                 self.assertEqual(flag, "-c")
+                marker_suffix = b""
+                if is_exec_out:
+                    if cmd.endswith(" && printf '\\n__PAD_BIN_OK__'"):
+                        cmd = cmd[:-len(" && printf '\\n__PAD_BIN_OK__'")]
+                        marker_suffix = b"\n__PAD_BIN_OK__"
+                    elif cmd.endswith(" && printf '__PAD_BIN_OK__'"):
+                        cmd = cmd[:-len(" && printf '__PAD_BIN_OK__'")]
+                        marker_suffix = b"__PAD_BIN_OK__"
                 try:
                     out = self.root(cmd)
+                    if is_exec_out and isinstance(out, (bytes, bytearray)):
+                        out = bytes(out) + marker_suffix
                 except subprocess.CalledProcessError as exc:
                     if kwargs.get("check", True) is False:
-                        return subprocess.CompletedProcess(argv, exc.returncode, b"", b"")
+                        # exec-out 在真实 Android adbd 上退出码恒为 0，靠无成功尾标区分失败
+                        return subprocess.CompletedProcess(argv, 0 if is_exec_out else exc.returncode, b"", b"")
                     raise
         self.events.append(cmd)
         return subprocess.CompletedProcess(argv, 0, out, "")

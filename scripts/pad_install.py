@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+import unicodedata
 from urllib.parse import urlsplit
 import urllib.request
 from uuid import uuid4
@@ -93,19 +94,65 @@ def _fmt_duration(seconds: float) -> str:
     return f"{mins:02d}:{sec:02d}"
 
 
-class _CliProgressBar:
-    """跨平台纯 ASCII 终端实时进度条，兼容 Windows PowerShell / CMD / 非 UTF-8 编码与非 TTY 日志流。"""
+def _char_display_width(ch: str) -> int:
+    if ord(ch) < 32:
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
-    def __init__(self, label: str, total: int | None = None, *, stream=None, width: int = 20):
+
+def _display_width(text: str) -> int:
+    return sum(_char_display_width(ch) for ch in text)
+
+
+def _truncate_display(text: str, max_cols: int) -> str:
+    if max_cols <= 0:
+        return ""
+    if _display_width(text) <= max_cols:
+        return text
+    if max_cols <= 2:
+        out = []
+        used = 0
+        for ch in text:
+            w = _char_display_width(ch)
+            if used + w > max_cols:
+                break
+            out.append(ch)
+            used += w
+        return "".join(out)
+    budget = max_cols - 2
+    out = []
+    used = 0
+    for ch in text:
+        w = _char_display_width(ch)
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + ".."
+
+
+def _terminal_max_cols() -> int:
+    try:
+        cols = shutil.get_terminal_size((100, 24)).columns
+    except Exception:
+        cols = 100
+    return max(40, cols - 2)
+
+
+class _CliProgressBar:
+    """跨平台纯 ASCII 终端实时进度条，严格按中日韩双宽字符控制单行列宽，防止终端自动折行刷屏。"""
+
+    def __init__(self, label: str, total: int | None = None, *, stream=None, width: int = 20, max_cols: int | None = None):
         self.label = label
         self.total = total if (total is not None and total > 0) else None
         self.stream = sys.stdout if stream is None else stream
         self.tty = _is_tty(self.stream)
         self.width = width
+        self.max_cols = max_cols
         self._anchor_time: float | None = None
         self._anchor_done: int = 0
         self._last_render: float = 0.0
-        self._last_len: int = 0
+        self._last_width: int = 0
         self._last_milestone: int = 0
         self._active_line: bool = False
         self._finished: bool = False
@@ -126,7 +173,18 @@ class _CliProgressBar:
             self.stream.write("\n")
             self.stream.flush()
             self._active_line = False
-            self._last_len = 0
+            self._last_width = 0
+
+    def _write_tty_line(self, line: str, *, newline: bool = False) -> None:
+        limit = self.max_cols if self.max_cols is not None else _terminal_max_cols()
+        line = _truncate_display(line, limit)
+        cur_w = _display_width(line)
+        pad_count = max(0, min(self._last_width, limit) - cur_w)
+        suffix = "\n" if newline else ""
+        self.stream.write("\r" + line + (" " * pad_count) + suffix)
+        self.stream.flush()
+        self._last_width = 0 if newline else cur_w
+        self._active_line = not newline
 
     def update(self, done: int, total: int | None = None) -> None:
         if self._finished:
@@ -147,15 +205,8 @@ class _CliProgressBar:
                 return
             self._last_render = now
             line = self._format_line(done, now)
-            pad = " " * max(0, self._last_len - len(line))
-            self.stream.write("\r" + line + pad)
-            self.stream.flush()
-            self._last_len = len(line)
-            self._active_line = True
+            self._write_tty_line(line, newline=is_complete)
             if is_complete:
-                self.stream.write("\n")
-                self.stream.flush()
-                self._active_line = False
                 self._finished = True
         else:
             if self.total is None or self.total < (8 << 20):
@@ -179,13 +230,11 @@ class _CliProgressBar:
                 self._anchor_time = now
                 self._anchor_done = target
             line = self._format_line(target, now, force_complete=True)
-            pad = " " * max(0, self._last_len - len(line))
-            self.stream.write("\r" + line + pad + "\n")
-            self.stream.flush()
-            self._active_line = False
+            self._write_tty_line(line, newline=True)
         self._finished = True
 
     def _format_line(self, done: int, now: float, *, force_complete: bool = False) -> str:
+        limit = self.max_cols if self.max_cols is not None else _terminal_max_cols()
         elapsed = max(0.0, now - (self._anchor_time or now))
         delta = max(0, done - self._anchor_done)
         speed = (delta / elapsed) if elapsed >= 0.25 and delta > 0 else 0.0
@@ -194,8 +243,6 @@ class _CliProgressBar:
         )
         if self.total:
             ratio = 1.0 if force_complete else min(1.0, done / self.total)
-            filled = int(ratio * self.width)
-            bar = "#" * filled + "-" * (self.width - filled)
             pct = ratio * 100.0
             if ratio >= 1.0:
                 eta_str = f"用时 {_fmt_duration(elapsed)}"
@@ -203,9 +250,19 @@ class _CliProgressBar:
                 eta_str = f"剩余 {_fmt_duration((self.total - done) / speed)}"
             else:
                 eta_str = "剩余 --:--"
-            return (f"    {self.label}  [{bar}] {pct:5.1f}%  "
-                    f"{_fmt_bytes(done)} / {_fmt_bytes(self.total)}  {speed_str}  {eta_str}")
-        return f"    {self.label}  已传输 {_fmt_bytes(done)}  {speed_str}"
+            for bar_w in (self.width, 12):
+                filled = int(ratio * bar_w)
+                bar = "#" * filled + "-" * (bar_w - filled)
+                tail = (f"  [{bar}] {pct:5.1f}%  "
+                        f"{_fmt_bytes(done)} / {_fmt_bytes(self.total)}  {speed_str}  {eta_str}")
+                candidate = f"    {self.label}{tail}"
+                if _display_width(candidate) <= limit:
+                    return candidate
+            label_budget = max(8, limit - 4 - _display_width(tail))
+            return f"    {_truncate_display(self.label, label_budget)}{tail}"
+        tail = f"  已传输 {_fmt_bytes(done)}  {speed_str}"
+        label_budget = max(8, limit - 4 - _display_width(tail))
+        return f"    {_truncate_display(self.label, label_budget)}{tail}"
 
 
 class _ActivityHeartbeat:
@@ -219,7 +276,7 @@ class _ActivityHeartbeat:
         self.tty = _is_tty(self.stream)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_len = 0
+        self._last_width = 0
 
     def _worker(self) -> None:
         start = time.monotonic()
@@ -227,12 +284,14 @@ class _ActivityHeartbeat:
             return
         while not self._stop.is_set():
             elapsed = time.monotonic() - start
-            msg = f"    [进行中] {self.label}（已用时 {_fmt_duration(elapsed)}）..."
-            pad = " " * max(0, self._last_len - len(msg))
+            limit = _terminal_max_cols()
+            msg = _truncate_display(f"    [进行中] {self.label}（已用时 {_fmt_duration(elapsed)}）...", limit)
+            cur_w = _display_width(msg)
+            pad = " " * max(0, min(self._last_width, limit) - cur_w)
             try:
                 self.stream.write("\r" + msg + pad)
                 self.stream.flush()
-                self._last_len = len(msg)
+                self._last_width = cur_w
             except Exception:
                 return
             if self._stop.wait(self.interval):
@@ -248,13 +307,15 @@ class _ActivityHeartbeat:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
-        if self.tty and self._last_len > 0:
+        if self.tty and self._last_width > 0:
             try:
-                self.stream.write("\r" + (" " * self._last_len) + "\r")
+                limit = _terminal_max_cols()
+                wipe = min(self._last_width, limit)
+                self.stream.write("\r" + (" " * wipe) + "\r")
                 self.stream.flush()
             except Exception:
                 pass
-            self._last_len = 0
+            self._last_width = 0
         return False
 
 
@@ -659,14 +720,18 @@ def _cache_inputs(args, plan):
                     apple_bar["bar"] = None
             elif event == "progress":
                 if current_bar is None:
-                    current_bar = _CliProgressBar(f"[{idx}/{total_cnt}] 下载 {comp} ({fname})", total_or_raw)
+                    current_bar = _CliProgressBar(f"[{idx}/{total_cnt}] 下载 {comp}", total_or_raw)
                     apple_bar["bar"] = current_bar
                 current_bar.update(done_or_size, total_or_raw)
             elif event == "done":
+                size_note = (
+                    f"传输 {_fmt_bytes(done_or_size)} -> 镜像 {_fmt_bytes(total_or_raw)}"
+                    if 0 < done_or_size != total_or_raw else _fmt_bytes(total_or_raw)
+                )
                 if current_bar is not None:
                     current_bar.finish()
                     apple_bar["bar"] = None
-                    _log(f"  -> [{idx}/{total_cnt}] {comp} 下载并校验完成 ({_fmt_bytes(total_or_raw)})。")
+                    _log(f"  -> [{idx}/{total_cnt}] {comp} 下载并校验完成 ({size_note})。")
                 elif cached:
                     _log(f"  -> [{idx}/{total_cnt}] {comp} 已命中本地缓存并通过校验 ({_fmt_bytes(total_or_raw)})。")
                 else:
@@ -1085,13 +1150,23 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     block = f2fs_shrink.F2FS_BLOCK_SIZE
     head_blocks = f2fs_shrink.RAW_SUPER_HEAD_BYTES // block
 
+    _EXEC_OUT_MARKER = b"__PAD_BIN_OK__"
+
     def read(node, count, skip=0, *, unit=block):
-        command = f"dd if={node} bs={unit} skip={skip} count={count} 2>/dev/null"
-        result = adb(["adb", "-s", serial, "shell", "-T", host.root_command(su, command)],
-                     capture_output=True, check=True, timeout=30)
-        if len(result.stdout) != count * unit:
+        expected = count * unit
+        read_timeout = max(30, expected // (1 << 20) * 2 + 30)
+        # 使用 adb exec-out 强制 Windows 客户端 stdout 走 _O_BINARY 原生二进制流，防止 0x0A 被膨胀为 0x0D 0x0A
+        command = f"dd if={node} bs={unit} skip={skip} count={count} 2>/dev/null && printf '__PAD_BIN_OK__'"
+        wrapped = f"({host.root_command(su, command)}) 2>/dev/null"
+        result = adb(["adb", "-s", serial, "exec-out", wrapped],
+                     stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=read_timeout)
+        raw_out = result.stdout
+        if not raw_out.endswith(_EXEC_OUT_MARKER):
             raise ValueError(f"读取 {node} 的数据不完整")
-        return result.stdout
+        payload = raw_out[:-len(_EXEC_OUT_MARKER)]
+        if len(payload) != expected:
+            raise ValueError(f"读取 {node} 的数据不完整（期望 {expected} 字节，实际 {len(payload)} 字节）")
+        return payload
 
     def read_remote_file(remote_path: str, *, max_bytes: int = 2 << 20) -> bytes:
         quoted = host.shlex.quote(remote_path)
@@ -1100,11 +1175,13 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         regular = remote_path.startswith(("/vendor/", "/odm/"))
         if regular:
             command += f" && printf '\\nSIZE=' && stat -Lc %s {quoted}"
-        res = adb(["adb", "-s", serial, "shell", "-T", host.root_command(su, command)],
-                  capture_output=True, check=False, timeout=30)
-        if res.returncode:
+        command += " && printf '\\n__PAD_BIN_OK__'"
+        wrapped = f"({host.root_command(su, command)}) 2>/dev/null"
+        res = adb(["adb", "-s", serial, "exec-out", wrapped],
+                  stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=60)
+        if res.returncode or not res.stdout.endswith(b"\n" + _EXEC_OUT_MARKER):
             return b""
-        data = res.stdout
+        data = res.stdout[:-(len(_EXEC_OUT_MARKER) + 1)]
         if regular:
             data, sep, size = data.rpartition(b"\nSIZE=")
             if not sep or not size.strip().isdigit() or int(size) != len(data):
@@ -1361,6 +1438,95 @@ def _version_args(info):
     return " ".join(f"pad.{key}={value}" for key, value in fields.items() if value)
 
 
+def _maybe_fix_windows_fastboot_guid() -> bool:
+    """当全新 Windows 主机在平板首次重启入 Fastboot 时为新 USB PID 挂载无 GUID 的通用 WinUSB 时按需自动绑定。"""
+    if os.name != "nt":
+        return False
+    check_ps = (
+        "$g = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'; $need = $false; "
+        "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.InstanceId -match '^USB\\\\(VID_22D9|VID_18D1)' } | ForEach-Object { "
+        "  if ($_.Status -ne 'OK') { $need = $true } "
+        "  $dp = 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\' + $_.InstanceId + '\\Device Parameters'; "
+        "  $p = Get-ItemProperty ('HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\' + $_.InstanceId) -ErrorAction SilentlyContinue; "
+        "  if ($p -and ($p.Service -ieq 'WINUSB' -or ($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42')) { "
+        "    $guids = (Get-ItemProperty $dp -Name 'DeviceInterfaceGUIDs' -ErrorAction SilentlyContinue).DeviceInterfaceGUIDs; "
+        "    if (-not $guids -or ($guids -notcontains $g)) { $need = $true } "
+        "  } "
+        "}; if ($need) { Write-Output 'NEED_FIX' }"
+    )
+    try:
+        probe = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", check_ps],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False,
+        )
+        if "NEED_FIX" not in (probe.stdout or ""):
+            return False
+    except Exception:
+        return False
+    cache_root = ROOT / ".cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    fix_script = cache_root / "fix_oneplus_usb.ps1"
+    if not fix_script.is_file():
+        fix_script.write_text(
+            "$adbGuid = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'\n"
+            "$inf = Join-Path $PSScriptRoot 'usb_driver\\android_winusb.inf'\n"
+            "if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf | Out-Null }\n"
+            "Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\USB' -ErrorAction SilentlyContinue |\n"
+            "  Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' } | ForEach-Object {\n"
+            "    Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {\n"
+            "      $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue\n"
+            "      if ($p.Service -ieq 'WINUSB' -or ($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42') {\n"
+            "        $dp = Join-Path $_.PSPath 'Device Parameters'\n"
+            "        if (-not (Test-Path $dp)) { New-Item $dp -Force | Out-Null }\n"
+            "        New-ItemProperty -Path $dp -Name 'DeviceInterfaceGUIDs' -PropertyType MultiString -Value @($adbGuid) -Force | Out-Null\n"
+            "      }\n"
+            "    }\n"
+            "  }\n"
+            "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |\n"
+            "  Where-Object { $_.InstanceId -match '^USB\\\\(VID_22D9|VID_18D1)' -and ($_.Class -eq 'USBDevice' -or $_.Status -ne 'OK') } |\n"
+            "  ForEach-Object { pnputil.exe /restart-device $_.InstanceId | Out-Null }\n",
+            encoding="utf-8",
+        )
+    _log("  -> 检测到平板 Fastboot 接口在当前 Windows 上尚未绑定接口标识，请在弹出的管理员授权框中点击“是”...")
+    elevate_cmd = (
+        f"Start-Process -FilePath 'powershell.exe' -Verb RunAs "
+        f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{fix_script}') -Wait"
+    )
+    with suppress(Exception):
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", elevate_cmd],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
+        )
+        time.sleep(2.0)
+        return True
+    return False
+
+
+def _wait_for_fastboot_device(serial: str, fastboot, *, timeout: float = 75.0) -> None:
+    if fastboot is not subprocess.run:
+        return
+    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    driver_attempted = False
+    while time.monotonic() < deadline:
+        try:
+            res = subprocess.run(
+                ["fastboot", "devices"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False,
+            )
+            for line in (res.stdout or "").splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and fields[0] == serial and fields[1] == "fastboot":
+                    return
+        except OSError:
+            pass
+        if not driver_attempted and (time.monotonic() - start) >= 10.0:
+            driver_attempted = True
+            _maybe_fix_windows_fastboot_guid()
+        time.sleep(1.0)
+
+
 def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=None):
     info = plan["info"]
     serial = info["serial"]
@@ -1382,6 +1548,8 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
             _tool("adb", adb, serial, "reboot", "bootloader")
         _log("  -> 正在等待 Fastboot 设备上线并复查解锁状态与活动槽位...")
         with _ActivityHeartbeat("正在等待平板进入 Fastboot 模式"):
+            if info["mode"] != "fastboot":
+                _wait_for_fastboot_device(serial, fastboot)
             live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
         if live["current_slot"] != info["current_slot"]:
             raise ValueError("引导加载程序活动槽位与预检不一致")
@@ -1513,14 +1681,15 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             _log("[6/6] 平板已接手下载与安装")
             return plan
         stage = None
-        busy_state = {"label": "平板正在处理事务", "start": time.monotonic(), "inline_len": 0}
+        busy_state = {"label": "平板正在处理事务", "start": time.monotonic(), "inline_width": 0}
         tty_out = _is_tty(sys.stdout)
 
         def _clear_busy_inline() -> None:
-            if tty_out and busy_state["inline_len"] > 0:
-                sys.stdout.write("\r" + (" " * busy_state["inline_len"]) + "\r")
+            if tty_out and busy_state["inline_width"] > 0:
+                wipe = min(busy_state["inline_width"], _terminal_max_cols())
+                sys.stdout.write("\r" + (" " * wipe) + "\r")
                 sys.stdout.flush()
-                busy_state["inline_len"] = 0
+                busy_state["inline_width"] = 0
 
         def _set_busy_phase(label: str) -> None:
             _clear_busy_inline()
@@ -1531,11 +1700,16 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             if not tty_out:
                 return
             elapsed = time.monotonic() - busy_state["start"]
-            msg = f"    [进行中] {busy_state['label']}（已用时 {_fmt_duration(elapsed)}，请勿断开 USB）..."
-            pad = " " * max(0, busy_state["inline_len"] - len(msg))
+            limit = _terminal_max_cols()
+            msg = _truncate_display(
+                f"    [进行中] {busy_state['label']}（已用时 {_fmt_duration(elapsed)}，请勿断开 USB）...",
+                limit,
+            )
+            cur_w = _display_width(msg)
+            pad = " " * max(0, min(busy_state["inline_width"], limit) - cur_w)
             sys.stdout.write("\r" + msg + pad)
             sys.stdout.flush()
-            busy_state["inline_len"] = len(msg)
+            busy_state["inline_width"] = cur_w
 
         try:
             _log("[5/6] 正在核对平板原厂恢复备份并通过 USB 推送系统安装载荷...")

@@ -258,8 +258,8 @@ class BootstrapTests(TemporaryCase):
             out = "merge_state:absent\nstate:absent\nprobe_done:1"
         elif tail == ["shell", "readlink -f /dev/block/by-name/userdata"]:
             out = "/dev/block/sda14"
-        elif tail[:2] == ["shell", "-T"] and "dd if=/dev/block/sda14" in tail[-1]:
-            out = bytes(1024) + struct.pack("<I", 0xF2F52010) + bytes(8192 - 1028)
+        elif tail[0] == "exec-out" and "dd if=/dev/block/sda14" in tail[-1]:
+            out = bytes(1024) + struct.pack("<I", 0xF2F52010) + bytes(8192 - 1028) + b"__PAD_BIN_OK__"
         elif tail == ["shell", "dumpsys", "battery"]:
             out = self.battery
         elif tail[0] == "getvar":
@@ -486,12 +486,24 @@ class BootstrapTests(TemporaryCase):
                 return True
 
         tty_buf = TtyBuffer()
-        with cli._CliProgressBar("推送 apple/OS.aea", 10 << 20, stream=tty_buf) as bar:
+        with cli._CliProgressBar("推送 apple/OS.aea", 10 << 20, stream=tty_buf, max_cols=118) as bar:
             bar.update(0, 10 << 20)
             bar.update(10 << 20, 10 << 20)
         rendered = tty_buf.getvalue()
         self.assertIn("[####################] 100.0%", rendered)
         self.assertTrue(rendered.endswith("\n"))
+
+        # 验证包含中文双宽字符与超长标签时，任意窄终端（如 80 列 / 120 列）均严格不超出列宽上限导致软折行刷屏
+        for cols in (80, 100, 120):
+            narrow_buf = TtyBuffer()
+            limit = cols - 2
+            with cli._CliProgressBar("[6/7] 下载 SystemOS (141-78703-088.dmg.aea)", 2 << 30,
+                                     stream=narrow_buf, max_cols=limit) as wbar:
+                wbar.update(1 << 30, 2 << 30)
+                wbar.update(2 << 30, 2 << 30)
+            for frame in narrow_buf.getvalue().strip("\n").split("\r"):
+                if frame:
+                    self.assertLessEqual(cli._display_width(frame), limit)
 
         # 非 UTF-8 窄编码（如 cp1252 + replace）输出安全
         raw_bytes = io.BytesIO()
