@@ -37,6 +37,13 @@ jobs:
           python3 tools/build_installer_rootfs.py --build-binaries-only --output out/ci-release/bin --cross-prefix aarch64-linux-gnu-
       - name: Validate rootfs lockfile
         run: python3 tools/build_installer_rootfs.py --check-lock
+      - name: Run release builder and core safety unit tests
+        run: |
+          python3 -m unittest -v \
+            tests.test_release_and_rootfs_builder \
+            tests.test_wave1_installer_safety \
+            tests.test_wave6_codex_r2_installer_closure \
+            tests.test_wave7_ci_and_parallel_download
       - name: Assemble ARM64 installer base initramfs (optional)
         if: ${{ inputs.build_rootfs }}
         run: |
