@@ -128,6 +128,11 @@ class CoreAuditRegressionTests(unittest.TestCase):
         probe_dxe = (ROOT / "firmware/Platforms/OnePlus/caihongPkg/Drivers/PadProbeResetDxe/PadProbeResetDxe.c").read_text(encoding="utf-8")
         self.assertIn("#elif PAD_DESKTOP_RELEASE", probe_dxe)
         self.assertIn("(PAD_PROBE_HANDOFF_WATCHDOG == 1 && !PAD_DESKTOP_RELEASE)", probe_dxe)
+        self.assertIn("MapBoardEntryFdtRam", probe_dxe)
+        self.assertIn("MapMemoryRegion (AlignedStart, SpanBytes, EfiConventionalMemory)", probe_dxe)
+
+        picker_h = (ROOT / "boot/picker_ui.h").read_text(encoding="utf-8")
+        self.assertIn("hi_w ? 340U : 290U", picker_h)
 
         probe_py = (ROOT / "scripts/build_pad_firmware_probe.py").read_text(encoding="utf-8")
         self.assertIn("--desktop-release", probe_py)

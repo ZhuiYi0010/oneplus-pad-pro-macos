@@ -216,7 +216,7 @@ static inline int picker_compute_layout(
 		picker_u32 pills_n  = ut_n + 1U;
 		picker_u32 pill_h   = 84U;
 		picker_u32 pill_gap = hi_w ? 36U : 24U;
-		picker_u32 pill_w   = 290U;
+		picker_u32 pill_w   = hi_w ? 340U : 290U;
 		picker_u32 max_pw   = (w - 160U - (pills_n - 1U) * pill_gap) / pills_n;
 		picker_u32 notice_y;
 		picker_u32 card_y;

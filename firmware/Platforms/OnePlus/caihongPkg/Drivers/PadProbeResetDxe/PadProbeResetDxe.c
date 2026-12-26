@@ -2,7 +2,7 @@
  * Firmware deadline adapted from xigua's XiguaProbeResetDxe.
  * Runs only in the OPD2404 diagnostic firmware build.
  */
-#include <Uefi.h>
+#include <PiDxe.h>
 #include <Uefi/UefiGpt.h>
 #include <Guid/DebugImageInfoTable.h>
 #include <Guid/EventGroup.h>
@@ -28,12 +28,14 @@
 #include <Library/DebugLib.h>
 #include <Library/DevicePathLib.h>
 #if PAD_LATE_NATIVE_DISPLAY
-#include <PiDxe.h>
 #include <Library/DxeServicesLib.h>
 #endif
+#include <Library/DxeServicesTableLib.h>
 #include <Library/FdtLib.h>
 #include <Library/HobLib.h>
 #include <Library/IoLib.h>
+#include <Library/MemoryAllocationHelperLib.h>
+#include <Library/MemoryAllocationLib.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
@@ -1324,12 +1326,274 @@ RunPanelPattern (VOID)
 }
 #endif
 
+#if PAD_KEEP_FIRMWARE_DISPLAY || PAD_DESKTOP_RELEASE
+typedef struct {
+  UINT64 Start;
+  UINT64 End;
+} PAD_MEM_SPAN;
+
+STATIC BOOLEAN mBoardRamMapped;
+
+STATIC UINT64
+ReadFdtCells (CONST UINT32 *Cells, INT32 Count)
+{
+  if (Count == 1) {
+    return (UINT64)Fdt32ToCpu (ReadUnaligned32 (Cells));
+  }
+  if (Count == 2) {
+    return ((UINT64)Fdt32ToCpu (ReadUnaligned32 (Cells)) << 32) |
+           (UINT64)Fdt32ToCpu (ReadUnaligned32 (Cells + 1));
+  }
+  return 0;
+}
+
+STATIC BOOLEAN
+AppendExcludeSpan (
+  IN OUT PAD_MEM_SPAN *List,
+  IN OUT UINTN        *Count,
+  IN     UINTN         Capacity,
+  IN     UINT64        Base,
+  IN     UINT64        Size
+  )
+{
+  if (Size == 0) {
+    return TRUE;
+  }
+  if (*Count >= Capacity) {
+    return FALSE;
+  }
+  List[*Count].Start = Base;
+  List[*Count].End   = (Size > MAX_UINT64 - Base) ? MAX_UINT64 : (Base + Size);
+  (*Count)++;
+  return TRUE;
+}
+
+/* 在原厂 32 位 DXE 驱动全部初始化完毕后，按 Bootloader 传入的本机实时 Entry FDT 动态映射可用物理内存（兼容 12 GB / 16 GB 全配置）。 */
+STATIC VOID
+MapBoardEntryFdtRam (VOID)
+{
+  CONST EFI_HOB_GUID_TYPE           *Hob;
+  UINT64                             FdtBase;
+  UINT64                             FdtBytes;
+  CONST VOID                        *Fdt;
+  UINTN                              GcdCount = 0;
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR   *GcdMap   = NULL;
+  PAD_MEM_SPAN                      *Excludes = NULL;
+  UINTN                              ExclCap;
+  UINTN                              ExclCount = 0;
+  BOOLEAN                            Overflow  = FALSE;
+  INT32                              RootAddrCells;
+  INT32                              RootSizeCells;
+  INT32                              ResvCount;
+  INT32                              ResvNode;
+  INT32                              Node;
+  UINTN                              MappedCount = 0;
+  UINT64                             MappedBytes = 0;
+
+  if (mBoardRamMapped) {
+    return;
+  }
+  mBoardRamMapped = TRUE;
+
+  Hob = GetFirstGuidHob (&gSiliciumEntryArgHobGuid);
+  if (Hob == NULL || GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (UINT64)) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: missing entry FDT HOB\n"));
+    return;
+  }
+  FdtBase = ReadUnaligned64 (GET_GUID_HOB_DATA (Hob));
+  Fdt     = (CONST VOID *)(UINTN)FdtBase;
+  if (FdtBase == 0 || (FdtBase & 3ULL) != 0 || FdtCheckHeader (Fdt) != 0) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: invalid entry FDT at 0x%lx\n", FdtBase));
+    return;
+  }
+  FdtBytes = (UINT64)FdtTotalSize (Fdt);
+  if (FdtBytes < 64ULL || FdtBytes > SIZE_16MB) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: unexpected FDT size 0x%lx\n", FdtBytes));
+    return;
+  }
+
+  RootAddrCells = FdtAddressCells (Fdt, 0);
+  RootSizeCells = FdtSizeCells (Fdt, 0);
+  if (RootAddrCells <= 0) { RootAddrCells = 2; }
+  if (RootSizeCells <= 0) { RootSizeCells = 2; }
+  if ((RootAddrCells != 1 && RootAddrCells != 2) || (RootSizeCells != 1 && RootSizeCells != 2)) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: unsupported root cell widths %d/%d\n", RootAddrCells, RootSizeCells));
+    return;
+  }
+
+  if (EFI_ERROR (gDS->GetMemorySpaceMap (&GcdCount, &GcdMap)) || GcdMap == NULL) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: GetMemorySpaceMap failed\n"));
+    return;
+  }
+
+  ResvCount = FdtGetNumberOfReserveMapEntries (Fdt);
+  if (ResvCount < 0) { ResvCount = 0; }
+  ExclCap  = GcdCount + (UINTN)ResvCount + 256U;
+  Excludes = AllocatePool (ExclCap * sizeof (*Excludes));
+  if (Excludes == NULL) {
+    gBS->FreePool (GcdMap);
+    return;
+  }
+
+  /* 排除 NoHob 的 DBI_Dump 转储窗口以及 Entry FDT 自身所在的 16 KiB 对齐页。 */
+  Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, 0xA6100000ULL, 0x00F00000ULL);
+  Overflow |= !AppendExcludeSpan (
+                Excludes,
+                &ExclCount,
+                ExclCap,
+                FdtBase & ~0x3FFFULL,
+                ALIGN_VALUE ((FdtBase & 0x3FFFULL) + FdtBytes, 0x4000ULL)
+                );
+
+  for (UINTN Index = 0; Index < GcdCount; ++Index) {
+    if (GcdMap[Index].GcdMemoryType != EfiGcdMemoryTypeNonExistent && GcdMap[Index].Length != 0) {
+      Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, GcdMap[Index].BaseAddress, GcdMap[Index].Length);
+    }
+  }
+  gBS->FreePool (GcdMap);
+
+  for (INT32 Index = 0; Index < ResvCount; ++Index) {
+    UINT64 Addr = 0, Size = 0;
+    if (FdtGetReserveMapEntry (Fdt, Index, &Addr, &Size) == 0 && Size != 0) {
+      Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, Addr, Size);
+    }
+  }
+
+  ResvNode = FdtPathOffset (Fdt, "/reserved-memory");
+  if (ResvNode >= 0) {
+    INT32 RAddr = FdtAddressCells (Fdt, ResvNode);
+    INT32 RSize = FdtSizeCells (Fdt, ResvNode);
+    if (RAddr <= 0) { RAddr = RootAddrCells; }
+    if (RSize <= 0) { RSize = RootSizeCells; }
+    if ((RAddr == 1 || RAddr == 2) && (RSize == 1 || RSize == 2)) {
+      INT32 StrideBytes = (RAddr + RSize) * (INT32)sizeof (UINT32);
+      for (INT32 Sub = FdtFirstSubnode (Fdt, ResvNode); Sub >= 0; Sub = FdtNextSubnode (Fdt, Sub)) {
+        INT32        PropLen = 0;
+        CONST UINT32 *Reg;
+        if (FdtGetProp (Fdt, Sub, "reusable", &PropLen) != NULL) {
+          continue;
+        }
+        Reg = FdtGetProp (Fdt, Sub, "reg", &PropLen);
+        if (Reg == NULL || PropLen < StrideBytes) {
+          continue;
+        }
+        for (INT32 Off = 0; Off + StrideBytes <= PropLen; Off += StrideBytes) {
+          CONST UINT32 *Entry = (CONST UINT32 *)((CONST UINT8 *)Reg + Off);
+          UINT64        Addr  = ReadFdtCells (Entry, RAddr);
+          UINT64        Size  = ReadFdtCells (Entry + RAddr, RSize);
+          Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, Addr, Size);
+        }
+      }
+    }
+  }
+
+  if (Overflow) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: exclude capacity overflow, aborting dynamic mapping\n"));
+    FreePool (Excludes);
+    return;
+  }
+
+  {
+    INT32 StrideBytes = (RootAddrCells + RootSizeCells) * (INT32)sizeof (UINT32);
+    for (Node = FdtFirstSubnode (Fdt, 0); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
+      INT32         PropLen  = 0;
+      CONST CHAR8  *DevType  = FdtGetProp (Fdt, Node, "device_type", &PropLen);
+      CONST CHAR8  *NodeName = FdtGetName (Fdt, Node, NULL);
+      BOOLEAN       IsMem    = FALSE;
+      CONST UINT32 *Reg;
+
+      if (DevType != NULL && PropLen >= 7 && AsciiStrCmp (DevType, "memory") == 0) {
+        IsMem = TRUE;
+      } else if (NodeName != NULL &&
+                 (AsciiStrCmp (NodeName, "memory") == 0 || AsciiStrnCmp (NodeName, "memory@", 7) == 0)) {
+        IsMem = TRUE;
+      }
+      if (!IsMem) {
+        continue;
+      }
+      Reg = FdtGetProp (Fdt, Node, "reg", &PropLen);
+      if (Reg == NULL || PropLen < StrideBytes) {
+        continue;
+      }
+      for (INT32 Off = 0; Off + StrideBytes <= PropLen; Off += StrideBytes) {
+        CONST UINT32 *Entry    = (CONST UINT32 *)((CONST UINT8 *)Reg + Off);
+        UINT64        BankBase = ReadFdtCells (Entry, RootAddrCells);
+        UINT64        BankSize = ReadFdtCells (Entry + RootAddrCells, RootSizeCells);
+        PAD_MEM_SPAN  Segs[128];
+        UINTN         SegCount = 1;
+
+        if (BankSize == 0 || BankBase > MAX_UINT64 - BankSize) {
+          continue;
+        }
+        Segs[0].Start = BankBase;
+        Segs[0].End   = BankBase + BankSize;
+
+        for (UINTN ExIdx = 0; ExIdx < ExclCount && SegCount > 0; ++ExIdx) {
+          UINT64       ExStart = Excludes[ExIdx].Start;
+          UINT64       ExEnd   = Excludes[ExIdx].End;
+          PAD_MEM_SPAN Next[128];
+          UINTN        NextCount = 0;
+
+          for (UINTN SIdx = 0; SIdx < SegCount; ++SIdx) {
+            UINT64 SStart = Segs[SIdx].Start;
+            UINT64 SEnd   = Segs[SIdx].End;
+
+            if (ExEnd <= SStart || ExStart >= SEnd) {
+              if (NextCount < ARRAY_SIZE (Next)) {
+                Next[NextCount++] = Segs[SIdx];
+              }
+            } else {
+              if (SStart < ExStart && NextCount < ARRAY_SIZE (Next)) {
+                Next[NextCount].Start = SStart;
+                Next[NextCount].End   = ExStart;
+                NextCount++;
+              }
+              if (ExEnd < SEnd && NextCount < ARRAY_SIZE (Next)) {
+                Next[NextCount].Start = ExEnd;
+                Next[NextCount].End   = SEnd;
+                NextCount++;
+              }
+            }
+          }
+          CopyMem (Segs, Next, NextCount * sizeof (PAD_MEM_SPAN));
+          SegCount = NextCount;
+        }
+
+        for (UINTN SIdx = 0; SIdx < SegCount; ++SIdx) {
+          UINT64 AlignedStart = (Segs[SIdx].Start + 0x3FFFULL) & ~0x3FFFULL;
+          UINT64 AlignedEnd   = Segs[SIdx].End & ~0x3FFFULL;
+          if (AlignedEnd > AlignedStart) {
+            UINT64     SpanBytes = AlignedEnd - AlignedStart;
+            EFI_STATUS MapStatus = MapMemoryRegion (AlignedStart, SpanBytes, EfiConventionalMemory);
+            if (!EFI_ERROR (MapStatus)) {
+              MappedCount++;
+              MappedBytes += SpanBytes;
+            } else {
+              DEBUG ((DEBUG_WARN, "OPD2404 FDT RAM: MapMemoryRegion 0x%lx+0x%lx returned %r\n",
+                      AlignedStart, SpanBytes, MapStatus));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  FreePool (Excludes);
+  DEBUG ((DEBUG_WARN, "OPD2404 FDT RAM: mapped %u dynamic ranges, 0x%lx bytes\n",
+          (UINT32)MappedCount, MappedBytes));
+}
+#endif
+
 STATIC VOID EFIAPI
 ReportGop (EFI_EVENT Event, VOID *Context)
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop;
   EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *Info;
   EFI_STATUS Status;
+
+#if PAD_KEEP_FIRMWARE_DISPLAY || PAD_DESKTOP_RELEASE
+  MapBoardEntryFdtRam ();
+#endif
 
 #if PAD_PROBE_HANDOFF_WATCHDOG == 1
   // UFS payload loading continues after ReadyToBoot. Refresh before it starts.

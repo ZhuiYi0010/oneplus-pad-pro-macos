@@ -21,9 +21,12 @@
   DebugLib
   DevicePathLib
   DxeServicesLib
+  DxeServicesTableLib
   FdtLib
   HobLib
   IoLib
+  MemoryAllocationHelperLib
+  MemoryAllocationLib
   TimerLib
   UefiBootServicesTableLib
   UefiRuntimeServicesTableLib

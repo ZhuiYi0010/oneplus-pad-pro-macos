@@ -5,6 +5,12 @@
 
 ---
 
+## v0.6.50
+
+- 修复 UEFI 引导层在 `PAD_UFS_BOOT` 模式下未注册高地址物理内存导致选择 macOS 后报错 `NO WINDOW ... Out of Resources` 的问题：
+  - 在 DXE 驱动全部初始化完毕后的 `ReadyToBoot` 阶段，直接解析原厂 Bootloader 传入的本机实时设备树（Entry FDT）`/memory` 节点，自动扣除 UEFI 已注册 GCD 区域、固定转储区、FDT `memreserve` 与非共享 `/reserved-memory` 保留区，并向内按 `16 KiB` 原生 XNU 页粒度对齐后动态注册为常规可用内存，无需任何单机硬编码即可完整兼容 12 GB / 16 GB 全内存配置并避开高通安全保护空洞；
+  - 适度加宽 3K 横屏下双系统启动菜单底部工具胶囊按钮宽度，修复中文“进入 Fastboot”末尾字母显示截断的细节瑕疵。
+
 ## v0.6.49
 
 - 全量同步构建树运行时脚本并重新封装发布 `installer.img`，修复 `v0.6.48` 内存安装镜像覆盖层内嵌的 `scripts/pad_install.py` 与仓库最新运行时模块摘要不一致导致主机端预检拦截的问题。
