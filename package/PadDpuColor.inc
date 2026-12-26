@@ -548,10 +548,14 @@ IOReturn padColorChange(const PadColorRequest &req) {
             const uint32_t gains[3] = { ns.r_q12, ns.g_q12, ns.b_q12 };
             for (unsigned row = 0; row < 3u; ++row) {
                 for (unsigned col = 0; col < 3u; ++col) {
-                    product.m[row][col] = static_cast<int32_t>(
-                        (static_cast<int64_t>(product.m[row][col]) * static_cast<int64_t>(gains[row])) /
-                        static_cast<int64_t>(OPD2404_NIGHT_SHIFT_Q12_ONE));
+                    const unsigned idx = row * 3u + col;
+                    product.m.q[idx] = static_cast<int64_t>(
+                        (static_cast<__int128>(product.m.q[idx]) * static_cast<__int128>(gains[row])) /
+                        static_cast<__int128>(OPD2404_NIGHT_SHIFT_Q12_ONE));
                 }
+                product.offset[row] = static_cast<int64_t>(
+                    (static_cast<__int128>(product.offset[row]) * static_cast<__int128>(gains[row])) /
+                    static_cast<__int128>(OPD2404_NIGHT_SHIFT_Q12_ONE));
             }
         }
     }
