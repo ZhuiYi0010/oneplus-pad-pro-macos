@@ -610,6 +610,7 @@ def recover_install_gpt(expected):
             if _run("blockdev", "--getro", DISK) != "1":
                 raise RuntimeError("修复后磁盘只读锁回读失败")
             (RUN / boot_slot.RELOCK).unlink()
+            boot_slot.clear_install_pending(root=RUN)
 
 
 def _verify_esp_backup(node, folder, slot):
@@ -1484,12 +1485,40 @@ class TabletRuntime:
         wrapped.__cause__ = exc
         return wrapped
 
+    def _recovery_status(self, *, probe_disk: bool = True) -> dict:
+        undo = None
+        with suppress(ValueError):
+            undo = undo_directory()
+        try:
+            boot_slot.check_restart(RUN)
+            blocked = False
+        except (RuntimeError, OSError):
+            blocked = True
+        if isinstance(self.disk, LocalDisk):
+            if probe_disk:
+                disk_lock = disk_lock_status()
+            elif self.read_only and not self.writable and not (RUN / boot_slot.RELOCK).exists():
+                disk_lock = "readonly"
+            elif self.writable:
+                disk_lock = "writable"
+            else:
+                disk_lock = "unknown"
+        else:
+            disk_lock = "readonly" if not self.writable else "writable"
+        return {
+            "disk_lock": disk_lock,
+            "rollback_pending": bool(undo is not None and not (undo / "exported").is_file()),
+            "install_pending": boot_slot.has_install_pending(root=RUN),
+            "reboot_blocked": blocked,
+        }
+
     def info(self, *, allow_erased_metadata: bool = False):
         if isinstance(self.disk, LocalDisk):
             info = device_info(allow_erased_metadata=allow_erased_metadata)
         else:
             info = self.disk.query()
         info["setup_status"] = _read(RUN / "setup-status")
+        info.update(self._recovery_status())
         return info
 
     def _lock_read_only(self):
@@ -1787,7 +1816,8 @@ class TabletRuntime:
                 _, hashes = executor._verify_backup(self.disk, self.backup, current, self.before)
                 executor.verify_restore_source(self.disk, self.backup, current, self.slot, hashes)
                 self.disk.preflight_boot_slot(self.slot)
-            # 即使工具在切换后返回错误，也必须进入只读锁回流程。
+            # 即使工具在切换后返回错误，也必须进入只读锁回流程；并建立独立 install-pending 事务锁。
+            boot_slot.set_install_pending(f"action={self.action} slot={self.slot}", root=RUN)
             (RUN / boot_slot.RELOCK).touch(exist_ok=False)
             self.read_only = False
             self.writable = True
@@ -2104,6 +2134,7 @@ class TabletRuntime:
                 self._record_stage("gpt_committed")
             else:
                 executor.cmd_restore_android(self.disk, opts)
+            boot_slot.clear_install_pending(root=RUN)
             self._record_stage("restore_committed")
             return
         esp = self.work / "boot.fat"
@@ -2130,6 +2161,7 @@ class TabletRuntime:
                 raise
             if retained.is_dir():
                 self._drop_undo()
+            boot_slot.clear_install_pending(root=RUN)
             self._record_stage("upgrade_committed")
             return
         if self.action == "reinstall":
@@ -2150,6 +2182,7 @@ class TabletRuntime:
             if callable(getattr(self.disk, "mark_boot_slot_successful", None)):
                 self.disk.mark_boot_slot_successful(self.slot, backup_dir=self.backup)
                 self._record_stage("boot_slot_verified")
+            boot_slot.clear_install_pending(root=RUN)
             self._record_stage("reinstall_committed")
             return
         tx = executor._Transaction(self.disk, opts, "install", opts["work"])
@@ -2198,6 +2231,7 @@ class TabletRuntime:
         outcome = tx.mark_slot(self.slot, self.backup)
         self._record_stage("boot_slot_" + outcome)
         tx.finish()
+        boot_slot.clear_install_pending(root=RUN)
 
     def _same_transaction_params(self, incoming: dict) -> bool:
         if not isinstance(incoming, dict) or self.params is None:
@@ -2215,6 +2249,7 @@ class TabletRuntime:
                     with work_lock(RUN):
                         self.writable = True
                         self._lock_read_only()
+                return {"ok": True, **self._recovery_status(probe_disk=False)}
             elif verb == "unlock-disk":
                 self._begin(params)
             elif verb == "wifi-setup" and not self.session:

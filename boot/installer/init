@@ -24,6 +24,7 @@ DISK=/dev/sda
 reboot_blocked() {
     [ -e /run/installer-hold ] && return 0
     [ -e /run/caihong/reboot-blocked ] && return 0
+    [ -e /run/caihong/install-pending ] && return 0
     [ -e /run/caihong/disk-writable ] && return 0
     for undo in /run/caihong/upgrade-undo /run/caihong/upgrade-undo-*; do
         if [ -d "$undo" ]; then

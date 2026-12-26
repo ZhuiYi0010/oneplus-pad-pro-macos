@@ -377,6 +377,31 @@ UNDO_DIR = "upgrade-undo"
 UNDO_FILES = ("previous-esp.fat", "previous-guard.img", "previous-boot.img", "install-state.json")
 RELOCK = "disk-writable"
 REBOOT_BLOCK = "reboot-blocked"
+INSTALL_PENDING = "install-pending"
+
+
+def set_install_pending(reason: str, *, root=Path("/run/caihong")) -> None:
+    """首次破坏性写盘前建立独立事务锁，仅在 GPT/引导/槽位全部核实或明确恢复后解除。"""
+    path = Path(root) / INSTALL_PENDING
+    try:
+        atomic_write(path, (str(reason).strip() + "\n").encode("utf-8"))
+    except OSError:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        except OSError:
+            pass
+
+
+def clear_install_pending(*, root=Path("/run/caihong")) -> None:
+    try:
+        (Path(root) / INSTALL_PENDING).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def has_install_pending(*, root=Path("/run/caihong")) -> bool:
+    return (Path(root) / INSTALL_PENDING).exists()
 
 
 def set_reboot_block(reason: str, *, root=Path("/run/caihong")) -> None:
@@ -421,6 +446,8 @@ def check_restart(root=Path("/run/caihong")):
     check_hold()
     if (root / REBOOT_BLOCK).exists():
         raise BootSlotDamagedError(f"紧急恢复态重启阻断锁已生效 {root / REBOOT_BLOCK}，请保持供电，切勿重启")
+    if (root / INSTALL_PENDING).exists():
+        raise BootSlotDamagedError(f"安装写盘事务尚未核实完成 {root / INSTALL_PENDING}，请保持供电，切勿重启")
     pending_undo = _unexported_undo_dirs(root)
     if pending_undo:
         raise BootSlotDamagedError(f"请勿重启，先通过 USB 导出 {pending_undo[0]}")

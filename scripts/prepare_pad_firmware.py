@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -56,14 +57,41 @@ def _say(message):
         print(message.encode(enc, errors="replace").decode(enc, errors="replace"))
 
 
+def _git_env_for_root(root: Path) -> dict[str, str]:
+    """在 WSL2 下读取 Windows 创建的 Git worktree .git 文件时，自动转换盘符路径为 /mnt/<drive>/...。"""
+    env = os.environ.copy()
+    if os.name != "posix" or env.get("GIT_DIR"):
+        return env
+    dot_git = root / ".git"
+    if not dot_git.is_file():
+        return env
+    try:
+        text = dot_git.read_text(encoding="utf-8").strip()
+    except OSError:
+        return env
+    if not text.startswith("gitdir:"):
+        return env
+    raw_dir = text.split(":", 1)[1].strip()
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", raw_dir)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/")
+        wsl_git_dir = Path(f"/mnt/{drive}/{rest}")
+        if wsl_git_dir.exists():
+            env["GIT_DIR"] = str(wsl_git_dir)
+            env["GIT_WORK_TREE"] = str(root)
+    return env
+
+
 def verify_patches():
     patches = list_firmware_patches()
+    git_env = _git_env_for_root(ROOT)
     for patch in patches:
         data = patch.read_bytes()
         if b"\r" in data or not data.endswith(b"\n"):
             raise ValueError(f"{patch.name} 必须使用 LF 换行")
         # 让 git 解析各文件及区块长度，包括没有源码时的离线检查。
-        stats = subprocess.check_output(["git", "apply", "--numstat", str(patch)], cwd=ROOT)
+        stats = subprocess.check_output(["git", "apply", "--numstat", str(patch)], cwd=ROOT, env=git_env)
         if not stats.strip() or b"--- a/" not in data or b"+++ b/" not in data:
             raise ValueError(f"{patch.name} 缺少统一差异头")
     _say(f"已校验 {len(patches)} 个补丁的格式和 LF 换行")
