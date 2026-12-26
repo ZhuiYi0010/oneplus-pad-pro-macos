@@ -2164,7 +2164,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         _log("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")
         return plan
     request = json.dumps(params, separators=(",", ":"))
-    _log("  -> [连接 1/4] 正在等待平板内存系统启动并枚举 USB 串口（通常约 8~15 秒）...")
+    _log("  -> [连接 1/4] 正在等待平板内存系统加载驱动并枚举 USB 串口（通常约 18~30 秒）...")
     with ExitStack() as conn_stack:
         detected_port_holder = {"port": None}
 
@@ -2177,7 +2177,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                 with suppress(TypeError, ValueError):
                     sig_p = inspect.signature(transport_factory).parameters
                     accepts_status = "on_status" in sig_p
-                tf_kwargs = dict(transport=args.transport, port=args.port, serial=serial, timeout=90)
+                tf_kwargs = dict(transport=args.transport, port=args.port, serial=serial, timeout=120)
                 if accepts_status:
                     tf_kwargs["on_status"] = _on_port_detected
                 channel = conn_stack.enter_context(transport_factory(**tf_kwargs))

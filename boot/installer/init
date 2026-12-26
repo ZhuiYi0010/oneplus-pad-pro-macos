@@ -211,18 +211,33 @@ echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
 echo 100 >"$g/configs/c.1/MaxPower"
 mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
-# 等 UDC 与 Type-C 角色切换稳定后只绑定一次，避免主机丢失刚打开的端口（通常 1~3 秒就绪）。
+# 等待 ADSP PMIC Type-C 角色切换与 UDC 稳定后再绑定（过早绑定会被 ADSP 初始化重置软连接），
+# 若绑定后 20 秒内主机仍未完成握手，则在后台自动软重绑 UDC 自愈枚举，无需手动拔插数据线。
 i=0
-while [ "$i" -lt 20 ]; do
+while [ "$i" -lt 30 ]; do
     set -- /sys/class/udc/*
     [ -e "$1" ] && [ -e /sys/class/typec/port0-partner ] && break
-    [ -e "$1" ] && [ "$i" -ge 5 ] && break
+    [ -e "$1" ] && [ "$i" -ge 15 ] && break
     i=$((i+1))
     sleep 1
 done
 set -- /sys/class/udc/*
 if [ -e "$1" ]; then
-    echo "${1##*/}" >"$g/UDC"
+    udc_name="${1##*/}"
+    echo "$udc_name" >"$g/UDC"
+    (
+        retry=0
+        while [ "$retry" -lt 2 ]; do
+            sleep 20
+            [ -f /run/installer-host ] && exit 0
+            [ -f /run/caihong/wifi ] && exit 0
+            echo "" >"$g/UDC" 2>/dev/null || :
+            sleep 1
+            [ -f /run/installer-host ] && exit 0
+            echo "$udc_name" >"$g/UDC" 2>/dev/null || :
+            retry=$((retry+1))
+        done
+    ) &
 fi
 while :; do
     {

@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -665,7 +666,9 @@ def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120,
     adapter = WindowsSerialTransport if windows else PosixSerialTransport
     deadline = time.monotonic() + timeout
     last = None
+    serial_err = None
     announced_port = None
+    has_system_adb = bool(shutil.which("adb"))
     while True:
         try:
             if transport != "adb":
@@ -680,11 +683,15 @@ def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120,
                     if on_status and chosen != announced_port:
                         announced_port = chosen
                         on_status(chosen)
-                    return adapter(chosen, timeout)
-            if transport == "adb" or (transport == "auto" and serial and not port):
+                    try:
+                        return adapter(chosen, timeout)
+                    except OSError as exc:
+                        serial_err = exc
+                        raise
+            if transport == "adb" or (transport == "auto" and has_system_adb and serial and not port):
                 return AdbTransport(serial, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             last = exc
         if time.monotonic() >= deadline:
-            raise TimeoutError("等待平板安装器超时") from last
+            raise TimeoutError("等待平板安装器超时") from (serial_err or last)
         time.sleep(0.25)
