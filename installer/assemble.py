@@ -18,7 +18,7 @@ import tempfile
 import tomllib
 import uuid
 
-from . import device_firmware, macos_seed, root_policy
+from . import device_firmware, macos_seed, maintenance, root_policy
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
@@ -185,10 +185,11 @@ def _publish_files(pairs):
 
 
 def build_boot_fat_tree(stage_dir, *, kernel_path, adt_path, addon_path, trustcache_path,
-                        vroot_path, unixnu_toml_text, previous_efi_dir=None):
+                        vroot_path, unixnu_toml_text, previous_efi_dir=None,
+                        maintenance_dir=None):
     stage = Path(stage_dir)
     efi = stage / "EFI"
-    if efi.is_symlink() or (efi / "PREV").is_symlink():
+    if efi.is_symlink() or (efi / "PREV").is_symlink() or (efi / "MAINT").is_symlink():
         raise ValueError("EFI 路径禁止链接")
     stage.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=stage.parent) as tmp:
@@ -200,6 +201,14 @@ def build_boot_fat_tree(stage_dir, *, kernel_path, adt_path, addon_path, trustca
             shutil.copyfile(source, payload / ("kernel.macho" + suffix))
         (current / "unixnu.toml").write_text(unixnu_toml_text, encoding="utf-8", newline="\n")
         pairs = [(current, efi / "UniXNU")]
+        if maintenance_dir is not None:
+            maint_src = Path(maintenance_dir)
+            maintenance.verify_maintenance_dir(maint_src)
+            maint_stage = Path(tmp) / "MAINT"
+            maint_stage.mkdir(parents=True)
+            for fname in (maintenance.MAINTENANCE_MANIFEST_NAME, maintenance.MAINTENANCE_IMAGE_NAME):
+                shutil.copyfile(maint_src / fname, maint_stage / fname)
+            pairs.append((maint_stage, efi / "MAINT"))
         if previous_efi_dir is not None:
             old = Path(previous_efi_dir)
             if (old / "EFI").is_dir():

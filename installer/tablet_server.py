@@ -314,9 +314,30 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
                 if ack:
                     ack(f"OK {expected_seq}")
                 expected_seq += 1
-            end_hdr = _read_line_with_timeout(reader, max_len=64, timeout=min(15.0, idle_timeout))
-            if end_hdr != f"UEND {expected_seq}":
+            for _ in range(SERIAL_ARQ_RETRIES + 1):
+                end_hdr = _read_line_with_timeout(reader, max_len=128, timeout=min(15.0, idle_timeout))
+                if end_hdr == f"UEND {expected_seq}":
+                    break
+                parts = end_hdr.split()
+                if (expected_seq > 0 and len(parts) == 6 and parts[0] == "U"
+                        and parts[1].isdecimal() and int(parts[1]) == expected_seq - 1
+                        and parts[2] in ("Z", "R") and parts[3].isdecimal()
+                        and parts[4].isdecimal()):
+                    wire_len = int(parts[4])
+                    try:
+                        want_crc = int(parts[5], 16)
+                    except ValueError:
+                        want_crc = -1
+                    if 0 < wire_len <= max(flow_window, 65536) + 1024 and want_crc >= 0:
+                        wire = _read_exact_server(reader, wire_len, timeout=min(8.0, idle_timeout))
+                        if (zlib.crc32(wire) & 0xFFFFFFFF) == want_crc:
+                            heartbeat()
+                            if ack:
+                                ack(f"OK {expected_seq - 1}")
+                            continue
                 raise EOFError("上传结束标记不匹配")
+            else:
+                raise EOFError("上传结束标记重试超限")
         else:
             if ready:
                 ready()

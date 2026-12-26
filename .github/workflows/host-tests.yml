@@ -51,6 +51,11 @@ jobs:
           #include "userland/torch/TorchArgs.h"
           #include "userland/wifi-service/WifiProfile.h"
           #include "userland/wifi-service/DesktopGate.h"
+          #if defined(__has_include)
+          #if __has_include("package/PadChargePolicy.h")
+          #include "package/PadChargePolicy.h"
+          #endif
+          #endif
           int main(void) { return 0; }
           EOF
           g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ - <<'EOF'
@@ -67,6 +72,11 @@ jobs:
           #include "userland/torch/TorchArgs.h"
           #include "userland/wifi-service/WifiProfile.h"
           #include "userland/wifi-service/DesktopGate.h"
+          #if defined(__has_include)
+          #if __has_include("package/PadChargePolicy.h")
+          #include "package/PadChargePolicy.h"
+          #endif
+          #endif
           int main() { return 0; }
           EOF
       - name: Cross-compile Stage 0 and static ARM64 installer binaries
@@ -86,7 +96,7 @@ jobs:
           test -s /tmp/welcome.ppm
           test -s /tmp/confirm.ppm
       - name: Check Python script syntax
-        run: python3 -m py_compile scripts/*.py toolchain/*.py tools/*.py installer/*.py tests/*.py
+        run: python3 -m compileall -q scripts toolchain tools installer tests
       - name: Validate ARM64 rootfs lockfile
         run: python3 tools/build_installer_rootfs.py --check-lock
       - name: Run host unit tests

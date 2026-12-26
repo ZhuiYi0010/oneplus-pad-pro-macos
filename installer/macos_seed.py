@@ -275,7 +275,10 @@ def generate_seed_entries(settings, originals=None, *, now=None):
             "touch /private/var/db/.AppleSetupDone 2>/dev/null || true; "
             "pkill -x mbusersetupd 2>/dev/null || true; "
             "pkill -x 'Setup Assistant' 2>/dev/null || true; "
-            "fi; touch \"$marker\" 2>/dev/null || true"
+            "fi; "
+            "chflags uchg /private/var/db/.AppleSetupDone "
+            "'/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist' 2>/dev/null || true; "
+            "touch \"$marker\" 2>/dev/null || true"
         )
         migration_daemon = {
             "Label": "org.opd2404.migration-unblock",
