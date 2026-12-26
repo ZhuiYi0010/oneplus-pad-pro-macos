@@ -192,6 +192,96 @@ class PrebuiltTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_private_github_release_fallback_and_cross_origin_auth_strip(self):
+        self.pack()
+        root = self.output
+        seen_cdn_auth = []
+
+        class CdnHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen_cdn_auth.append(self.headers.get("Authorization"))
+                name = self.path.lstrip("/")
+                data = (root / name).read_bytes()
+                rng = self.headers.get("Range")
+                start = int(rng[6:-1]) if rng else 0
+                self.send_response(206 if start else 200)
+                if start:
+                    self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                self.send_header("Content-Length", str(len(data) - start))
+                self.end_headers()
+                self.wfile.write(data[start:])
+
+        with LocalHTTPServer(("127.0.0.1", 0), CdnHandler) as cdn:
+            cdn_thread = threading.Thread(target=cdn.serve_forever, daemon=True)
+            cdn_thread.start()
+            try:
+                import io
+                import json
+                import urllib.error
+                from unittest.mock import patch
+
+                cdn_base = f"http://127.0.0.1:{cdn.server_port}"
+                files = [p.SUMS_NAME, p.MANIFEST_NAME, self.archive.name]
+                meta_payload = json.dumps({
+                    "assets": [
+                        {"name": fn, "url": f"https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases/assets/{idx}"}
+                        for idx, fn in enumerate(files, 1)
+                    ]
+                }).encode("utf-8")
+                asset_to_name = {
+                    f"https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases/assets/{idx}": fn
+                    for idx, fn in enumerate(files, 1)
+                }
+
+                real_opener = p._build_github_api_opener()
+
+                class FakeApiOpener:
+                    def open(self, req, timeout=60):
+                        url = req.full_url if hasattr(req, "full_url") else req
+                        if url.endswith("/releases/tags/v0.3.0"):
+                            assert req.get_header("Authorization") == "Bearer secret-gh-token"
+                            resp = io.BytesIO(meta_payload)
+                            resp.status = 200
+                            resp.headers = {}
+                            return resp
+                        if url in asset_to_name:
+                            assert req.get_header("Authorization") == "Bearer secret-gh-token"
+                            # 模拟 GitHub API 跨域 302 重定向到对象存储 CDN，验证 _StripCrossOriginAuthRedirect 剥离 Authorization
+                            redirected = p._StripCrossOriginAuthRedirect().redirect_request(
+                                req, None, 302, "Found", {}, f"{cdn_base}/{asset_to_name[url]}"
+                            )
+                            return real_opener.open(redirected, timeout=timeout)
+                        raise AssertionError(f"unexpected url {url}")
+
+                class Public404Opener:
+                    def open(self, req, timeout=60):
+                        url = req.full_url if hasattr(req, "full_url") else req
+                        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+                import io
+                import urllib.error
+                from unittest.mock import patch
+
+                cache = self.root / "gh-private-cache"
+                cache.mkdir()
+                (cache / (self.archive.name + ".partial")).write_bytes(self.archive.read_bytes()[:5])
+                with (
+                    patch("installer.apple_inputs.build_url_opener", return_value=Public404Opener()),
+                    patch.object(p, "_resolve_github_token", return_value="secret-gh-token"),
+                    patch.object(p, "_build_github_api_opener", return_value=FakeApiOpener()),
+                ):
+                    manifest = p.download_release(cache, version="0.3.0")
+                self.assertEqual(manifest["version"], "0.3.0")
+                p.verify_release_dir(cache)
+                self.assertTrue(seen_cdn_auth)
+                self.assertTrue(all(auth is None for auth in seen_cdn_auth))
+            finally:
+                cdn.shutdown()
+                cdn_thread.join()
+
 
 if __name__ == "__main__":
     unittest.main()

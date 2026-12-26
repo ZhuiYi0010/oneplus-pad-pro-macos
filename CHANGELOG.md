@@ -5,6 +5,10 @@
 
 ---
 
+## v0.6.30
+
+- 支持在仓库处于私有状态期间，发布包拉取器遇到 GitHub Releases 未公开 `404` 时自动复用本机已登录的 Git 账号凭据（Git Credential Manager、`gh` 或 `GITHUB_TOKEN`）通过官方 Releases API 断点续传下载，且在跨域跳转至对象存储时自动剥离认证头；公开仓库后继续保持零开销免认证直连。
+
 ## v0.6.29
 
 - 完善 Windows 引导脚本（`scripts/win_install.ps1`）前置环境预检：在电脑 USB 缓存模式下提前校验 Python 3.11–3.13 的 `zstandard`（或系统 `zstd` / Python 3.14 内置解压）依赖并给出明确安装指引，避免下载发布归档后因缺少 `.tar.zst` 解压器中断。

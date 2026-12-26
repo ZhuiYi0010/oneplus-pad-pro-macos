@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -777,6 +778,81 @@ def verify_release_dir(release_dir, *, audit=True):
     return manifest
 
 
+class _StripCrossOriginAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """跨域重定向至对象存储 CDN 时主动剥离 Authorization 头，防止泄露凭据或触发签名冲突。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_parts = urllib.parse.urlsplit(req.full_url)
+            new_parts = urllib.parse.urlsplit(newurl)
+            if (old_parts.scheme.lower(), old_parts.netloc.lower()) != (
+                new_parts.scheme.lower(),
+                new_parts.netloc.lower(),
+            ):
+                new_req.headers.pop("Authorization", None)
+                new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+def _parse_github_release_repo(release_base: str) -> tuple[str, str] | None:
+    parsed = urllib.parse.urlsplit(release_base.rstrip("/"))
+    if parsed.scheme != "https" or parsed.hostname != "github.com":
+        return None
+    m = re.fullmatch(r"/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/releases/download", parsed.path)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _resolve_github_token() -> str | None:
+    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        val = os.environ.get(env_key, "").strip()
+        if val and not any(c.isspace() for c in val):
+            return val
+    if shutil.which("gh"):
+        try:
+            proc = subprocess.run(
+                ["gh", "auth", "token"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            val = proc.stdout.strip()
+            if proc.returncode == 0 and val and not any(c.isspace() for c in val):
+                return val
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("git"):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+        try:
+            proc = subprocess.run(
+                ["git", "credential", "fill"],
+                input="protocol=https\nhost=github.com\n\n",
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    key, sep, val = line.partition("=")
+                    val = val.strip()
+                    if sep and key == "password" and val and not any(c.isspace() for c in val):
+                        return val
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _build_github_api_opener(proxy=None):
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler(proxies),
+        _StripCrossOriginAuthRedirect(),
+    )
+
+
 def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BASE,
                      assets=None, proxy=None, timeout=60, progress_cb=None):
     from .apple_inputs import build_url_opener, record_http_date_header
@@ -788,6 +864,21 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
     if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
         raise ValueError("发布地址必须使用 HTTP(S)")
     opener = build_url_opener(proxy)
+    api_assets: dict[str, str] | None = None
+    api_token: str | None = None
+
+    def make_request(name, extra_headers=None):
+        headers = {"Accept-Encoding": "identity", "User-Agent": "oneplus-pad-pro-macos"}
+        if extra_headers:
+            headers.update(extra_headers)
+        if api_assets is not None:
+            url = api_assets.get(name)
+            if not url:
+                raise ValueError(f"发布中没有 {name}")
+            headers["Authorization"] = f"Bearer {api_token}"
+            headers["Accept"] = "application/octet-stream"
+            return urllib.request.Request(url, headers=headers)
+        return urllib.request.Request(base + name, headers=headers)
 
     def fetch(name, digest, size=None):
         dest = root / name
@@ -805,10 +896,8 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                 partial.replace(dest)
                 return dest
             offset = 0
-        headers = {"Accept-Encoding": "identity"}
-        if offset:
-            headers["Range"] = f"bytes={offset}-"
-        with opener.open(urllib.request.Request(base + name, headers=headers), timeout=timeout) as reply:
+        extra = {"Range": f"bytes={offset}-"} if offset else None
+        with opener.open(make_request(name, extra), timeout=timeout) as reply:
             record_http_date_header(reply.headers.get("Date"))
             if reply.status == 200:
                 offset = 0
@@ -841,14 +930,51 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
         partial.replace(dest)
         return dest
 
-    # SHA256SUMS 是发布入口，必须由可信发布源提供。
-    with opener.open(base + SUMS_NAME, timeout=timeout) as response:
-        record_http_date_header(response.headers.get("Date"))
-        if response.status != 200:
-            raise ValueError("摘要下载失败")
-        raw = response.read(65537)
-        if len(raw) > 65536:
-            raise ValueError("摘要文件过大")
+    # SHA256SUMS 是发布入口，必须由可信发布源提供；私有 GitHub 仓库未公开时自动尝试复用本机 Git 凭据。
+    try:
+        with opener.open(make_request(SUMS_NAME), timeout=timeout) as response:
+            record_http_date_header(response.headers.get("Date"))
+            if response.status != 200:
+                raise ValueError("摘要下载失败")
+            raw = response.read(65537)
+    except urllib.error.HTTPError as err:
+        gh_repo = _parse_github_release_repo(release_base) if err.code in (401, 403, 404) else None
+        token = _resolve_github_token() if gh_repo else None
+        if not gh_repo or not token:
+            raise
+        api_opener = _build_github_api_opener(proxy)
+        meta_url = f"https://api.github.com/repos/{gh_repo[0]}/{gh_repo[1]}/releases/tags/v{version}"
+        meta_req = urllib.request.Request(
+            meta_url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "oneplus-pad-pro-macos",
+            },
+        )
+        with api_opener.open(meta_req, timeout=timeout) as meta_resp:
+            record_http_date_header(meta_resp.headers.get("Date"))
+            release_meta = json.loads(meta_resp.read(1 << 20))
+        assets_list = release_meta.get("assets") if isinstance(release_meta, dict) else None
+        if not isinstance(assets_list, list):
+            raise ValueError("GitHub 发布元数据无效") from err
+        api_assets = {
+            item["name"]: item["url"]
+            for item in assets_list
+            if isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and isinstance(item.get("url"), str)
+            and item["url"].startswith("https://api.github.com/")
+        }
+        api_token = token
+        opener = api_opener
+        with opener.open(make_request(SUMS_NAME), timeout=timeout) as response:
+            record_http_date_header(response.headers.get("Date"))
+            if response.status != 200:
+                raise ValueError("摘要下载失败")
+            raw = response.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("摘要文件过大")
     sums = _parse_sums(raw)
     manifest, entries = _checked_manifest(fetch(MANIFEST_NAME, sums[MANIFEST_NAME]), sums)
     if manifest["version"] != version:
