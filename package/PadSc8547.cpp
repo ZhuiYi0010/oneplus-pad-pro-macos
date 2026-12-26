@@ -56,7 +56,7 @@ struct Sc8547State {
     int stage = 0;
     PadChargeLimitState limitState = { false, OPD2404_CHARGE_LIMIT_DEFAULT_PCT };
     PadChargePolicyDecision lastPolicy = {};
-    uint8_t activeProtocol = PAD_CHG_PROTO_NONE;
+    uint8_t activeProtocol = PAD_CHARGE_PROTO_NONE;
     uint32_t activePowerMw = 0;
     uint32_t peakPowerMw = 0;
     int lastSocPct = -1;
