@@ -5,6 +5,11 @@
 
 ---
 
+## v0.6.45
+
+- 修复骁龙 8 Gen 3（SM8650）遵循 Google GRF 架构的机型（系统层为 ColorOS 15 / 16 即 Android API 35 / 36，而原厂 `boot` 分区保留 Android 14 GKI 启动头）在生成并回读原厂备份清单 `manifest.json` 时，误将 GKI 启动头版本号与系统层 API 级别写入同一字段而触发“Android API 与系统版本冲突”的缺陷（同时兼容已生成的历史备份清单）。
+- 修复单元测试套件在 GitHub Actions Linux 环境下的 Windows 专属模块（`msvcrt` / `ctypes.WinDLL`）模拟兼容问题。
+
 ## v0.6.44
 
 - 修复 `v0.6.43` 缩短 USB 控制器（UDC）绑定等待时间后，在 ADSP 协处理器完成 PMIC Type-C 角色切换前过早触发绑定导致主机端未枚举 USB 串口的问题：

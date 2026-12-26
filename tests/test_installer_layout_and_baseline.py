@@ -175,6 +175,44 @@ class BaselineTest(unittest.TestCase):
                       "com.android.build.boot.security_patch": "2026-01-01"}
         })
         ex.verify_install_boot(dict(android_api=35, os_version="15"), dup_boot)
+        # 验证 _backup 生成 manifest.json 后经 verify_restore_source 回读复核不会将 GKI 14 boot os_version 与系统 API 35/36 混装冲突
+        with tempfile.TemporaryDirectory() as bk_dir:
+            bk_path = Path(bk_dir)
+            sectors = 60_817_408
+            primary, backup = l.build_synthetic_gpt(sectors)
+            parsed_gpt = l.parse_gpt(primary, backup, sectors)
+
+            grf_boot_v4 = boot_hook.seal_boot_image(stock_boot()[:20480], 65536, {
+                "props": {"com.android.build.boot.os_version": "14.0.0",
+                          "com.android.build.boot.security_patch": "2026-01-01"}
+            })
+
+            class _FakeGrfDisk:
+                parts = {
+                    "init_boot_b": b"ANDROID!" + bytes(4088),
+                    "vendor_boot_b": b"VNDRBOOT" + bytes(4088),
+                    "boot_b": grf_boot_v4,
+                }
+
+                def read_partition(self, name):
+                    return self.parts[name]
+
+                def partition_size(self, name):
+                    return len(self.parts[name])
+
+            fake_disk = _FakeGrfDisk()
+            grf_info = dict(serial="padtest01", current_slot="b", android_api=36, os_version="16", total_sectors=sectors)
+            ex._backup(fake_disk, bk_path, grf_info, parsed_gpt, None)
+            _, hashes = ex._verify_backup(fake_disk, bk_path, grf_info, parsed_gpt)
+            ex.verify_restore_source(fake_disk, bk_path, grf_info, "b", hashes)
+            # 同时验证旧版 manifest.json 将 boot "14" 混写入 os_version 时的兼容归一化
+            import json as _json
+            mf = _json.loads((bk_path / "manifest.json").read_text(encoding="utf-8"))
+            mf["baseline"].pop("boot_os_version", None)
+            mf["baseline"]["os_version"] = "14"
+            (bk_path / "manifest.json").write_text(_json.dumps(mf), encoding="utf-8")
+            ex.verify_restore_source(fake_disk, bk_path, grf_info, "b", hashes)
+
         with self.assertRaisesRegex(ValueError, "不配套|低于"):
             bad_gki = boot_hook.seal_boot_image(b"ANDROID!" + bytes(4088), 65536, {
                 "props": {"com.android.build.boot.os_version": "16"}

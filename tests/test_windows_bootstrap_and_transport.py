@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """只用本机模拟数据验证 USB 协议、镜像和引导。"""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 import gzip
 import hashlib
 import io
@@ -141,10 +141,21 @@ class ProtocolTests(TemporaryCase):
 
         def run_srv():
             try:
-                with os.fdopen(req_r, "rb") as r_in, os.fdopen(resp_w, "wb") as w_out:
-                    tablet_server.serve(
-                        r_in, w_out, runtime=fake_rt, flow_window=usb_transport.SERIAL_FLOW_WINDOW
-                    )
+                if os.name == "posix":
+                    try:
+                        r_in = io.BufferedReader(tablet_server._TtyReader(req_r))
+                        with os.fdopen(resp_w, "wb") as w_out:
+                            tablet_server.serve(
+                                r_in, w_out, runtime=fake_rt, flow_window=usb_transport.SERIAL_FLOW_WINDOW
+                            )
+                    finally:
+                        with suppress(OSError):
+                            os.close(req_r)
+                else:
+                    with os.fdopen(req_r, "rb") as r_in, os.fdopen(resp_w, "wb") as w_out:
+                        tablet_server.serve(
+                            r_in, w_out, runtime=fake_rt, flow_window=usb_transport.SERIAL_FLOW_WINDOW
+                        )
             except Exception as exc:
                 srv_errs.append(exc)
 
@@ -174,9 +185,9 @@ class ProtocolTests(TemporaryCase):
             def readinto(self, b):
                 # 当切换到短超时（如 0.15s 排空或丢字节后等待）且管道暂时无数据时模拟真实串口 TimeoutError
                 if self.timeout <= 3.5:
-                    import msvcrt
-                    import ctypes
                     if os.name == "nt":
+                        import ctypes
+                        import msvcrt
                         h = msvcrt.get_osfhandle(self.r_fd)
                         avail = ctypes.c_ulong(0)
                         deadline = cli.time.monotonic() + min(self.timeout, 0.25)
@@ -189,6 +200,10 @@ class ProtocolTests(TemporaryCase):
                             ctypes.windll.kernel32.PeekNamedPipe(h, None, 0, None, ctypes.byref(avail), None)
                             if avail.value == 0:
                                 raise TimeoutError("等待串口响应超时")
+                    else:
+                        import select
+                        if not select.select([self.r_fd], [], [], min(self.timeout, 0.25))[0]:
+                            raise TimeoutError("等待串口响应超时")
                 n = self.inner.readinto(b)
                 if n and self.corrupt_once:
                     chunk = bytes(b[:n])
@@ -283,7 +298,11 @@ class ProtocolTests(TemporaryCase):
         fake_k32.SetCommTimeouts.side_effect = lambda _h, tp: (calls.append(("SetCommTimeouts", tuple(tp))), 1)[1]
         fake_k32.CloseHandle.return_value = 1
 
-        with patch.object(usb_transport.ctypes, "WinDLL", return_value=fake_k32):
+        with (
+            patch.object(usb_transport.ctypes, "WinDLL", return_value=fake_k32, create=True),
+            patch.object(usb_transport.ctypes, "WinError", side_effect=OSError, create=True),
+            patch.object(usb_transport.ctypes, "get_last_error", return_value=0, create=True),
+        ):
             wp = usb_transport._WindowsPort("COM7", 120)
             try:
                 wp.set_timeout(3.0)

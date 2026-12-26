@@ -230,6 +230,13 @@ def _check_versions(*records, require=False):
     boot_majors = set()
     for rec in records:
         is_boot_header = "header_version" in rec
+        boot_rel = rec.get("boot_os_version")
+        if boot_rel is not None and not is_boot_header:
+            parsed_boot = baseline.android_version_fields({"ro.build.version.release": boot_rel})
+            if parsed_boot["os_version"]:
+                b_major = int(str(parsed_boot["os_version"]).split(".")[0])
+                _need(b_major >= 14, "启动镜像内核代数低于 SM8650 基线（至少需要 Android 14 GKI）")
+                boot_majors.add(b_major)
         api = rec.get("android_api") or rec.get("api_level")
         release = rec.get("os_version") or rec.get("android_major")
         if not (api or release):
@@ -276,7 +283,14 @@ def verify_restore_source(t, folder, info, slot, hashes, *, force=False, supplie
         if name == slot_boot_partition(slot):
             live = _stock(live, supplied)
             header = parse_boot_header(live)
-            _check_versions(info, recorded, header)
+            normalized_rec = dict(recorded)
+            if ("boot_os_version" not in normalized_rec
+                    and normalized_rec.get("os_version") is not None
+                    and normalized_rec.get("android_api") in (35, 36)
+                    and str(normalized_rec["os_version"]).split(".")[0] == "14"
+                    and str(header.get("os_version") or "").split(".")[0] == "14"):
+                normalized_rec["boot_os_version"] = normalized_rec.pop("os_version")
+            _check_versions(info, normalized_rec, header)
             for field in ("rollback_index", "security_patch"):
                 # Compare like sources. A boot patch month can differ from the system patch day.
                 expected, actual = recorded.get(field), header.get(field)
@@ -315,12 +329,19 @@ def _backup(t, folder, info, gpt, supplied):
     baseline_meta = {}
     with suppress(ValueError):
         hdr = parse_boot_header((folder / f"{boot_part}.img").read_bytes())
-        for key in ("os_version", "security_patch", "rollback_index"):
+        if hdr.get("os_version") is not None:
+            baseline_meta["boot_os_version"] = hdr["os_version"]
+        for key in ("security_patch", "rollback_index"):
             if hdr.get(key) is not None:
                 baseline_meta[key] = hdr[key]
     for prop_key in ("os_version", "security_patch", "android_api", "rollback_index"):
         if info.get(prop_key) is not None and prop_key not in baseline_meta:
             baseline_meta[prop_key] = info[prop_key]
+    if ("os_version" not in baseline_meta and "android_api" not in baseline_meta
+            and baseline_meta.get("boot_os_version") is not None):
+        boot_rel = str(baseline_meta["boot_os_version"])
+        if boot_rel.split(".")[0].isdecimal() and int(boot_rel.split(".")[0]) >= 15:
+            baseline_meta["os_version"] = baseline_meta["boot_os_version"]
     manifest_payload = dict(serial=info["serial"], disk_guid=gpt.disk_guid, slot=slot, sha256=hashes)
     if baseline_meta:
         manifest_payload["baseline"] = baseline_meta
