@@ -92,9 +92,22 @@ def _guard_target(path):
             raise ValueError("禁止将根窗口写到 tmpfs 或 ramfs")
 
 
+class _NoHttpsDowngradeRedirect(urllib.request.HTTPRedirectHandler):
+    """强制拒绝 HTTPS 到 HTTP 的重定向降级以及非 HTTP(S) 协议跳转。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        new_scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+        if new_scheme not in ("http", "https"):
+            raise ValueError(f"拒绝重定向至不支持的协议: {newurl}")
+        if old_scheme == "https" and new_scheme != "https":
+            raise ValueError(f"拒绝从 HTTPS 重定向降级到 {new_scheme.upper()}: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def build_url_opener(proxy=None):
     proxies = {"http": proxy, "https": proxy} if proxy else None
-    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
+    return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoHttpsDowngradeRedirect())
 
 
 class RangeFile(io.RawIOBase):
@@ -210,7 +223,13 @@ class RangeFile(io.RawIOBase):
             location = resp_headers.get("Location")
             if not location:
                 raise urllib.error.HTTPError(current_url, status, "Redirect without Location", resp_headers, None)
-            current_url = urllib.parse.urljoin(current_url, location)
+            next_url = urllib.parse.urljoin(current_url, location)
+            next_scheme = urllib.parse.urlsplit(next_url).scheme.lower()
+            if next_scheme not in ("http", "https"):
+                raise ValueError(f"拒绝重定向至不支持的协议: {next_url}")
+            if scheme.lower() == "https" and next_scheme != "https":
+                raise ValueError(f"拒绝从 HTTPS 重定向降级到 {next_scheme.upper()}: {next_url}")
+            current_url = next_url
         raise OSError("IPSW 重定向次数过多")
 
     def close(self):
@@ -386,18 +405,24 @@ def _publish(path):
 
 
 def _copy(source, out, expected, size):
+    if size < 0:
+        raise ValueError("声明字节上限无效")
     digest = hashlib.sha256()
-    total = 0
-    while True:
-        block = source.read(CHUNK)
+    remaining = size
+    while remaining > 0:
+        block = source.read(min(CHUNK, remaining))
         if not block:
             break
+        if len(block) > remaining:
+            block = block[:remaining]
         digest.update(block)
         out.write(block)
-        total += len(block)
+        remaining -= len(block)
         del block
-    if total != size:
+    if remaining != 0:
         raise ValueError("IPSW 成员截断")
+    if source.read(1):
+        raise ValueError("IPSW 成员超出声明长度")
     _check_digest(digest.hexdigest(), expected)
     return digest.hexdigest()
 

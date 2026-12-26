@@ -190,6 +190,27 @@ def audit_prebuilt_tree(directory, *, kind=None):
 
 _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _ZSTD_MAX_RAW_BLOCK = 128 * 1024
+DEFAULT_MAX_DECOMPRESSED_BYTES = 512 << 20
+KIND_MAX_DECOMPRESSED_BYTES = {
+    "boot": 512 << 20,
+    "userland": 512 << 20,
+    "host_tools": 512 << 20,
+    "kernel": 1024 << 20,
+}
+
+
+def _copy_bounded(src, dst, max_bytes):
+    total = 0
+    while True:
+        remaining = max_bytes - total
+        chunk = src.read(min(1 << 20, remaining + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ComplianceError(f"预构建归档解压输出超过上限 {max_bytes} 字节")
+        dst.write(chunk)
+    return total
 
 
 def _zstd_raw_encode(raw, output):
@@ -211,7 +232,7 @@ def _zstd_raw_encode(raw, output):
         chunk = nxt
 
 
-def _zstd_raw_decode(raw, output):
+def _zstd_raw_decode(raw, output, *, max_bytes=DEFAULT_MAX_DECOMPRESSED_BYTES):
     """解压 RFC 8878 Raw/RLE 块；遇到压缩块时明确提示安装 zstd 工具或 Python 3.14。"""
     magic = raw.read(4)
     if magic != _ZSTD_MAGIC:
@@ -233,6 +254,7 @@ def _zstd_raw_decode(raw, output):
     fcs_bytes = (1 if single_segment else 0, 2, 4, 8)[fcs_flag]
     if fcs_bytes and len(raw.read(fcs_bytes)) != fcs_bytes:
         raise ValueError("Zstandard 帧长度字段不完整")
+    total = 0
     while True:
         bh_raw = raw.read(3)
         if len(bh_raw) != 3:
@@ -242,15 +264,25 @@ def _zstd_raw_decode(raw, output):
         btype = (bh >> 1) & 3
         bsize = bh >> 3
         if btype == 0:
+            if total + bsize > max_bytes:
+                raise ComplianceError(f"预构建归档解压输出超过上限 {max_bytes} 字节")
             data = raw.read(bsize)
             if len(data) != bsize:
                 raise ValueError("Zstandard 原始块截断")
             output.write(data)
+            total += bsize
         elif btype == 1:
+            if total + bsize > max_bytes:
+                raise ComplianceError(f"预构建归档解压输出超过上限 {max_bytes} 字节")
             byte = raw.read(1)
             if len(byte) != 1:
                 raise ValueError("Zstandard RLE 块截断")
-            output.write(byte * bsize)
+            remaining = bsize
+            while remaining > 0:
+                step = min(remaining, 1 << 20)
+                output.write(byte * step)
+                remaining -= step
+            total += bsize
         elif btype == 2:
             raise RuntimeError("请安装 zstd 命令、Python 3.14 compression.zstd 或 pip install zstandard 以解压压缩态归档")
         else:
@@ -261,12 +293,28 @@ def _zstd_raw_decode(raw, output):
         raise ValueError("Zstandard 尾部校验和不完整")
 
 
-def _zstd(source, dest, *, decode=False):
+def _zstd(source, dest, *, decode=False, max_bytes=DEFAULT_MAX_DECOMPRESSED_BYTES):
     cli = shutil.which("zstd")
     if cli:
         flags = ["-d"] if decode else ["-9", "-T1"]
-        with dest.open("wb") as output:
-            subprocess.run([cli, "-q", "-c", *flags, "--", str(source)], stdout=output, check=True)
+        if decode:
+            proc = subprocess.Popen([cli, "-q", "-c", *flags, "--", str(source)], stdout=subprocess.PIPE)
+            try:
+                with dest.open("wb") as output:
+                    _copy_bounded(proc.stdout, output, max_bytes)
+                rc = proc.wait()
+                if rc != 0:
+                    raise subprocess.CalledProcessError(rc, proc.args)
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+        else:
+            with dest.open("wb") as output:
+                subprocess.run([cli, "-q", "-c", *flags, "--", str(source)], stdout=output, check=True)
         return
     try:
         from compression import zstd
@@ -278,7 +326,7 @@ def _zstd(source, dest, *, decode=False):
         except ImportError:
             with source.open("rb") as raw, dest.open("wb") as output:
                 if decode:
-                    _zstd_raw_decode(raw, output)
+                    _zstd_raw_decode(raw, output, max_bytes=max_bytes)
                 else:
                     _zstd_raw_encode(raw, output)
             return
@@ -287,7 +335,7 @@ def _zstd(source, dest, *, decode=False):
     with source.open("rb") as raw, dest.open("wb") as output:
         if decode:
             with reader(raw) as stream:
-                shutil.copyfileobj(stream, output, 1 << 20)
+                _copy_bounded(stream, output, max_bytes)
         else:
             with writer(output) as stream:
                 shutil.copyfileobj(raw, stream, 1 << 20)
@@ -317,9 +365,10 @@ def pack_archive(items, dest_zst, *, kind=None):
 def _audited(archive_path, kind):
     if kind is None and Path(archive_path).name == ARCHIVE_NAMES["kernel"]:
         kind = "kernel"
+    max_bytes = KIND_MAX_DECOMPRESSED_BYTES.get(kind, DEFAULT_MAX_DECOMPRESSED_BYTES)
     with tempfile.TemporaryDirectory() as temp:
         raw = Path(temp) / "raw.tar"
-        _zstd(Path(archive_path), raw, decode=True)
+        _zstd(Path(archive_path), raw, decode=True, max_bytes=max_bytes)
         with tarfile.open(raw, "r:") as archive:
             members = archive.getmembers()
             _check_layout(members)
@@ -779,13 +828,18 @@ def verify_release_dir(release_dir, *, audit=True):
 
 
 class _StripCrossOriginAuthRedirect(urllib.request.HTTPRedirectHandler):
-    """跨域重定向至对象存储 CDN 时主动剥离 Authorization 头，防止泄露凭据或触发签名冲突。"""
+    """跨域重定向至对象存储 CDN 时主动剥离 Authorization 头，并强制拒绝 HTTPS->HTTP 降级。"""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_parts = urllib.parse.urlsplit(req.full_url)
+        new_parts = urllib.parse.urlsplit(newurl)
+        if new_parts.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"拒绝重定向至不支持的协议: {newurl}")
+        if (old_parts.scheme.lower() == "https" and new_parts.scheme.lower() != "https"
+                and new_parts.hostname not in ("127.0.0.1", "::1")):
+            raise ValueError(f"拒绝从 HTTPS 重定向降级到 {new_parts.scheme.upper()}: {newurl}")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
-            old_parts = urllib.parse.urlsplit(req.full_url)
-            new_parts = urllib.parse.urlsplit(newurl)
             if (old_parts.scheme.lower(), old_parts.netloc.lower()) != (
                 new_parts.scheme.lower(),
                 new_parts.netloc.lower(),

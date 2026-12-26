@@ -415,6 +415,9 @@ PadUiPickerDrawSlot (
     } else if (AsciiEqCi (EntryId, "fastboot")) {
       IconId = PAD_UICON_FASTBOOT;
       Label  = Str->util_fastboot;
+    } else if (AsciiEqCi (EntryId, "reboot") || AsciiEqCi (EntryId, "reset")) {
+      IconId = PAD_UICON_POWER;
+      Label  = Str->util_reboot;
     } else {
       IconId = PAD_UICON_POWER;
       Label  = Str->util_poweroff;

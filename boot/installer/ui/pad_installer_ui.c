@@ -652,16 +652,27 @@ static void render_host_usb(void)
 
 static void render_all(void)
 {
-    g_btn_count = 0;
-    switch (g_st.screen) {
-    case SCREEN_WELCOME:  render_welcome(); break;
-    case SCREEN_STORAGE:  render_storage(); break;
-    case SCREEN_NETWORK:  render_network(); break;
-    case SCREEN_CONFIRM:  render_confirm(); break;
-    case SCREEN_PROGRESS: render_progress(); break;
-    case SCREEN_DONE:     render_done(); break;
-    case SCREEN_ERROR:    render_error(); break;
-    case SCREEN_HOST_USB: render_host_usb(); break;
+    for (int pass = 0; pass < 2; ++pass) {
+        g_btn_count = 0;
+        switch (g_st.screen) {
+        case SCREEN_WELCOME:  render_welcome(); break;
+        case SCREEN_STORAGE:  render_storage(); break;
+        case SCREEN_NETWORK:  render_network(); break;
+        case SCREEN_CONFIRM:  render_confirm(); break;
+        case SCREEN_PROGRESS: render_progress(); break;
+        case SCREEN_DONE:     render_done(); break;
+        case SCREEN_ERROR:    render_error(); break;
+        case SCREEN_HOST_USB: render_host_usb(); break;
+        }
+        if (g_btn_count <= 0) {
+            g_st.focus_idx = 0;
+            break;
+        }
+        if (g_st.focus_idx < 0 || g_st.focus_idx >= g_btn_count) {
+            g_st.focus_idx = 0;
+            continue;
+        }
+        break;
     }
     if (!g_cv.headless && g_cv.fb_map && g_cv.pixels != g_cv.fb_map) {
         size_t fb_bytes = (size_t)g_cv.h * (size_t)g_cv.stride_px * sizeof(uint32_t);
@@ -701,54 +712,145 @@ static void json_escape(const char *src, char *dst, size_t cap)
     dst[o] = '\0';
 }
 
-static int json_get_str(const char *line, const char *key, char *out, size_t cap)
+static const char *json_skip_ws(const char *p, const char *end)
 {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    const char *p = strstr(line, pat);
-    if (!p) {
-        snprintf(pat, sizeof(pat), "\"%s\": \"", key);
-        p = strstr(line, pat);
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+    return p;
+}
+
+static const char *json_find_value_in_obj(const char *obj, const char *end, const char *key)
+{
+    if (!obj || !key) return NULL;
+    if (!end) end = obj + strlen(obj);
+    size_t klen = strlen(key);
+    const char *p = json_skip_ws(obj, end);
+    if (p >= end || *p != '{') return NULL;
+    int depth = 0;
+    int in_str = 0;
+    while (p < end) {
+        char c = *p;
+        if (in_str) {
+            if (c == '\\' && p + 1 < end) { p += 2; continue; }
+            if (c == '"') in_str = 0;
+            ++p;
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            ++depth;
+            ++p;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            --depth;
+            ++p;
+            if (depth <= 0) break;
+            continue;
+        }
+        if (c == '"') {
+            if (depth == 1) {
+                const char *ks = p + 1;
+                const char *ke = ks;
+                while (ke < end && *ke != '"') {
+                    if (*ke == '\\' && ke + 1 < end) { ke += 2; continue; }
+                    ++ke;
+                }
+                if (ke >= end) return NULL;
+                const char *after = json_skip_ws(ke + 1, end);
+                if (after < end && *after == ':') {
+                    const char *val = json_skip_ws(after + 1, end);
+                    if ((size_t)(ke - ks) == klen && memcmp(ks, key, klen) == 0) {
+                        return val;
+                    }
+                    p = val;
+                    continue;
+                }
+                p = ke + 1;
+                continue;
+            }
+            in_str = 1;
+            ++p;
+            continue;
+        }
+        ++p;
     }
-    if (!p) return 0;
-    p += strlen(pat);
+    return NULL;
+}
+
+static int json_get_str_in_obj(const char *obj, const char *end, const char *key, char *out, size_t cap)
+{
+    if (!end) end = obj + strlen(obj);
+    const char *p = json_find_value_in_obj(obj, end, key);
+    if (!p || p >= end || *p != '"') return 0;
+    ++p;
     size_t o = 0;
-    while (*p && *p != '"' && o + 1 < cap) {
-        if (*p == '\\' && p[1]) ++p;
-        out[o++] = *p++;
+    while (p < end && *p && *p != '"') {
+        if (*p == '\\' && p + 1 < end && p[1]) ++p;
+        if (o + 1 < cap) out[o++] = *p;
+        ++p;
     }
-    out[o] = '\0';
+    if (cap > 0) out[o] = '\0';
     return 1;
 }
 
-static int json_get_int(const char *line, const char *key, int *out)
+static int json_get_int_in_obj(const char *obj, const char *end, const char *key, int *out)
 {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\":", key);
-    const char *p = strstr(line, pat);
-    if (!p) return 0;
-    p += strlen(pat);
-    while (*p == ' ' || *p == '\t') ++p;
-    if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
-    if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
+    if (!end) end = obj + strlen(obj);
+    const char *p = json_find_value_in_obj(obj, end, key);
+    if (!p || p >= end) return 0;
+    if (end - p >= 4 && strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
+    if (end - p >= 5 && strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
     if (*p != '-' && !isdigit((unsigned char)*p)) return 0;
     *out = atoi(p);
     return 1;
 }
 
+static int json_get_str(const char *line, const char *key, char *out, size_t cap)
+{
+    return json_get_str_in_obj(line, NULL, key, out, cap);
+}
+
+static int json_get_int(const char *line, const char *key, int *out)
+{
+    return json_get_int_in_obj(line, NULL, key, out);
+}
+
 static void parse_wifi_array(const char *line)
 {
-    const char *p = strstr(line, "\"networks\":");
-    if (!p) return;
+    const char *end = line + strlen(line);
+    const char *p = json_find_value_in_obj(line, end, "networks");
+    if (!p || p >= end || *p != '[') return;
     g_st.wifi_count = 0;
-    while ((p = strstr(p, "\"ssid\":")) != NULL && g_st.wifi_count < PAD_UI_MAX_WIFI) {
+    ++p;
+    while (p < end && g_st.wifi_count < PAD_UI_MAX_WIFI) {
+        p = json_skip_ws(p, end);
+        if (p >= end || *p == ']') break;
+        if (*p == ',') { ++p; continue; }
+        if (*p != '{') { ++p; continue; }
+        const char *item_start = p;
+        int depth = 0, in_str = 0;
+        while (p < end) {
+            char c = *p;
+            if (in_str) {
+                if (c == '\\' && p + 1 < end) { p += 2; continue; }
+                if (c == '"') in_str = 0;
+            } else {
+                if (c == '"') in_str = 1;
+                else if (c == '{') ++depth;
+                else if (c == '}') {
+                    --depth;
+                    if (depth == 0) { ++p; break; }
+                }
+            }
+            ++p;
+        }
+        const char *item_end = p;
         struct pad_wifi_item *item = &g_st.wifi_list[g_st.wifi_count];
         memset(item, 0, sizeof(*item));
-        json_get_str(p, "ssid", item->ssid, sizeof(item->ssid));
-        json_get_int(p, "signal", &item->signal);
-        json_get_int(p, "secure", &item->secure);
+        json_get_str_in_obj(item_start, item_end, "ssid", item->ssid, sizeof(item->ssid));
+        json_get_int_in_obj(item_start, item_end, "signal", &item->signal);
+        json_get_int_in_obj(item_start, item_end, "secure", &item->secure);
         char mode[16] = {0};
-        json_get_str(p, "security", mode, sizeof(mode));
+        json_get_str_in_obj(item_start, item_end, "security", mode, sizeof(mode));
         item->security = !strcmp(mode, "wpa3-sae") ? 2u : item->secure ? 1u : 3u;
         if (item->ssid[0]) {
             if (!g_st.wifi_edited && !g_st.selected_ssid[0]) {
@@ -757,7 +859,6 @@ static void parse_wifi_array(const char *line)
             }
             ++g_st.wifi_count;
         }
-        p += 7;
     }
 }
 
@@ -928,6 +1029,7 @@ static void activate_button(const char *id)
         } else if (strcmp(id, "kb_done") == 0) {
             int was_acct = (g_st.active_field == FIELD_USER || g_st.active_field == FIELD_PASS);
             g_st.active_field = FIELD_NONE;
+            g_st.focus_idx = 0;
             if (was_acct && g_st.screen == SCREEN_CONFIRM) {
                 json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
                 json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
@@ -1225,8 +1327,14 @@ int main(int argc, char **argv)
     emit_json("{\"event\":\"ready\"}");
 
     if (headless) {
-        char line[4096];
+        static char line[65536];
         while (fgets(line, sizeof(line), stdin) != NULL) {
+            size_t len = strlen(line);
+            if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+                int ch;
+                while ((ch = fgetc(stdin)) != EOF && ch != '\n') {}
+                continue;
+            }
             if (!apply_stdin_line(line)) break;
         }
     } else {
@@ -1237,8 +1345,9 @@ int main(int argc, char **argv)
         scan_input_devices(devs, &ev_cnt);
 
         struct pollfd pfds[MAX_EV_DEVS + 1];
-        char inbuf[4096];
+        static char inbuf[65536];
         size_t inlen = 0;
+        int drop_line = 0;
         fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK);
 
         for (;;) {
@@ -1264,18 +1373,37 @@ int main(int argc, char **argv)
             }
             idle_ticks = 0;
             if (pfds[0].revents & POLLIN) {
-                ssize_t n = read(STDIN_FILENO, inbuf + inlen, sizeof(inbuf) - 1 - inlen);
-                if (n <= 0) break;
+                size_t avail = sizeof(inbuf) - 1 - inlen;
+                if (avail == 0) {
+                    drop_line = 1;
+                    inlen = 0;
+                    avail = sizeof(inbuf) - 1;
+                }
+                ssize_t n = read(STDIN_FILENO, inbuf + inlen, avail);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                    break;
+                }
+                if (n == 0) break;
                 inlen += (size_t)n;
                 inbuf[inlen] = '\0';
                 char *nl;
                 while ((nl = strchr(inbuf, '\n')) != NULL) {
                     *nl = '\0';
-                    if (!apply_stdin_line(inbuf)) goto done;
+                    if (!drop_line) {
+                        if (!apply_stdin_line(inbuf)) goto done;
+                    } else {
+                        drop_line = 0;
+                    }
                     size_t rem = inlen - (size_t)(nl - inbuf + 1);
                     memmove(inbuf, nl + 1, rem);
                     inlen = rem;
                     inbuf[inlen] = '\0';
+                }
+                if (inlen == sizeof(inbuf) - 1) {
+                    drop_line = 1;
+                    inlen = 0;
+                    inbuf[0] = '\0';
                 }
             }
             if (pfds[0].revents & (POLLHUP | POLLERR)) break;
@@ -1331,7 +1459,9 @@ int main(int argc, char **argv)
                         } else if (ev.code == KEY_VOLUMEDOWN && g_btn_count > 0) {
                             g_st.focus_idx = (g_st.focus_idx + 1) % g_btn_count;
                             render_all();
-                        } else if (ev.code == KEY_POWER && g_btn_count > 0 && g_btns[g_st.focus_idx].enabled) {
+                        } else if (ev.code == KEY_POWER && g_btn_count > 0 &&
+                                   g_st.focus_idx >= 0 && g_st.focus_idx < g_btn_count &&
+                                   g_btns[g_st.focus_idx].enabled) {
                             activate_button(g_btns[g_st.focus_idx].id);
                         }
                     } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 1) {

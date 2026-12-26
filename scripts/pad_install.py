@@ -2,7 +2,7 @@
 """平板安装、检查与恢复。"""
 
 import argparse
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import getpass
 import hashlib
 import inspect
@@ -27,8 +27,8 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from installer import baseline, boot_slot, device_firmware, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
-from installer.state import file_sha256, save_json
+from installer import apple_inputs, baseline, boot_slot, device_firmware, executor, f2fs_shrink, host, layout, macos_seed, prebuilt, tablet_setup, usb_transport
+from installer.state import file_sha256, save_json, work_lock
 from scripts import pad_device_identity
 from tools.build_installer_img import clone_with_extra_cmdline, extract_ramdisk_file, inspect_installer_img
 
@@ -370,11 +370,29 @@ def _reuse_cached_apple_components(cache_root: Path, target_apple_dir: Path) -> 
     return reused
 
 
+def _host_device_lock_dir(serial: str, cache_dir: Path | None = None) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(serial or "").strip())
+    if not safe:
+        raise ValueError("缺少有效设备序列号，无法建立主机互斥锁")
+    base = Path(cache_dir) if cache_dir is not None else ROOT / ".cache/pad-installer"
+    return base / "locks" / safe
+
+
+@contextmanager
+def host_device_lock(serial: str, *, cache_dir: Path | None = None):
+    """按设备序列号绑定主机并发互斥文件锁，防止同一平板被多终端并发刷写。"""
+    lock_dir = _host_device_lock_dir(serial, cache_dir)
+    try:
+        with work_lock(lock_dir):
+            yield lock_dir
+    except OSError as exc:
+        raise RuntimeError(f"设备 {serial} 已有正在运行的主机安装或恢复任务，请勿并发操作") from exc
+
+
 def _fetch_upstream_wcn7850(cache_dir: Path, proxy: str | None = None) -> dict[str, tuple[int, bytes]]:
     """按精确 SHA-256 缓存公开上游 WCN7850 无线固件，离线时优雅降级返回空字典。"""
     folder = Path(cache_dir) / "linux-firmware-wcn7850"
-    handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
-    opener = urllib.request.build_opener(*handlers)
+    opener = apple_inputs.build_url_opener(proxy)
     staged = {}
     try:
         folder.mkdir(parents=True, exist_ok=True)
@@ -2151,6 +2169,14 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     if not args.yes and confirm("确认继续？[y/N] ").strip().lower() not in ("y", "yes"):
         print("已取消")
         return plan
+    with host_device_lock(serial, cache_dir=getattr(args, "cache_dir", None)):
+        return _execute_bootstrap_locked(
+            args, plan, info, serial, slot,
+            adb=adb, fastboot=fastboot, transport_factory=transport_factory,
+        )
+
+
+def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, transport_factory):
     _log("\n========== 开始执行安装流程 ==========")
     params = dict(action=args.action, version=plan["version"], serial=serial, confirmed=True,
                   keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
@@ -2475,7 +2501,9 @@ def main(argv=None):
         if args.command == "export-undo":
             if not args.serial:
                 raise ValueError("请用 --serial 指定待导出平板的序列号")
-            with usb_transport.open_tablet_transport(args.transport, args.port, args.serial) as channel:
+            with host_device_lock(args.serial), usb_transport.open_tablet_transport(
+                args.transport, args.port, args.serial
+            ) as channel:
                 export_undo(channel, args.directory or args.output, args.serial)
             return 0
         t = executor.HostTransport(args.serial, getattr(args, "f2fs_shrink", None))
@@ -2485,11 +2513,13 @@ def main(argv=None):
             result = executor.cmd_baseline_check(t, args.package or args.package_path)
             return 0 if result.ready else 2
         elif args.command == "switch":
-            executor.cmd_switch(t, args.target, args.no_reboot)
+            with host_device_lock(t.serial):
+                executor.cmd_switch(t, args.target, args.no_reboot)
         else:
             actions = {"recover-gpt": executor.cmd_recover_gpt, "install": executor.cmd_install, "update": executor.cmd_update,
                        "restore-android": executor.cmd_restore_android}
-            actions[args.command](t, args)
+            with host_device_lock(t.serial):
+                actions[args.command](t, args)
     except subprocess.SubprocessError as exc:
         print("外部命令执行失败", exc.cmd[0], file=sys.stderr)
         return 1

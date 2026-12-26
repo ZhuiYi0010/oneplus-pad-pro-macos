@@ -101,6 +101,7 @@ struct picker_strings {
 	const char *os_android;
 	const char *os_linux;
 	const char *util_fastboot;
+	const char *util_reboot;
 	const char *util_poweroff;
 	const char *util_lang;
 	const char *hint_keys;
@@ -124,9 +125,10 @@ static inline const struct picker_strings *picker_get_strings(enum picker_lang l
 			"Android",
 			"Linux",
 			"进入 Fastboot",
+			"重启",
 			"关机",
 			"English",
-			"音量键切换 · 电源键或轻触确认",
+			"音量键切换 · 电源键确认",
 			"将在 ",
 			" 秒后自动启动"
 		},
@@ -138,9 +140,10 @@ static inline const struct picker_strings *picker_get_strings(enum picker_lang l
 			"Android",
 			"Linux",
 			"Fastboot",
+			"Reboot",
 			"Power Off",
 			"中文",
-			"Volume to select · Power or tap to boot",
+			"Volume to select · Power to boot",
 			"Booting in ",
 			" s"
 		}

@@ -11,7 +11,7 @@ index 4b1e737..c066144 100755
  
  #include <Guid/Fdt.h>
  #include <Protocol/UniXNULoader.h>
-@@ -117,6 +118,12 @@ UniXNUBootEntry (
+@@ -117,6 +118,16 @@ UniXNUBootEntry (
  
    UniXNULog ("boot: entry '%a' (%s)", (Entry->Id != NULL) ? Entry->Id : "?", Entry->Title);
  
@@ -21,15 +21,24 @@ index 4b1e737..c066144 100755
 +  if (pad_id_equal (Entry->Id, "fastboot")) {
 +    return PadBootBridgeRequestFastbootAndReset ();
 +  }
++  if (pad_id_equal (Entry->Id, "reboot") || pad_id_equal (Entry->Id, "reset")) {
++    gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++    return EFI_DEVICE_ERROR;
++  }
    if (Entry->KextConfigError) {
      UniXNULog ("kext: invalid entry configuration; boot refused");
      return EFI_INVALID_PARAMETER;
-@@ -199,6 +206,10 @@ UniXNUBootEntry (
+@@ -199,6 +210,15 @@ UniXNUBootEntry (
    UniXNULog ("boot: starting %s", Entry->Path);
    ExitData     = NULL;
    ExitDataSize = 0;
 +  if (Entry->Type == UniXNUEntryLinux && pad_id_equal (Entry->Id, "linux")) {
-+    PadBootBridgeRecordLinuxAttempt ();
++    Status = PadBootBridgeRecordLinuxAttempt ();
++    if (EFI_ERROR (Status)) {
++      UniXNULog ("macos_nvram: failed to persist linux attempt (%r), aborting boot", Status);
++      gBS->UnloadImage (Image);
++      return Status;
++    }
 +  }
 +  PadBootBridgeWatchdogKick ();
    Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
@@ -101,7 +110,7 @@ index c54a57a..f7821af 100755
 +    UNIXNU_ENTRY *Entry = &Config->Entries[Index];
 +    Ids[Index] = Entry->Id;
 +    if (Index < 32 && !pad_id_equal (Entry->Id, "android") &&
-+        (pad_id_equal (Entry->Id, "fastboot") ||
++        (pad_id_equal (Entry->Id, "fastboot") || pad_id_equal (Entry->Id, "reboot") ||
 +                       pad_id_equal (Entry->Id, "shutdown") || pad_id_equal (Entry->Id, "reset") ||
 +                       (Entry->Type == UniXNUEntryAction &&
 +         (Entry->Action == UniXNUActionShutdown || Entry->Action == UniXNUActionReset)))) {

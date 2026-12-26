@@ -1519,8 +1519,9 @@ MapBoardEntryFdtRam (VOID)
         CONST UINT32 *Entry    = (CONST UINT32 *)((CONST UINT8 *)Reg + Off);
         UINT64        BankBase = ReadFdtCells (Entry, RootAddrCells);
         UINT64        BankSize = ReadFdtCells (Entry + RootAddrCells, RootSizeCells);
-        PAD_MEM_SPAN  Segs[128];
-        UINTN         SegCount = 1;
+        PAD_MEM_SPAN  Segs[256];
+        UINTN         SegCount    = 1;
+        BOOLEAN       SegOverflow = FALSE;
 
         if (BankSize == 0 || BankBase > MAX_UINT64 - BankSize) {
           continue;
@@ -1528,10 +1529,10 @@ MapBoardEntryFdtRam (VOID)
         Segs[0].Start = BankBase;
         Segs[0].End   = BankBase + BankSize;
 
-        for (UINTN ExIdx = 0; ExIdx < ExclCount && SegCount > 0; ++ExIdx) {
+        for (UINTN ExIdx = 0; ExIdx < ExclCount && SegCount > 0 && !SegOverflow; ++ExIdx) {
           UINT64       ExStart = Excludes[ExIdx].Start;
           UINT64       ExEnd   = Excludes[ExIdx].End;
-          PAD_MEM_SPAN Next[128];
+          PAD_MEM_SPAN Next[256];
           UINTN        NextCount = 0;
 
           for (UINTN SIdx = 0; SIdx < SegCount; ++SIdx) {
@@ -1539,27 +1540,48 @@ MapBoardEntryFdtRam (VOID)
             UINT64 SEnd   = Segs[SIdx].End;
 
             if (ExEnd <= SStart || ExStart >= SEnd) {
-              if (NextCount < ARRAY_SIZE (Next)) {
-                Next[NextCount++] = Segs[SIdx];
+              if (NextCount >= ARRAY_SIZE (Next)) {
+                SegOverflow = TRUE;
+                break;
               }
+              Next[NextCount++] = Segs[SIdx];
             } else {
-              if (SStart < ExStart && NextCount < ARRAY_SIZE (Next)) {
+              if (SStart < ExStart) {
+                if (NextCount >= ARRAY_SIZE (Next)) {
+                  SegOverflow = TRUE;
+                  break;
+                }
                 Next[NextCount].Start = SStart;
                 Next[NextCount].End   = ExStart;
                 NextCount++;
               }
-              if (ExEnd < SEnd && NextCount < ARRAY_SIZE (Next)) {
+              if (ExEnd < SEnd) {
+                if (NextCount >= ARRAY_SIZE (Next)) {
+                  SegOverflow = TRUE;
+                  break;
+                }
                 Next[NextCount].Start = ExEnd;
                 Next[NextCount].End   = SEnd;
                 NextCount++;
               }
             }
           }
+          if (SegOverflow) {
+            DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: bank 0x%lx+0x%lx segment slice overflow, skipping bank\n",
+                    BankBase, BankSize));
+            break;
+          }
           CopyMem (Segs, Next, NextCount * sizeof (PAD_MEM_SPAN));
           SegCount = NextCount;
         }
+        if (SegOverflow) {
+          continue;
+        }
 
         for (UINTN SIdx = 0; SIdx < SegCount; ++SIdx) {
+          if (Segs[SIdx].Start > MAX_UINT64 - 0x3FFFULL) {
+            continue;
+          }
           UINT64 AlignedStart = (Segs[SIdx].Start + 0x3FFFULL) & ~0x3FFFULL;
           UINT64 AlignedEnd   = Segs[SIdx].End & ~0x3FFFULL;
           if (AlignedEnd > AlignedStart) {
