@@ -602,6 +602,7 @@ def _try_recover_idle_ram_installer(explicit_serial: str | None) -> str | None:
 
 
 def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
+    allow_recover = not bool(getattr(args, "dry_run", False))
     serial = pad_device_identity.resolve_serial(explicit=args.serial, autodetect=False)
     if not serial:
         found = set()
@@ -614,14 +615,14 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
                 fields = line.split()
                 if len(fields) >= 2 and fields[1] in ("device", "recovery", "fastboot") and ":" not in fields[0]:
                     found.add(fields[0])
-        if not found and adb is subprocess.run and fastboot is subprocess.run:
+        if not found and allow_recover and adb is subprocess.run and fastboot is subprocess.run:
             recovered = _try_recover_idle_ram_installer(None)
             if recovered:
                 found.add(recovered)
         if len(found) != 1:
             raise ValueError("请连接一台平板或用 --serial 指定设备")
         serial = pad_device_identity.resolve_serial(explicit=found.pop(), autodetect=False)
-    elif adb is subprocess.run and fastboot is subprocess.run:
+    elif allow_recover and adb is subprocess.run and fastboot is subprocess.run:
         has_online = False
         for tool in ("adb", "fastboot"):
             with suppress(OSError, subprocess.SubprocessError):
@@ -2390,20 +2391,41 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
             channel.on_progress = None
             channel.on_busy = None
             try:
-                channel.command("lock-disk")
+                lock_resp = channel.command("lock-disk")
                 if stage:
                     stage("session_closed_after_error")
             except Exception as cleanup:
                 raise RuntimeError(f"{primary}，清理失败，须核实磁盘只读状态 {cleanup}") from primary
-            auto_rebooted = False
-            if isinstance(channel, (usb_transport.WindowsSerialTransport, usb_transport.PosixSerialTransport)):
+            post_info = None
+            if isinstance(lock_resp, str) and lock_resp.strip().startswith("{"):
+                with suppress(ValueError, TypeError):
+                    parsed_lock = json.loads(lock_resp)
+                    if isinstance(parsed_lock, dict) and (
+                        "reboot_blocked" in parsed_lock or "install_pending" in parsed_lock or "disk_lock" in parsed_lock
+                    ):
+                        post_info = parsed_lock
+            if post_info is None and isinstance(channel, (usb_transport.WindowsSerialTransport, usb_transport.PosixSerialTransport)):
                 with suppress(Exception):
-                    channel.command("reboot normal")
-                    auto_rebooted = True
-            if auto_rebooted:
-                _log("  -> 提示：平板内置闪存已锁定为只读保护状态，并已自动通知平板安全重启回到原厂系统。")
+                    post_info = json.loads(channel.command("info"))
+            safe_to_reboot = (
+                isinstance(post_info, dict)
+                and post_info.get("disk_lock", "readonly") == "readonly"
+                and not post_info.get("rollback_pending")
+                and not post_info.get("install_pending")
+                and not post_info.get("reboot_blocked")
+            )
+            if not safe_to_reboot:
+                _log("  -> 警告：平板当前处于紧急恢复保护态（回滚挂起 / 写盘未完结 / 磁盘只读未确认），已禁止自动重启；请保持供电与 USB 连接，切勿强制重启，先运行 export-undo 或核实分区表状态。")
             else:
-                _log("  -> 提示：平板内置闪存已锁定为只读保护状态；若平板仍停留在内存安装环境，同时长按「电源键 + 音量上键」10~12 秒即可重启回到 Android。")
+                auto_rebooted = False
+                if isinstance(channel, (usb_transport.WindowsSerialTransport, usb_transport.PosixSerialTransport)):
+                    with suppress(Exception):
+                        channel.command("reboot normal")
+                        auto_rebooted = True
+                if auto_rebooted:
+                    _log("  -> 提示：平板内置闪存已锁定为只读保护状态，并已自动通知平板安全重启回到原厂系统。")
+                else:
+                    _log("  -> 提示：平板内置闪存已锁定为只读保护状态；若平板仍停留在内存安装环境，同时长按「电源键 + 音量上键」10~12 秒即可重启回到 Android。")
             raise
         else:
             channel.on_progress = None

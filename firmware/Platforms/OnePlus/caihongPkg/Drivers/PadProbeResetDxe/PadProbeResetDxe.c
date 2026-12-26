@@ -1427,7 +1427,11 @@ MapBoardEntryFdtRam (VOID)
   }
 
   ResvCount = FdtGetNumberOfReserveMapEntries (Fdt);
-  if (ResvCount < 0) { ResvCount = 0; }
+  if (ResvCount < 0) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: invalid reserve map count %d, aborting dynamic mapping\n", ResvCount));
+    gBS->FreePool (GcdMap);
+    return;
+  }
   ExclCap  = GcdCount + (UINTN)ResvCount + 256U;
   Excludes = AllocatePool (ExclCap * sizeof (*Excludes));
   if (Excludes == NULL) {
@@ -1454,7 +1458,12 @@ MapBoardEntryFdtRam (VOID)
 
   for (INT32 Index = 0; Index < ResvCount; ++Index) {
     UINT64 Addr = 0, Size = 0;
-    if (FdtGetReserveMapEntry (Fdt, Index, &Addr, &Size) == 0 && Size != 0) {
+    if (FdtGetReserveMapEntry (Fdt, Index, &Addr, &Size) != 0) {
+      DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: failed reading reserve map entry %d, aborting dynamic mapping\n", Index));
+      FreePool (Excludes);
+      return;
+    }
+    if (Size != 0) {
       Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, Addr, Size);
     }
   }
@@ -1465,17 +1474,34 @@ MapBoardEntryFdtRam (VOID)
     INT32 RSize = FdtSizeCells (Fdt, ResvNode);
     if (RAddr <= 0) { RAddr = RootAddrCells; }
     if (RSize <= 0) { RSize = RootSizeCells; }
-    if ((RAddr == 1 || RAddr == 2) && (RSize == 1 || RSize == 2)) {
+    if ((RAddr != 1 && RAddr != 2) || (RSize != 1 && RSize != 2)) {
+      DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: unsupported /reserved-memory cell widths %d/%d, aborting\n", RAddr, RSize));
+      FreePool (Excludes);
+      return;
+    }
+    {
       INT32 StrideBytes = (RAddr + RSize) * (INT32)sizeof (UINT32);
       for (INT32 Sub = FdtFirstSubnode (Fdt, ResvNode); Sub >= 0; Sub = FdtNextSubnode (Fdt, Sub)) {
         INT32        PropLen = 0;
+        CONST CHAR8  *StatusProp;
         CONST UINT32 *Reg;
+
+        StatusProp = FdtGetProp (Fdt, Sub, "status", &PropLen);
+        if (StatusProp != NULL && PropLen >= 8 && AsciiStrCmp (StatusProp, "disabled") == 0) {
+          continue;
+        }
         if (FdtGetProp (Fdt, Sub, "reusable", &PropLen) != NULL) {
           continue;
         }
         Reg = FdtGetProp (Fdt, Sub, "reg", &PropLen);
-        if (Reg == NULL || PropLen < StrideBytes) {
+        if (Reg == NULL) {
           continue;
+        }
+        if (PropLen < StrideBytes || (PropLen % StrideBytes) != 0) {
+          DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: malformed /reserved-memory reg len=%d stride=%d, aborting\n",
+                  PropLen, StrideBytes));
+          FreePool (Excludes);
+          return;
         }
         for (INT32 Off = 0; Off + StrideBytes <= PropLen; Off += StrideBytes) {
           CONST UINT32 *Entry = (CONST UINT32 *)((CONST UINT8 *)Reg + Off);

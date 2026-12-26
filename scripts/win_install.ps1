@@ -258,8 +258,6 @@ if (-not (Ensure-PlatformTools)) {
     exit 1
 }
 
-Ensure-WindowsUsbDriver
-
 $effectiveProxy = Detect-SystemProxy
 
 if ($TabletWifi -and $LaunchWizard) {
@@ -332,6 +330,10 @@ if ($Action -in @("install", "upgrade") -and -not $DryRun) {
         exit 1
     }
 }
+if ($Action -in @("install", "upgrade", "restore") -and -not $DryRun) {
+    Ensure-WindowsUsbDriver
+}
+
 Write-Host "Python 版本：$($py.Version)"
 if ($effectiveProxy) {
     Write-Host "下载代理：$effectiveProxy"
