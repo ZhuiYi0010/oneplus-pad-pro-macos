@@ -579,6 +579,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) int lastCpuPercent;
 @property (nonatomic, assign) CFRunLoopSourceRef scrollRunLoopSource;
 @property (nonatomic, assign) BOOL checkingUpdate;
+@property (nonatomic, assign) PadUpdateState lastUpdateState;
+@property (nonatomic, copy) NSString *lastCheckedTag;
+@property (nonatomic, copy) NSString *lastCheckedUrl;
+@property (nonatomic, assign) BOOL lastCheckedPrerelease;
 @end
 
 @implementation PadCompanionController {
@@ -686,12 +690,15 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (gAxTrusted && !gAxTrusted()) {
         if (promptUser) {
             [NSApp activateIgnoringOtherApps:YES];
+            NSString *appPath = [[NSBundle mainBundle] bundlePath] ?: @"/Applications/PadCompanion.app";
             NSAlert *alert = [[NSAlert alloc] init];
             alert.alertStyle = NSAlertStyleInformational;
             alert.messageText = PadL(@"需要辅助功能权限以分别反转滚动方向",
                                      @"Accessibility Permission Required for Scroll Direction");
-            alert.informativeText = PadL(@"请在“系统设置 > 隐私与安全性 > 辅助功能”中允许 PadCompanion 控制外设滚轮事件。",
-                                         @"Allow PadCompanion in System Settings > Privacy & Security > Accessibility.");
+            alert.informativeText = [NSString stringWithFormat:
+                PadL(@"独立控制外接鼠标与触控板滚轮方向需要辅助功能权限。\n\n操作步骤：\n1. 点击下方“打开系统设置”进入“隐私与安全性 > 辅助功能”；\n2. 勾选列表中的 PadCompanion（若未出现，点左下角“+”添加：%@）；\n3. 授权完成后，重新点击状态栏中的反转滚动开关即可生效。",
+                     @"Controlling mouse and trackpad scroll directions independently requires Accessibility permission.\n\nSteps:\n1. Click Open Settings to go to Privacy & Security > Accessibility;\n2. Enable PadCompanion (if missing, click '+' and add: %@);\n3. Toggle Reverse Mouse/Trackpad Scroll again to activate."),
+                appPath];
             [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
             [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
             if ([alert runModal] == NSAlertFirstButtonReturn) {
@@ -986,7 +993,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [self.menu addItem:clearItem];
     }
 
-    /* 四、诊断与项目更新 */
+    /* 四、诊断、维护引导与项目更新 */
     [self.menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *diagItem = [[NSMenuItem alloc] initWithTitle:PadL(@"导出硬件诊断报告…", @"Export Hardware Diagnostics…")
@@ -994,6 +1001,74 @@ static NSImage *PadCreateMenuBarIcon(void) {
                                                keyEquivalent:@""];
     diagItem.target = self;
     [self.menu addItem:diagItem];
+
+    PadMaintenancePreflight pf = {
+        .state = self.lastUpdateState,
+        .has_remote_tag = (self.lastCheckedTag.length > 0),
+        .remote_is_prerelease = self.lastCheckedPrerelease ? true : false,
+        .can_reboot_to_menu = true
+    };
+    NSString *maintTitle = opd2404_maintenance_should_suggest_upgrade(&pf)
+        ? [NSString stringWithFormat:PadL(@"重装 / 升级维护引导（有新版 %@）", @"Reinstall / Upgrade Guide (New %@)"),
+                                     self.lastCheckedTag]
+        : PadL(@"重装 / 升级维护引导", @"Reinstall / Upgrade Maintenance");
+    NSMenuItem *maintRoot = [[NSMenuItem alloc] initWithTitle:maintTitle action:nil keyEquivalent:@""];
+    NSMenu *maintSub = [[NSMenu alloc] initWithTitle:maintTitle];
+
+    NSString *curVerLabel = [NSString stringWithFormat:
+        PadL(@"当前已安装版本：v%@", @"Installed Version: v%@"),
+        ver.length > 0 ? ver : @"unknown"];
+    [maintSub addItem:[self disabledInfoItem:curVerLabel]];
+
+    NSString *remoteStatusLabel = nil;
+    if (self.checkingUpdate) {
+        remoteStatusLabel = PadL(@"版本预检：正在查询 GitHub Releases…", @"Update Preflight: Checking GitHub Releases…");
+    } else if (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE && self.lastCheckedTag.length > 0) {
+        remoteStatusLabel = [NSString stringWithFormat:
+            PadL(@"版本预检：发现新版本 %@（可保留数据无损升级）", @"Update Preflight: %@ available (data-preserving upgrade)"),
+            self.lastCheckedTag];
+    } else if (self.lastUpdateState == PAD_UPDATE_STATE_UP_TO_DATE && self.lastCheckedTag.length > 0) {
+        remoteStatusLabel = [NSString stringWithFormat:
+            PadL(@"版本预检：当前已是最新（远端 %@）", @"Update Preflight: Up to date (remote %@)"),
+            self.lastCheckedTag];
+    } else if (self.lastUpdateState == PAD_UPDATE_STATE_ERROR) {
+        remoteStatusLabel = PadL(@"版本预检：上次查询失败（可点击下方重试）", @"Update Preflight: Last check failed (retry below)");
+    } else {
+        remoteStatusLabel = PadL(@"版本预检：尚未检测（点击下方检查更新）", @"Update Preflight: Not checked yet");
+    }
+    [maintSub addItem:[self disabledInfoItem:remoteStatusLabel]];
+    [maintSub addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *maintCheck = [[NSMenuItem alloc] initWithTitle:self.checkingUpdate
+                                                                   ? PadL(@"正在检查远端新版本…", @"Checking Remote Releases…")
+                                                                   : PadL(@"立即检查远端新版本…", @"Check Remote Releases Now…")
+                                                        action:self.checkingUpdate ? nil : @selector(actionCheckUpdates:)
+                                                 keyEquivalent:@""];
+    maintCheck.target = self;
+    maintCheck.enabled = !self.checkingUpdate;
+    [maintSub addItem:maintCheck];
+
+    NSMenuItem *maintReleases = [[NSMenuItem alloc] initWithTitle:PadL(@"打开项目 Releases 下载页面…", @"Open Project Releases Page…")
+                                                           action:@selector(actionOpenReleasesPage:)
+                                                    keyEquivalent:@""];
+    maintReleases.target = self;
+    [maintSub addItem:maintReleases];
+
+    NSMenuItem *maintGuide = [[NSMenuItem alloc] initWithTitle:PadL(@"查看无损升级与重装维护说明…", @"View Upgrade & Maintenance Guide…")
+                                                        action:@selector(actionShowMaintenanceGuide:)
+                                                 keyEquivalent:@""];
+    maintGuide.target = self;
+    [maintSub addItem:maintGuide];
+
+    [maintSub addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *maintRebootMenu = [[NSMenuItem alloc] initWithTitle:PadL(@"重启至启动菜单（进入维护/切系统）…", @"Restart to Boot Menu (Maintenance)…")
+                                                             action:@selector(actionRestartMenu:)
+                                                      keyEquivalent:@""];
+    maintRebootMenu.target = self;
+    [maintSub addItem:maintRebootMenu];
+
+    maintRoot.submenu = maintSub;
+    [self.menu addItem:maintRoot];
 
     NSMenuItem *updItem = [[NSMenuItem alloc] initWithTitle:self.checkingUpdate
                                                                 ? PadL(@"正在检查更新…", @"Checking for Updates…")
@@ -1332,11 +1407,60 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (void)actionOpenReleasesPage:(id)sender {
+    (void)sender;
+    NSString *fallback = @"https://github.com/xin1104/oneplus-pad-pro-macos/releases";
+    NSString *chosen = (self.lastCheckedUrl && opd2404_is_safe_release_url(self.lastCheckedUrl.UTF8String))
+        ? self.lastCheckedUrl : fallback;
+    NSURL *target = [NSURL URLWithString:chosen];
+    if (target) {
+        [[NSWorkspace sharedWorkspace] openURL:target];
+    }
+}
+
+- (void)actionShowMaintenanceGuide:(id)sender {
+    (void)sender;
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown";
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = [NSString stringWithFormat:
+        PadL(@"无损升级与重装维护指引（当前 v%@）", @"Upgrade & Maintenance Guide (Current v%@)"), ver];
+    alert.informativeText = PadL(
+        @"两种官方维护方式均支持保留 macOS 与 Android 个人数据无损升级：\n\n"
+        @"1. 平板触控直刷（最简）：从项目 Releases 下载新版 installer.img，进入 Fastboot 后在电脑运行：\n"
+        @"   fastboot boot installer.img\n"
+        @"   在平板 3K 屏幕上直接选择“无损升级”或“恢复原厂”。\n\n"
+        @"2. 电脑端一键引导：在项目目录运行\n"
+        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade\n"
+        @"   macOS/Linux: python3 scripts/pad_install.py bootstrap --action upgrade\n\n"
+        @"提示：升级前请确保电量充足，并保留重要文件备份。",
+        @"Both official maintenance paths support data-preserving upgrades for macOS and Android:\n\n"
+        @"1. On-Device Touch Wizard (Simplest): Download the latest installer.img from Releases, boot into Fastboot, and run:\n"
+        @"   fastboot boot installer.img\n"
+        @"   Then pick Upgrade (Preserve Data) or Restore Stock on the 3K touch UI.\n\n"
+        @"2. Host-Assisted CLI:\n"
+        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade\n"
+        @"   macOS/Linux: python3 scripts/pad_install.py bootstrap --action upgrade\n\n"
+        @"Tip: Keep sufficient battery charge and maintain backups before flashing.");
+    [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
+    [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [self actionOpenReleasesPage:nil];
+    }
+}
+
 - (void)presentUpdateResultWithTag:(NSString *)tag
                            htmlUrl:(NSString *)htmlUrl
                         prerelease:(BOOL)isPrerelease
                         currentVer:(NSString *)currentVer {
     self.checkingUpdate = NO;
+    self.lastCheckedTag = tag;
+    self.lastCheckedUrl = htmlUrl;
+    self.lastCheckedPrerelease = isPrerelease;
+    self.lastUpdateState = opd2404_classify_update_state(currentVer.UTF8String, tag ? tag.UTF8String : NULL);
+    [self rebuildMenu];
+
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
 
@@ -1388,6 +1512,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)presentUpdateUnavailableAlert {
     self.checkingUpdate = NO;
+    self.lastUpdateState = PAD_UPDATE_STATE_ERROR;
+    [self rebuildMenu];
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;

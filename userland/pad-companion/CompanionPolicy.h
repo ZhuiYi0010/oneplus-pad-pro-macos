@@ -544,4 +544,34 @@ static inline bool opd2404_charger_is_bypass_or_hold(const PadBatteryMetrics *m,
     return !m->is_charging && (m->fully_charged || m->percent >= 99);
 }
 
+/* 重装 / 升级维护引导预检状态 */
+typedef enum {
+    PAD_UPDATE_STATE_UNKNOWN = 0,
+    PAD_UPDATE_STATE_UP_TO_DATE = 1,
+    PAD_UPDATE_STATE_AVAILABLE = 2,
+    PAD_UPDATE_STATE_ERROR = 3
+} PadUpdateState;
+
+typedef struct {
+    PadUpdateState state;
+    bool has_remote_tag;
+    bool remote_is_prerelease;
+    bool can_reboot_to_menu;
+} PadMaintenancePreflight;
+
+static inline PadUpdateState opd2404_classify_update_state(const char *current_ver, const char *remote_tag) {
+    if (!current_ver || !remote_tag || !*remote_tag) return PAD_UPDATE_STATE_UNKNOWN;
+    int cmp = opd2404_compare_semver(current_ver, remote_tag);
+    if (cmp == -2) {
+        cmp = opd2404_compare_release_tag(current_ver, remote_tag);
+    }
+    if (cmp == -1) return PAD_UPDATE_STATE_AVAILABLE;
+    if (cmp == 0 || cmp == 1) return PAD_UPDATE_STATE_UP_TO_DATE;
+    return PAD_UPDATE_STATE_ERROR;
+}
+
+static inline bool opd2404_maintenance_should_suggest_upgrade(const PadMaintenancePreflight *pf) {
+    return pf && pf->state == PAD_UPDATE_STATE_AVAILABLE;
+}
+
 #endif /* OPD2404_COMPANION_POLICY_H */
