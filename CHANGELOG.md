@@ -5,6 +5,10 @@
 
 ---
 
+## v0.6.58
+
+- 全面清零 Round 4 双引擎审查全部 8 项发现（含唯一 P1）：修正 PadDpuColor.inc 夜览硬件矩阵成员访问为 product.m.q[row * 3 + col] 并改用 __int128 保留 Q32.32 64 位定点精度，补齐夜览色温切换主动触发 PCC 硬件矩阵刷新与真实 g++ -std=c++17 编译运行时回归测试；补齐 PadPmicGlink.cpp 电量原始值 <= 10000 上界校验与 PadSc8547.cpp 独立本次/上次充电峰值功率隔离，过滤状态栏冷启 attery 空历史显示。
+- 完善免电脑自升级与远端 CI 闭环：新增免电脑自升级维护预检与单次交接 CLI 工具 scripts/pad_maint_prepare.py 及 72 KiB 超长行后业务事件恢复行为级单测；打通纯 macOS 已完成布局在向导动作选择与写前预检的升级/重装放行；为 Windows cp1252:strict 与发布构建 CI 补齐 cryptography 依赖，并实现 C11/C++17 全部 17 个 freestanding 头文件完全对称校验及 host-tests.yml 无 BOM 清理。
 ## v0.6.57
 
 - 全面清零 Round 3 双引擎审查全部 11 项发现（含唯一 P1）：彻底修复 PadPmicGlink.cpp 同一作用域 socPct 重复定义编译错误与 100 倍电量单位缩放偏差，补齐正常拔电离线路径的 Clamshell 重评估、低电量提交不丢失 GPU 原值、手电筒文件锁获取失败安全退出、状态栏回读三态严格区分、中英文 README 推荐内核构建参数补齐及 CHANGELOG.md 重复头清理。
