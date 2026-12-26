@@ -1,4 +1,4 @@
-﻿<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 更新记录（CHANGELOG）
 
 本文记录一加平板 Pro（`OPD2404` / `OPD2403`）原生 macOS 项目的近期版本演进与面向用户的核心改进。
@@ -11,7 +11,7 @@
 - 深化平板端装机与显示/电源体验：平板 Wi-Fi 装机正式接入 4 路 HTTP Range 并发分块下载与跨会话续传进度透传，打通纯 macOS 首装后 metadata_blank 升级/重装维护入口、install-pending 下只读探测与显式 GPT 修复出口及 USB 末帧 20 秒等待预算；补齐 12.1 英寸 3K 内屏 Display P3 广色域属性发布与拔线后充电协议/峰值功率状态栏历史展示。
 ## v0.6.56
 
-- 落地 Wave 7/8 护眼显示、高速下载与跨平台 CI 防线：新增硬件级夜览（Night Shift）DSPP PCC 暖色温 3x3 增益矩阵（2700K–6500K）与状态栏快捷切换子菜单；新增多路 HTTP Range 并发分块下载器（不支持 Range 自动回退单连接并严格核验 SHA-256）；修复 uild_pad_display.py 120 Hz 空闲刷新率下限解析；闭合关闭快充后电池养护上限仍持续生效（Gemini-R3-01）。
+- 落地 Wave 7/8 护眼显示、高速下载与跨平台 CI 防线：新增硬件级夜览（Night Shift）DSPP PCC 暖色温 3x3 增益矩阵（2700K–6500K）与状态栏快捷切换子菜单；新增多路 HTTP Range 并发分块下载器（不支持 Range 自动回退单连接并严格核验 SHA-256）；修复 uild_pad_display.py 120 Hz 空闲刷新率下限解析；闭合关闭快充后电池养护上限仍持续生效（Gemini-R3-01）。
 - 强化远端 CI 跨平台门禁：.github/workflows/host-tests.yml 新增 windows-cp1252-smoke 严格窄编码 Job、纳入 pad-diag.sh 语法检查与全部 16 个 freestanding 头文件同翻译单元 -Werror 校验；.github/workflows/build-release.yml 新增发布构建前核心单元测试门禁。
 ## v0.6.55
 
