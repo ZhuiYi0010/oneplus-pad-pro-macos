@@ -41,14 +41,14 @@ The hardware variant fully verified end-to-end on real silicon is the **OnePlus 
 | ✅ | Storage | Direct UFS 4.0 (MCQ multi-queue + ICE inline crypto); APFS data persists across reboots |
 | ✅ | Apple Account & Services | Full software keybag support: Apple Account login, App Store, basic iCloud sync, push notifications, and Apple Music (including DRM streaming); Advanced Data Protection (requires Apple Secure Enclave) is not supported |
 | ✅ | Dual-Boot & Brick Protection | Coexists with stock Android; includes `Stage 0` Volume-Down passthrough to Android, 3K bilingual UEFI boot menu (Volume/Power/external keyboard navigation), `EFI/PREV/` automatic rollback guard, active-slot boot-success persistence, and one-click switching from the macOS menu bar (`PadCompanion`) |
-| ✅ | Install, Upgrade & Restore | Supports standalone on-device 3K touch wizard via `fastboot boot installer.img` over Wi-Fi, plus host-assisted bootstrap (Windows/macOS/Linux without requiring a Linux host) with lossless online F2FS shrinking, USB cache push, automatic A/B slot tracking, unmerged OTA snapshot safety blocking, data-preserving upgrades, and one-click stock Android restore |
+| ✅ | Install, Upgrade & Restore | Supports standalone on-device 3K touch wizard via `fastboot boot installer.img` over Wi-Fi (including dual-boot, pure-macOS single-OS maximized layout, and clean macOS reinstall while preserving Android data), plus host-assisted bootstrap (Windows/macOS/Linux without requiring a Linux host) with lossless online F2FS shrinking, USB cache push, automatic A/B slot tracking, unmerged OTA snapshot safety blocking, data-preserving upgrades, and one-click stock Android restore |
 | ❌ | macOS OTA, FileVault, x86 Apps | Apple online system updates (invalid update badge suppressed by default), FileVault full-disk encryption, and Rosetta x86 translation are not supported |
 
 ### Display & Input
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
-| ✅ | Internal Display & GPU | Adreno 750 zero-Vulkan `NativeMetal` (`Metal 3`), `3000×2120` with 30–144 Hz (7 refresh steps), 8-bit SDR output, unscaled hardware layer flips, and `UBWC 4.0` compressed scanout |
+| ✅ | Internal Display & GPU | Adreno 750 zero-Vulkan `NativeMetal` (`Metal 3`), `3000×2120` with 30–144 Hz (7 refresh steps), 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop & 120 Hz stylus anti-drop mode, 8-bit SDR output, unscaled hardware layer flips, and `UBWC 4.0` compressed scanout |
 | ✅ | External Display | USB-C DisplayPort AltMode dual-screen output, 8-bit SDR, link-loss retraining, resolution switching, and DP audio output |
 | ✅ | Backlight & Hall Cover | Native Control Center & shortcut 11-bit backlight control; debounced Hall magnetic cover sleep and wake |
 | ✅ | Touch & Active Stylus | Multitouch and active stylus (pressure, tilt, side button) with magnetic wireless charging |
@@ -71,14 +71,14 @@ The hardware variant fully verified end-to-end on real silicon is the **OnePlus 
 | Status | Feature | Notes |
 | :---: | --- | --- |
 | ✅ | Thermals & Sleep | 44 on-chip thermal sensors exposed to macOS; CPU PSCI C4 deep idle and platform deep sleep (`s2idle`) with reliable wake |
-| 🟡 | Battery & Charging | Battery reporting, standard 9 V PD / QC charging, and full-battery / high-load thermal bypass power; 67 W SUPERVOOC / PPS proprietary fast charging and charge-limit capping are not yet supported |
+| 🟡 | Battery & Charging | Battery reporting, standard 9 V PD / QC charging, full-battery / high-load thermal bypass power, and 60%–100% battery charge-limit protection (with 80% / 90% / 100% quick presets in `PadCompanion` and 3% hysteresis); 67 W SUPERVOOC / PPS proprietary fast charging is not yet supported |
 | ✅ | Low Power & Critical Shutdown Guard | `pad-powerd` monitors macOS Low Power Mode to cap Adreno 750 GPU performance tier cleanly (preserving dynamic refresh rate) and restores on exit; at critical battery (`<= 3%`) under sustained discharge, it flushes filesystem caches and triggers protective sleep to prevent APFS corruption |
 
 ### Audio & Camera
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
-| 🟡 | Speakers & Audio Input | 6-speaker 48 kHz native output + DisplayPort audio + USB audio interfaces work; onboard microphone capture and analog USB-C headsets still need bring-up/verification |
+| 🟡 | Speakers & Audio Input | 6-speaker 48 kHz native output (with 4-way 0°/90°/180°/270° rotation-aware stereo channel remapping and low/mid-volume loudness compensation) + DisplayPort audio + USB audio interfaces work; onboard microphone capture and analog USB-C headsets still need bring-up/verification |
 | ✅ | Hardware Video Decode & Encode | Hardware decode for H.264 and HEVC (including 4K 10-bit) and hardware encode for H.264 / HEVC via VideoToolbox |
 | 🟡 | Cameras & Rear Torch | Front and rear cameras exposed via UVC with rear autofocus; 4-channel rear flash supported via `pad-torch` CLI and `PadCompanion` menu bar controls with automatic sleep shutoff; stock Photo Booth still crashes due to filter plugin differences |
 
