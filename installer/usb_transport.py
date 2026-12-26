@@ -11,11 +11,14 @@ import shlex
 import subprocess
 import sys
 import time
+import zlib
 
 from .state import file_sha256
 
 CHUNK = 4 << 20
-SERIAL_FLOW_WINDOW = 256 << 10
+SERIAL_FLOW_WINDOW = 64 << 10
+SERIAL_DL_FRAME_MAX = 8 << 10
+SERIAL_ARQ_RETRIES = 6
 SERVER = "/opt/caihong/installer/tablet_server.py"
 
 
@@ -59,6 +62,149 @@ class FramedTransport:
             raise ConnectionError("安装器响应中断或过长")
         return raw.rstrip(b"\r\n").decode("utf-8")
 
+    def _set_io_timeout(self, seconds: float) -> float | None:
+        raw = getattr(self.reader, "raw", self.reader)
+        setter = getattr(raw, "set_timeout", None)
+        if callable(setter):
+            return setter(seconds)
+        return None
+
+    def _drain_input(self, quiet_seconds: float = 0.15) -> None:
+        prev = self._set_io_timeout(quiet_seconds)
+        if prev is None:
+            return
+        try:
+            read_fn = getattr(self.reader, "read1", self.reader.read)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    chunk = read_fn(65536)
+                    if not chunk:
+                        break
+                except TimeoutError:
+                    break
+        finally:
+            self._set_io_timeout(prev)
+
+    def _read_exact(self, length: int) -> bytes:
+        out = bytearray()
+        read_fn = getattr(self.reader, "read1", self.reader.read)
+        while len(out) < length:
+            part = read_fn(length - len(out))
+            if not part:
+                raise EOFError("串口帧数据中断")
+            out.extend(part)
+        return bytes(out)
+
+    def _recv_zdata(self, download, total_bytes: int, frame_max: int):
+        done_bytes = 0
+        expected_seq = 0
+        progress_error = None
+        retries = 0
+        while done_bytes < total_bytes:
+            prev_to = self._set_io_timeout(3.0)
+            try:
+                hdr = self._line()
+                fields = hdr.split()
+                if (len(fields) != 6 or fields[0] != "F" or not fields[1].isdecimal()
+                        or fields[2] not in ("Z", "R") or not fields[3].isdecimal()
+                        or not fields[4].isdecimal()):
+                    raise ValueError("帧头无效")
+                seq = int(fields[1])
+                mode = fields[2]
+                raw_len = int(fields[3])
+                wire_len = int(fields[4])
+                want_crc = int(fields[5], 16)
+                if seq != expected_seq or raw_len <= 0 or not (0 < wire_len <= max(frame_max, 65536)):
+                    raise ValueError("帧序号或长度不匹配")
+                wire = self._read_exact(wire_len)
+                if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
+                    raise ValueError("帧 CRC32 不匹配")
+                raw_chunk = zlib.decompress(wire) if mode == "Z" else wire
+                if len(raw_chunk) != raw_len or done_bytes + raw_len > total_bytes:
+                    raise ValueError("解压长度不匹配")
+            except (TimeoutError, ValueError, zlib.error) as exc:
+                if prev_to is not None:
+                    self._set_io_timeout(prev_to)
+                retries += 1
+                if retries > SERIAL_ARQ_RETRIES:
+                    self.close()
+                    raise ConnectionError(f"串口分块下载重传超限: {exc}") from exc
+                self._drain_input(0.15)
+                _write(self.writer, f"RETRY {expected_seq}\n".encode("ascii"))
+                continue
+            finally:
+                if prev_to is not None:
+                    self._set_io_timeout(prev_to)
+            retries = 0
+            if download.write(raw_chunk) != raw_len:
+                self.close()
+                raise EOFError("本地备份写入失败")
+            _write(self.writer, f"OK {expected_seq}\n".encode("ascii"))
+            expected_seq += 1
+            done_bytes += raw_len
+            if self.on_progress and progress_error is None:
+                try:
+                    self.on_progress(done_bytes, total_bytes)
+                except Exception as exc:
+                    progress_error = exc
+        end_line = self._line()
+        if end_line != f"FEND {expected_seq}":
+            self.close()
+            raise ConnectionError("备份分块结束标记不匹配")
+        return progress_error
+
+    def _send_zready(self, payload, total_bytes: int, frame_max: int):
+        done_bytes = 0
+        seq = 0
+        progress_error = None
+        step_size = max(1024, min(CHUNK, frame_max))
+        while done_bytes < total_bytes:
+            want = min(step_size, total_bytes - done_bytes)
+            block = payload.read(want)
+            if not block or len(block) != want:
+                self.close()
+                raise EOFError("上传文件提前结束")
+            if len(block) >= 64 and block == b"\0" * len(block):
+                mode = "Z"
+                wire = zlib.compress(block, 1)
+            else:
+                mode = "R"
+                wire = block
+            crc = zlib.crc32(wire) & 0xFFFFFFFF
+            frame = f"U {seq} {mode} {len(block)} {len(wire)} {crc:08x}\n".encode("ascii") + wire
+            for attempt in range(1, SERIAL_ARQ_RETRIES + 2):
+                _write(self.writer, frame)
+                prev_to = self._set_io_timeout(15.0)
+                try:
+                    resp = self._line()
+                except TimeoutError as exc:
+                    if prev_to is not None:
+                        self._set_io_timeout(prev_to)
+                    if attempt > SERIAL_ARQ_RETRIES:
+                        self.close()
+                        raise ConnectionError("串口分块上传确认超时") from exc
+                    self._drain_input(0.15)
+                    continue
+                finally:
+                    if prev_to is not None:
+                        self._set_io_timeout(prev_to)
+                if resp == f"OK {seq}":
+                    break
+                if attempt > SERIAL_ARQ_RETRIES:
+                    self.close()
+                    raise ConnectionError(f"安装器上传帧校验失败: {resp!r}")
+                self._drain_input(0.1)
+            seq += 1
+            done_bytes += len(block)
+            if self.on_progress and progress_error is None:
+                try:
+                    self.on_progress(done_bytes, total_bytes)
+                except Exception as exc:
+                    progress_error = exc
+        _write(self.writer, f"UEND {seq}\n".encode("ascii"))
+        return progress_error
+
     def command(self, cmd, payload=None, *, size=None, download=None):
         if not cmd or any(c in cmd for c in "\r\n\0") or len(cmd.encode()) > 64000:
             raise ValueError("命令格式无效")
@@ -70,7 +216,13 @@ class FramedTransport:
         self.seq += 1
         tag = f"I{self.seq}"
         _write(self.writer, f"{tag} {cmd}\n".encode())
-        if self._line() != "BEGIN " + tag:
+        for _ in range(16):
+            first = self._line()
+            if first == "BEGIN " + tag:
+                break
+            if first.startswith("BEGIN "):
+                raise ConnectionError("安装器响应序号错误")
+        else:
             raise ConnectionError("安装器响应序号错误")
         lines = []
         progress_error = None
@@ -86,7 +238,17 @@ class FramedTransport:
                 if progress_error is not None:
                     raise RuntimeError("电脑进度记录失败，平板命令已执行，请核实实际阶段") from progress_error
                 return "\n".join(lines)
-            if line.startswith("DATA "):
+            if line.startswith("ZDATA "):
+                z_parts = line.split()
+                if (download is None or len(z_parts) != 3 or not z_parts[1].isdecimal()
+                        or not z_parts[2].isdecimal() or int(z_parts[1]) != size or int(z_parts[2]) <= 0):
+                    self.close()
+                    raise ConnectionError("备份压缩分块下载头与清单不一致")
+                err = self._recv_zdata(download, size, int(z_parts[2]))
+                if err is not None and progress_error is None:
+                    progress_error = err
+                download = None
+            elif line.startswith("DATA "):
                 d_parts = line.split()
                 flow_win = 0
                 if len(d_parts) == 2 and d_parts[1].isdecimal():
@@ -128,6 +290,14 @@ class FramedTransport:
                     except Exception as exc:
                         # Drain READY/DATA/END before reporting the local I/O failure.
                         progress_error = exc
+            elif line.startswith("ZREADY "):
+                zr_parts = line.split()
+                if payload is None or len(zr_parts) != 2 or not zr_parts[1].isdecimal() or int(zr_parts[1]) <= 0:
+                    raise ConnectionError("无效的压缩分块上传请求")
+                err = self._send_zready(payload, size, int(zr_parts[1]))
+                if err is not None and progress_error is None:
+                    progress_error = err
+                payload = None
             elif line == "READY" or line.startswith("READY "):
                 if payload is None:
                     raise ConnectionError("意外的上传请求")
@@ -264,6 +434,11 @@ class _PosixPort(io.RawIOBase):
             self.close()
             raise
 
+    def set_timeout(self, seconds: float) -> float:
+        prev = self.timeout
+        self.timeout = max(0.05, float(seconds))
+        return prev
+
     def readable(self):
         return True
 
@@ -395,17 +570,30 @@ class _WindowsPort(io.RawIOBase):
             fields[1:] = (115200, 1 | 0x10 | 0x1000)  # 二进制、DTR、RTS
             dcb[18:21] = (8, 0, 0)
             self._check(api.SetCommState(handle, dcb))
-            ms = max(1, int(timeout * 1000))
-            times = (w.DWORD * 5)(0xffffffff, 0xffffffff, ms, 0, ms)
-            self._check(api.SetCommTimeouts(handle, times))
+            self.timeout = float(timeout)
+            self.set_timeout(self.timeout)
         except BaseException:
             self.close()
             raise
+
+    def set_timeout(self, seconds: float) -> float:
+        from ctypes import wintypes as w
+        prev = getattr(self, "timeout", float(seconds))
+        self.timeout = max(0.05, float(seconds))
+        ms = max(50, int(self.timeout * 1000))
+        times = (w.DWORD * 5)(0xffffffff, 0xffffffff, ms, 0, ms)
+        self._check(self.api.SetCommTimeouts(self.handle, times))
+        return prev
 
     @staticmethod
     def _check(ok):
         if not ok:
             raise ctypes.WinError(ctypes.get_last_error())
+
+    def set_timeout(self, seconds: float) -> float:
+        prev = self.timeout
+        self.timeout = max(0.05, float(seconds))
+        return prev
 
     def readable(self):
         return True

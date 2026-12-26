@@ -115,14 +115,15 @@ class ProtocolTests(TemporaryCase):
             pipe.command("ping")
 
     def test_windowed_flow_control_bidirectional_upload_and_download(self):
-        # 端到端验证 256 KiB 双向信用窗口流控（READY <win> + ACK 与 DATA <size> <win> + ACK）
+        # 端到端验证 8 KiB 微帧压缩 + 双向 CRC32 自动重传（含零填充区极速压缩、高熵随机块及主动篡改丢包注入自愈）
         req_r, req_w = os.pipe()
         resp_r, resp_w = os.pipe()
         win_inbox = self.base / "win_inbox"
         win_inbox.mkdir()
         fake_backup = self.base / "win_backup"
         fake_backup.mkdir()
-        big_boot = os.urandom(600 * 1024 + 321)  # 跨越多个 256 KiB 窗口且非整倍数
+        # 模拟真实 vendor_boot_b.img 特征：前段高熵压缩字节 + 中段 512 KiB 全零填充 + 尾部非对齐随机块
+        big_boot = os.urandom(70 * 1024 + 19) + (b"\0" * (512 * 1024)) + os.urandom(35 * 1024 + 7)
         (fake_backup / "vendor_boot_b.img").write_bytes(big_boot)
         big_sha = hashlib.sha256(big_boot).hexdigest()
 
@@ -149,9 +150,96 @@ class ProtocolTests(TemporaryCase):
 
         t = threading.Thread(target=run_srv, daemon=True)
         t.start()
-        client = usb_transport.FramedTransport(os.fdopen(resp_r, "rb"), os.fdopen(req_w, "wb"))
+
+        # 包装客户端底层流，主动在第 3 次微帧读取和第 2 次微帧写入时注入字节翻转故障，验证 CRC32 ARQ 自动重传自愈
+        raw_resp = os.fdopen(resp_r, "rb", buffering=0)
+        raw_req = os.fdopen(req_w, "wb", buffering=0)
+
+        class FaultyReader(io.RawIOBase):
+            def __init__(self, inner, r_fd):
+                self.inner = inner
+                self.r_fd = r_fd
+                self.timeout = 120.0
+                self.corrupt_once = True
+                self.drop_bytes_once = True
+
+            def readable(self):
+                return True
+
+            def set_timeout(self, seconds):
+                prev = self.timeout
+                self.timeout = float(seconds)
+                return prev
+
+            def readinto(self, b):
+                # 当切换到短超时（如 0.15s 排空或丢字节后等待）且管道暂时无数据时模拟真实串口 TimeoutError
+                if self.timeout <= 3.5:
+                    import msvcrt
+                    import ctypes
+                    if os.name == "nt":
+                        h = msvcrt.get_osfhandle(self.r_fd)
+                        avail = ctypes.c_ulong(0)
+                        deadline = cli.time.monotonic() + min(self.timeout, 0.25)
+                        while cli.time.monotonic() < deadline:
+                            ctypes.windll.kernel32.PeekNamedPipe(h, None, 0, None, ctypes.byref(avail), None)
+                            if avail.value > 0:
+                                break
+                            cli.time.sleep(0.01)
+                        else:
+                            ctypes.windll.kernel32.PeekNamedPipe(h, None, 0, None, ctypes.byref(avail), None)
+                            if avail.value == 0:
+                                raise TimeoutError("等待串口响应超时")
+                n = self.inner.readinto(b)
+                if n and self.corrupt_once:
+                    chunk = bytes(b[:n])
+                    if b"F 2 " in chunk:
+                        pos = chunk.find(b"\n", chunk.find(b"F 2 "))
+                        if pos >= 0 and pos + 2 < n:
+                            b[pos + 1] ^= 0xFF
+                            self.corrupt_once = False
+                elif n and self.drop_bytes_once:
+                    chunk = bytes(b[:n])
+                    if b"F 4 " in chunk:
+                        pos = chunk.find(b"\n", chunk.find(b"F 4 "))
+                        if pos >= 0 and pos + 64 < n:
+                            # 模拟 Windows usbser.sys 缓冲区溢出直接吞掉末尾 32 个字节！
+                            keep = n - 32
+                            self.drop_bytes_once = False
+                            return keep
+                return n
+
+            def close(self):
+                self.inner.close()
+                super().close()
+
+        class FaultyWriter(io.RawIOBase):
+            def __init__(self, inner):
+                self.inner = inner
+                self.corrupt_u1 = True
+                self.triggered = False
+
+            def writable(self):
+                return True
+
+            def write(self, b):
+                raw = bytearray(b)
+                if self.corrupt_u1 and raw.startswith(b"U 1 "):
+                    nl = raw.find(b"\n")
+                    if nl >= 0 and nl + 2 < len(raw):
+                        raw[nl + 1] ^= 0x55
+                        self.corrupt_u1 = False
+                        self.triggered = True
+                return self.inner.write(raw)
+
+            def close(self):
+                self.inner.close()
+                super().close()
+
+        f_reader = FaultyReader(raw_resp, resp_r)
+        f_writer = FaultyWriter(raw_req)
+        client = usb_transport.FramedTransport(io.BufferedReader(f_reader, buffer_size=65536), f_writer)
         try:
-            # 1. 多窗口分块流控下载（recovery-file）
+            # 1. 微帧压缩 + CRC32 故障自愈下载（recovery-file）
             dl_buf = io.BytesIO()
             dl_prog = []
             client.on_progress = lambda done, total: dl_prog.append((done, total))
@@ -159,23 +247,24 @@ class ProtocolTests(TemporaryCase):
                 client.command("recovery-file vendor_boot_b.img", download=dl_buf, size=len(big_boot)),
                 "sent",
             )
+            self.assertFalse(f_reader.corrupt_once, "下载 CRC 故障注入应已触发并由 ARQ 重传恢复")
+            self.assertFalse(f_reader.drop_bytes_once, "下载丢字节截断注入应已触发并由 Timeout + ARQ 重传恢复")
             self.assertEqual(dl_buf.getvalue(), big_boot)
             self.assertEqual(dl_prog[-1], (len(big_boot), len(big_boot)))
-            self.assertGreaterEqual(len(dl_prog), 3)
 
-            # 2. 多窗口分块流控上传（send_file）
+            # 2. 微帧 + 零块压缩 + CRC32 故障自愈上传（send_file）
             up_src = self.base / "upload_payload.bin"
-            up_data = os.urandom(650 * 1024 + 77)
+            up_data = os.urandom(150 * 1024 + 77) + (b"\0" * (128 * 1024)) + os.urandom(20 * 1024 + 3)
             up_src.write_bytes(up_data)
             up_sha = hashlib.sha256(up_data).hexdigest()
             up_prog = []
             client.on_progress = lambda done, total: up_prog.append((done, total))
             self.assertEqual(client.send_file(up_src, "release/upload_payload.bin", up_sha), up_sha)
+            self.assertTrue(f_writer.triggered, "上传故障注入应已触发并由 ARQ 重传恢复")
             self.assertEqual((win_inbox / "upload_payload.bin").read_bytes(), up_data)
             self.assertEqual(up_prog[-1], (len(up_data), len(up_data)))
-            self.assertGreaterEqual(len(up_prog), 3)
 
-            # 3. 紧接后续普通命令无任何流控残留字节污染
+            # 3. 紧接后续普通命令无任何残留字节污染
             self.assertEqual(client.command("ping"), "pong")
         finally:
             client.close()

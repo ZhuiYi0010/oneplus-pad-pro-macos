@@ -17,12 +17,13 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from installer import boot_slot
-from installer.usb_transport import CHUNK, SERIAL_FLOW_WINDOW, _write
+from installer.usb_transport import CHUNK, SERIAL_ARQ_RETRIES, SERIAL_DL_FRAME_MAX, SERIAL_FLOW_WINDOW, _write
 
 
 def heartbeat():
@@ -124,15 +125,42 @@ def _read_with_idle_timeout(reader, n, timeout=RECEIVE_IDLE_TIMEOUT):
     return reader.read(n)
 
 
-def _read_flow_ack(reader, timeout=RECEIVE_IDLE_TIMEOUT):
-    """在串口窗口流控模式下等待主机端消费当前窗口后回传的 ACK 确认行。"""
-    if isinstance(getattr(reader, "raw", None), _TtyReader):
-        prev = reader.raw.timeout
-        reader.raw.timeout = timeout
+def _drain_reader(reader, quiet_seconds: float = 0.15) -> None:
+    raw_obj = getattr(reader, "raw", None)
+    if isinstance(raw_obj, _TtyReader):
+        prev = raw_obj.timeout
+        raw_obj.timeout = quiet_seconds
         try:
-            raw = reader.readline(64)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    if not reader.read1(65536):
+                        break
+                except TimeoutError:
+                    break
         finally:
-            reader.raw.timeout = prev
+            raw_obj.timeout = prev
+
+
+def _read_exact_server(reader, n: int, *, timeout: float) -> bytes:
+    out = bytearray()
+    while len(out) < n:
+        chunk = _read_with_idle_timeout(reader, n - len(out), timeout=timeout)
+        if not chunk:
+            raise EOFError("串口帧接收中断")
+        out.extend(chunk)
+    return bytes(out)
+
+
+def _read_line_with_timeout(reader, *, max_len: int = 256, timeout: float = RECEIVE_IDLE_TIMEOUT) -> str:
+    raw_obj = getattr(reader, "raw", None)
+    if isinstance(raw_obj, _TtyReader):
+        prev = raw_obj.timeout
+        raw_obj.timeout = timeout
+        try:
+            raw = reader.readline(max_len)
+        finally:
+            raw_obj.timeout = prev
     else:
         if os.name == "posix" and timeout and timeout > 0 and hasattr(reader, "fileno"):
             try:
@@ -140,36 +168,78 @@ def _read_flow_ack(reader, timeout=RECEIVE_IDLE_TIMEOUT):
             except (OSError, ValueError, AttributeError):
                 fd = None
             if isinstance(fd, int) and fd >= 0:
-                ready, _, _ = select.select([fd], [], [], timeout)
-                if not ready:
-                    raise TimeoutError("等待主机串口流控确认超时")
-        raw = reader.readline(64)
-    if not raw or raw.rstrip(b"\r\n") != b"ACK":
-        raise EOFError("串口流控确认中断")
+                if not select.select([fd], [], [], timeout)[0]:
+                    raise TimeoutError("串口控制行读取超时")
+        raw = reader.readline(max_len)
+    if not raw or not raw.endswith(b"\n"):
+        raise EOFError("串口控制行中断")
+    return raw.rstrip(b"\r\n").decode("utf-8", errors="replace")
+
+
+def _iter_download_frames(source, total_size: int, frame_max: int, hasher=None):
+    """按 256 KiB 探测可压缩/全零区段，不可压缩区切分为 <= 8 KiB 微帧，确保单帧绝不超出 Windows usbser 硬件缓冲。"""
+    remaining = total_size
+    probe_unit = 256 << 10
+    while remaining > 0:
+        block = source.read(min(probe_unit, remaining))
+        if not block:
+            raise EOFError("本地备份读取提前结束")
+        if hasher is not None:
+            hasher.update(block)
+        remaining -= len(block)
+        comp = zlib.compress(block, 1)
+        if len(comp) <= frame_max:
+            yield ("Z", len(block), comp)
+        else:
+            for pos in range(0, len(block), frame_max):
+                piece = block[pos:pos + frame_max]
+                z_piece = zlib.compress(piece, 1)
+                if len(z_piece) < len(piece):
+                    yield ("Z", len(piece), z_piece)
+                else:
+                    yield ("R", len(piece), piece)
 
 
 def _send_data_stream(source, total_size: int, writer, reader, *,
                       flow_window: int = 0, hasher=None, idle_timeout: float = RECEIVE_IDLE_TIMEOUT) -> None:
-    """按协商的窗口流控向主机分块发送二进制文件，防止主机 usbser.sys 接收环形缓冲溢出丢包。"""
-    header = f"DATA {total_size} {flow_window}\n" if flow_window > 0 else f"DATA {total_size}\n"
-    _write(writer, header.encode("ascii"))
-    remaining = total_size
-    win_rem = flow_window
-    while remaining > 0:
-        step = min(CHUNK, remaining, win_rem) if flow_window > 0 else min(CHUNK, remaining)
-        block = source.read(step)
-        if not block:
-            raise EOFError("本地备份读取提前结束")
-        _write(writer, block)
-        if hasher is not None:
-            hasher.update(block)
-        remaining -= len(block)
-        heartbeat()
-        if flow_window > 0:
-            win_rem -= len(block)
-            if win_rem == 0 and remaining > 0:
-                _read_flow_ack(reader, timeout=idle_timeout)
-                win_rem = flow_window
+    """向主机发送备份镜像；启用串口流控时使用 <= 8 KiB 微帧 + zlib 压缩 + CRC32 自动重传。"""
+    if flow_window <= 0:
+        _write(writer, f"DATA {total_size}\n".encode("ascii"))
+        remaining = total_size
+        while remaining > 0:
+            block = source.read(min(CHUNK, remaining))
+            if not block:
+                raise EOFError("本地备份读取提前结束")
+            _write(writer, block)
+            if hasher is not None:
+                hasher.update(block)
+            remaining -= len(block)
+            heartbeat()
+        return
+
+    dl_max = min(SERIAL_DL_FRAME_MAX, flow_window) if flow_window >= 1024 else SERIAL_DL_FRAME_MAX
+    _write(writer, f"ZDATA {total_size} {dl_max}\n".encode("ascii"))
+    seq = 0
+    for mode, raw_len, wire in _iter_download_frames(source, total_size, dl_max, hasher=hasher):
+        crc = zlib.crc32(wire) & 0xFFFFFFFF
+        packet = f"F {seq} {mode} {raw_len} {len(wire)} {crc:08x}\n".encode("ascii") + wire
+        for attempt in range(1, SERIAL_ARQ_RETRIES + 2):
+            _write(writer, packet)
+            heartbeat()
+            try:
+                ack_line = _read_line_with_timeout(reader, max_len=64, timeout=min(15.0, idle_timeout))
+            except TimeoutError as exc:
+                if attempt > SERIAL_ARQ_RETRIES:
+                    raise EOFError("等待主机下载微帧确认超时") from exc
+                _drain_reader(reader, 0.1)
+                continue
+            if ack_line == f"OK {seq}":
+                break
+            if attempt > SERIAL_ARQ_RETRIES:
+                raise EOFError(f"主机下载微帧重传超限: {ack_line!r}")
+            _drain_reader(reader, 0.1)
+        seq += 1
+    _write(writer, f"FEND {seq}\n".encode("ascii"))
 
 
 def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
@@ -177,36 +247,77 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
     if size < 0 or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("文件大小或 SHA-256 格式无效")
     with _destination(path, offset, size) as out:
-        if ready:
-            if flow_window > 0:
-                ready(flow_window)
-            else:
-                ready()
         hasher = hashlib.sha256()
         remaining = size
-        win_rem = flow_window
         failure = None
-        while remaining:
-            step = min(CHUNK, remaining, win_rem) if flow_window > 0 else min(CHUNK, remaining)
-            chunk = _read_with_idle_timeout(reader, step, timeout=idle_timeout)
-            if not chunk:
-                raise EOFError("接收文件中断")
-            remaining -= len(chunk)
-            # 写入失败也要读完当前帧，禁止把剩余二进制数据解释为命令。
-            if not failure:
+        if flow_window > 0:
+            if ready:
+                ready(flow_window)
+            expected_seq = 0
+            retries = 0
+            while remaining > 0:
                 try:
-                    if out.write(chunk) != len(chunk):
-                        raise OSError("文件写入不完整")
-                    hasher.update(chunk)
-                except OSError as exc:
-                    failure = exc
-            heartbeat()
-            if flow_window > 0:
-                win_rem -= len(chunk)
-                if win_rem == 0 and remaining > 0:
+                    hdr = _read_line_with_timeout(reader, max_len=128, timeout=min(8.0, idle_timeout))
+                    parts = hdr.split()
+                    if (len(parts) != 6 or parts[0] != "U" or not parts[1].isdecimal()
+                            or parts[2] not in ("Z", "R") or not parts[3].isdecimal()
+                            or not parts[4].isdecimal()):
+                        raise ValueError("上传帧头格式无效")
+                    seq = int(parts[1])
+                    mode = parts[2]
+                    raw_len = int(parts[3])
+                    wire_len = int(parts[4])
+                    want_crc = int(parts[5], 16)
+                    if (seq != expected_seq or not (0 < raw_len <= remaining)
+                            or not (0 < wire_len <= max(flow_window, 65536) + 1024)):
+                        raise ValueError("上传帧序号或长度异常")
+                    wire = _read_exact_server(reader, wire_len, timeout=min(8.0, idle_timeout))
+                    if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
+                        raise ValueError("上传帧 CRC32 不匹配")
+                    chunk = zlib.decompress(wire) if mode == "Z" else wire
+                    if len(chunk) != raw_len:
+                        raise ValueError("上传帧解压长度不符")
+                except (TimeoutError, ValueError, zlib.error) as exc:
+                    retries += 1
+                    if retries > SERIAL_ARQ_RETRIES:
+                        raise EOFError(f"串口上传帧重传超限: {exc}") from exc
+                    _drain_reader(reader, 0.15)
                     if ack:
-                        ack()
-                    win_rem = flow_window
+                        ack(f"RETRY {expected_seq}")
+                    continue
+                retries = 0
+                remaining -= raw_len
+                if not failure:
+                    try:
+                        if out.write(chunk) != raw_len:
+                            raise OSError("文件写入不完整")
+                        hasher.update(chunk)
+                    except OSError as exc:
+                        failure = exc
+                heartbeat()
+                if ack:
+                    ack(f"OK {expected_seq}")
+                expected_seq += 1
+            end_hdr = _read_line_with_timeout(reader, max_len=64, timeout=min(15.0, idle_timeout))
+            if end_hdr != f"UEND {expected_seq}":
+                raise EOFError("上传结束标记不匹配")
+        else:
+            if ready:
+                ready()
+            while remaining:
+                chunk = _read_with_idle_timeout(reader, min(CHUNK, remaining), timeout=idle_timeout)
+                if not chunk:
+                    raise EOFError("接收文件中断")
+                remaining -= len(chunk)
+                # 写入失败也要读完当前帧，禁止把剩余二进制数据解释为命令。
+                if not failure:
+                    try:
+                        if out.write(chunk) != len(chunk):
+                            raise OSError("文件写入不完整")
+                        hasher.update(chunk)
+                    except OSError as exc:
+                        failure = exc
+                heartbeat()
         if failure:
             raise failure
         if hasher.hexdigest() != digest:
@@ -278,10 +389,10 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
 
     def ready(win: int = 0):
         receiving.set()
-        emit(f"READY {win}" if win > 0 else "READY")
+        emit(f"ZREADY {win}" if win > 0 else "READY")
 
-    def send_ack():
-        emit("ACK")
+    def send_ack(msg: str = "ACK"):
+        emit(msg)
 
     def target(name, offset, size, digest=None):
         if runtime is not None:
@@ -501,7 +612,21 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
 
 
 if __name__ == "__main__":
+    import termios
+    import tty
     from installer.tablet_setup import TabletRuntime
+
+    for _fd in (sys.stdin.fileno(), sys.stdout.fileno()):
+        try:
+            tty.setraw(_fd, termios.TCSANOW)
+            _tc = termios.tcgetattr(_fd)
+            _tc[0] = 0
+            _tc[1] = 0
+            _tc[2] = (_tc[2] & ~(termios.CSIZE | termios.PARENB | getattr(termios, "CRTSCTS", 0))) | termios.CS8 | termios.CREAD | termios.CLOCAL
+            _tc[3] = 0
+            termios.tcsetattr(_fd, termios.TCSANOW, _tc)
+        except termios.error:
+            pass
 
     # 子进程继承日志描述符，避免 mkfs 等工具把输出混入协议。
     with os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as channel:
