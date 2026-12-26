@@ -9,6 +9,8 @@
 
 ![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
+**简体中文** | [English](README.en.md)
+
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [安装](#安装) · [常见问题](docs/FAQ.md) · [更新记录](CHANGELOG.md) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
 </div>

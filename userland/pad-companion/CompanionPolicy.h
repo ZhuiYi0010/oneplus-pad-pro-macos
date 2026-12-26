@@ -15,6 +15,12 @@
 #define OPD2404_ROTATE_PREFS_KEY    "Locked"
 #define OPD2404_ROTATE_NOTIFY_NAME  "org.opd2404.rotated.prefs"
 
+#define OPD2404_OSK_PREFS_DOMAIN    "org.opd2404.osk"
+#define OPD2404_OSK_PREFS_MODE_KEY  "OskMode"
+#define OPD2404_OSK_NOTIFY_NAME     "org.opd2404.osk.prefs"
+
+#define OPD2404_TORCH_BIN_PATH      "/private/var/ngpu/bin/pad-torch"
+
 #define OPD2404_COMPANION_PREF_KEEP_AWAKE      "KeepAwake"
 #define OPD2404_COMPANION_PREF_REV_MOUSE       "ReverseMouseScroll"
 #define OPD2404_COMPANION_PREF_REV_TRACKPAD    "ReverseTrackpadScroll"
@@ -298,6 +304,244 @@ static inline int opd2404_compare_semver(const char *a, const char *b) {
         if (va[i] > vb[i]) return 1;
     }
     return 0;
+}
+
+/* 解析支持可选预发布后缀（如 v0.6.26-beta.1）的语义化版本号 */
+static inline bool opd2404_parse_release_tag(const char *s, int out[3], const char **out_pre) {
+    if (!s || !out) return false;
+    if (out_pre) *out_pre = NULL;
+    if (*s == 'v' || *s == 'V') ++s;
+    for (int i = 0; i < 3; ++i) {
+        if (*s < '0' || *s > '9') return false;
+        long val = 0;
+        while (*s >= '0' && *s <= '9') {
+            val = val * 10 + (*s - '0');
+            if (val > 999999) return false;
+            ++s;
+        }
+        out[i] = (int)val;
+        if (i < 2) {
+            if (*s != '.') return false;
+            ++s;
+        }
+    }
+    if (*s == '\0') return true;
+    if (*s != '-') return false;
+    ++s;
+    if (*s == '\0') return false;
+    const char *pre = s;
+    for (const char *p = pre; *p; ++p) {
+        bool ok = (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') ||
+                  (*p >= 'A' && *p <= 'Z') || *p == '.' || *p == '-';
+        if (!ok) return false;
+    }
+    if (out_pre) *out_pre = pre;
+    return true;
+}
+
+/* 比较发布标签：兼容 vX.Y.Z 与 vX.Y.Z-<pre>；同三段号时正式版高于预发布版 */
+static inline int opd2404_compare_release_tag(const char *a, const char *b) {
+    int va[3], vb[3];
+    const char *pa = NULL, *pb = NULL;
+    if (!opd2404_parse_release_tag(a, va, &pa) || !opd2404_parse_release_tag(b, vb, &pb)) {
+        return -2;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (va[i] < vb[i]) return -1;
+        if (va[i] > vb[i]) return 1;
+    }
+    if (!pa && !pb) return 0;
+    if (!pa && pb) return 1;
+    if (pa && !pb) return -1;
+    int c = strcmp(pa, pb);
+    return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+}
+
+/* 当 GitHub /releases/latest 返回 404（例如仓库仅有 Pre-release 时）需要回退请求 /releases 列表 */
+static inline bool opd2404_should_fallback_to_releases_list(int latest_http_status) {
+    return latest_http_status == 404;
+}
+
+typedef struct {
+    const char *tag_name;
+    const char *html_url;
+    bool draft;
+    bool prerelease;
+} PadReleaseCandidate;
+
+/* 从 GitHub /releases 列表中挑选最新有效非草稿版本下标，无有效项返回 -1 */
+static inline int opd2404_select_latest_release(const PadReleaseCandidate *items, size_t count) {
+    if (!items || count == 0) return -1;
+    int best = -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].draft || !items[i].tag_name) continue;
+        if (opd2404_compare_release_tag(items[i].tag_name, items[i].tag_name) != 0) continue;
+        if (best < 0) {
+            best = (int)i;
+            continue;
+        }
+        int cmp = opd2404_compare_release_tag(items[i].tag_name, items[best].tag_name);
+        if (cmp > 0) {
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
+/* 手电筒多档亮度钳制、档位归类（0/25/50/75/100）与一键开关目标值 */
+static inline int opd2404_torch_clamp_percent(int pct) {
+    if (pct < 0) return 0;
+    if (pct > 100) return 100;
+    return pct;
+}
+
+static inline int opd2404_torch_bucket_percent(int current_pct) {
+    int p = opd2404_torch_clamp_percent(current_pct);
+    if (p == 0) return 0;
+    if (p <= 37) return 25;
+    if (p <= 62) return 50;
+    if (p <= 87) return 75;
+    return 100;
+}
+
+static inline int opd2404_torch_next_toggle_percent(int current_pct, int default_on_pct) {
+    if (current_pct > 0) return 0;
+    if (default_on_pct <= 0) return 50;
+    return opd2404_torch_clamp_percent(default_on_pct);
+}
+
+/* CPU 频率与调度状态解析（对应 hw.opd2404_cpufreq_status） */
+typedef struct {
+    bool valid;
+    int mode;
+    int active_gaming;
+    int ui_boost;
+    int min_mhz;
+    int max_mhz;
+    int domain_mhz[4];
+    int l3_mhz;
+} PadCpuFreqSummary;
+
+static inline bool opd2404_parse_uint_prefix(const char *s, int *out_val, const char **out_end) {
+    if (!s || !out_val || *s < '0' || *s > '9') return false;
+    long val = 0;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10 + (*s - '0');
+        if (val > 100000L) return false;
+        ++s;
+    }
+    *out_val = (int)val;
+    if (out_end) *out_end = s;
+    return true;
+}
+
+static inline bool opd2404_parse_cpufreq_summary(const char *report, PadCpuFreqSummary *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < 4; ++i) out->domain_mhz[i] = -1;
+    out->l3_mhz = -1;
+    if (!report) return false;
+
+    long v = 0;
+    if (opd2404_find_int_field(report, "mode", &v)) out->mode = (int)v;
+    if (opd2404_find_int_field(report, "game", &v)) out->active_gaming = (int)v;
+    if (opd2404_find_int_field(report, "ui", &v)) out->ui_boost = (int)v;
+
+    int found_domains = 0;
+    for (int d = 0; d < 4; ++d) {
+        char tag[8] = { ' ', 'd', (char)('0' + d), '(', '\0' };
+        const char *line = strstr(report, tag);
+        if (!line) continue;
+        const char *eol = strchr(line, '\n');
+        const char *st = strstr(line, "state=");
+        if (!st || (eol && st > eol)) continue;
+        int mhz = 0;
+        const char *end = NULL;
+        if (opd2404_parse_uint_prefix(st + 6, &mhz, &end) && end && strncmp(end, "MHz", 3) == 0 && mhz > 0) {
+            out->domain_mhz[d] = mhz;
+            if (found_domains == 0 || mhz < out->min_mhz) out->min_mhz = mhz;
+            if (found_domains == 0 || mhz > out->max_mhz) out->max_mhz = mhz;
+            ++found_domains;
+        }
+    }
+
+    const char *l3 = strstr(report, "L3:");
+    if (l3) {
+        const char *eol = strchr(l3, '\n');
+        const char *at = strchr(l3, '@');
+        if (at && (!eol || at < eol)) {
+            int mhz = 0;
+            const char *end = NULL;
+            if (opd2404_parse_uint_prefix(at + 1, &mhz, &end) && end && strncmp(end, "MHz", 3) == 0 && mhz > 0) {
+                out->l3_mhz = mhz;
+            }
+        }
+    }
+
+    out->valid = (found_domains > 0);
+    return out->valid;
+}
+
+/* 充电协议与细粒度状态分类（对应 PadBattery.cpp CaihongCharger.Mode 与 AdapterDetails） */
+typedef enum {
+    PAD_CHG_PROTO_NONE = 0,
+    PAD_CHG_PROTO_USB_HOST = 1,
+    PAD_CHG_PROTO_USB_CDP = 2,
+    PAD_CHG_PROTO_USB_DCP = 3,
+    PAD_CHG_PROTO_USBC = 4,
+    PAD_CHG_PROTO_PD_5V = 5,
+    PAD_CHG_PROTO_PD_9V = 6,
+    PAD_CHG_PROTO_QC_5V = 7,
+    PAD_CHG_PROTO_QC_9V = 8
+} PadChargerProtocol;
+
+typedef struct {
+    bool valid;
+    PadChargerProtocol protocol;
+    bool fast_charge_enabled;
+    bool thermal_suspended;
+    int usb_voltage_mv;
+    int usb_current_ma;
+    int adapter_watts;
+} PadChargerDetail;
+
+static inline PadChargerProtocol opd2404_charger_protocol_from_mode(int mode) {
+    if (mode >= (int)PAD_CHG_PROTO_USB_HOST && mode <= (int)PAD_CHG_PROTO_QC_9V) {
+        return (PadChargerProtocol)mode;
+    }
+    return PAD_CHG_PROTO_NONE;
+}
+
+static inline const char *opd2404_charger_protocol_label(PadChargerProtocol proto, bool chinese) {
+    switch (proto) {
+        case PAD_CHG_PROTO_PD_9V:
+            return chinese ? "USB-C PD 9V 快充" : "USB-C PD 9V Fast";
+        case PAD_CHG_PROTO_PD_5V:
+            return chinese ? "USB-C PD" : "USB-C PD";
+        case PAD_CHG_PROTO_QC_9V:
+            return chinese ? "QC 9V 快充" : "QC 9V Fast";
+        case PAD_CHG_PROTO_QC_5V:
+            return chinese ? "QC 充电" : "Quick Charge";
+        case PAD_CHG_PROTO_USBC:
+            return chinese ? "USB-C 电源" : "USB-C Power";
+        case PAD_CHG_PROTO_USB_DCP:
+            return chinese ? "USB 墙充" : "USB Wall";
+        case PAD_CHG_PROTO_USB_CDP:
+            return chinese ? "USB CDP 接口" : "USB CDP";
+        case PAD_CHG_PROTO_USB_HOST:
+            return chinese ? "USB 主机供电" : "USB Host";
+        case PAD_CHG_PROTO_NONE:
+        default:
+            return chinese ? "外接电源" : "External Power";
+    }
+}
+
+/* 识别满电/高温旁路供电或温控暂停充电状态 */
+static inline bool opd2404_charger_is_bypass_or_hold(const PadBatteryMetrics *m,
+                                                     const PadChargerDetail *chg) {
+    if (!m || !m->external_power) return false;
+    if (chg && chg->thermal_suspended) return true;
+    return !m->is_charging && (m->fully_charged || m->percent >= 99);
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */

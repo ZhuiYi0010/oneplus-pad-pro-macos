@@ -31,9 +31,10 @@
 #include "AutoRotatePolicy.h"
 #include "../../package/PadTouchRotation.h"
 
-#define PAD_COVER_CLASS      "PadPogoKeyboard"
-#define PAD_COVER_ATTACH_KEY "pad-cover-attached"
-#define PAD_TOUCH_CLASS      "PadTouchDigitizer"
+#define PAD_COVER_CLASS           "PadPogoKeyboard"
+#define PAD_COVER_ATTACH_KEY      "opd2404-keyboard-attached"
+#define PAD_COVER_ATTACH_FALLBACK "pad-cover-attached"
+#define PAD_TOUCH_CLASS           "PadTouchDigitizer"
 
 typedef struct {
     bool ready;
@@ -265,6 +266,9 @@ static bool query_cover_attached_from_service(io_service_t svc) {
     bool hasAttach = false;
     bool attachVal = false;
     CFTypeRef v = IORegistryEntryCreateCFProperty(svc, CFSTR(PAD_COVER_ATTACH_KEY), kCFAllocatorDefault, 0);
+    if (!v) {
+        v = IORegistryEntryCreateCFProperty(svc, CFSTR(PAD_COVER_ATTACH_FALLBACK), kCFAllocatorDefault, 0);
+    }
     if (v) {
         if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
             hasAttach = true;
