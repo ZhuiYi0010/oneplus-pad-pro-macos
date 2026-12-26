@@ -493,6 +493,53 @@ def _check_device(info, *, action=None):
     return info
 
 
+def _try_recover_idle_ram_installer(explicit_serial: str | None) -> str | None:
+    """若平板仍停留在上一轮只读内存安装环境的 USB 串口模式，自动通知平板安全重启回 Android 并等待设备上线。"""
+    discover = (usb_transport.discover_windows_com_ports if os.name == "nt"
+                else usb_transport.discover_posix_ports)
+    try:
+        ports = discover(explicit_serial)
+    except Exception:
+        return None
+    if len(ports) != 1:
+        return None
+    rebooted_serial = None
+    try:
+        with usb_transport.open_tablet_transport("serial", port=ports[0], serial=explicit_serial, timeout=8) as ch:
+            if ch.command("ping") != "pong":
+                return None
+            live = json.loads(ch.command("info"))
+            live_ser = str(live.get("serial") or "").strip()
+            if explicit_serial and live_ser and live_ser != explicit_serial:
+                return None
+            ch.command("lock-disk")
+            ch.command("reboot normal")
+            rebooted_serial = explicit_serial or live_ser or None
+    except Exception:
+        return None
+    _log("检测到平板当前仍停留在上一轮内存安装环境中，已通过 USB 自动通知平板安全重启回到 Android...")
+    _log("正在等待平板开机上线（约需 25~45 秒；开机进入桌面后请解锁屏幕）...")
+    deadline = time.monotonic() + 75.0
+    with _ActivityHeartbeat("正在等待平板重启进入 Android 系统"):
+        while time.monotonic() < deadline:
+            try:
+                res = subprocess.run(
+                    ["adb", "devices"], stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=8, check=False,
+                )
+                for line in (res.stdout or "").splitlines():
+                    fields = line.split()
+                    if (len(fields) >= 2 and fields[1] in ("device", "recovery")
+                            and ":" not in fields[0]
+                            and (not rebooted_serial or fields[0] == rebooted_serial)):
+                        _log(f"  -> 平板已重新回到 Android 系统（序列号 {fields[0]}）。")
+                        return fields[0]
+            except OSError:
+                break
+            time.sleep(1.5)
+    return None
+
+
 def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
     serial = pad_device_identity.resolve_serial(explicit=args.serial, autodetect=False)
     if not serial:
@@ -506,9 +553,25 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
                 fields = line.split()
                 if len(fields) >= 2 and fields[1] in ("device", "recovery", "fastboot") and ":" not in fields[0]:
                     found.add(fields[0])
+        if not found and adb is subprocess.run and fastboot is subprocess.run:
+            recovered = _try_recover_idle_ram_installer(None)
+            if recovered:
+                found.add(recovered)
         if len(found) != 1:
             raise ValueError("请连接一台平板或用 --serial 指定设备")
         serial = pad_device_identity.resolve_serial(explicit=found.pop(), autodetect=False)
+    elif adb is subprocess.run and fastboot is subprocess.run:
+        has_online = False
+        for tool in ("adb", "fastboot"):
+            with suppress(OSError, subprocess.SubprocessError):
+                res = subprocess.run([tool, "devices"], capture_output=True, text=True, check=True, timeout=8)
+                if any(len(line.split()) >= 2 and line.split()[0] == serial
+                       and line.split()[1] in ("device", "recovery", "fastboot")
+                       for line in res.stdout.splitlines()):
+                    has_online = True
+                    break
+        if not has_online:
+            _try_recover_idle_ram_installer(serial)
 
     def query(*command):
         return _tool("adb", adb, serial, *command)
@@ -2241,15 +2304,31 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                     stage("session_closed_after_error")
             except Exception as cleanup:
                 raise RuntimeError(f"{primary}，清理失败，须核实磁盘只读状态 {cleanup}") from primary
-            _log("  -> 提示：平板内置闪存已锁定为只读保护状态；若平板仍停留在内存安装环境，长按电源键 8~12 秒即可重启回到 Android。")
+            auto_rebooted = False
+            if isinstance(channel, (usb_transport.WindowsSerialTransport, usb_transport.PosixSerialTransport)):
+                with suppress(Exception):
+                    channel.command("reboot normal")
+                    auto_rebooted = True
+            if auto_rebooted:
+                _log("  -> 提示：平板内置闪存已锁定为只读保护状态，并已自动通知平板安全重启回到原厂系统。")
+            else:
+                _log("  -> 提示：平板内置闪存已锁定为只读保护状态；若平板仍停留在内存安装环境，同时长按「电源键 + 音量上键」10~12 秒即可重启回到 Android。")
             raise
         else:
             channel.on_progress = None
             channel.on_busy = None
             channel.command("lock-disk")
             stage("complete")
+            auto_rebooted = False
+            if isinstance(channel, (usb_transport.WindowsSerialTransport, usb_transport.PosixSerialTransport)):
+                with suppress(Exception):
+                    channel.command("reboot normal")
+                    auto_rebooted = True
     _log("========== 全部流程执行完毕 ==========")
-    _log("操作完成（内置闪存已重新锁定为只读保护状态，现在可重启平板进入双系统引导菜单）")
+    if auto_rebooted:
+        _log("操作完成（内置闪存已重新锁定为只读保护状态，平板正在自动重启进入双系统引导）")
+    else:
+        _log("操作完成（内置闪存已重新锁定为只读保护状态，现在可重启平板进入双系统引导菜单）")
     return plan
 
 

@@ -5,6 +5,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from installer import boot_slot
-from installer.usb_transport import CHUNK, _write
+from installer.usb_transport import CHUNK, SERIAL_FLOW_WINDOW, _write
 
 
 def heartbeat():
@@ -59,8 +60,39 @@ def _destination(path, offset, size):
 RECEIVE_IDLE_TIMEOUT = 300.0
 
 
+class _TtyReader(io.RawIOBase):
+    """在底层裸描述符按需执行 select 空闲超时，避免上层 BufferedReader 已预读缓冲时误阻塞。"""
+    def __init__(self, fd, timeout=RECEIVE_IDLE_TIMEOUT):
+        self.fd, self.timeout = fd, timeout
+        os.set_blocking(fd, False)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        while True:
+            if self.timeout and self.timeout > 0:
+                if not select.select([self.fd], [], [], self.timeout)[0]:
+                    raise TimeoutError("USB 接收数据空闲超时")
+            else:
+                select.select([self.fd], [], [])
+            try:
+                data = os.read(self.fd, min(len(buffer), 65536))
+                buffer[:len(data)] = data
+                return len(data)
+            except BlockingIOError:
+                continue
+
+
 def _read_with_idle_timeout(reader, n, timeout=RECEIVE_IDLE_TIMEOUT):
     """在 POSIX 真实文件描述符上启用无进展空闲超时，使用 read1 避免凑满大块缓冲绕过超时。"""
+    if isinstance(getattr(reader, "raw", None), _TtyReader):
+        prev = reader.raw.timeout
+        reader.raw.timeout = timeout
+        try:
+            return reader.read1(n)
+        finally:
+            reader.raw.timeout = prev
     if hasattr(reader, "peek") and hasattr(reader, "read1"):
         # 若 BufferedReader 内部缓冲区已有预读数据，直接非阻塞读出避免 select 误判超时
         buf_size = getattr(reader, "_read_buf_len", None)
@@ -92,17 +124,71 @@ def _read_with_idle_timeout(reader, n, timeout=RECEIVE_IDLE_TIMEOUT):
     return reader.read(n)
 
 
-def receive(reader, path, size, digest, *, offset=None, ready=None, idle_timeout=RECEIVE_IDLE_TIMEOUT):
+def _read_flow_ack(reader, timeout=RECEIVE_IDLE_TIMEOUT):
+    """在串口窗口流控模式下等待主机端消费当前窗口后回传的 ACK 确认行。"""
+    if isinstance(getattr(reader, "raw", None), _TtyReader):
+        prev = reader.raw.timeout
+        reader.raw.timeout = timeout
+        try:
+            raw = reader.readline(64)
+        finally:
+            reader.raw.timeout = prev
+    else:
+        if os.name == "posix" and timeout and timeout > 0 and hasattr(reader, "fileno"):
+            try:
+                fd = reader.fileno()
+            except (OSError, ValueError, AttributeError):
+                fd = None
+            if isinstance(fd, int) and fd >= 0:
+                ready, _, _ = select.select([fd], [], [], timeout)
+                if not ready:
+                    raise TimeoutError("等待主机串口流控确认超时")
+        raw = reader.readline(64)
+    if not raw or raw.rstrip(b"\r\n") != b"ACK":
+        raise EOFError("串口流控确认中断")
+
+
+def _send_data_stream(source, total_size: int, writer, reader, *,
+                      flow_window: int = 0, hasher=None, idle_timeout: float = RECEIVE_IDLE_TIMEOUT) -> None:
+    """按协商的窗口流控向主机分块发送二进制文件，防止主机 usbser.sys 接收环形缓冲溢出丢包。"""
+    header = f"DATA {total_size} {flow_window}\n" if flow_window > 0 else f"DATA {total_size}\n"
+    _write(writer, header.encode("ascii"))
+    remaining = total_size
+    win_rem = flow_window
+    while remaining > 0:
+        step = min(CHUNK, remaining, win_rem) if flow_window > 0 else min(CHUNK, remaining)
+        block = source.read(step)
+        if not block:
+            raise EOFError("本地备份读取提前结束")
+        _write(writer, block)
+        if hasher is not None:
+            hasher.update(block)
+        remaining -= len(block)
+        heartbeat()
+        if flow_window > 0:
+            win_rem -= len(block)
+            if win_rem == 0 and remaining > 0:
+                _read_flow_ack(reader, timeout=idle_timeout)
+                win_rem = flow_window
+
+
+def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
+            flow_window=0, idle_timeout=RECEIVE_IDLE_TIMEOUT):
     if size < 0 or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError("文件大小或 SHA-256 格式无效")
     with _destination(path, offset, size) as out:
         if ready:
-            ready()
+            if flow_window > 0:
+                ready(flow_window)
+            else:
+                ready()
         hasher = hashlib.sha256()
         remaining = size
+        win_rem = flow_window
         failure = None
         while remaining:
-            chunk = _read_with_idle_timeout(reader, min(CHUNK, remaining), timeout=idle_timeout)
+            step = min(CHUNK, remaining, win_rem) if flow_window > 0 else min(CHUNK, remaining)
+            chunk = _read_with_idle_timeout(reader, step, timeout=idle_timeout)
             if not chunk:
                 raise EOFError("接收文件中断")
             remaining -= len(chunk)
@@ -115,6 +201,12 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, idle_timeout
                 except OSError as exc:
                     failure = exc
             heartbeat()
+            if flow_window > 0:
+                win_rem -= len(chunk)
+                if win_rem == 0 and remaining > 0:
+                    if ack:
+                        ack()
+                    win_rem = flow_window
         if failure:
             raise failure
         if hasher.hexdigest() != digest:
@@ -126,7 +218,7 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, idle_timeout
 
 class _TtyWriter:
     """Bound each USB frame, including a stalled host that never reads it."""
-    def __init__(self, fd, timeout=5.0):
+    def __init__(self, fd, timeout=60.0):
         self.fd, self.timeout = fd, timeout
         os.set_blocking(fd, False)
 
@@ -138,7 +230,7 @@ class _TtyWriter:
             if remaining <= 0 or not select.select([], [self.fd], [], remaining)[1]:
                 raise BrokenPipeError("USB 发送超时")
             try:
-                n = os.write(self.fd, pending)
+                n = os.write(self.fd, pending[:65536])
             except BlockingIOError:
                 continue
             except OSError as exc:
@@ -152,7 +244,8 @@ class _TtyWriter:
         pass  # Unbuffered descriptor.
 
 
-def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands=(), host_marker=None):
+def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands=(), host_marker=None,
+          flow_window: int = 0):
     """测试可注入独立目录。设备进程只向事务已开放的输入区写入。"""
     reader = reader if reader is not None else sys.stdin.buffer
     writer = writer if writer is not None else sys.stdout.buffer
@@ -183,9 +276,12 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
         stages.append(sent)
         return sent.wait(8)
 
-    def ready():
+    def ready(win: int = 0):
         receiving.set()
-        emit("READY")
+        emit(f"READY {win}" if win > 0 else "READY")
+
+    def send_ack():
+        emit("ACK")
 
     def target(name, offset, size, digest=None):
         if runtime is not None:
@@ -213,11 +309,14 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     transferred = hashlib.sha256()
                     with (folder / rest).open("rb") as source, sending:
                         receiving.set()
-                        _write(writer, f"DATA {index['files'][rest]['size']}\n".encode())
-                        while block := source.read(CHUNK):
-                            _write(writer, block)
-                            transferred.update(block)
-                            heartbeat()
+                        _send_data_stream(
+                            source,
+                            index["files"][rest]["size"],
+                            writer,
+                            reader,
+                            flow_window=flow_window,
+                            hasher=transferred,
+                        )
                     # Retain evidence across USB reconnects. Listing a digest
                     # alone must never be sufficient to release reboot holds.
                     sent = folder / (rest + ".sent")
@@ -273,10 +372,13 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
             path = runtime.backup / rest
             with path.open("rb") as source, sending:
                 receiving.set()
-                _write(writer, f"DATA {path.stat().st_size}\n".encode())
-                while block := source.read(CHUNK):
-                    _write(writer, block)
-                    heartbeat()
+                _send_data_stream(
+                    source,
+                    path.stat().st_size,
+                    writer,
+                    reader,
+                    flow_window=flow_window,
+                )
             return "sent"
         if verb in ("recv-file", "recv-window"):
             args = shlex.split(rest)
@@ -285,7 +387,8 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
             offset = int(args[1]) if verb == "recv-window" else None
             size = int(args[-2])
             path = target(args[0], offset, size, args[-1])
-            return receive(reader, path, size, args[-1], offset=offset, ready=ready)
+            return receive(reader, path, size, args[-1], offset=offset, ready=ready, ack=send_ack,
+                           flow_window=flow_window)
         if verb == "accept-push" and runtime:
             tmp, dest, digest = shlex.split(rest)
             if not re.fullmatch(r"/run/caihong/push-[0-9a-f]{24}", tmp):
@@ -403,4 +506,11 @@ if __name__ == "__main__":
     # 子进程继承日志描述符，避免 mkfs 等工具把输出混入协议。
     with os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as channel:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        serve(writer=_TtyWriter(channel.fileno()), runtime=TabletRuntime(), host_marker=Path("/run/installer-host"))
+        tty_in = io.BufferedReader(_TtyReader(sys.stdin.fileno()), buffer_size=65536)
+        serve(
+            reader=tty_in,
+            writer=_TtyWriter(channel.fileno()),
+            runtime=TabletRuntime(),
+            host_marker=Path("/run/installer-host"),
+            flow_window=SERIAL_FLOW_WINDOW,
+        )

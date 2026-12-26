@@ -114,6 +114,75 @@ class ProtocolTests(TemporaryCase):
         with self.assertRaises(ConnectionError):
             pipe.command("ping")
 
+    def test_windowed_flow_control_bidirectional_upload_and_download(self):
+        # 端到端验证 256 KiB 双向信用窗口流控（READY <win> + ACK 与 DATA <size> <win> + ACK）
+        req_r, req_w = os.pipe()
+        resp_r, resp_w = os.pipe()
+        win_inbox = self.base / "win_inbox"
+        win_inbox.mkdir()
+        fake_backup = self.base / "win_backup"
+        fake_backup.mkdir()
+        big_boot = os.urandom(600 * 1024 + 321)  # 跨越多个 256 KiB 窗口且非整倍数
+        (fake_backup / "vendor_boot_b.img").write_bytes(big_boot)
+        big_sha = hashlib.sha256(big_boot).hexdigest()
+
+        fake_rt = MagicMock()
+        fake_rt.session = True
+        fake_rt.writable = False
+        fake_rt.assembled = False
+        fake_rt.backup = fake_backup
+        fake_rt.recovery_index.return_value = {
+            "files": {"vendor_boot_b.img": {"size": len(big_boot), "sha256": big_sha}}
+        }
+        fake_rt.upload_path.side_effect = lambda name, offset, size, digest=None: win_inbox / Path(name).name
+
+        srv_errs = []
+
+        def run_srv():
+            try:
+                with os.fdopen(req_r, "rb") as r_in, os.fdopen(resp_w, "wb") as w_out:
+                    tablet_server.serve(
+                        r_in, w_out, runtime=fake_rt, flow_window=usb_transport.SERIAL_FLOW_WINDOW
+                    )
+            except Exception as exc:
+                srv_errs.append(exc)
+
+        t = threading.Thread(target=run_srv, daemon=True)
+        t.start()
+        client = usb_transport.FramedTransport(os.fdopen(resp_r, "rb"), os.fdopen(req_w, "wb"))
+        try:
+            # 1. 多窗口分块流控下载（recovery-file）
+            dl_buf = io.BytesIO()
+            dl_prog = []
+            client.on_progress = lambda done, total: dl_prog.append((done, total))
+            self.assertEqual(
+                client.command("recovery-file vendor_boot_b.img", download=dl_buf, size=len(big_boot)),
+                "sent",
+            )
+            self.assertEqual(dl_buf.getvalue(), big_boot)
+            self.assertEqual(dl_prog[-1], (len(big_boot), len(big_boot)))
+            self.assertGreaterEqual(len(dl_prog), 3)
+
+            # 2. 多窗口分块流控上传（send_file）
+            up_src = self.base / "upload_payload.bin"
+            up_data = os.urandom(650 * 1024 + 77)
+            up_src.write_bytes(up_data)
+            up_sha = hashlib.sha256(up_data).hexdigest()
+            up_prog = []
+            client.on_progress = lambda done, total: up_prog.append((done, total))
+            self.assertEqual(client.send_file(up_src, "release/upload_payload.bin", up_sha), up_sha)
+            self.assertEqual((win_inbox / "upload_payload.bin").read_bytes(), up_data)
+            self.assertEqual(up_prog[-1], (len(up_data), len(up_data)))
+            self.assertGreaterEqual(len(up_prog), 3)
+
+            # 3. 紧接后续普通命令无任何流控残留字节污染
+            self.assertEqual(client.command("ping"), "pong")
+        finally:
+            client.close()
+            t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(srv_errs)
+
 
 class ImageTests(TemporaryCase):
     def test_extract_and_clone_overlay(self):

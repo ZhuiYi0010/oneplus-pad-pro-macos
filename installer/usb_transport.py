@@ -15,6 +15,7 @@ import time
 from .state import file_sha256
 
 CHUNK = 4 << 20
+SERIAL_FLOW_WINDOW = 256 << 10
 SERVER = "/opt/caihong/installer/tablet_server.py"
 
 
@@ -86,18 +87,34 @@ class FramedTransport:
                     raise RuntimeError("电脑进度记录失败，平板命令已执行，请核实实际阶段") from progress_error
                 return "\n".join(lines)
             if line.startswith("DATA "):
-                if download is None or line != f"DATA {size}":
+                d_parts = line.split()
+                flow_win = 0
+                if len(d_parts) == 2 and d_parts[1].isdecimal():
+                    declared_size = int(d_parts[1])
+                elif len(d_parts) == 3 and d_parts[1].isdecimal() and d_parts[2].isdecimal():
+                    declared_size = int(d_parts[1])
+                    flow_win = int(d_parts[2])
+                else:
+                    declared_size = -1
+                if download is None or declared_size != size or flow_win < 0:
                     self.close()
                     raise ConnectionError("备份下载长度与清单不一致")
                 total_bytes = size
                 done_bytes = 0
+                win_rem = flow_win
                 while size:
-                    data = self.reader.read(min(CHUNK, size))
+                    read_limit = min(CHUNK, size, win_rem) if flow_win > 0 else min(CHUNK, size)
+                    data = self.reader.read(read_limit)
                     if not data or download.write(data) != len(data):
                         self.close()
                         raise EOFError("备份传输中断")
                     size -= len(data)
                     done_bytes += len(data)
+                    if flow_win > 0:
+                        win_rem -= len(data)
+                        if win_rem == 0 and size > 0:
+                            _write(self.writer, b"ACK\n")
+                            win_rem = flow_win
                     if self.on_progress and progress_error is None:
                         try:
                             self.on_progress(done_bytes, total_bytes)
@@ -111,19 +128,35 @@ class FramedTransport:
                     except Exception as exc:
                         # Drain READY/DATA/END before reporting the local I/O failure.
                         progress_error = exc
-            elif line == "READY":
+            elif line == "READY" or line.startswith("READY "):
                 if payload is None:
                     raise ConnectionError("意外的上传请求")
+                r_parts = line.split()
+                if len(r_parts) == 1:
+                    flow_win = 0
+                elif len(r_parts) == 2 and r_parts[1].isdecimal() and int(r_parts[1]) > 0:
+                    flow_win = int(r_parts[1])
+                else:
+                    raise ConnectionError("无效的上传流控窗口")
                 total_bytes = size
                 done_bytes = 0
+                win_rem = flow_win
                 while size:
-                    block = payload.read(min(CHUNK, size))
+                    req_n = min(CHUNK, size, win_rem) if flow_win > 0 else min(CHUNK, size)
+                    block = payload.read(req_n)
                     if not block:
                         self.close()
                         raise EOFError("上传文件提前结束")
                     _write(self.writer, block)
                     size -= len(block)
                     done_bytes += len(block)
+                    if flow_win > 0:
+                        win_rem -= len(block)
+                        if win_rem == 0 and size > 0:
+                            if self._line() != "ACK":
+                                self.close()
+                                raise ConnectionError("安装器上传流控确认异常")
+                            win_rem = flow_win
                     if self.on_progress and progress_error is None:
                         try:
                             self.on_progress(done_bytes, total_bytes)
@@ -338,6 +371,9 @@ class _WindowsPort(io.RawIOBase):
         api.CreateFileW.restype = w.HANDLE
         for fn in (api.GetCommState, api.SetCommState, api.SetCommTimeouts):
             fn.argtypes = [w.HANDLE, ptr]
+        if hasattr(api, "SetupComm"):
+            api.SetupComm.argtypes = [w.HANDLE, w.DWORD, w.DWORD]
+            api.SetupComm.restype = w.BOOL
         for fn in (api.ReadFile, api.WriteFile):
             fn.argtypes = [w.HANDLE, ptr, w.DWORD, ctypes.POINTER(w.DWORD), ptr]
         api.CloseHandle.argtypes = [w.HANDLE]
@@ -346,6 +382,11 @@ class _WindowsPort(io.RawIOBase):
             raise ctypes.WinError(ctypes.get_last_error())
         self.handle = handle
         try:
+            # 扩大 Windows usbser.sys 内核收发环形队列，防止 USB 高速突发批量包导致 RXOVER 丢字节
+            if hasattr(api, "SetupComm"):
+                for q_bytes in (16 << 20, 4 << 20, 1 << 20):
+                    if api.SetupComm(handle, q_bytes, q_bytes):
+                        break
             # DCB 前三项为长度、速率、控制位；后面依次为保留位和流控阈值。
             dcb = (ctypes.c_ubyte * 28)()
             fields = (w.DWORD * 3).from_buffer(dcb)
@@ -378,8 +419,10 @@ class _WindowsPort(io.RawIOBase):
         return count.value
 
     def write(self, data):
+        view = memoryview(data)
+        chunk_bytes = bytes(view[:SERIAL_FLOW_WINDOW])
         count = ctypes.c_ulong()
-        self._check(self.api.WriteFile(self.handle, bytes(data), len(data), ctypes.byref(count), None))
+        self._check(self.api.WriteFile(self.handle, chunk_bytes, len(chunk_bytes), ctypes.byref(count), None))
         return count.value
 
     def close(self):
@@ -391,7 +434,7 @@ class _WindowsPort(io.RawIOBase):
 class WindowsSerialTransport(FramedTransport):
     def __init__(self, port, timeout=120):
         raw = _WindowsPort(port, timeout)
-        super().__init__(io.BufferedReader(raw), raw)
+        super().__init__(io.BufferedReader(raw, buffer_size=1 << 20), raw)
 
 
 class AdbTransport(FramedTransport):
