@@ -114,7 +114,8 @@ static NSString *PadBootdRequest(NSString *command, NSString **errorOut) {
     addr.sun_family = AF_UNIX;
     strlcpy(addr.sun_path, PAD_BOOTD_SOCK_PATH, sizeof(addr.sun_path));
 
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    while (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (errno == EINTR) continue;
         close(fd);
         if (errorOut) *errorOut = PadL(@"引导切换服务未就绪，请稍后重试。", @"Boot switch service is not ready.");
         return nil;
@@ -122,21 +123,42 @@ static NSString *PadBootdRequest(NSString *command, NSString **errorOut) {
 
     NSString *line = [command stringByAppendingString:@"\n"];
     NSData *payload = [line dataUsingEncoding:NSUTF8StringEncoding];
-    ssize_t written = write(fd, payload.bytes, payload.length);
-    if (written != (ssize_t)payload.length) {
-        close(fd);
-        if (errorOut) *errorOut = PadL(@"发送切换指令失败。", @"Failed to send switch command.");
-        return nil;
+    const uint8_t *bytes = (const uint8_t *)payload.bytes;
+    size_t totalWritten = 0;
+    while (totalWritten < payload.length) {
+        ssize_t written = write(fd, bytes + totalWritten, payload.length - totalWritten);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            if (errorOut) *errorOut = PadL(@"发送切换指令失败。", @"Failed to send switch command.");
+            return nil;
+        }
+        if (written == 0) {
+            close(fd);
+            if (errorOut) *errorOut = PadL(@"发送切换指令失败。", @"Failed to send switch command.");
+            return nil;
+        }
+        totalWritten += (size_t)written;
     }
 
     char buf[512];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    size_t totalRead = 0;
+    while (totalRead < sizeof(buf) - 1) {
+        ssize_t n = read(fd, buf + totalRead, sizeof(buf) - 1 - totalRead);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        totalRead += (size_t)n;
+        if (memchr(buf, '\n', totalRead) != NULL) break;
+    }
     close(fd);
-    if (n <= 0) {
+    if (totalRead == 0) {
         if (errorOut) *errorOut = PadL(@"引导服务未返回结果。", @"No response from boot service.");
         return nil;
     }
-    buf[n] = '\0';
+    buf[totalRead] = '\0';
     NSString *reply = [[NSString stringWithUTF8String:buf]
         stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if ([reply hasPrefix:@"ERR"]) {
@@ -288,6 +310,106 @@ static NSString *PadBatterySummaryText(const PadBatteryMetrics *m) {
         [parts addObject:[NSString stringWithFormat:@"%.1f°C", d.temp_deci_c / 10.0]];
     }
     return [parts componentsJoinedByString:@" · "];
+}
+
+static PadChargerDetail PadReadChargerDetail(void) {
+    PadChargerDetail out;
+    memset(&out, 0, sizeof(out));
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMPowerSource"));
+    if (svc == IO_OBJECT_NULL) return out;
+    CFMutableDictionaryRef props = NULL;
+    if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+        NSDictionary *dict = CFBridgingRelease(props);
+        NSDictionary *cc = [dict[@"CaihongCharger"] isKindOfClass:[NSDictionary class]] ? dict[@"CaihongCharger"] : nil;
+        if (cc) {
+            NSNumber *mode = [cc[@"Mode"] isKindOfClass:[NSNumber class]] ? cc[@"Mode"] : nil;
+            NSNumber *fastEn = [cc[@"FastChargeEnabled"] isKindOfClass:[NSNumber class]] ? cc[@"FastChargeEnabled"] : nil;
+            NSNumber *thermSusp = [cc[@"ThermalSuspended"] isKindOfClass:[NSNumber class]] ? cc[@"ThermalSuspended"] : nil;
+            NSNumber *usbMv = [cc[@"UsbVoltageMV"] isKindOfClass:[NSNumber class]] ? cc[@"UsbVoltageMV"] : nil;
+            NSNumber *usbMa = [cc[@"UsbCurrentMA"] isKindOfClass:[NSNumber class]] ? cc[@"UsbCurrentMA"] : nil;
+            if (mode) out.protocol = opd2404_charger_protocol_from_mode(mode.intValue);
+            out.fast_charge_enabled = fastEn ? fastEn.boolValue : NO;
+            out.thermal_suspended = thermSusp ? thermSusp.boolValue : NO;
+            if (usbMv) out.usb_voltage_mv = usbMv.intValue;
+            if (usbMa) out.usb_current_ma = usbMa.intValue;
+            out.valid = (out.protocol != PAD_CHG_PROTO_NONE || out.usb_voltage_mv > 0 || out.thermal_suspended);
+        }
+        NSDictionary *ad = [dict[@"AdapterDetails"] isKindOfClass:[NSDictionary class]] ? dict[@"AdapterDetails"] : nil;
+        if (ad) {
+            NSNumber *watts = [ad[@"Watts"] isKindOfClass:[NSNumber class]] ? ad[@"Watts"] : nil;
+            NSNumber *adMv = [ad[@"AdapterVoltage"] isKindOfClass:[NSNumber class]] ? ad[@"AdapterVoltage"] : nil;
+            NSNumber *adMa = [ad[@"Current"] isKindOfClass:[NSNumber class]] ? ad[@"Current"] : nil;
+            if (watts && watts.intValue > 0) out.adapter_watts = watts.intValue;
+            if (out.usb_voltage_mv <= 0 && adMv && adMv.intValue > 0) out.usb_voltage_mv = adMv.intValue;
+            if (out.usb_current_ma <= 0 && adMa && adMa.intValue > 0) out.usb_current_ma = adMa.intValue;
+            if (out.adapter_watts > 0 || out.usb_voltage_mv > 0) out.valid = true;
+        }
+    }
+    IOObjectRelease(svc);
+    return out;
+}
+
+static NSString *PadChargerSummaryText(const PadBatteryMetrics *m, const PadChargerDetail *chg) {
+    if (!m || !m->external_power || !chg || !chg->valid) return nil;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    const char *protoLabel = opd2404_charger_protocol_label(chg->protocol, PadPrefersChinese());
+    [parts addObject:[NSString stringWithUTF8String:protoLabel]];
+
+    if (chg->usb_voltage_mv > 0 && chg->usb_current_ma > 0) {
+        [parts addObject:[NSString stringWithFormat:@"%.1fV %.2fA",
+                          chg->usb_voltage_mv / 1000.0, chg->usb_current_ma / 1000.0]];
+    } else if (chg->adapter_watts > 0) {
+        [parts addObject:[NSString stringWithFormat:@"%d W", chg->adapter_watts]];
+    }
+
+    if (chg->thermal_suspended) {
+        [parts addObject:PadL(@"温控暂停充电", @"Thermal Hold")];
+    } else if (opd2404_charger_is_bypass_or_hold(m, chg)) {
+        [parts addObject:PadL(@"旁路直供", @"Bypass Power")];
+    }
+    return [NSString stringWithFormat:PadL(@"充电协议：%@", @"Charger: %@"),
+                                      [parts componentsJoinedByString:@" · "]];
+}
+
+static NSString *PadCpuFreqSummaryText(void) {
+    NSString *raw = PadReadSysctlString("hw.opd2404_cpufreq_status", 2048);
+    PadCpuFreqSummary freq;
+    if (!raw || !opd2404_parse_cpufreq_summary(raw.UTF8String, &freq)) {
+        return nil;
+    }
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (freq.min_mhz > 0 && freq.max_mhz > freq.min_mhz) {
+        [parts addObject:[NSString stringWithFormat:PadL(@"CPU 频率 %.2f–%.2f GHz", @"CPU Freq %.2f–%.2f GHz"),
+                          freq.min_mhz / 1000.0, freq.max_mhz / 1000.0]];
+    } else if (freq.max_mhz > 0) {
+        [parts addObject:[NSString stringWithFormat:PadL(@"CPU 频率 %.2f GHz", @"CPU Freq %.2f GHz"),
+                          freq.max_mhz / 1000.0]];
+    }
+    if (freq.l3_mhz > 0) {
+        [parts addObject:[NSString stringWithFormat:@"L3 %.2f GHz", freq.l3_mhz / 1000.0]];
+    }
+    if (freq.active_gaming > 0) {
+        [parts addObject:PadL(@"性能调度", @"Performance")];
+    } else if (freq.ui_boost > 0) {
+        [parts addObject:PadL(@"界面加速", @"UI Boost")];
+    }
+    return parts.count > 0 ? [parts componentsJoinedByString:@" · "] : nil;
+}
+
+static BOOL PadOskFocusModeEnabled(void) {
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    id val = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR(OPD2404_OSK_PREFS_MODE_KEY),
+                                                         CFSTR(OPD2404_OSK_PREFS_DOMAIN)));
+    return [val isKindOfClass:[NSString class]] &&
+           ([(NSString *)val isEqualToString:@"focus"] || [(NSString *)val isEqualToString:@"on-demand"]);
+}
+
+static void PadSetOskFocusModeEnabled(BOOL focusMode) {
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREFS_MODE_KEY),
+                             focusMode ? CFSTR("focus") : CFSTR("always"),
+                             CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    notify_post(OPD2404_OSK_NOTIFY_NAME);
 }
 
 static BOOL PadAutoRotateIsLocked(void) {
@@ -701,6 +823,12 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [self.menu addItem:[self disabledInfoItem:batteryText]];
     }
 
+    PadChargerDetail chg = PadReadChargerDetail();
+    NSString *chargerText = PadChargerSummaryText(&bat, &chg);
+    if (chargerText) {
+        [self.menu addItem:[self disabledInfoItem:chargerText]];
+    }
+
     NSMutableArray<NSString *> *sysParts = [NSMutableArray array];
     if (self.lastCpuPercent >= 0) {
         [sysParts addObject:[NSString stringWithFormat:@"CPU %d%%", self.lastCpuPercent]];
@@ -709,6 +837,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (mem) [sysParts addObject:mem];
     if (sysParts.count > 0) {
         [self.menu addItem:[self disabledInfoItem:[sysParts componentsJoinedByString:@" · "]]];
+    }
+
+    NSString *cpuFreqText = PadCpuFreqSummaryText();
+    if (cpuFreqText) {
+        [self.menu addItem:[self disabledInfoItem:cpuFreqText]];
     }
 
     NSMutableArray<NSString *> *stateParts = [NSMutableArray array];
@@ -743,10 +876,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 
     int torchPct = 0;
-    if (PadReadSysctlInt("hw.opd2404_torch", &torchPct) && torchPct > 0) {
-        [self.menu addItem:[self disabledInfoItem:[NSString stringWithFormat:
-            PadL(@"后置手电筒已开启（%d%%）", @"Rear Torch Active (%d%%)"), torchPct]]];
-    }
+    BOOL torchAvailable = PadReadSysctlInt("hw.opd2404_torch", &torchPct);
+    torchPct = opd2404_torch_clamp_percent(torchPct);
 
     NSString *nextLabel = [NSString stringWithFormat:PadL(@"下次启动：%@", @"Next Boot: %@"),
                            [self displayNameForTarget:self.currentNextTarget]];
@@ -763,11 +894,55 @@ static NSImage *PadCreateMenuBarIcon(void) {
                                  action:@selector(actionToggleAutoRotate:)
                                 checked:!PadAutoRotateIsLocked()]];
 
+    /* 后置手电筒图形开关与多档亮度子菜单 */
+    NSString *torchTitle = torchPct > 0
+        ? [NSString stringWithFormat:PadL(@"后置手电筒（%d%%）", @"Rear Torch (%d%%)"), torchPct]
+        : (torchAvailable ? PadL(@"后置手电筒（已关闭）", @"Rear Torch (Off)")
+                          : PadL(@"后置手电筒", @"Rear Torch"));
+    NSMenuItem *torchRoot = [[NSMenuItem alloc] initWithTitle:torchTitle action:nil keyEquivalent:@""];
+    NSMenu *torchSub = [[NSMenu alloc] initWithTitle:torchTitle];
+
+    NSString *toggleTorchTitle = torchPct > 0
+        ? PadL(@"关闭手电筒", @"Turn Off Torch")
+        : PadL(@"开启手电筒（50%）", @"Turn On Torch (50%)");
+    NSMenuItem *torchToggleItem = [[NSMenuItem alloc] initWithTitle:toggleTorchTitle
+                                                             action:@selector(actionToggleTorch:)
+                                                      keyEquivalent:@""];
+    torchToggleItem.target = self;
+    [torchSub addItem:torchToggleItem];
+    [torchSub addItem:[NSMenuItem separatorItem]];
+
+    int currentBucket = opd2404_torch_bucket_percent(torchPct);
+    static const int kTorchLevels[5] = { 25, 50, 75, 100, 0 };
+    for (int i = 0; i < 5; ++i) {
+        int lvl = kTorchLevels[i];
+        NSString *lvlTitle = nil;
+        if (lvl == 25) lvlTitle = PadL(@"微亮（25%）", @"Low (25%)");
+        else if (lvl == 50) lvlTitle = PadL(@"中亮（50%）", @"Medium (50%)");
+        else if (lvl == 75) lvlTitle = PadL(@"较亮（75%）", @"High (75%)");
+        else if (lvl == 100) lvlTitle = PadL(@"最亮（100%）", @"Max (100%)");
+        else lvlTitle = PadL(@"关闭（0%）", @"Off (0%)");
+
+        NSMenuItem *lvlItem = [[NSMenuItem alloc] initWithTitle:lvlTitle
+                                                         action:@selector(actionSetTorchLevel:)
+                                                  keyEquivalent:@""];
+        lvlItem.target = self;
+        lvlItem.representedObject = @(lvl);
+        lvlItem.state = (torchAvailable && currentBucket == lvl) ? NSControlStateValueOn : NSControlStateValueOff;
+        [torchSub addItem:lvlItem];
+    }
+    torchRoot.submenu = torchSub;
+    [self.menu addItem:torchRoot];
+
     NSMenuItem *toggleOsk = [[NSMenuItem alloc] initWithTitle:PadL(@"显示 / 隐藏屏幕软键盘", @"Show / Hide On-Screen Keyboard")
                                                        action:@selector(actionToggleOsk:)
                                                 keyEquivalent:@""];
     toggleOsk.target = self;
     [self.menu addItem:toggleOsk];
+
+    [self.menu addItem:[self toggleItem:PadL(@"软键盘按需升降（点输入框唤出）", @"Auto-Show Keyboard on Text Focus")
+                                 action:@selector(actionToggleOskFocusMode:)
+                                checked:PadOskFocusModeEnabled()]];
 
     [self.menu addItem:[self toggleItem:PadL(@"反转鼠标滚动方向", @"Reverse Mouse Scroll")
                                  action:@selector(actionToggleReverseMouse:)
@@ -918,6 +1093,141 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (void)applyTorchPercent:(int)targetPct {
+    int clamped = opd2404_torch_clamp_percent(targetPct);
+    if (access(OPD2404_TORCH_BIN_PATH, X_OK) != 0) {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = PadL(@"未检测到手电筒控制组件", @"Rear Torch Utility Not Installed");
+        alert.informativeText = [NSString stringWithFormat:
+            PadL(@"未找到可执行文件 %s，请确认已安装包含 pad-torch 的新版驱动包。",
+                 @"Executable %s was not found. Ensure the latest driver bundle with pad-torch is installed."),
+            OPD2404_TORCH_BIN_PATH];
+        [alert addButtonWithTitle:PadL(@"好", @"OK")];
+        [alert runModal];
+        return;
+    }
+
+    NSArray<NSString *> *args = (clamped == 0)
+        ? @[@"off"]
+        : @[@"on", [NSString stringWithFormat:@"%d", clamped]];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@OPD2404_TORCH_BIN_PATH];
+        task.arguments = args;
+        NSPipe *errPipe = [NSPipe pipe];
+        task.standardError = errPipe;
+
+        NSError *launchErr = nil;
+        BOOL launched = [task launchAndReturnError:&launchErr];
+        int status = -1;
+        NSString *errText = @"";
+        if (launched) {
+            [task waitUntilExit];
+            status = task.terminationStatus;
+            NSData *errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+            if (errData.length > 0) {
+                errText = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
+            }
+        } else {
+            errText = launchErr.localizedDescription ?: @"";
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (launched && status == 0) {
+                [self rebuildMenu];
+                return;
+            }
+
+            BOOL permDenied = ([errText rangeOfString:@"权限不足"].location != NSNotFound ||
+                               [errText rangeOfString:@"Operation not permitted" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                               [errText rangeOfString:@"Permission denied" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                               status == 1);
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.alertStyle = NSAlertStyleInformational;
+            if (permDenied) {
+                NSString *cmdHint = (clamped == 0)
+                    ? [NSString stringWithFormat:@"sudo %s off", OPD2404_TORCH_BIN_PATH]
+                    : [NSString stringWithFormat:@"sudo %s on %d", OPD2404_TORCH_BIN_PATH, clamped];
+                alert.messageText = PadL(@"调节后置手电筒需要管理员权限", @"Administrator Privileges Required for Torch");
+                alert.informativeText = [NSString stringWithFormat:
+                    PadL(@"内核闪光灯接口需要管理员授权。点击“授权并应用”立即执行，或在终端运行：\n%@",
+                         @"Writing to the kernel torch interface requires administrator privileges. Click Authorize to apply now, or run:\n%@"),
+                    cmdHint];
+                [alert addButtonWithTitle:PadL(@"授权并应用", @"Authorize & Apply")];
+                [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
+                if ([alert runModal] == NSAlertFirstButtonReturn) {
+                    NSString *shellCmd = (clamped == 0)
+                        ? [NSString stringWithFormat:@"%s off", OPD2404_TORCH_BIN_PATH]
+                        : [NSString stringWithFormat:@"%s on %d", OPD2404_TORCH_BIN_PATH, clamped];
+                    NSString *appleScript = [NSString stringWithFormat:
+                        @"do shell script \"%@\" with administrator privileges", shellCmd];
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        NSTask *authTask = [[NSTask alloc] init];
+                        authTask.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+                        authTask.arguments = @[@"-e", appleScript];
+                        NSError *authErr = nil;
+                        if ([authTask launchAndReturnError:&authErr]) {
+                            [authTask waitUntilExit];
+                        }
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [self rebuildMenu];
+                        });
+                    });
+                }
+            } else {
+                alert.messageText = PadL(@"无法调节后置手电筒", @"Unable to Control Rear Torch");
+                alert.informativeText = errText.length > 0
+                    ? errText
+                    : PadL(@"请确认板级相机与闪光灯驱动已加载。", @"Verify the rear camera and flash driver is loaded.");
+                [alert addButtonWithTitle:PadL(@"好", @"OK")];
+                [alert runModal];
+            }
+        });
+    });
+}
+
+- (void)actionToggleTorch:(id)sender {
+    (void)sender;
+    int currentPct = 0;
+    PadReadSysctlInt("hw.opd2404_torch", &currentPct);
+    int target = opd2404_torch_next_toggle_percent(currentPct, 50);
+    [self applyTorchPercent:target];
+}
+
+- (void)actionSetTorchLevel:(id)sender {
+    NSMenuItem *item = [sender isKindOfClass:[NSMenuItem class]] ? (NSMenuItem *)sender : nil;
+    NSNumber *num = [item.representedObject isKindOfClass:[NSNumber class]] ? item.representedObject : nil;
+    if (!num) return;
+    [self applyTorchPercent:num.intValue];
+}
+
+- (void)actionToggleOskFocusMode:(id)sender {
+    (void)sender;
+    BOOL next = !PadOskFocusModeEnabled();
+    if (next && gAxTrusted && !gAxTrusted()) {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = PadL(@"按需升降软键盘需要辅助功能权限",
+                                 @"Accessibility Permission Needed for Focus Auto-Show");
+        alert.informativeText = PadL(@"请在“系统设置 > 隐私与安全性 > 辅助功能”中允许 pad-osk 读取当前输入框焦点；未授权时将自动保持原有常驻模式以防无法输入。",
+                                     @"Allow pad-osk in System Settings > Privacy & Security > Accessibility to detect focused text inputs. Without permission, it safely falls back to always-on mode.");
+        [alert addButtonWithTitle:PadL(@"仍然启用", @"Enable Anyway")];
+        [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
+        NSModalResponse resp = [alert runModal];
+        if (resp == NSAlertSecondButtonReturn) {
+            NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+            if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+        }
+    }
+    PadSetOskFocusModeEnabled(next);
+    [self rebuildMenu];
+}
+
 - (void)actionToggleOsk:(id)sender {
     (void)sender;
     if (access(PAD_OSK_BIN_PATH, X_OK) == 0) {
@@ -971,6 +1281,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [out appendFormat:@"[Battery]\n%@\n\n", batLine ?: @"unavailable"];
 
     static const char *const kDiagKeys[] = {
+        "hw.opd2404_cpufreq_status",
         "hw.opd2404_thermal_status",
         "hw.opd2404_sensors_status",
         "hw.opd2404_pencil_status",
@@ -1021,6 +1332,137 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (void)presentUpdateResultWithTag:(NSString *)tag
+                           htmlUrl:(NSString *)htmlUrl
+                        prerelease:(BOOL)isPrerelease
+                        currentVer:(NSString *)currentVer {
+    self.checkingUpdate = NO;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+
+    int cmp = -2;
+    if (tag != nil) {
+        cmp = opd2404_compare_semver(currentVer.UTF8String, tag.UTF8String);
+        if (cmp == -2) {
+            cmp = opd2404_compare_release_tag(currentVer.UTF8String, tag.UTF8String);
+        }
+    }
+
+    NSString *tagLabel = isPrerelease
+        ? [NSString stringWithFormat:PadL(@"%@（预览版）", @"%@ (Pre-release)"), tag ?: @""]
+        : (tag ?: @"");
+
+    if (cmp == -1) {
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = [NSString stringWithFormat:PadL(@"发现新版本 %@", @"Update Available: %@"), tagLabel];
+        alert.informativeText = [NSString stringWithFormat:
+            PadL(@"当前已安装 v%@，最新版本为 %@。可通过保留数据升级方式更新。",
+                 @"Installed: v%@, Latest: %@. You can update without erasing macOS data."),
+            currentVer, tagLabel];
+        [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
+        [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            NSString *fallback = @"https://github.com/xin1104/oneplus-pad-pro-macos/releases";
+            NSString *chosen = (htmlUrl && opd2404_is_safe_release_url(htmlUrl.UTF8String)) ? htmlUrl : fallback;
+            NSURL *target = [NSURL URLWithString:chosen];
+            if (target) {
+                [[NSWorkspace sharedWorkspace] openURL:target];
+            }
+        }
+    } else if (cmp == 0 || cmp == 1) {
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = PadL(@"当前已是最新版本", @"Up to Date");
+        alert.informativeText = [NSString stringWithFormat:
+            PadL(@"当前版本 v%@（远端最新 %@）。", @"Current version v%@ (latest %@)."),
+            currentVer, tagLabel];
+        [alert addButtonWithTitle:PadL(@"好", @"OK")];
+        [alert runModal];
+    } else {
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = PadL(@"未能解析远端版本号", @"Could Not Parse Remote Version");
+        alert.informativeText = PadL(@"请直接前往项目页面查看发布说明。", @"Please visit the project page for release details.");
+        [alert addButtonWithTitle:PadL(@"好", @"OK")];
+        [alert runModal];
+    }
+}
+
+- (void)presentUpdateUnavailableAlert {
+    self.checkingUpdate = NO;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = PadL(@"暂时无法获取最新版本信息", @"Unable to Check for Updates");
+    alert.informativeText = PadL(@"请检查网络连接或稍后访问项目 Releases 页面手动查看。",
+                                 @"Check your network connection or open the project Releases page manually.");
+    [alert addButtonWithTitle:PadL(@"好", @"OK")];
+    [alert runModal];
+}
+
+- (void)fetchReleasesListFallbackWithCurrentVer:(NSString *)currentVer {
+    NSURL *listURL = [NSURL URLWithString:@"https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases?per_page=10"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:listURL
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:8.0];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [req setValue:@"OPD2404-PadCompanion" forHTTPHeaderField:@"User-Agent"];
+
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:req
+          completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+
+            NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+            if (error || !data || !http || http.statusCode != 200) {
+                [strongSelf presentUpdateUnavailableAlert];
+                return;
+            }
+
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSArray *arr = [obj isKindOfClass:[NSArray class]] ? (NSArray *)obj : nil;
+            if (!arr || arr.count == 0) {
+                [strongSelf presentUpdateResultWithTag:nil htmlUrl:nil prerelease:NO currentVer:currentVer];
+                return;
+            }
+
+            NSUInteger count = MIN(arr.count, (NSUInteger)32);
+            PadReleaseCandidate candidates[32];
+            memset(candidates, 0, sizeof(candidates));
+            NSUInteger validCount = 0;
+            NSMutableArray<NSDictionary *> *kept = [NSMutableArray arrayWithCapacity:count];
+
+            for (NSUInteger i = 0; i < count; ++i) {
+                NSDictionary *entry = [arr[i] isKindOfClass:[NSDictionary class]] ? arr[i] : nil;
+                if (!entry) continue;
+                NSString *tag = [entry[@"tag_name"] isKindOfClass:[NSString class]] ? entry[@"tag_name"] : nil;
+                NSString *url = [entry[@"html_url"] isKindOfClass:[NSString class]] ? entry[@"html_url"] : nil;
+                BOOL draft = [entry[@"draft"] respondsToSelector:@selector(boolValue)] ? [entry[@"draft"] boolValue] : NO;
+                BOOL pre = [entry[@"prerelease"] respondsToSelector:@selector(boolValue)] ? [entry[@"prerelease"] boolValue] : NO;
+                candidates[validCount].tag_name = tag ? tag.UTF8String : NULL;
+                candidates[validCount].html_url = url ? url.UTF8String : NULL;
+                candidates[validCount].draft = draft;
+                candidates[validCount].prerelease = pre;
+                [kept addObject:entry];
+                ++validCount;
+            }
+
+            int bestIdx = opd2404_select_latest_release(candidates, validCount);
+            if (bestIdx < 0 || (NSUInteger)bestIdx >= kept.count) {
+                [strongSelf presentUpdateResultWithTag:nil htmlUrl:nil prerelease:NO currentVer:currentVer];
+                return;
+            }
+            NSDictionary *best = kept[(NSUInteger)bestIdx];
+            NSString *tag = [best[@"tag_name"] isKindOfClass:[NSString class]] ? best[@"tag_name"] : nil;
+            NSString *htmlUrl = [best[@"html_url"] isKindOfClass:[NSString class]] ? best[@"html_url"] : nil;
+            BOOL pre = [best[@"prerelease"] respondsToSelector:@selector(boolValue)] ? [best[@"prerelease"] boolValue] : NO;
+            [strongSelf presentUpdateResultWithTag:tag htmlUrl:htmlUrl prerelease:pre currentVer:currentVer];
+        });
+    }];
+    [task resume];
+}
+
 - (void)actionCheckUpdates:(id)sender {
     (void)sender;
     if (self.checkingUpdate) return;
@@ -1041,18 +1483,14 @@ static NSImage *PadCreateMenuBarIcon(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
-            strongSelf.checkingUpdate = NO;
 
-            [NSApp activateIgnoringOtherApps:YES];
-            NSAlert *alert = [[NSAlert alloc] init];
             NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+            if (!error && http && opd2404_should_fallback_to_releases_list((int)http.statusCode)) {
+                [strongSelf fetchReleasesListFallbackWithCurrentVer:currentVer];
+                return;
+            }
             if (error || !data || !http || http.statusCode != 200) {
-                alert.alertStyle = NSAlertStyleInformational;
-                alert.messageText = PadL(@"暂时无法获取最新版本信息", @"Unable to Check for Updates");
-                alert.informativeText = PadL(@"请检查网络连接或稍后访问项目 Releases 页面手动查看。",
-                                             @"Check your network connection or open the project Releases page manually.");
-                [alert addButtonWithTitle:PadL(@"好", @"OK")];
-                [alert runModal];
+                [strongSelf presentUpdateUnavailableAlert];
                 return;
             }
 
@@ -1060,40 +1498,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
             NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
             NSString *tag = [dict[@"tag_name"] isKindOfClass:[NSString class]] ? dict[@"tag_name"] : nil;
             NSString *htmlUrl = [dict[@"html_url"] isKindOfClass:[NSString class]] ? dict[@"html_url"] : nil;
-            int cmp = (tag != nil) ? opd2404_compare_semver(currentVer.UTF8String, tag.UTF8String) : -2;
-
-            if (cmp == -1) {
-                alert.alertStyle = NSAlertStyleInformational;
-                alert.messageText = [NSString stringWithFormat:PadL(@"发现新版本 %@", @"Update Available: %@"), tag];
-                alert.informativeText = [NSString stringWithFormat:
-                    PadL(@"当前已安装 v%@，最新版本为 %@。可通过保留数据升级方式更新。",
-                         @"Installed: v%@, Latest: %@. You can update without erasing macOS data."),
-                    currentVer, tag];
-                [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
-                [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
-                if ([alert runModal] == NSAlertFirstButtonReturn) {
-                    NSString *fallback = @"https://github.com/xin1104/oneplus-pad-pro-macos/releases";
-                    NSString *chosen = (htmlUrl && opd2404_is_safe_release_url(htmlUrl.UTF8String)) ? htmlUrl : fallback;
-                    NSURL *target = [NSURL URLWithString:chosen];
-                    if (target) {
-                        [[NSWorkspace sharedWorkspace] openURL:target];
-                    }
-                }
-            } else if (cmp == 0 || cmp == 1) {
-                alert.alertStyle = NSAlertStyleInformational;
-                alert.messageText = PadL(@"当前已是最新版本", @"Up to Date");
-                alert.informativeText = [NSString stringWithFormat:
-                    PadL(@"当前版本 v%@（远端最新 %@）。", @"Current version v%@ (latest %@)."),
-                    currentVer, tag];
-                [alert addButtonWithTitle:PadL(@"好", @"OK")];
-                [alert runModal];
-            } else {
-                alert.alertStyle = NSAlertStyleInformational;
-                alert.messageText = PadL(@"未能解析远端版本号", @"Could Not Parse Remote Version");
-                alert.informativeText = PadL(@"请直接前往项目页面查看发布说明。", @"Please visit the project page for release details.");
-                [alert addButtonWithTitle:PadL(@"好", @"OK")];
-                [alert runModal];
-            }
+            BOOL pre = [dict[@"prerelease"] respondsToSelector:@selector(boolValue)] ? [dict[@"prerelease"] boolValue] : NO;
+            [strongSelf presentUpdateResultWithTag:tag htmlUrl:htmlUrl prerelease:pre currentVer:currentVer];
         });
     }];
     [task resume];
