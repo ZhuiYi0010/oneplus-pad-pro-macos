@@ -7,15 +7,15 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![version](https://img.shields.io/badge/version-0.6.28-orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [构建与部署](#构建与部署) · [常见问题](docs/FAQ.md) · [更新记录](CHANGELOG.md) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
+[亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [安装](#安装) · [常见问题](docs/FAQ.md) · [更新记录](CHANGELOG.md) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
 </div>
 
 > **预览版**：涉及分区调整与底层引导操作存在数据丢失风险，操作前请务必全量备份平板数据，并阅读文末[免责声明](#免责声明)。
 
-当前已完整实机验证的机型为 **一加平板 Pro 国行版（`OPD2404`，16 GB + 512 GB，骁龙 8 Gen 3 / `SM8650`）**；同型号其他内存与存储配置及海外版 **OnePlus Pad 2（`OPD2403`）** 可按机型和项目号进入兼容性检查。0.6.17 源码增加了安装事务核验与应急导出，需重新构建配套产物。跨机型结果来自离线验证，各配置仍需单独核对实机引导、面板和固件。
+当前已完成实机全链路验证的机型为 **一加平板 Pro 国行版（`OPD2404`，16 GB + 512 GB，骁龙 8 Gen 3 / `SM8650`）**；同型号 12 GB / 256 GB 配置及海外同板 **OnePlus Pad 2（`OPD2403`）** 已接入硬件项目号与内存容量预检，尚未经维护者逐台实机验证的配置请在操作前先做只读体检。
 
 ## 亮点
 
@@ -39,7 +39,7 @@
 | ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
 | ✅ | Apple 账户与服务 | 软件密钥袋完整支持，可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music（含加密流播放）；不支持依赖 Apple 安全芯片的高级数据保护 |
 | ✅ | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，提供 `Stage 0` 音量下直通 Android、UEFI 3K 双语大卡片启动菜单（音量键/电源键/外接键盘选卡）、`EFI/PREV/` 自动回退守卫、活动引导槽启动成功持久化标记及 macOS 顶部状态栏一键切换应用（`PadCompanion`） |
-| ✅ | 装机、升级与恢复 | 提供平板端屏幕触控安装向导（含虚拟软键盘、容量调节、活动槽位识别与初始账户配置）、A/B 活动槽自动跟随与未合并 OTA 快照安全拦截、保留原厂 Android 数据的 F2FS 在线无损缩容、Windows 原生免 Linux 一键引导（电脑代理缓存 USB 推送与平板 Wi-Fi 独立拉取双模式）及一键恢复原厂 Android |
+| ✅ | 装机、升级与恢复 | 支持仅用 `fastboot boot installer.img` 启动平板 3K 屏幕触控向导连 Wi-Fi 独立完成下载、组装与安装，同时提供电脑端免 Linux 一键引导（支持保留原厂 Android 数据的 F2FS 在线无损缩容与 USB 缓存推送）、A/B 活动槽自动跟随、未合并 OTA 快照安全拦截、保留数据无损升级及一键恢复原厂 Android |
 | ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新（已默认屏蔽无效的系统更新通知红点）、全盘加密与 Rosetta x86 转译 |
 
 ### 显示与输入
@@ -92,43 +92,76 @@
 | Geekbench 6.7.1 & 7-Zip 26.06 | Metal GPU `8/8`、CPU `32/32` 全项通过；7-Zip 单核约 `6,583 ~ 6,730 MIPS`，8 核约 `34,926 ~ 38,267 MIPS` |
 | 本地大模型推理（`llama.cpp` Qwen2.5-1.5B Q4_K_M） | Metal 推理（`14.99 ~ 15.39 t/s` pp512）与 CPU 多线程均零报错稳定运行 |
 
-## 构建与部署
+## 安装
 
-完整安装、降级准备、多系统切换与调试说明请分别查阅：
+如果你习惯使用 AI 编程助手，可以直接把下面这行发给它（详情见 [AI 助手安装、升级与恢复契约](docs/AGENT-INSTALL.md)）：
+
+```text
+请先完整阅读 https://raw.githubusercontent.com/xin1104/oneplus-pad-pro-macos/main/docs/AGENT-INSTALL.md ，再按其中安全规则协助我检查设备、预览计划并执行操作。
+```
+
+### 准备
+
+- **一加平板 Pro 国行版（`OPD2404`）** 256 GB 或 512 GB 版本（内存 **12 GB 或 16 GB**），已解锁 Bootloader；海外版 **OnePlus Pad 2（`OPD2403`）** 为社区实验性识别，安装器自动校验机型与项目号
+- 一台装有 Google Platform-Tools（`fastboot` / `adb`）的电脑（Windows、macOS 或 Linux 均可，无需 Linux 主机）与一根稳定的 USB-C 数据线
+- 可以正常上网的 Wi-Fi：平板将从 Apple 官方服务器按需下载约 13 GiB 系统文件（Apple 国内 CDN 直连即可满速），并从本仓库 Release 下载约 140 MiB 板级驱动归档
+- 充电器；电量低于 **30%** 且未接充电器时拒绝写入（接充电器时不低于 **15%**），完整要求见[安装指南](docs/INSTALL.md)
+- 本仓库[**最新 Release**](https://github.com/xin1104/oneplus-pad-pro-macos/releases/latest) 的附件 `installer.img`
+
+> **两种安装方式说明**：
+> - 下方 **方式一（平板触控直刷）** 无需克隆仓库或安装 Python，但因离线模式下无法解密 Android 15/16 的硬件加密数据卷，**安装将清除平板上的原有 Android 用户数据**，请提前备份。在平板触控界面选择“无损升级”则会完整保留 macOS 与 Android 上的文件和设置。
+> - 如需在首次安装时**保留平板上原有的 Android 数据（F2FS 在线无损缩容）**，或所处 Wi-Fi 访问 GitHub 不稳定、希望借用电脑网络缓存后经 USB 推送，请使用 **方式二（电脑端一键引导）**。
+
+### 方式一：仅用 `fastboot` 在平板触控界面上安装（最简推荐）
+
+将平板置于原生 Bootloader `fastboot` 模式并通过数据线连接电脑（`DEVICE_SERIAL` 为 `fastboot devices` 显示的序列号）：
+
+1. **启动内存安装环境**：安装环境仅在平板内存中运行，这一步不向平板闪存写入任何数据。
+   ```sh
+   fastboot -s DEVICE_SERIAL boot installer.img
+   ```
+2. **在平板屏幕上安装**：在 3K 触控界面上依次选择清空重分盘并调节 Android / macOS 容量分配、设置初始管理员账户与语言时区、连接 Wi-Fi（若访问 GitHub 受阻也可在界面选填局域网代理），核对无误后确认开始。平板将自行下载、本地组装并写入；正式改写前会自动将原厂分区表与活动槽引导备份至启动分区。
+3. **首次启动与系统切换**：开机默认显示 3K 双语启动菜单并进入 macOS（默认账户 `pad`、密码 `oneplus`，默认自动登录直达桌面；无外接键盘时点击输入框会自动弹出屏幕软键盘）。启动菜单中的安装与维护项以及新版 `installer.img` 可用于无损升级或恢复原厂 Android（详见[安装指南](docs/INSTALL.md)）；日常也可点击 macOS 右上角状态栏图标一键切回 Android，或在开机时按住 **音量下键** 直通原厂 Android。
+
+### 方式二：电脑端一键引导（保留原有 Android 数据无损缩容 / USB 推送）
+
+平板保持 **Android 开机解锁状态**（开启 USB 调试；保留加密数据在线缩容需已获取 Magisk / KernelSU / APatch Root 授权）连接电脑：
+
+```powershell
+# Windows 免 Linux（需 Python 3.11+，首次运行前执行一次 python -m pip install cryptography zstandard）
+.\install-windows.bat
+
+# 只读预览安装计划（不重启、不写盘；未配置代理时默认直连，有系统代理时自动复用）
+pwsh -File scripts\win_install.ps1 -Action install -DryRun
+```
+
+```sh
+# macOS / Linux 统一入口（同样支持无损升级 --action upgrade 与恢复原厂 --action restore）
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb
+```
+
+### 进阶指南与从源码构建
+
+多系统切换、高版本 ColorOS 安全降级防回滚预检、保留数据无损升级、一键恢复原厂 Android 与底层构建细节请查阅：
 
 - **安装、降级准备、多系统切换与恢复指南**：[docs/INSTALL.md](docs/INSTALL.md)
-- **AI 助手安装、升级与恢复契约**：[docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md)
 - **常见问题与排障指南**：[docs/FAQ.md](docs/FAQ.md)
+- **AI 助手安装、升级与恢复契约**：[docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md)
 - **版本更新记录**：[CHANGELOG.md](CHANGELOG.md)
 - **交叉编译工具链与签名工具**：[toolchain/README.md](toolchain/README.md)
 - **USB 有线部署、日志采集与恢复**：[docs/usb-and-device-debugging.md](docs/usb-and-device-debugging.md)
 - **无线调试与远程切换**：[docs/wireless-debugging.md](docs/wireless-debugging.md)
 - **内屏显示与图形栈记录**：[docs/caihong-dpu.md](docs/caihong-dpu.md)
 
-Windows 一键引导与主机端常用命令概览（所有写入操作均默认只读预览，确认无误后再执行）：
-
-```powershell
-# 方式一（Windows 免 Linux 推荐）：双击或命令行启动引导工具，自动读取系统代理
-.\install-windows.bat
-
-# 或命令行指定操作与代理（默认电脑端缓存后经 USB 推送到平板内存环境组装）
-pwsh -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897 -DryRun
-
-# 仅引导平板内存安装器，由平板连 Wi-Fi 独立拉取并修补
-pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -TabletProxy http://<局域网代理IP>:7897
-```
+在 Linux 主机上从源码完整交叉编译原生 16 KiB `arm64e` 内核与审计发布目录：
 
 ```sh
-# 跨平台统一命令行：连机只读体检与原厂防回滚（ARB）预检
+# 连机只读体检与原厂 OTA 防回滚（ARB）基线预检
 python3 scripts/pad_install.py inspect
 python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 
-# 跨平台一键引导、无损升级与一键恢复原厂 Android（详见 docs/INSTALL.md）
-python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
-python3 scripts/pad_install.py bootstrap --action upgrade --mode host-usb
-python3 scripts/pad_install.py bootstrap --action restore
-
-# 本地完整编译原生 16 KiB arm64e 内核与预编译发布包审计校验
+# 编译原生 16 KiB 内核与离线合规校验
 UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py \
   --direct-ufs --edge-scheduler --gop-display --dpu-commit-active \
   --backlight-pm --dpu-fence-gate --a750-graphics --a750-cp-timestamps \

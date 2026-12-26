@@ -78,20 +78,32 @@ python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 
 ## 四、第 2 步：预览与执行
 
-### 方式 A：Windows 主机一键引导（免 Linux）
+> **网络说明**：Apple 官方服务器国内直连即可满速，安装器默认全程直连，**不强制要求配置代理**；仅当用户网络直连 GitHub Releases 超时受阻且本机备有代理时，才按需附加 `-Proxy` / `--proxy`。
 
-```powershell
-# 1. 只读预览（自动识别或手动指定代理，host-usb 模式）
-powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897 -DryRun
+### 方式 A：纯 `fastboot` 启动平板 3K 触控安装界面（仅限用户明确同意清空平板数据或执行平板端升级/恢复）
 
-# 2. 向用户展示预览要点并获得同意后，去掉 -DryRun 执行
-powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install -Proxy http://127.0.0.1:7897
+从本仓库对应版本的 GitHub Release 下载 `installer.img` 并校验 `PREBUILT-SHA256SUMS`，将平板切入原生 Bootloader Fastboot（`is-userspace: no`）后执行（此命令仅在内存中运行安装环境，不写盘）：
 
-# 若用户选择平板独立 Wi-Fi 拉取模式：
-powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install -TabletWifi -TabletProxy http://<局域网代理IP>:7897 -DryRun
+```sh
+fastboot -s <DEVICE_SERIAL> boot installer.img
 ```
 
-### 方式 B：跨平台统一命令行（Linux / macOS / Windows）
+引导后请用户在平板 3K 触控屏幕上核对容量分配、管理员账户与 Wi-Fi 连接并亲自确认开始。
+
+### 方式 B：Windows 主机一键引导（支持保留原有 Android 数据在线无损缩容 & 电脑网络 USB 推送）
+
+```powershell
+# 1. 只读预览（默认直连或自动读取系统代理，host-usb 模式）
+powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install -DryRun
+
+# 2. 向用户展示预览要点并获得同意后，去掉 -DryRun 执行
+powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install
+
+# 若用户选择由电脑完成预检/在线预缩容后交由平板 Wi-Fi 独立拉取：
+powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install -TabletWifi -DryRun
+```
+
+### 方式 C：跨平台统一命令行（Linux / macOS / Windows）
 
 ```sh
 # 安装预览与执行
