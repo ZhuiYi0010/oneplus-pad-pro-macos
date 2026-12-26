@@ -48,8 +48,33 @@ int main(void) {
         "OPD2404 charge-policy: limit=90 peak_w=27 bypass=0\n", &cp));
     assert(cp.valid && cp.limit_pct == 90 && cp.peak_deci_w == 270 && cp.holding == false);
 
+    /* 与 PadSc8547.cpp 导出字段 suspended=1 精确对齐 */
+    assert(opd2404_parse_charge_policy_summary(
+        "OPD2404 sc8547: limit=80 peak_mw=24500 suspended=1\n", &cp));
+    assert(cp.valid && cp.limit_pct == 80 && cp.peak_deci_w == 245 && cp.holding == true);
+
     assert(!opd2404_parse_charge_policy_summary("pending\n", &cp));
     assert(!opd2404_parse_charge_policy_summary(NULL, &cp));
+    return 0;
+}
+'''
+
+STALE_ROTATE_HARNESS = r'''
+#undef NDEBUG
+#include <assert.h>
+#include "userland/rotate/AutoRotatePolicy.h"
+
+int main(void) {
+    PadAccelFreshness f;
+    opd2404_accel_freshness_init(&f);
+    assert(opd2404_accel_sample_is_fresh(&f, 0, 1000, OPD2404_ACCEL_STALE_MS) == false);
+    assert(opd2404_accel_sample_is_fresh(&f, 10, 1000, OPD2404_ACCEL_STALE_MS) == true);
+    /* 短时窗口内（<= 3000ms）仍允许完成 600ms 稳定防抖 */
+    assert(opd2404_accel_sample_is_fresh(&f, 10, 2000, OPD2404_ACCEL_STALE_MS) == true);
+    /* 超过 3000ms 未见新事件 -> 判定陈旧，维持当前方向不乱跳 */
+    assert(opd2404_accel_sample_is_fresh(&f, 10, 4500, OPD2404_ACCEL_STALE_MS) == false);
+    /* 传感器恢复上报新事件后立刻恢复新鲜 */
+    assert(opd2404_accel_sample_is_fresh(&f, 11, 5000, OPD2404_ACCEL_STALE_MS) == true);
     return 0;
 }
 '''
@@ -120,6 +145,21 @@ class Wave5UxChargeAndCrashlogTests(unittest.TestCase):
         self.assertIn("rotation-aware stereo channel remapping", readme_en)
         self.assertIn("hw.opd2404_crashlog_status", faq_zh)
         self.assertIn("hw.opd2404_crashlog_status", faq_en)
+
+    @unittest.skipUnless(CC, "PATH 中没有 C 编译器")
+    def test_stale_accel_sensor_guard_c11(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "stale_rot.c"
+            exe = Path(tmp) / "stale_rot"
+            src.write_text(STALE_ROTATE_HARNESS, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+        rot_src = (ROOT / "userland/rotate/pad-rotated.m").read_text(encoding="utf-8")
+        self.assertIn("opd2404_accel_sample_is_fresh", rot_src)
+        self.assertIn("OPD2404_ACCEL_STALE_MS", rot_src)
 
 
 if __name__ == "__main__":
