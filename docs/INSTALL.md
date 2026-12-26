@@ -150,6 +150,12 @@ pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -WifiSsid "你的
 ### 4. 无损升级与一键恢复原厂 Android
 
 - **平板触控直接升级 / 恢复**：将新版 `installer.img` 通过 `fastboot -s <设备序列号> boot installer.img` 启动，直接在触控欢迎页选择 **无损升级**（自动将旧版启动槽备份至 `EFI/PREV/`，保留 macOS 与 Android 全部用户文件）或 **恢复原厂**。
+- **免电脑维护包预检与单次交接 CLI（[scripts/pad_maint_prepare.py](../scripts/pad_maint_prepare.py)）**：支持对启动分区 `EFI/MAINT` 中的维护镜像与桌面端下载的新版本发布包执行离线完整性及防降级校验，并写入带 CRC32 的单次重启维护交接请求：
+  ```sh
+  python3 scripts/pad_maint_prepare.py --verify-manifest <EFI/MAINT目录>
+  python3 scripts/pad_maint_prepare.py --verify-release <发布包目录> --current-version <当前版本>
+  python3 scripts/pad_maint_prepare.py --arm-handoff <EFI/MAINT目录> --action upgrade
+  ```
 - **Windows / 电脑端一键升级与恢复**：
   ```powershell
   # 保留 macOS 与 Android 个人数据无损升级

@@ -68,7 +68,7 @@ This guide answers common questions for **OnePlus Pad Pro (`OPD2404`)** and glob
 
 ### 3. What does the `PadCompanion` menu bar icon provide?
 Click the tablet icon in the top-right menu bar:
-- **Live Hardware Telemetry**: Battery %, real-time charge/discharge watts, fine-grained charging protocol & bypass/thermal-hold state (USB-C PD 9V / QC 9V / USB Wall), battery temperature, CPU usage & live frequency/boost state, SoC & GPU temperatures, magnetic stylus battery, RAM usage, and panel refresh rate (optional live power/CPU readout in the menu bar).
+- **Live Hardware Telemetry**: Battery %, real-time charge/discharge watts, fine-grained charging protocol & bypass/thermal-hold state (USB-C PD 9V / QC 9V / USB Wall, plus persisted "Last Charge" protocol & peak wattage after unplugging), battery temperature, CPU usage & live frequency/boost state, SoC & GPU temperatures, magnetic stylus battery, RAM usage, and panel refresh rate (optional live power/CPU readout in the menu bar).
 - **Quick Controls**:
   - **Keep Awake**: Prevent display idle sleep;
   - **Auto-Rotate Screen**: Lock/unlock 4-way auto-rotation immediately;
@@ -82,7 +82,7 @@ Click the tablet icon in the top-right menu bar:
 - **Dual-Boot Switching**: One-click reboot to Android, Boot Menu, or Fastboot.
 
 ### 4. How do auto-rotation (`pad-rotated`), rear torch (`pad-torch`), and Low Power Mode (`pad-powerd`) behave?
-- **Auto-Rotation & Display Scaling**: Rotates smoothly across 0° / 90° / 180° / 270° with touch/stylus coordinate sync and 4-way 6-speaker stereo channel remapping. The 12.1-inch 3K panel provides 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop, and 120 Hz stylus anti-drop mode. Attaching the official magnetic keyboard via Pogo pins locks landscape (0°); detaching to Bluetooth mode restores free rotation after a 1.5 s debounce. On older kernels lacking touch-rotation sync, it stays in safe read-only mode. Check with `/private/var/ngpu/bin/pad-rotated --probe`.
+- **Auto-Rotation & Display Scaling**: Rotates smoothly across 0° / 90° / 180° / 270° with touch/stylus coordinate sync and 4-way 6-speaker stereo channel remapping. The 12.1-inch 3K panel advertises `Display P3` wide color gamut, 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop, and 120 Hz stylus anti-drop mode. Attaching the official magnetic keyboard via Pogo pins locks landscape (0°); detaching to Bluetooth mode restores free rotation after a 1.5 s debounce. On older kernels lacking touch-rotation sync, it stays in safe read-only mode. Check with `/private/var/ngpu/bin/pad-rotated --probe`.
 - **Rear Torch CLI**: Read status without sudo (`/private/var/ngpu/bin/pad-torch status`), or control with `sudo /private/var/ngpu/bin/pad-torch on 60 30` / `off`. Closing the lid or entering sleep shuts the torch off automatically.
 - **Low Power Mode & Critical Guard**: Enabling macOS Low Power Mode caps Adreno 750 GPU performance tier cleanly while preserving dynamic refresh rate; at `<= 3%` sustained net discharge, `pad-powerd` flushes filesystem caches and triggers protective sleep to prevent APFS corruption.
 
