@@ -87,6 +87,147 @@ int main(void) { return 0; }
                     input=src, text=True, check=True,
                 )
 
+    @unittest.skipUnless(CXX, "C++ compiler required")
+    def test_cpp17_compile_and_runtime_charge_control_regression(self):
+        """使用 g++ -std=c++17 -Wall -Wextra -Werror 真实编译并执行 PadPmicGlink::evaluateFastCharge 与 PadSc8547 策略函数。"""
+        sc_src = (ROOT / "package/PadSc8547.cpp").read_text(encoding="utf-8")
+        sc_slice = sc_src[
+            sc_src.index('extern "C" bool opd2404_sc8547_eval_policy'):
+            sc_src.index('extern "C" unsigned opd2404_sc8547_report')
+        ]
+        glink_src = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
+        glink_slice = glink_src[
+            glink_src.index("void evaluateFastCharge(Session *s, const PadBatteryReading &r) {"):
+            glink_src.index("void state(void *ctx, QcomGlinkChannel *, int up) {")
+        ]
+
+        harness = (
+            r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include "package/PadBattery.h"
+#include "package/PadChargePolicy.h"
+
+using IOLock = int;
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
+
+extern "C" {
+int opd2404_charge_limit_pct = 80;
+volatile int32_t opd2404_thermal_now[5] = {30000, 30000, 30000, 30000, 30000};
+}
+static int fastchgEnabled = 1;
+static int gClamshellReevalCalls = 0;
+
+extern "C" void opd2404_clamshell_reevaluate(void) { ++gClamshellReevalCalls; }
+extern "C" bool opd2404_sc8547_set_pdqc_config(void) { return true; }
+
+struct Sc8547State {
+    IOLock *lock = nullptr;
+    bool ready = true;
+    bool present[2] = {true, true};
+    PadChargeLimitState limitState = {false, OPD2404_CHARGE_LIMIT_DEFAULT_PCT};
+    PadChargePolicyDecision lastPolicy = {};
+    uint8_t activeProtocol = PAD_CHARGE_PROTO_NONE;
+    uint8_t lastSessionProtocol = PAD_CHARGE_PROTO_NONE;
+    uint32_t activePowerMw = 0;
+    uint32_t peakPowerMw = 0;
+    uint32_t lastSessionPeakMw = 0;
+    int lastSocPct = -1;
+    int lastTempDeciC = 250;
+};
+static Sc8547State gSc;
+"""
+            + sc_slice
+            + r"""
+constexpr uint32_t kBatterySet = 1u, kUsbSet = 2u;
+constexpr uint32_t kBattPropPdConfig = 10u, kBattPropQcConfig = 11u, kBattPropChgEnable = 12u;
+constexpr uint32_t kBattPropFv = 13u, kBattPropFcc = 14u, kUsbPropIcl = 15u;
+constexpr uint8_t kHvIdle = 0u, kHvDropIcl = 1u, kHvWait9V = 2u, kHvActive9V = 3u, kHvFallback5V = 4u;
+
+struct Session {
+    uint32_t attachPolls = 0, hvWaitPolls = 0, fastPollMs = 2000u;
+    bool weSuspendedCharger = false, bypassActive = false, fccInitialized = false, fastPollNeeded = false;
+    PadChargerState chg{};
+    uint32_t lastOp = 0, lastId = 0, lastVal = 0;
+    uint32_t chgEnableWrites = 0, lastChgEnableVal = 1u;
+};
+
+static void resetFastChargeSession(Session *s) {
+    s->attachPolls = 0; s->hvWaitPolls = 0; s->weSuspendedCharger = false;
+    s->bypassActive = false; s->fccInitialized = false; s->chg.mode = 0;
+}
+
+static bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t val) {
+    s->lastOp = op; s->lastId = id; s->lastVal = val;
+    if (op == kBatterySet && id == kBattPropChgEnable) {
+        ++s->chgEnableWrites;
+        s->lastChgEnableVal = val;
+    }
+    return true;
+}
+"""
+            + glink_slice
+            + r"""
+int main() {
+    Session s{};
+    PadBatteryReading r{};
+    r.valid = (1u << Online) | (1u << Capacity) | (1u << Temperature) |
+              (1u << UsbVoltage) | (1u << UsbCurrent) | (1u << ChargerEnabled) | (1u << AdapterType);
+    r.value[Online] = 1;
+    r.value[Temperature] = 2800;   // 28.00 C
+    r.value[UsbVoltage] = 9000000; // 9V
+    r.value[UsbCurrent] = 2000000; // 2A -> 18W
+    r.value[ChargerEnabled] = 1;
+    r.value[AdapterType] = 6;      // PD
+
+    // D02: v[Capacity] = 5000 (50%) 绝不能被误判为 >= 80% 停充
+    r.value[Capacity] = 5000;
+    evaluateFastCharge(&s, r);
+    assert(!s.weSuspendedCharger);
+    assert(gSc.lastSocPct == 50);
+    assert(gSc.lastSessionPeakMw == 18000u);
+
+    // 达到 80% (8000) 触发养护停充
+    r.value[Capacity] = 8000;
+    evaluateFastCharge(&s, r);
+    assert(s.weSuspendedCharger);
+    assert(s.lastChgEnableVal == 0u);
+
+    // Gemini-R3-01: 关闭快充 (fastchgEnabled = 0) 时仍维持 80% 养护停充，回落至 77% (7700) 才复充
+    fastchgEnabled = 0;
+    r.value[ChargerEnabled] = 0;
+    r.value[Capacity] = 7900;
+    evaluateFastCharge(&s, r);
+    assert(s.weSuspendedCharger);
+    r.value[Capacity] = 7700;
+    evaluateFastCharge(&s, r);
+    assert(!s.weSuspendedCharger);
+    assert(s.lastChgEnableVal == 1u);
+
+    // 拔掉充电器后，活跃功率清零但 last_proto 与 last_peak_mw 持久保留
+    r.value[Online] = 0;
+    evaluateFastCharge(&s, r);
+    char report[256] = {};
+    assert(opd2404_sc8547_policy_report(report, sizeof(report)) > 0u);
+    assert(strstr(report, "cur_mw=0") != nullptr);
+    assert(strstr(report, "last_peak_mw=18000") != nullptr);
+    assert(strstr(report, "last_proto=pd9v") != nullptr || strstr(report, "last_proto=sdp") != nullptr);
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "charge_runtime_regression"
+            subprocess.run(
+                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Wno-address", "-Werror", "-I", str(ROOT),
+                 "-x", "c++", "-", "-o", str(exe)],
+                input=harness, text=True, check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
