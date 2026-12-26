@@ -81,11 +81,13 @@ extern "C" { uint32_t opd2404_fence_gate[2]; }
 extern "C" { uint64_t opd2404_swap_queue[5]; }
 extern "C" { uint64_t opd2404_swap_history_skipped; }
 extern "C" { uint64_t opd2404_committed_swaps[3]; }
+#include "PadColorPolicy.h"
 extern "C" int opd2404_panel_active_hz;
 extern "C" int opd2404_panel_auto_hz;
 extern "C" int opd2404_panel_auto_min_hz;
 extern "C" int opd2404_idle_30hz;
 extern "C" int opd2404_pen_120hz;
+extern "C" int opd2404_night_shift_kelvin __attribute__((weak_import));
 extern "C" uint32_t opd2404_panel_hz_switches;
 extern "C" uint64_t opd2404_panel_auto_stats[16];
 extern "C" volatile uint32_t opd2404_gpu_busy_pct __attribute__((weak_import));

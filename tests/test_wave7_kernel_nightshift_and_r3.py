@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Wave 7A 硬件级夜览暖色温矩阵策略与 Gemini-R3-01（fastchg=0 养护上限）单测。"""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CC = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+CXX = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+
+
+class Wave7KernelNightShiftAndR3Tests(unittest.TestCase):
+    @unittest.skipUnless(CC and CXX, "C/C++ compiler required")
+    def test_night_shift_policy_and_16_header_single_tu(self):
+        harness = r"""
+#include <assert.h>
+#include "boot/stage0/handoff.h"
+#include "boot/guard/boot_guard.h"
+#include "boot/picker_ui.h"
+#include "boot/handoff_policy.h"
+#include "boot/ui_assets.h"
+#include "userland/osk/OskPolicy.h"
+#include "userland/pad-companion/CompanionPolicy.h"
+#include "package/PadTouchRotation.h"
+#include "userland/powerd/PowerPolicy.h"
+#include "userland/rotate/AutoRotatePolicy.h"
+#include "userland/torch/TorchArgs.h"
+#include "userland/wifi-service/WifiProfile.h"
+#include "userland/wifi-service/DesktopGate.h"
+#include "package/PadChargePolicy.h"
+#include "package/PadColorPolicy.h"
+
+int main(void) {
+    assert(opd2404_night_shift_valid_kelvin(0));
+    assert(opd2404_night_shift_valid_kelvin(2700));
+    assert(opd2404_night_shift_valid_kelvin(4200));
+    assert(opd2404_night_shift_valid_kelvin(6500));
+    assert(!opd2404_night_shift_valid_kelvin(2699));
+    assert(!opd2404_night_shift_valid_kelvin(6501));
+    assert(!opd2404_night_shift_valid_kelvin(-100));
+
+    PadNightShiftGain off = opd2404_night_shift_compute(0);
+    assert(!off.active && off.r_q12 == 4096u && off.g_q12 == 4096u && off.b_q12 == 4096u);
+    assert(off.matrix[0] == 4096u && off.matrix[4] == 4096u && off.matrix[8] == 4096u);
+    assert(off.matrix[1] == 0u && off.matrix[2] == 0u);
+
+    PadNightShiftGain warm = opd2404_night_shift_compute(2700);
+    PadNightShiftGain mid = opd2404_night_shift_compute(4500);
+    PadNightShiftGain cool = opd2404_night_shift_compute(6500);
+    assert(warm.active && mid.active && !cool.active);
+    assert(warm.r_q12 == 4096u && mid.r_q12 == 4096u && cool.r_q12 == 4096u);
+    assert(warm.g_q12 < mid.g_q12 && mid.g_q12 < cool.g_q12);
+    assert(warm.b_q12 < mid.b_q12 && mid.b_q12 < cool.b_q12);
+    assert(warm.b_q12 < warm.g_q12);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            for comp, std, lang in ((CC, "-std=c11", "c"), (CXX, "-std=c++17", "c++")):
+                exe = Path(tmp) / f"night_shift_{lang}"
+                subprocess.run(
+                    [comp, std, "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
+                     "-x", lang, "-", "-o", str(exe)],
+                    input=harness, text=True, check=True,
+                )
+                subprocess.run([str(exe)], check=True)
+
+    def test_night_shift_sysctl_and_dpu_color_integration(self):
+        ks = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
+        self.assertIn("int opd2404_night_shift_kelvin = 0;", ks)
+        self.assertIn("SYSCTL_PROC(_hw, OID_AUTO, opd2404_night_shift_kelvin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,", ks)
+        blk = ks[ks.index("pad_night_shift_kelvin SYSCTL_HANDLER_ARGS"):ks.index("SYSCTL_PROC(_hw, OID_AUTO, opd2404_night_shift_kelvin")]
+        self.assertIn("proc_suser(current_proc()) != 0", blk)
+        self.assertIn("value != 0 && (value < 2700 || value > 6500)", blk)
+
+        vblank = (ROOT / "package/PadDpuVblank.inc").read_text(encoding="utf-8")
+        self.assertIn('#include "PadColorPolicy.h"', vblank)
+        self.assertIn("opd2404_night_shift_kelvin", vblank)
+
+        color = (ROOT / "package/PadDpuColor.inc").read_text(encoding="utf-8")
+        self.assertIn("opd2404_night_shift_compute(nsKelvin)", color)
+        self.assertIn("OPD2404_NIGHT_SHIFT_Q12_ONE", color)
+
+    def test_gemini_r3_01_fastchg_off_still_enforces_charge_limit(self):
+        glink = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
+        off_branch = glink[glink.index("if (!enabled) {"):glink.index("++s->attachPolls;")]
+        self.assertIn("opd2404_sc8547_eval_policy(socPctOff, tempDeciOff, 1u, vbusMvOff, ibusMaOff)", off_branch)
+        self.assertIn("if (!limitAllowOff)", off_branch)
+        self.assertIn("enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);", off_branch)
+        self.assertIn("else if (s->weSuspendedCharger)", off_branch)
+
+
+if __name__ == "__main__":
+    unittest.main()
