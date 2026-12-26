@@ -1295,6 +1295,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
             PadL(@"已取消“%@”授权", @"Authorization Cancelled for %@"), label];
         alert.informativeText = PadL(@"未修改任何硬件设置，当前状态保持不变。",
                                      @"No hardware setting was changed.");
+    } else if (outcome == PAD_PRIV_VERIFY_READ_FAILED) {
+        alert.messageText = [NSString stringWithFormat:
+            PadL(@"无法回读确认“%@”状态", @"Unable to Verify %@ State"), label];
+        alert.informativeText = PadL(@"授权命令已执行，但无法从内核回读该参数，请检查驱动是否已就绪。",
+                                     @"The privileged command completed, but the kernel parameter could not be read back to confirm.");
     } else if (outcome == PAD_PRIV_VERIFY_MISMATCH) {
         alert.messageText = [NSString stringWithFormat:
             PadL(@"“%@”未生效", @"%@ Did Not Take Effect"), label];
@@ -1345,9 +1350,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
         BOOL cancelled = ([errText rangeOfString:@"User canceled" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                           [errText rangeOfString:@"(-128)"].location != NSNotFound);
         int actualVal = expectedVal;
-        BOOL hasReadback = (verifyKey != NULL) && PadReadSysctlInt(verifyKey, &actualVal);
-        PadPrivExecOutcome outcome = opd2404_classify_priv_exec(
-            launched, status, cancelled, hasReadback, expectedVal, actualVal);
+        BOOL verifyRequested = (verifyKey != NULL);
+        BOOL hasReadback = verifyRequested && PadReadSysctlInt(verifyKey, &actualVal);
+        PadPrivExecOutcome outcome = opd2404_classify_priv_exec_ex(
+            launched, status, cancelled, verifyRequested, hasReadback, expectedVal, actualVal);
 
         dispatch_async(dispatch_get_main_queue(), ^{
             [self reportPrivilegedOutcome:outcome
