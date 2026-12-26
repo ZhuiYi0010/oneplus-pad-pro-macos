@@ -86,7 +86,7 @@ int main(void) {
     def test_gemini_r3_01_fastchg_off_still_enforces_charge_limit(self):
         glink = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
         off_branch = glink[glink.index("if (!enabled) {"):glink.index("++s->attachPolls;")]
-        self.assertIn("opd2404_sc8547_eval_policy(socPctOff, tempDeciOff, 1u, vbusMvOff, ibusMaOff)", off_branch)
+        self.assertIn("opd2404_sc8547_eval_policy(socPct, tempDeciOff, 1u, vbusMvOff, ibusMaOff)", off_branch)
         self.assertIn("if (!limitAllowOff)", off_branch)
         self.assertIn("enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);", off_branch)
         self.assertIn("else if (s->weSuspendedCharger)", off_branch)

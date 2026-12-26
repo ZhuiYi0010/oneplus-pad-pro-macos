@@ -82,6 +82,12 @@ static void apply_lpm_state(bool enabled) {
                lpmFlag, enabled ? targetCpuCap : 0);
     }
 
+    /* D07: CPU 上限与统一 LPM 标志全部写入成功后再变更 GPU 上限，防止部分失败导致 GPU 原值丢失 */
+    if (!lpmFlagOk || !cpuCapOk) {
+        gLpmRetryPending = true;
+        return;
+    }
+
     PadLpmPlan plan = opd2404_lpm_plan(&gLpm, enabled, haveGpu, curGpu);
     bool gpuWriteOk = true;
     if (plan.write_gpu) {
@@ -90,7 +96,7 @@ static void apply_lpm_state(bool enabled) {
             os_log(gLog, "低电量联动：设置 GPU 上限档位 -> %d（原值 %d）", plan.gpu_max_level, curGpu);
         }
     }
-    bool allOk = gpuWriteOk && lpmFlagOk && cpuCapOk && !plan.defer_commit;
+    bool allOk = gpuWriteOk && !plan.defer_commit;
     opd2404_lpm_commit(&gLpm, &plan, allOk);
     gLpmRetryPending = !allOk;
 }

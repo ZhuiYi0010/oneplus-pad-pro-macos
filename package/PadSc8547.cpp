@@ -57,8 +57,10 @@ struct Sc8547State {
     PadChargeLimitState limitState = { false, OPD2404_CHARGE_LIMIT_DEFAULT_PCT };
     PadChargePolicyDecision lastPolicy = {};
     uint8_t activeProtocol = PAD_CHARGE_PROTO_NONE;
+    uint8_t lastSessionProtocol = PAD_CHARGE_PROTO_NONE;
     uint32_t activePowerMw = 0;
     uint32_t peakPowerMw = 0;
+    uint32_t lastSessionPeakMw = 0;
     int lastSocPct = -1;
     int lastTempDeciC = 250;
 };
@@ -300,9 +302,37 @@ extern "C" bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t pr
     if (curPowerMw > gSc.peakPowerMw) {
         gSc.peakPowerMw = curPowerMw;
     }
+    if (protocol != PAD_CHARGE_PROTO_NONE) {
+        gSc.lastSessionProtocol = protocol;
+        if (curPowerMw > gSc.lastSessionPeakMw) {
+            gSc.lastSessionPeakMw = curPowerMw;
+        }
+    }
     const bool allowCharging = gSc.lastPolicy.allow_charging;
     if (l) IOLockUnlock(l);
     return allowCharging;
+}
+
+extern "C" void opd2404_sc8547_on_unplug(int socPct, int tempDeciC)
+{
+    IOLock *l = __atomic_load_n(&gSc.lock, __ATOMIC_ACQUIRE);
+    if (l) IOLockLock(l);
+    if (gSc.activeProtocol != PAD_CHARGE_PROTO_NONE) {
+        gSc.lastSessionProtocol = gSc.activeProtocol;
+    }
+    if (gSc.peakPowerMw > gSc.lastSessionPeakMw) {
+        gSc.lastSessionPeakMw = gSc.peakPowerMw;
+    }
+    gSc.activeProtocol = PAD_CHARGE_PROTO_NONE;
+    gSc.activePowerMw = 0u;
+    gSc.peakPowerMw = 0u;
+    gSc.lastSocPct = socPct;
+    gSc.lastTempDeciC = tempDeciC;
+    gSc.lastPolicy.allow_charging = false;
+    gSc.lastPolicy.allow_charge_pump = false;
+    gSc.lastPolicy.max_current_ma = 0u;
+    gSc.lastPolicy.max_power_mw = 0u;
+    if (l) IOLockUnlock(l);
 }
 
 extern "C" unsigned opd2404_sc8547_policy_report(char *out, size_t room)
@@ -315,7 +345,7 @@ extern "C" unsigned opd2404_sc8547_policy_report(char *out, size_t room)
     if (l) IOLockLock(l);
     const int n = snprintf(out, room,
         "charge_policy: limit=%d%% suspended=%u allow_chg=%u allow_cp=%u tier=%u "
-        "proto=%s max_ma=%u max_mw=%u cur_mw=%u peak_mw=%u soc=%d temp_dc=%d\n",
+        "proto=%s max_ma=%u max_mw=%u cur_mw=%u peak_mw=%u last_proto=%s last_peak_mw=%u soc=%d temp_dc=%d\n",
         opd2404_charge_limit_clamp(limitPct),
         gSc.lastPolicy.suspended_by_limit ? 1u : 0u,
         gSc.lastPolicy.allow_charging ? 1u : 0u,
@@ -326,6 +356,8 @@ extern "C" unsigned opd2404_sc8547_policy_report(char *out, size_t room)
         gSc.lastPolicy.max_power_mw,
         gSc.activePowerMw,
         gSc.peakPowerMw,
+        opd2404_charge_protocol_name(gSc.lastSessionProtocol),
+        gSc.lastSessionPeakMw,
         gSc.lastSocPct,
         gSc.lastTempDeciC);
     if (l) IOLockUnlock(l);
