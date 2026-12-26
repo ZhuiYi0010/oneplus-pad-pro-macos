@@ -426,9 +426,10 @@ class WizardController:
                           account_password=self.account_password, auto_login=self.auto_login,
                           language=self.language, time_zone=self.time_zone)
         if self.action == "install":
-            params["android_gib"] = self.android
             if self.pure_macos:
                 params["pure_macos"] = True
+            else:
+                params["android_gib"] = self.android
         with self.lock:
             if self.check_host():
                 return

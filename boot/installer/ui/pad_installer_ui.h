@@ -112,6 +112,7 @@ struct pad_ui_state {
     char account_user[36];
     char account_pass[64];
     char account_pass_confirm[64];
+    int  pass_edited;
     int  show_pass;
     char time_zone[48];
     int  tz_edited;

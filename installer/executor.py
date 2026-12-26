@@ -14,7 +14,9 @@ from tools import boot_hook
 from . import baseline, boot_guard, boot_slot
 from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot, parse_boot_header
 from .host import HostTransport, prepare_esp
-from .layout import GPT, SECTOR, detect_layout, parse_gpt, plan_at_esp_lba, plan_layout
+from .layout import (
+    GPT, SECTOR, detect_layout, parse_gpt, plan_at_esp_lba, plan_layout, plan_verified_v2_at_esp_lba,
+)
 from .state import InstallState, atomic_write, file_sha256, save_json, sha256, work_lock
 
 TRIPLET_A = ("init_boot_a", "vendor_boot_a", "boot_a")
@@ -100,7 +102,7 @@ def cmd_inspect(transport: DeviceTransport):
                 state = boot_guard.load(transport.read_partition("macos_nvram"))
                 info["guard"] = vars(state)
         except (OSError, subprocess.SubprocessError):
-            print("分区读取失败，请检查 root 权限")
+            _say("分区读取失败，请检查 root 权限")
     ram_text = f"{info['ram_gib']} GiB" if info.get("ram_gib") is not None else "未知"
     storage_gib = info["storage_bytes"] / (1 << 30) if info.get("storage_bytes") else None
     storage_text = f"{storage_gib:.1f} GiB" if storage_gib is not None else "未知"
@@ -118,26 +120,26 @@ def cmd_inspect(transport: DeviceTransport):
                       f"macOS={guard_info.get('macos', 0)} Linux={guard_info.get('linux_os', 0)}")
     else:
         guard_text = "未启用"
-    print(f"连接模式: {info.get('mode') or '未知'}")
-    print(f"设备机型: {info.get('model') or '未知'} ({info.get('serial') or '未知'})")
-    print(f"内存存储: {ram_text} / {storage_text}")
-    print(f"引导状态: 槽位 {info.get('current_slot') or '未知'} · Bootloader {unlocked_text}")
-    print(f"分区布局: {layout_text}")
-    print(f"启动守卫: {guard_text}")
+    _say(f"连接模式: {info.get('mode') or '未知'}")
+    _say(f"设备机型: {info.get('model') or '未知'} ({info.get('serial') or '未知'})")
+    _say(f"内存存储: {ram_text} / {storage_text}")
+    _say(f"引导状态: 槽位 {info.get('current_slot') or '未知'} · Bootloader {unlocked_text}")
+    _say(f"分区布局: {layout_text}")
+    _say(f"启动守卫: {guard_text}")
     return info
 
 
 def cmd_baseline_check(transport: DeviceTransport, package_path=None):
     package = inspect_stock_package(package_path) if package_path else None
     if package:
-        print("分区", ", ".join(package.partitions) or "未知")
+        _say("分区", ", ".join(package.partitions) or "未知")
         for warning in package.warnings:
-            print(warning)
+            _say(warning)
     info = transport.query()
     if package and info.get("rollback_index") is None and hasattr(transport, "rollback_index"):
         info["rollback_index"] = transport.rollback_index()
     result = evaluate_baseline_and_downgrade(info, package)
-    print(result.status, result.message)
+    _say(result.status, result.message)
     return result
 
 
@@ -203,7 +205,7 @@ def _verify_backup_with_slot(t, folder, info, current):
           and current.last_usable_lba == table.last_usable_lba,
           "原厂 GPT 不匹配，userdata 起点、标识或范围已改变")
     if kind == "installed_v2":
-        expected = plan_at_esp_lba(table, current.by_name("unixnu-boot").first_lba).gpt
+        expected = plan_verified_v2_at_esp_lba(table, current.by_name("unixnu-boot").first_lba).gpt
         _need(_raw(current) == _raw(expected), "双系统 GPT 与原厂备份重建结果不匹配")
     elif kind == "stock":
         _need(_raw(current) == _raw(table), "原厂 GPT 已变化")
@@ -416,7 +418,7 @@ def _external_gpt_plan(t, folder, record):
               and file_sha256(path) == item["sha256"], f"外置备份不完整 {name}")
     stock = _parse(info, tuple((folder / name).read_bytes() for name in GPT_FILES))
     _need(record.get("disk_guid") == stock.disk_guid and detect_layout(stock) == "stock", "外置原厂表不匹配")
-    v2 = plan_at_esp_lba(stock, record.get("v2_esp_lba")).gpt
+    v2 = plan_verified_v2_at_esp_lba(stock, record.get("v2_esp_lba")).gpt
     before, target = (stock, v2) if action == "install" else (v2, stock)
     _need(record.get("original_gpt") == _gpt_hash(before) and record.get("planned_gpt") == _gpt_hash(target),
           "外置事务布局摘要不符")
@@ -667,19 +669,19 @@ def _install(tx):
     _need(not (erase and keep), "数据选项互斥")
     _need(tx.layout == "stock", "已安装，请使用 update 或先恢复 Android")
     plan = plan_layout(tx.before, macos_gib=_opt(opts, "macos_gib"), android_gib=_opt(opts, "android_gib"))
-    print("计划分区布局：")
-    print(*plan.summary_rows, sep="\n")
+    _say("计划分区布局：")
+    _say(*plan.summary_rows, sep="\n")
     data_action = ("保留 Android 数据（F2FS 缩容）" if keep
                    else "清空 Android 数据（擦除 userdata 与 metadata）" if erase
                    else "待指定（执行时需选择 --keep-android-data 或 --erase-userdata）")
     boot_label = (f"Stage 0 双系统常驻引导（跟随 {slot.upper()} 槽 {boot_part}）" if mode == "stage0"
                   else f"原厂 {boot_part} 托管引导（不改写 {boot_part}）")
-    print(f"Android 数据处理: {data_action}")
-    print(f"引导方式: {boot_label}")
+    _say(f"Android 数据处理: {data_action}")
+    _say(f"引导方式: {boot_label}")
     if not tx.execute:
         _need(tx.live in (_raw(tx.before), _raw(plan.gpt), (tx.before.primary, plan.new_backup)),
               "当前 GPT 与计划不符")
-        print("当前为只读预览，未写入任何分区；确认无误后添加 --execute 执行。")
+        _say("当前为只读预览，未写入任何分区；确认无误后添加 --execute 执行。")
         return plan
     _need(erase != keep, "执行需要 --erase-userdata 或 --keep-android-data")
     if erase and hasattr(t, "check_metadata_target"):
@@ -836,9 +838,9 @@ def _update(tx):
     if backup or manifest.exists():
         _check_manifest_slot(json.loads(manifest.read_bytes()), tx.info)
     update_boot = bool(_opt(opts, "update_boot") or _opt(opts, "update_boot_a") or _opt(opts, "boot_image"))
-    print("保存 EFI/PREV/，更新 ESP 和启动计数" + (f"，更新 {boot_part}" if update_boot else ""))
+    _say("保存 EFI/PREV/，更新 ESP 和启动计数" + (f"，更新 {boot_part}" if update_boot else ""))
     if not tx.execute:
-        print("只读预览")
+        _say("只读预览")
         return tx.before
     paths = {"esp_image": _input(opts, "esp_image")}
     if update_boot:
@@ -1142,9 +1144,9 @@ def _restore(tx):
     triplet = slot_triplet(target_slot)
     force = _opt(opts, "allow_mismatched_baseline") is True
     verify_restore_source(t, folder, tx.info, target_slot, hashes, force=force)
-    print(f"恢复 {'、'.join(triplet)}，恢复 GPT，清除 userdata 和 metadata")
+    _say(f"恢复 {'、'.join(triplet)}，恢复 GPT，清除 userdata 和 metadata")
     if not tx.execute:
-        print("只读预览")
+        _say("只读预览")
         return table
     _need(_opt(opts, "erase_userdata") is True, "恢复需要 --erase-userdata")
     if hasattr(t, "check_metadata_target"):

@@ -1481,13 +1481,16 @@ MapBoardEntryFdtRam (VOID)
     }
     {
       INT32 StrideBytes = (RAddr + RSize) * (INT32)sizeof (UINT32);
-      for (INT32 Sub = FdtFirstSubnode (Fdt, ResvNode); Sub >= 0; Sub = FdtNextSubnode (Fdt, Sub)) {
+      INT32 Sub;
+      for (Sub = FdtFirstSubnode (Fdt, ResvNode); Sub >= 0; Sub = FdtNextSubnode (Fdt, Sub)) {
         INT32        PropLen = 0;
         CONST CHAR8  *StatusProp;
         CONST UINT32 *Reg;
 
         StatusProp = FdtGetProp (Fdt, Sub, "status", &PropLen);
-        if (StatusProp != NULL && PropLen >= 8 && AsciiStrCmp (StatusProp, "disabled") == 0) {
+        if (StatusProp != NULL &&
+            ((PropLen >= 9 && StatusProp[8] == '\0' && AsciiStrnCmp (StatusProp, "disabled", 8) == 0) ||
+             (PropLen == 8 && AsciiStrnCmp (StatusProp, "disabled", 8) == 0))) {
           continue;
         }
         if (FdtGetProp (Fdt, Sub, "reusable", &PropLen) != NULL) {
@@ -1509,6 +1512,11 @@ MapBoardEntryFdtRam (VOID)
           UINT64        Size  = ReadFdtCells (Entry + RAddr, RSize);
           Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, Addr, Size);
         }
+      }
+      if (Sub < 0 && Sub != -FDT_ERR_NOTFOUND) {
+        DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: /reserved-memory traversal error %d, aborting\n", Sub));
+        FreePool (Excludes);
+        return;
       }
     }
   }

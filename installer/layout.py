@@ -296,6 +296,19 @@ def build_synthetic_gpt(total_sectors=60_817_408, *, userdata_first_lba=START,
     return _rebuild(primary, backup, entries)
 
 
+def pure_macos_esp_lba(gpt):
+    """返回纯 macOS 单系统布局（4 GiB Android 占位）的确定性 ESP 起始 LBA。"""
+    u_start = gpt.userdata.first_lba
+    return (u_start + MIN_PURE_MACOS_ANDROID_GIB * GIB // SECTOR + ALIGN - 1) // ALIGN * ALIGN
+
+
+def plan_verified_v2_at_esp_lba(gpt, start):
+    """按已核验的起始 LBA 重建 v2 布局：精确匹配纯 macOS 起点时允许 4 GiB 占位，其余仍严守 24 GiB 下限。"""
+    if type(start) is int and start == pure_macos_esp_lba(gpt):
+        return plan_at_esp_lba(gpt, start, min_android_gib=MIN_PURE_MACOS_ANDROID_GIB)
+    return plan_at_esp_lba(gpt, start)
+
+
 def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False, pure_macos=False):
     current = detect_layout(gpt)
     u_part = gpt.userdata
@@ -310,8 +323,7 @@ def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False, p
         _require(value is None or type(value) is int and value > 0, "容量必须为正整数")
     end = gpt.last_usable_lba + 1
     if pure_macos:
-        start = (u_start + MIN_PURE_MACOS_ANDROID_GIB * GIB // SECTOR + ALIGN - 1) // ALIGN * ALIGN
-        return plan_at_esp_lba(gpt, start, min_android_gib=MIN_PURE_MACOS_ANDROID_GIB)
+        return plan_at_esp_lba(gpt, pure_macos_esp_lba(gpt), min_android_gib=MIN_PURE_MACOS_ANDROID_GIB)
     if macos_gib is not None:
         # macos_gib 是四个分区的总预算，向前对齐以保证至少分到请求的容量。
         start = (end - macos_gib * GIB // SECTOR) // ALIGN * ALIGN
@@ -341,7 +353,7 @@ def interrupted_install_tables(primary, backup, total):
     offset = (lba - total + b) * SECTOR
     _require(0 <= offset and offset + count * size <= len(backup) - SECTOR, "备表数组越界")
     esp_lba = _ENTRY.unpack_from(backup, offset + stock.userdata_index * size)[2]
-    target = plan_at_esp_lba(stock, esp_lba).gpt
+    target = plan_verified_v2_at_esp_lba(stock, esp_lba).gpt
     _require(target.backup == backup, "备表与原厂表推导出的安装目标不符")
     return stock, target
 

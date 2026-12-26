@@ -441,12 +441,12 @@ def _unexported_undo_dirs(root: Path) -> list[Path]:
     return found
 
 
-def check_restart(root=Path("/run/caihong")):
+def check_restart(root=Path("/run/caihong"), *, allow_install_pending: bool = False):
     root = Path(root)
     check_hold()
     if (root / REBOOT_BLOCK).exists():
         raise BootSlotDamagedError(f"紧急恢复态重启阻断锁已生效 {root / REBOOT_BLOCK}，请保持供电，切勿重启")
-    if (root / INSTALL_PENDING).exists():
+    if not allow_install_pending and (root / INSTALL_PENDING).exists():
         raise BootSlotDamagedError(f"安装写盘事务尚未核实完成 {root / INSTALL_PENDING}，请保持供电，切勿重启")
     pending_undo = _unexported_undo_dirs(root)
     if pending_undo:

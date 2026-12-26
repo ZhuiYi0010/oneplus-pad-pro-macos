@@ -862,13 +862,17 @@ def verify_release_dir(release_dir, *, audit=True):
 class _StripCrossOriginAuthRedirect(urllib.request.HTTPRedirectHandler):
     """跨域重定向至对象存储 CDN 时主动剥离 Authorization 头，并强制拒绝 HTTPS->HTTP 降级。"""
 
+    def __init__(self, *, allow_loopback_http: bool = True):
+        super().__init__()
+        self._allow_loopback_http = allow_loopback_http
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         old_parts = urllib.parse.urlsplit(req.full_url)
         new_parts = urllib.parse.urlsplit(newurl)
         if new_parts.scheme.lower() not in ("http", "https"):
             raise ValueError(f"拒绝重定向至不支持的协议: {newurl}")
         if (old_parts.scheme.lower() == "https" and new_parts.scheme.lower() != "https"
-                and new_parts.hostname not in ("127.0.0.1", "::1")):
+                and not (self._allow_loopback_http and new_parts.hostname in ("127.0.0.1", "::1"))):
             raise ValueError(f"拒绝从 HTTPS 重定向降级到 {new_parts.scheme.upper()}: {newurl}")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
@@ -935,7 +939,7 @@ def _build_github_api_opener(proxy=None):
     proxies = {"http": proxy, "https": proxy} if proxy else None
     return urllib.request.build_opener(
         urllib.request.ProxyHandler(proxies),
-        _StripCrossOriginAuthRedirect(),
+        _StripCrossOriginAuthRedirect(allow_loopback_http=False),
     )
 
 
