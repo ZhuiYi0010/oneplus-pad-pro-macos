@@ -742,7 +742,8 @@ static inline bool opd2404_parse_charge_policy_summary(const char *report, PadCh
 
     char protoBuf[32] = {0};
     if (opd2404_find_token_field(report, "last_proto", protoBuf, sizeof(protoBuf)) &&
-        strcmp(protoBuf, "none") != 0 && strcmp(protoBuf, "-") != 0) {
+        strcmp(protoBuf, "none") != 0 && strcmp(protoBuf, "-") != 0 &&
+        strcmp(protoBuf, "battery") != 0) {
         memcpy(out->last_proto, protoBuf, sizeof(out->last_proto));
         out->valid = true;
     }

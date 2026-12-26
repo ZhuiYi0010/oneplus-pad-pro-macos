@@ -60,6 +60,11 @@ int main(void) {
     assert(opd2404_parse_charge_policy_summary(
         "charge_policy: limit=100% suspended=0 last_proto=none last_peak_mw=0\n", &cp));
     assert(cp.valid && cp.limit_pct == 100 && cp.last_proto[0] == '\0' && cp.last_peak_deci_w == -1);
+
+    /* Gemini-R4-01：冷启未接充电器时 PadSc8547 输出 last_proto=battery，应过滤不显示 */
+    assert(opd2404_parse_charge_policy_summary(
+        "charge_policy: limit=100% suspended=0 last_proto=battery last_peak_mw=0\n", &cp));
+    assert(cp.valid && cp.limit_pct == 100 && cp.last_proto[0] == '\0' && cp.last_peak_deci_w == -1);
     return 0;
 }
 '''
