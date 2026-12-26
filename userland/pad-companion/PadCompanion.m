@@ -976,6 +976,55 @@ static NSImage *PadCreateMenuBarIcon(void) {
                                                        @"Stylus Anti-Drop / Idle Refresh (Unsupported Kernel)")]];
     }
 
+    int chargeLimitPct = 100;
+    if (PadReadSysctlInt(OPD2404_SYSCTL_CHARGE_LIMIT_PCT, &chargeLimitPct)) {
+        int clampedLimit = opd2404_charge_limit_clamp_pct(chargeLimitPct);
+        int bucketLimit = opd2404_charge_limit_bucket_pct(clampedLimit);
+        NSString *limitTitle = [NSString stringWithFormat:
+            PadL(@"电池养护上限（%d%%）", @"Battery Charge Limit (%d%%)"), clampedLimit];
+        NSMenuItem *limitRoot = [[NSMenuItem alloc] initWithTitle:limitTitle action:nil keyEquivalent:@""];
+        NSMenu *limitSub = [[NSMenu alloc] initWithTitle:limitTitle];
+
+        NSString *policyRaw = PadReadSysctlString(OPD2404_SYSCTL_CHARGE_POLICY_STATUS, 1024);
+        PadChargePolicySummary cp;
+        if (policyRaw && opd2404_parse_charge_policy_summary(policyRaw.UTF8String, &cp)) {
+            NSMutableArray<NSString *> *cpParts = [NSMutableArray array];
+            if (cp.peak_deci_w > 0) {
+                [cpParts addObject:[NSString stringWithFormat:PadL(@"峰值 %.1f W", @"Peak %.1f W"), cp.peak_deci_w / 10.0]];
+            }
+            if (cp.holding) {
+                [cpParts addObject:PadL(@"已达上限保护中", @"Cap Hold Active")];
+            }
+            if (cpParts.count > 0) {
+                [limitSub addItem:[self disabledInfoItem:[NSString stringWithFormat:
+                    PadL(@"充电策略：%@", @"Charge Policy: %@"), [cpParts componentsJoinedByString:@" · "]]]];
+                [limitSub addItem:[NSMenuItem separatorItem]];
+            }
+        }
+
+        static const int kLimitPresets[3] = { 80, 90, 100 };
+        for (int i = 0; i < 3; ++i) {
+            int p = kLimitPresets[i];
+            NSString *pTitle = nil;
+            if (p == 80) pTitle = PadL(@"80%（长效养护）", @"80% (Longevity)");
+            else if (p == 90) pTitle = PadL(@"90%（均衡养护）", @"90% (Balanced)");
+            else pTitle = PadL(@"100%（充满无限制）", @"100% (Full Charge)");
+
+            NSMenuItem *pItem = [[NSMenuItem alloc] initWithTitle:pTitle
+                                                           action:@selector(actionSetChargeLimit:)
+                                                    keyEquivalent:@""];
+            pItem.target = self;
+            pItem.representedObject = @(p);
+            pItem.state = (bucketLimit == p) ? NSControlStateValueOn : NSControlStateValueOff;
+            [limitSub addItem:pItem];
+        }
+        limitRoot.submenu = limitSub;
+        [self.menu addItem:limitRoot];
+    } else {
+        [self.menu addItem:[self disabledInfoItem:PadL(@"电池养护上限（需新版充电驱动）",
+                                                       @"Battery Charge Limit (Driver Update Required)")]];
+    }
+
     [self.menu addItem:[self toggleItem:PadL(@"反转鼠标滚动方向", @"Reverse Mouse Scroll")
                                  action:@selector(actionToggleReverseMouse:)
                                 checked:_scrollCtx.reverseMouse]];
@@ -1372,6 +1421,17 @@ static NSImage *PadCreateMenuBarIcon(void) {
                   featureLabel:PadL(@"提笔防断触 / 空闲降频", @"Stylus Anti-Drop / Idle Refresh")];
 }
 
+- (void)actionSetChargeLimit:(id)sender {
+    NSMenuItem *item = [sender isKindOfClass:[NSMenuItem class]] ? (NSMenuItem *)sender : nil;
+    NSNumber *num = [item.representedObject isKindOfClass:[NSNumber class]] ? item.representedObject : nil;
+    if (!num) return;
+    int pct = num.intValue;
+    if (!opd2404_charge_limit_is_valid_preset(pct)) return;
+    [self writeKernelIntSysctl:OPD2404_SYSCTL_CHARGE_LIMIT_PCT
+                         value:pct
+                  featureLabel:PadL(@"电池养护上限", @"Battery Charge Limit")];
+}
+
 - (void)actionToggleOskFocusMode:(id)sender {
     (void)sender;
     BOOL next = !PadOskFocusModeEnabled();
@@ -1463,6 +1523,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     BOOL hasMacKeys = PadReadSysctlInt(OPD2404_SYSCTL_POGO_MAC_KEYS, &macKeysVal);
     int torchPct = 0;
     BOOL hasTorch = PadReadSysctlInt("hw.opd2404_torch", &torchPct);
+    int chargeLimitPct = 0;
+    BOOL hasChargeLimit = PadReadSysctlInt(OPD2404_SYSCTL_CHARGE_LIMIT_PCT, &chargeLimitPct);
 
     const char *updStateStr = "unknown";
     if (self.lastUpdateState == PAD_UPDATE_STATE_UP_TO_DATE) updStateStr = "up_to_date";
@@ -1479,6 +1541,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
                       hasAutoMinHz ? [NSString stringWithFormat:@"%d", autoMinHz] : @"unavailable"];
     [out appendFormat:@"OSK Mode: %@\n", PadOskFocusModeEnabled() ? @"focus" : @"always"];
     [out appendFormat:@"Pogo Mac Keys: %@\n", hasMacKeys ? (macKeysVal ? @"enabled" : @"disabled") : @"unavailable"];
+    [out appendFormat:@"Charge Limit: %@\n", hasChargeLimit ? [NSString stringWithFormat:@"%d%%", chargeLimitPct] : @"unavailable"];
     [out appendFormat:@"Rear Torch: %@\n", hasTorch ? [NSString stringWithFormat:@"%d%%", torchPct] : @"unavailable"];
     [out appendFormat:@"Update Preflight: state=%s remote=%@ prerelease=%@\n\n",
                       updStateStr, self.lastCheckedTag ?: @"none", self.lastCheckedPrerelease ? @"yes" : @"no"];
@@ -1489,6 +1552,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
         "hw.opd2404_sensors_status",
         "hw.opd2404_pencil_status",
         "hw.opd2404_charger_status",
+        OPD2404_SYSCTL_CHARGE_POLICY_STATUS,
+        OPD2404_SYSCTL_CRASHLOG_STATUS,
         "hw.opd2404_input_status",
         "hw.opd2404_sleep_status",
         "hw.opd2404_usb_status",

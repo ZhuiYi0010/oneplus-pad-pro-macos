@@ -74,13 +74,14 @@ Click the tablet icon in the top-right menu bar:
   - **Auto-Rotate Screen**: Lock/unlock 4-way auto-rotation immediately;
   - **Rear Torch**: Graphical toggle and multi-level brightness submenu (25% / 50% / 75% / 100% / Off) backed by `pad-torch` with guided administrator authorization;
   - **On-Screen Keyboard**: Manual toggle + Focus Auto-Show mode toggle;
-  - **Mac Keyboard Layout & Stylus Anti-Drop / Idle Refresh**: Toggle keyboard modifier layout and adaptive refresh floor (gracefully disabled with hint on older kernels);
+  - **Mac Keyboard Layout & Stylus Anti-Drop / Idle Refresh (30 Hz / 120 Hz)**: Toggle keyboard modifier layout and adaptive refresh floor (gracefully disabled with hint on older kernels);
+  - **Battery Charge Limit (80% / 90% / 100%)**: Set charge-cap presets with live charge policy & peak wattage status;
   - **Independent Reverse Mouse / Trackpad Scroll**: Control mouse and trackpad scroll direction separately (with step-by-step Accessibility permission instructions if not yet granted).
-- **Diagnostics, Maintenance & Updates**: One-click **Export Hardware Diagnostics** (read-only telemetry, zero credentials), **Reinstall / Upgrade Maintenance** preflight submenu (installed version, remote version check, Releases link, local upgrade instructions, reboot to boot menu), and **Check for Updates** (automatically falls back from `/releases/latest` 404 to `/releases` when only pre-releases exist).
+- **Diagnostics, Maintenance & Updates**: One-click **Export Hardware Diagnostics** (read-only telemetry including charge policy and reboot-persistent crashlog summary `hw.opd2404_crashlog_status`, zero credentials), **Reinstall / Upgrade Maintenance** preflight submenu (installed version, remote version check, Releases link, local upgrade instructions, reboot to boot menu), and **Check for Updates** (automatically falls back from `/releases/latest` 404 to `/releases` when only pre-releases exist).
 - **Dual-Boot Switching**: One-click reboot to Android, Boot Menu, or Fastboot.
 
 ### 4. How do auto-rotation (`pad-rotated`), rear torch (`pad-torch`), and Low Power Mode (`pad-powerd`) behave?
-- **Auto-Rotation**: Rotates smoothly across 0° / 90° / 180° / 270° with touch/stylus coordinate sync. Attaching the official magnetic keyboard via Pogo pins locks landscape (0°); detaching to Bluetooth mode restores free rotation after a 1.5 s debounce. On older kernels lacking touch-rotation sync, it stays in safe read-only mode. Check with `/private/var/ngpu/bin/pad-rotated --probe`.
+- **Auto-Rotation & Display Scaling**: Rotates smoothly across 0° / 90° / 180° / 270° with touch/stylus coordinate sync and 4-way 6-speaker stereo channel remapping. The 12.1-inch 3K panel provides 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop, and 120 Hz stylus anti-drop mode. Attaching the official magnetic keyboard via Pogo pins locks landscape (0°); detaching to Bluetooth mode restores free rotation after a 1.5 s debounce. On older kernels lacking touch-rotation sync, it stays in safe read-only mode. Check with `/private/var/ngpu/bin/pad-rotated --probe`.
 - **Rear Torch CLI**: Read status without sudo (`/private/var/ngpu/bin/pad-torch status`), or control with `sudo /private/var/ngpu/bin/pad-torch on 60 30` / `off`. Closing the lid or entering sleep shuts the torch off automatically.
 - **Low Power Mode & Critical Guard**: Enabling macOS Low Power Mode caps Adreno 750 GPU performance tier cleanly while preserving dynamic refresh rate; at `<= 3%` sustained net discharge, `pad-powerd` flushes filesystem caches and triggers protective sleep to prevent APFS corruption.
 
@@ -93,8 +94,9 @@ Click the tablet icon in the top-right menu bar:
 2. **From rooted Android**: Run `sh pad-boot-switch.sh next macos`.
 3. **Hardware keys on boot**: Hold **Volume Down** to boot stock Android directly via `Stage 0`; hold **Volume Up** to enter the 3K bilingual UEFI boot menu.
 
-### 2. Do upgrades erase my macOS or Android data?
+### 2. Do upgrades erase my macOS or Android data? Are pure-macOS or macOS-only reinstall options supported?
 - **No**. Upgrading via the touch wizard's **Upgrade** option or `scripts/pad_install.py bootstrap --action upgrade` (`scripts\win_install.ps1 -Action upgrade`) updates only the bootloader, kernel, drivers, and companion services while preserving both macOS and Android user data.
+- The installer also supports a **pure-macOS single-OS maximized layout** for fresh installs and a **clean macOS reinstall while preserving Android data** maintenance option on existing dual-boot devices.
 
 ### 3. How do I completely restore stock Android?
 Run the one-click restore flow (preview first) or select **Restore Stock** in the touch wizard:

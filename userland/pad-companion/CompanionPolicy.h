@@ -23,6 +23,9 @@
 #define OPD2404_SYSCTL_POGO_MAC_KEYS    "hw.opd2404_pogo_mac_mods"
 #define OPD2404_SYSCTL_PANEL_AUTO_MIN   "hw.opd2404_panel_auto_min_hz"
 #define OPD2404_SYSCTL_TOUCH_ROTATION   "hw.opd2404_touch_rotation"
+#define OPD2404_SYSCTL_CHARGE_LIMIT_PCT     "hw.opd2404_charge_limit_pct"
+#define OPD2404_SYSCTL_CHARGE_POLICY_STATUS "hw.opd2404_charge_policy_status"
+#define OPD2404_SYSCTL_CRASHLOG_STATUS      "hw.opd2404_crashlog_status"
 
 #define OPD2404_COMPANION_PREF_KEEP_AWAKE      "KeepAwake"
 #define OPD2404_COMPANION_PREF_REV_MOUSE       "ReverseMouseScroll"
@@ -593,7 +596,66 @@ static inline int opd2404_pogo_mac_keys_toggle_target(int current_val) {
 static inline bool opd2404_sysctl_key_is_allowed_write(const char *key) {
     if (!key) return false;
     return strcmp(key, OPD2404_SYSCTL_POGO_MAC_KEYS) == 0 ||
-           strcmp(key, OPD2404_SYSCTL_PANEL_AUTO_MIN) == 0;
+           strcmp(key, OPD2404_SYSCTL_PANEL_AUTO_MIN) == 0 ||
+           strcmp(key, OPD2404_SYSCTL_CHARGE_LIMIT_PCT) == 0;
+}
+
+/* 电池养护上限（60..100%，UI 提供 80/90/100 三档）与充电策略摘要解析 */
+static inline int opd2404_charge_limit_clamp_pct(int pct) {
+    if (pct <= 0) return 100;
+    if (pct < 60) return 60;
+    if (pct > 100) return 100;
+    return pct;
+}
+
+static inline int opd2404_charge_limit_bucket_pct(int pct) {
+    int c = opd2404_charge_limit_clamp_pct(pct);
+    if (c <= 85) return 80;
+    if (c <= 95) return 90;
+    return 100;
+}
+
+static inline bool opd2404_charge_limit_is_valid_preset(int pct) {
+    return pct == 80 || pct == 90 || pct == 100;
+}
+
+typedef struct {
+    bool valid;
+    int limit_pct;      /* 60..100，未知为 -1 */
+    int peak_deci_w;    /* 十分之一瓦，未知为 -1 */
+    bool holding;       /* 达到养护上限保持/旁路中 */
+} PadChargePolicySummary;
+
+static inline bool opd2404_parse_charge_policy_summary(const char *report, PadChargePolicySummary *out) {
+    if (!out) return false;
+    out->valid = false;
+    out->limit_pct = -1;
+    out->peak_deci_w = -1;
+    out->holding = false;
+    if (!report || !*report) return false;
+
+    long v = 0;
+    if (opd2404_find_int_field(report, "limit_pct", &v) ||
+        opd2404_find_int_field(report, "limit", &v)) {
+        if (v >= 60 && v <= 100) {
+            out->limit_pct = (int)v;
+            out->valid = true;
+        }
+    }
+    if (opd2404_find_int_field(report, "peak_mw", &v) && v > 0 && v <= 200000L) {
+        out->peak_deci_w = (int)((v + 50L) / 100L);
+        out->valid = true;
+    } else if (opd2404_find_int_field(report, "peak_w", &v) && v > 0 && v <= 200L) {
+        out->peak_deci_w = (int)(v * 10L);
+        out->valid = true;
+    }
+    if ((opd2404_find_int_field(report, "holding", &v) && v != 0) ||
+        (opd2404_find_int_field(report, "capped", &v) && v != 0) ||
+        (opd2404_find_int_field(report, "bypass", &v) && v != 0)) {
+        out->holding = true;
+        out->valid = true;
+    }
+    return out->valid;
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */
