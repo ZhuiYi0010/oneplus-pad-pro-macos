@@ -25,7 +25,7 @@
 
 ### 主机条件
 
-- **Windows 免 Linux 装机（推荐）**：Windows 10 / 11 + Python 3.11+（电脑审查完整发布包需要 cryptography）+ Google Platform-Tools（`adb.exe`、`fastboot.exe`，可加入系统 `PATH` 或直接解压到仓库 `.cache\platform-tools\`）。无需安装 Linux、WSL2 或第三方串口驱动（Windows 10 / 11 内置 `usbser.sys` 原生识别平板内存安装器 USB 串口）。
+- **Windows 免 Linux 装机（推荐）**：Windows 10 / 11 + Python 3.11+（电脑审查与解压完整发布包需要 `cryptography` 与 `zstandard`，可执行 `python -m pip install cryptography zstandard`；Python 3.14+ 或已安装 `zstd` 命令时仅需 `cryptography`）+ Google Platform-Tools（`adb.exe`、`fastboot.exe`，可加入系统 `PATH` 或直接解压到仓库 `.cache\platform-tools\`）。无需安装 Linux、WSL2 或第三方串口驱动（Windows 10 / 11 内置 `usbser.sys` 原生识别平板内存安装器 USB 串口）。
 - **macOS / Linux 主机**：Python 3.11+ 与 `adb` / `fastboot`（仅从源码自行交叉编译内核或本地修改 FAT32 镜像时需要 Linux 与 `mtools`）。
 - 一根稳定的 USB-C 数据线，直接连接主机原生 USB 口，避免经由不稳定扩展坞刷写。
 

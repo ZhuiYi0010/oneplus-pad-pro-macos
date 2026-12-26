@@ -68,7 +68,11 @@ function Show-Usage {
 }
 
 function Find-Python {
-    param([switch]$RequireCrypto)
+    param(
+        [switch]$RequireCrypto,
+        [switch]$RequireZstd
+    )
+    $hasSystemZstd = $null -ne (Get-Command "zstd" -ErrorAction SilentlyContinue)
     $candidates = @(
         @{ Exe = "python"; Prefix = @() },
         @{ Exe = "py"; Prefix = @("-3") }
@@ -83,6 +87,15 @@ function Find-Python {
                 if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 11)) {
                     if ($RequireCrypto) {
                         & $cmd.Source @($item.Prefix + @("-c", "from cryptography.hazmat.primitives.asymmetric import padding, rsa")) 2>$null
+                        if ($LASTEXITCODE -ne 0) { continue }
+                    }
+                    if ($RequireZstd -and -not $hasSystemZstd) {
+                        & $cmd.Source @($item.Prefix + @("-c", "
+try:
+    from compression import zstd
+except ImportError:
+    import zstandard
+")) 2>$null
                         if ($LASTEXITCODE -ne 0) { continue }
                     }
                     return @{ Exe = $cmd.Source; Prefix = $item.Prefix; Version = $verText.Trim() }
@@ -224,9 +237,11 @@ $env:PYTHONIOENCODING = "utf-8:replace"
 
 Write-Host ""
 if ($Action -in @("install", "upgrade") -and -not $DryRun) {
-    $py = Find-Python -RequireCrypto
+    $needZstd = (-not $TabletWifi -and -not $LaunchWizard)
+    $py = if ($needZstd) { Find-Python -RequireCrypto -RequireZstd } else { Find-Python -RequireCrypto }
     if (-not $py) {
-        Write-Host "校验完整发布包需要 Python 3.11 或更高版本及 cryptography。请在所用解释器中安装该依赖。" -ForegroundColor Red
+        Write-Host "校验与解压完整发布包需要 Python 3.11+ 以及 cryptography、zstandard 依赖（或系统已安装 zstd）。" -ForegroundColor Red
+        Write-Host "请先在命令行执行：python -m pip install cryptography zstandard" -ForegroundColor Yellow
         exit 1
     }
 }
