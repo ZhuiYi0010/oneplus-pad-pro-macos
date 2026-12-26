@@ -26,6 +26,7 @@
 #define OPD2404_SYSCTL_CHARGE_LIMIT_PCT     "hw.opd2404_charge_limit_pct"
 #define OPD2404_SYSCTL_CHARGE_POLICY_STATUS "hw.opd2404_charge_policy_status"
 #define OPD2404_SYSCTL_CRASHLOG_STATUS      "hw.opd2404_crashlog_status"
+#define OPD2404_SYSCTL_PEN_STATUS           "hw.opd2404_pen_status"
 
 #define OPD2404_COMPANION_PREF_KEEP_AWAKE      "KeepAwake"
 #define OPD2404_COMPANION_PREF_REV_MOUSE       "ReverseMouseScroll"
@@ -248,7 +249,7 @@ static inline bool opd2404_find_int_field(const char *report, const char *key, l
     return false;
 }
 
-/* 解析 hw.opd2404_pencil_status（如 present=1 ... pen=1 soc=85） */
+/* 解析 hw.opd2404_pen_status / hw.opd2404_pencil_status（如 present=1 ... pen=1 soc=85 或 attached=1 battery=85） */
 static inline bool opd2404_parse_pencil_summary(const char *report, PadPencilSummary *out) {
     if (!out) return false;
     out->present = false;
@@ -257,9 +258,18 @@ static inline bool opd2404_parse_pencil_summary(const char *report, PadPencilSum
     if (!report) return false;
 
     long pres = 0, pen = 0, soc = -1;
-    if (!opd2404_find_int_field(report, "present", &pres) ||
-        !opd2404_find_int_field(report, "pen", &pen) ||
-        !opd2404_find_int_field(report, "soc", &soc)) {
+    bool hasPres = opd2404_find_int_field(report, "present", &pres);
+    bool hasPen = opd2404_find_int_field(report, "pen", &pen) ||
+                  opd2404_find_int_field(report, "attached", &pen) ||
+                  opd2404_find_int_field(report, "docked", &pen);
+    bool hasSoc = opd2404_find_int_field(report, "soc", &soc) ||
+                  opd2404_find_int_field(report, "battery", &soc) ||
+                  opd2404_find_int_field(report, "pct", &soc);
+    if (!hasPres && hasPen) {
+        pres = 1;
+        hasPres = true;
+    }
+    if (!hasPres || !hasPen || !hasSoc) {
         return false;
     }
     if ((pres != 0 && pres != 1) || (pen != 0 && pen != 1)) return false;
@@ -657,6 +667,28 @@ static inline bool opd2404_parse_charge_policy_summary(const char *report, PadCh
         out->valid = true;
     }
     return out->valid;
+}
+
+/* 管理员授权子进程执行结果分类（Codex-R2-34：核验启动、退出码与配置回读） */
+typedef enum {
+    PAD_PRIV_OK = 0,
+    PAD_PRIV_CANCELLED = 1,
+    PAD_PRIV_LAUNCH_FAILED = 2,
+    PAD_PRIV_EXEC_FAILED = 3,
+    PAD_PRIV_VERIFY_MISMATCH = 4
+} PadPrivExecOutcome;
+
+static inline PadPrivExecOutcome opd2404_classify_priv_exec(
+    bool launched, int exit_status, bool user_cancelled,
+    bool has_readback, int expected_val, int actual_val) {
+    if (!launched) return PAD_PRIV_LAUNCH_FAILED;
+    if (exit_status != 0) {
+        return user_cancelled ? PAD_PRIV_CANCELLED : PAD_PRIV_EXEC_FAILED;
+    }
+    if (has_readback && actual_val != expected_val) {
+        return PAD_PRIV_VERIFY_MISMATCH;
+    }
+    return PAD_PRIV_OK;
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */

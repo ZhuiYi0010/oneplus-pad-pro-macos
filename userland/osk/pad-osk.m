@@ -123,16 +123,18 @@ static bool isInLoginWindow(void) {
     return gUa.outsideLoginWindow && !gUa.outsideLoginWindow();
 }
 
-static bool queryTextInputFocused(bool *outCapable) {
+static enum PadOskFocusQuery queryTextInputFocusState(bool *outCapable) {
     if (outCapable) *outCapable = false;
     if (!gAx.isTrusted || !gAx.systemWide || !gAx.copyAttribute || !gAx.isTrusted()) {
-        return false;
+        return PAD_OSK_FOCUS_QUERY_FAILED;
     }
     if (outCapable) *outCapable = true;
 
     CFTypeRef focused = NULL;
-    if (gAx.copyAttribute(gAx.systemWide, CFSTR("AXFocusedUIElement"), &focused) != 0 || !focused) {
-        return false;
+    int32_t axErr = gAx.copyAttribute(gAx.systemWide, CFSTR("AXFocusedUIElement"), &focused);
+    if (axErr != 0 || !focused) {
+        /* kAXErrorNoValue (-25212) 表示明确无焦点；其余错误视为临时查询失败，保持现状 */
+        return (axErr == -25212) ? PAD_OSK_FOCUS_NOT_TEXT : PAD_OSK_FOCUS_QUERY_FAILED;
     }
     CFTypeRef roleRef = NULL, subroleRef = NULL, editableRef = NULL;
     gAx.copyAttribute(focused, CFSTR("AXRole"), &roleRef);
@@ -147,7 +149,8 @@ static bool queryTextInputFocused(bool *outCapable) {
     const char *role = [roleStr isKindOfClass:[NSString class]] ? roleStr.UTF8String : NULL;
     const char *subrole = [subroleStr isKindOfClass:[NSString class]] ? subroleStr.UTF8String : NULL;
     bool editable = [editableNum isKindOfClass:[NSNumber class]] && editableNum.boolValue;
-    return opd2404_osk_is_text_input_role(role, subrole, editable);
+    return opd2404_osk_is_text_input_role(role, subrole, editable)
+        ? PAD_OSK_FOCUS_TEXT_INPUT : PAD_OSK_FOCUS_NOT_TEXT;
 }
 
 static unsigned coverCount(void) {
@@ -174,30 +177,42 @@ static void reconcile(void) {
     const bool wasInit = gPolicy.initialized;
     const bool loginWindow = isInLoginWindow();
     bool focusCapable = false;
-    bool textFocused = false;
+    enum PadOskFocusQuery focusQuery = PAD_OSK_FOCUS_NOT_TEXT;
     if (gOskMode == PAD_OSK_MODE_FOCUS && !loginWindow) {
-        textFocused = queryTextInputFocused(&focusCapable);
-        if (textFocused) {
+        focusQuery = queryTextInputFocusState(&focusCapable);
+        if (focusQuery == PAD_OSK_FOCUS_TEXT_INPUT) {
             gBlurConfirmTicks = 0;
             gLastTextFocused = true;
-        } else if (gLastTextFocused && gBlurConfirmTicks < 1) {
-            /* 失焦单周期防抖，避免切换焦点瞬间误收起 */
-            ++gBlurConfirmTicks;
-            textFocused = true;
-        } else {
-            gLastTextFocused = false;
-            gBlurConfirmTicks = 0;
+        } else if (focusQuery == PAD_OSK_FOCUS_NOT_TEXT) {
+            if (gLastTextFocused && gBlurConfirmTicks < 1) {
+                /* 失焦单周期防抖，避免切换焦点瞬间误收起 */
+                ++gBlurConfirmTicks;
+                focusQuery = PAD_OSK_FOCUS_TEXT_INPUT;
+            } else {
+                if (gLastTextFocused) {
+                    /* 确认离开输入框后清除上一次在输入框内的手动隐藏状态 */
+                    setManualHiddenPref(false);
+                }
+                gLastTextFocused = false;
+                gBlurConfirmTicks = 0;
+            }
         }
     }
 
-    PadOskDecision d = opd2404_osk_evaluate_ex(
-        &gPolicy, coverCount(), gExternalCount, gUa.isEnabled(),
-        gUa.switchControl && gUa.switchControl(),
-        gOskMode, focusCapable, textFocused, loginWindow);
+    const bool manualHidden = manualHiddenPref();
+    PadOskDecision d = (gOskMode == PAD_OSK_MODE_FOCUS && !loginWindow)
+        ? opd2404_osk_evaluate_focus(
+              &gPolicy, coverCount(), gExternalCount, gUa.isEnabled(),
+              gUa.switchControl && gUa.switchControl(),
+              gOskMode, focusCapable, focusQuery, manualHidden, loginWindow)
+        : opd2404_osk_evaluate_ex(
+              &gPolicy, coverCount(), gExternalCount, gUa.isEnabled(),
+              gUa.switchControl && gUa.switchControl(),
+              gOskMode, focusCapable, false, loginWindow);
     if (wasInit && hadKeyboard != d.hasKeyboard) {
         setManualHiddenPref(false);
     }
-    if (d.action == PAD_OSK_SHOW && strcmp(d.reason, "closed-without-keyboard") == 0 && manualHiddenPref()) {
+    if (d.action == PAD_OSK_SHOW && strcmp(d.reason, "closed-without-keyboard") == 0 && manualHidden) {
         note("manual-hidden");
         return;
     }
@@ -394,7 +409,8 @@ int main(int argc, char **argv) {
                                    gUa.outsideLoginWindow() ? "aqua" : "loginwindow";
             const char *modeStr = (gOskMode == PAD_OSK_MODE_FOCUS) ? "focus" : "always";
             bool axCapable = false;
-            bool textFocused = queryTextInputFocused(&axCapable);
+            enum PadOskFocusQuery fq = queryTextInputFocusState(&axCapable);
+            bool textFocused = (fq == PAD_OSK_FOCUS_TEXT_INPUT);
             printf("{\"session\":\"%s\",\"ua_ready\":%s,\"mode\":\"%s\",\"ax_trusted\":%s,"
                    "\"text_focused\":%s,\"cover_count\":%u,\"external_count\":%u,"
                    "\"osk_enabled\":%s,\"has_keyboard\":%s}\n", session, ready ? "true" : "false",
