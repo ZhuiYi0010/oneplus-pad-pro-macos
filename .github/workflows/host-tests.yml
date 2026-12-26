@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: BSD-2-Clause-Patent
+﻿# SPDX-License-Identifier: BSD-2-Clause-Patent
 name: Host tests
 
 on:
@@ -55,6 +55,7 @@ jobs:
           #if defined(__has_include)
           #if __has_include("package/PadChargePolicy.h")
           #include "package/PadChargePolicy.h"
+          #include "package/PadColorPolicy.h"
           #endif
           #endif
           int main(void) { return 0; }
@@ -76,6 +77,7 @@ jobs:
           #if defined(__has_include)
           #if __has_include("package/PadChargePolicy.h")
           #include "package/PadChargePolicy.h"
+          #include "package/PadColorPolicy.h"
           #endif
           #endif
           int main() { return 0; }

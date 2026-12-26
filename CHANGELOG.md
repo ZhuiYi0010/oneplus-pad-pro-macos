@@ -5,6 +5,10 @@
 
 ---
 
+## v0.6.56
+
+- 落地 Wave 7/8 护眼显示、高速下载与跨平台 CI 防线：新增硬件级夜览（Night Shift）DSPP PCC 暖色温 3x3 增益矩阵（2700K–6500K）与状态栏快捷切换子菜单；新增多路 HTTP Range 并发分块下载器（不支持 Range 自动回退单连接并严格核验 SHA-256）；修复 uild_pad_display.py 120 Hz 空闲刷新率下限解析；闭合关闭快充后电池养护上限仍持续生效（Gemini-R3-01）。
+- 强化远端 CI 跨平台门禁：.github/workflows/host-tests.yml 新增 windows-cp1252-smoke 严格窄编码 Job、纳入 pad-diag.sh 语法检查与全部 16 个 freestanding 头文件同翻译单元 -Werror 校验；.github/workflows/build-release.yml 新增发布构建前核心单元测试门禁。
 ## v0.6.55
 
 - 全面闭合 Round 2 双引擎交叉审查全部 P1/P2/P3 项：彻底解耦 einstall 与 upgrade 的确认摘要、破坏性确认、根组件上传及账户参数传递；打通纯 macOS 单系统布局的首次安装、原厂备份校验、升级、重装、恢复与混合 GPT 恢复全生命周期；修复 install-pending 与显式恢复/回滚出口耦合；统一主机同设备互斥锁目录；收紧触控长按防误触边界与密码清空/英文时区传递；修正 /Applications/PadCompanion.app 符号链接目标、系统偏好合并列表与按系统版本作用域管理的账户迁移自救守护。
@@ -32,6 +36,10 @@
   - 修正正式版 `unixnu.toml` 内核引导参数：移除与每进程 GPU 地址空间模式互斥的内核缓冲测试开关，消除 Adreno 750 图形初始化时的空指针崩溃，同时补齐 8 核多处理器自发首条跨核中断唤醒及 120Hz 合成器三缓冲参数，并在发布审计中拦截互斥图形参数与不完整多核中断配置；
   - 增强 UEFI 充电与电源协处理器（`FULL_ADSP`）交接时的 A/B 活动槽识别：在原厂设备树未携带传统槽位命令行（Android 14+ GKI `bootconfig` 模式）时，自动读取 UFS 引导盘 GPT 分区活动槽属性标志完成可靠匹配与校验。
 
+## v0.6.56
+
+- 落地 Wave 7/8 护眼显示、高速下载与跨平台 CI 防线：新增硬件级夜览（Night Shift）DSPP PCC 暖色温 3x3 增益矩阵（2700K–6500K）与状态栏快捷切换子菜单；新增多路 HTTP Range 并发分块下载器（不支持 Range 自动回退单连接并严格核验 SHA-256）；修复 uild_pad_display.py 120 Hz 空闲刷新率下限解析；闭合关闭快充后电池养护上限仍持续生效（Gemini-R3-01）。
+- 强化远端 CI 跨平台门禁：.github/workflows/host-tests.yml 新增 windows-cp1252-smoke 严格窄编码 Job、纳入 pad-diag.sh 语法检查与全部 16 个 freestanding 头文件同翻译单元 -Werror 校验；.github/workflows/build-release.yml 新增发布构建前核心单元测试门禁。
 ## v0.6.55
 
 - 全面闭合 Round 2 双引擎交叉审查全部 P1/P2/P3 项：彻底解耦 einstall 与 upgrade 的确认摘要、破坏性确认、根组件上传及账户参数传递；打通纯 macOS 单系统布局的首次安装、原厂备份校验、升级、重装、恢复与混合 GPT 恢复全生命周期；修复 install-pending 与显式恢复/回滚出口耦合；统一主机同设备互斥锁目录；收紧触控长按防误触边界与密码清空/英文时区传递；修正 /Applications/PadCompanion.app 符号链接目标、系统偏好合并列表与按系统版本作用域管理的账户迁移自救守护。
