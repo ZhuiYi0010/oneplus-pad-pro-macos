@@ -624,6 +624,95 @@ class DeviceFirmwareTests(unittest.TestCase):
         source = (Path(tablet_setup.__file__).read_text(encoding="utf-8"))
         self.assertIn("if item.is_file():", source)
 
+    def test_patch_installer_dtb_and_split_dsp_mdt_to_mbn_staging(self):
+        from tools.patch_installer_dtb import OVERLAY_SINK_PATH, SM8650_MSM_IDS, patch_installer_dtb
+
+        raw_dtb = _make_fdt(
+            [("chosen", {"bootargs": b"console=tty0\0"})],
+            root_props={
+                "model": b"Oneplus Pad Pro\0",
+                "compatible": b"oneplus,caihong\0qcom,sm8650\0",
+            },
+        )
+        patched_once = patch_installer_dtb(raw_dtb, symbols=["soc", "qupv3_se5_spi", "sde_dsi"])
+        patched_twice = patch_installer_dtb(patched_once, symbols=["soc", "qupv3_se5_spi", "sde_dsi"])
+        self.assertEqual(patched_once, patched_twice)
+        nodes = dict(df._iter_fdt_nodes(patched_once))
+        self.assertEqual(
+            nodes["/"]["qcom,msm-id"],
+            struct.pack(f">{len(SM8650_MSM_IDS)}I", *SM8650_MSM_IDS),
+        )
+        self.assertEqual(nodes["/"]["qcom,board-id"], struct.pack(">2I", 0, 0))
+        self.assertEqual(nodes["/caihong-abl"]["status"], b"disabled\0")
+        self.assertFalse(df._enabled(nodes, "/caihong-abl/overlay-sink"))
+        for sym in ("soc", "qupv3_se5_spi", "sde_dsi"):
+            self.assertEqual(nodes["/__symbols__"][sym], OVERLAY_SINK_PATH)
+
+        # 验证主线 Linux SM8650 Adreno 750 compatible (qcom,adreno-43051401) 与通配 board-id=<0 0> 兼容性
+        from tools.patch_installer_dtb import _parse_fdt_tree, _serialize_fdt_tree
+
+        tree_root, rsv, cpuid = _parse_fdt_tree(raw_dtb)
+        tree_root.props["#address-cells"] = struct.pack(">I", 2)
+        tree_root.props["#size-cells"] = struct.pack(">I", 2)
+        node_cls = type(tree_root)
+        rmem = node_cls("reserved-memory")
+        rmem.props["#address-cells"] = struct.pack(">I", 2)
+        rmem.props["#size-cells"] = struct.pack(">I", 2)
+        rmem.props["ranges"] = b""
+        zap_mem = node_cls("gpu-micro-code@9b09a000")
+        zap_mem.props["reg"] = struct.pack(">QQ", df.PAD_ZAP_PHYSICAL_BASE, df.PAD_ZAP_PHYSICAL_BYTES)
+        zap_mem.props["no-map"] = b""
+        zap_mem.props["phandle"] = struct.pack(">I", 0xB2)
+        rmem.children.append(zap_mem)
+        soc = node_cls("soc@0")
+        gpu = node_cls("gpu@3d00000")
+        gpu.props["compatible"] = b"qcom,adreno-43051401\0qcom,adreno\0"
+        zap = node_cls("zap-shader")
+        zap.props["memory-region"] = struct.pack(">I", 0xB2)
+        gpu.children.append(zap)
+        soc.children.append(gpu)
+        tree_root.children.extend([rmem, soc])
+        mainline_fdt = patch_installer_dtb(_serialize_fdt_tree(tree_root, rsv, cpuid), symbols=["soc"])
+        self.assertEqual(
+            df.parse_fdt_zap_reservation(mainline_fdt),
+            (df.PAD_ZAP_PHYSICAL_BASE, df.PAD_ZAP_PHYSICAL_BYTES),
+        )
+        expected_tp = make_valid_nt36532_fw(seed=77)
+        board_dtbo = _make_dtbo([
+            _make_fdt(
+                [("nt36532@0", {"compatible": b"novatek,nf_nt36532\0", "firmware-data-0": expected_tp})],
+                root_props={"qcom,board-id": struct.pack(">2I", 0x10008, 0)},
+            )
+        ])
+        self.assertEqual(df.extract_nt36532_from_dtbo(board_dtbo, live_fdt_bytes=mainline_fdt), expected_tp)
+
+        # 验证分裂式 adsp.mdt / adsp_dtb.mdt / cdsp.mdt / cdsp_dtb.mdt 提取时自动映射为 .mbn
+        labels = self.root / "dsp-labels"
+        labels.mkdir()
+        (labels / "modem_b").write_bytes(b"modem")
+        modem_mnt = self.root / "modem-mnt"
+        img_dir = modem_mnt / "image"
+        img_dir.mkdir(parents=True)
+        for stem in ("adsp", "adsp_dtb", "cdsp", "cdsp_dtb"):
+            (img_dir / f"{stem}.mdt").write_bytes(f"MDT-{stem}".encode())
+            (img_dir / f"{stem}.b00").write_bytes(f"B00-{stem}".encode())
+
+        @contextmanager
+        def fake_modem(_dev, **_kwargs):
+            yield modem_mnt
+
+        fw_out = self.root / "fw-dsp-out"
+        with (
+            patch.object(df, "mount_vfat_ro", side_effect=fake_modem),
+            patch.object(df, "_read_runtime_board_hints_ex", return_value=("23927", True, None)),
+        ):
+            df.stage_linux_firmware(fw_out, slot="b", labels_dir=labels, live_fdt_path=None)
+        dsp_dir = fw_out / "qcom/sm8650/Oneplus/caihong"
+        for stem in ("adsp", "adsp_dtb", "cdsp", "cdsp_dtb"):
+            self.assertEqual((dsp_dir / f"{stem}.mdt").read_bytes(), f"MDT-{stem}".encode())
+            self.assertEqual((dsp_dir / f"{stem}.mbn").read_bytes(), f"MDT-{stem}".encode())
+            self.assertEqual((dsp_dir / f"{stem}.b00").read_bytes(), f"B00-{stem}".encode())
+
 
 if __name__ == "__main__":
     unittest.main()

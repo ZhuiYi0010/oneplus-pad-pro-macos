@@ -29,6 +29,7 @@ if __name__ == "__main__":
 from installer.prebuilt import _zstd
 from installer.state import file_sha256
 from tools.build_installer_img import build_installer_img
+from tools.patch_installer_dtb import patch_installer_dtb
 
 REQUIRED = set("busybox-static python3.12-minimal f2fs-tools dmsetup dosfstools mtools e2fsprogs "
                "gdisk util-linux wpasupplicant iw zstd ca-certificates python3-cryptography python3-cffi-backend".split())
@@ -538,7 +539,12 @@ def main(argv=None):
         if args.kernel:
             image = args.installer_img or args.output / "installer.img"
             header_version = args.header_version if args.header_version is not None else (2 if args.dtb else 4)
-            build_installer_img(args.kernel, image, dtb=args.dtb, base_ramdisk=dest,
+            dtb_input = args.dtb
+            if dtb_input is not None and header_version == 2:
+                patched_dtb = work / "caihong-installer-abl.dtb"
+                patched_dtb.write_bytes(patch_installer_dtb(Path(dtb_input).read_bytes()))
+                dtb_input = patched_dtb
+            build_installer_img(args.kernel, image, dtb=dtb_input, base_ramdisk=dest,
                                 gzip_overlay=True, cmdline=args.cmdline,
                                 header_version=header_version)
             print(f"已生成 {image}")

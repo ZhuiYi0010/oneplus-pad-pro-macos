@@ -528,6 +528,126 @@ class BootstrapTests(TemporaryCase):
         self.assertTrue((new_apple / "094-12345.dmg.aea.json").is_file())
         self.assertFalse((new_apple / "incomplete.aea.partial").exists())
 
+    def test_windows_com_discovery_1d6b_and_single_port_fallback(self):
+        import types
+
+        def run_with_fake_registry(serialcomm_ports, usb_tree, target_serial):
+            class FakeKey:
+                def __init__(self, node):
+                    self.node = node
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+            root_map = {
+                r"HARDWARE\DEVICEMAP\SERIALCOMM": {"__values__": [
+                    (f"\\Device\\USBSER00{idx}", p) for idx, p in enumerate(serialcomm_ports)
+                ]},
+                r"SYSTEM\CurrentControlSet\Enum\USB": usb_tree,
+            }
+
+            def open_key(base, subkey):
+                if base == 1:
+                    sub_norm = subkey.strip("\\")
+                    for root_path, node in root_map.items():
+                        rp_norm = root_path.strip("\\")
+                        if sub_norm.casefold() == rp_norm.casefold():
+                            return FakeKey(node)
+                        prefix = rp_norm.casefold() + "\\"
+                        if sub_norm.casefold().startswith(prefix):
+                            cur = node
+                            rest = sub_norm[len(prefix):]
+                            break
+                    else:
+                        raise FileNotFoundError(subkey)
+                else:
+                    cur = base.node
+                    rest = subkey.strip("\\")
+                for part in rest.split("\\"):
+                    if not part:
+                        continue
+                    matched = next((k for k in cur if k != "__values__" and k.casefold() == part.casefold()), None)
+                    if matched is None or not isinstance(cur[matched], dict):
+                        raise FileNotFoundError(subkey)
+                    cur = cur[matched]
+                return FakeKey(cur)
+
+            def query_info(key):
+                subkeys = [k for k in key.node if k != "__values__"]
+                vals = key.node.get("__values__", [])
+                return (len(subkeys), len(vals), 0)
+
+            def enum_key(key, index):
+                subkeys = [k for k in key.node if k != "__values__"]
+                return subkeys[index]
+
+            def enum_val(key, index):
+                name, val = key.node.get("__values__", [])[index]
+                return (name, val, 1)
+
+            def query_val(key, name):
+                for k, v in key.node.get("__values__", []):
+                    if k.casefold() == name.casefold():
+                        return (v, 1)
+                raise FileNotFoundError(name)
+
+            fake_winreg = types.SimpleNamespace(
+                HKEY_LOCAL_MACHINE=1,
+                OpenKey=open_key,
+                QueryInfoKey=query_info,
+                EnumKey=enum_key,
+                EnumValue=enum_val,
+                QueryValueEx=query_val,
+            )
+            with patch.dict("sys.modules", {"winreg": fake_winreg}):
+                return usb_transport.discover_windows_com_ports(target_serial)
+
+        # 1. VID_1D6B&PID_0104 复合设备 ContainerID 精确匹配
+        tree_exact = {
+            "VID_1D6B&PID_0104": {
+                "DEMO-PAD-01": {"__values__": [("Service", "usbccgp"), ("ContainerID", "{c-1}")]}
+            },
+            "VID_1D6B&PID_0104&MI_00": {
+                "6&2a3b4c&0&0000": {
+                    "__values__": [("Service", "usbser"), ("ContainerID", "{C-1}")],
+                    "Device Parameters": {"__values__": [("PortName", "COM7")]},
+                }
+            },
+        }
+        self.assertEqual(run_with_fake_registry(["COM7"], tree_exact, "DEMO-PAD-01"), ["COM7"])
+
+        # 2. USB Hub 重写父实例名导致序列号未出现在注册表键名，但仅存在唯一在线安装器端口时允许候选连接
+        tree_hub = {
+            "VID_1D6B&PID_0104": {
+                "caihong-installer": {"__values__": [("Service", "usbccgp"), ("ContainerID", "{c-2}")]}
+            },
+            "VID_1D6B&PID_0104&MI_00": {
+                "7&998877&0&0000": {
+                    "__values__": [("Service", "usbser"), ("ContainerID", "{c-2}")],
+                    "Device Parameters": {"__values__": [("PortName", "COM9")]},
+                }
+            },
+        }
+        self.assertEqual(run_with_fake_registry(["COM9"], tree_hub, "DEMO-PAD-01"), ["COM9"])
+
+        # 3. 存在两个不同未匹配安装器端口时拒绝盲选，防止多设备串机
+        tree_multi = {
+            "VID_1D6B&PID_0104&MI_00": {
+                "7&1111&0&0000": {
+                    "__values__": [("Service", "usbser"), ("ContainerID", "{c-a}")],
+                    "Device Parameters": {"__values__": [("PortName", "COM9")]},
+                },
+                "7&2222&0&0000": {
+                    "__values__": [("Service", "usbser"), ("ContainerID", "{c-b}")],
+                    "Device Parameters": {"__values__": [("PortName", "COM10")]},
+                },
+            },
+        }
+        self.assertEqual(run_with_fake_registry(["COM9", "COM10"], tree_multi, "DEMO-PAD-01"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

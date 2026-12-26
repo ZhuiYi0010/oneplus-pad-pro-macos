@@ -1444,7 +1444,45 @@ def _version_args(info):
     fields = {key: info.get(key) for key in ("android_api", "os_version", "project_id")}
     if info.get("model") in layout.CFG["supported_models"]:
         fields["source_model"] = info["model"]
+    ser = str(info.get("serial") or "").strip()
+    if ser and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", ser):
+        fields["serial"] = ser
     return " ".join(f"pad.{key}={value}" for key, value in fields.items() if value)
+
+
+def _diagnose_installer_timeout(serial: str, fastboot) -> str:
+    """在连接平板内存安装器超时后执行无副作用的只读状态检查，指出平板停留在 Fastboot 还是主机驱动异常。"""
+    notes: list[str] = []
+    if fastboot is subprocess.run:
+        with suppress(Exception):
+            fb = subprocess.run(
+                ["fastboot", "devices"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6, check=False,
+            )
+            for line in (fb.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and (not serial or parts[0] == serial) and parts[1] == "fastboot":
+                    notes.append("检测到平板当前仍停留在 Fastboot 模式，内存安装镜像未能完成引导或已异常退出回退")
+                    break
+        if os.name == "nt":
+            diag_ps = (
+                "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.InstanceId -match 'VID_1D6B&PID_0104|VID_18D1&PID_D001|VID_22D9' } | "
+                "ForEach-Object { \"$($_.Status)|$($_.Class)|$($_.FriendlyName)|$($_.InstanceId)\" }"
+            )
+            with suppress(Exception):
+                pnp = subprocess.run(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", diag_ps],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, check=False,
+                )
+                rows = [r.strip() for r in (pnp.stdout or "").splitlines() if r.strip()]
+                if rows and not notes:
+                    installer_rows = [r for r in rows if "VID_1D6B&PID_0104" in r.upper() or "VID_18D1&PID_D001" in r.upper()]
+                    if installer_rows and not any("|PORTS|" in r.upper() for r in installer_rows):
+                        notes.append(f"平板内存安装器 USB 接口已上线但当前 Windows 未将其识别为 COM 串口（{'; '.join(installer_rows[:2])}）")
+                    elif rows:
+                        notes.append(f"当前 USB 设备状态：{'; '.join(rows[:2])}")
+    return f"（{'；'.join(notes)}）" if notes else ""
 
 
 def _maybe_fix_windows_fastboot_guid() -> bool:
@@ -1454,11 +1492,11 @@ def _maybe_fix_windows_fastboot_guid() -> bool:
     check_ps = (
         "$g = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'; $need = $false; "
         "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.InstanceId -match '^USB\\\\(VID_22D9|VID_18D1)' } | ForEach-Object { "
+        "Where-Object { $_.InstanceId -match '^USB\\\\(VID_22D9|VID_18D1)' -and $_.InstanceId -notmatch 'PID_D001' } | ForEach-Object { "
         "  if ($_.Status -ne 'OK') { $need = $true } "
         "  $dp = 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\' + $_.InstanceId + '\\Device Parameters'; "
         "  $p = Get-ItemProperty ('HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\' + $_.InstanceId) -ErrorAction SilentlyContinue; "
-        "  if ($p -and ($p.Service -ieq 'WINUSB' -or ($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42')) { "
+        "  if ($p -and (($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42')) { "
         "    $guids = (Get-ItemProperty $dp -Name 'DeviceInterfaceGUIDs' -ErrorAction SilentlyContinue).DeviceInterfaceGUIDs; "
         "    if (-not $guids -or ($guids -notcontains $g)) { $need = $true } "
         "  } "
@@ -1476,27 +1514,26 @@ def _maybe_fix_windows_fastboot_guid() -> bool:
     cache_root = ROOT / ".cache"
     cache_root.mkdir(parents=True, exist_ok=True)
     fix_script = cache_root / "fix_oneplus_usb.ps1"
-    if not fix_script.is_file():
-        fix_script.write_text(
-            "$adbGuid = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'\n"
-            "$inf = Join-Path $PSScriptRoot 'usb_driver\\android_winusb.inf'\n"
-            "if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf | Out-Null }\n"
-            "Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\USB' -ErrorAction SilentlyContinue |\n"
-            "  Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' } | ForEach-Object {\n"
-            "    Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {\n"
-            "      $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue\n"
-            "      if ($p.Service -ieq 'WINUSB' -or ($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42') {\n"
-            "        $dp = Join-Path $_.PSPath 'Device Parameters'\n"
-            "        if (-not (Test-Path $dp)) { New-Item $dp -Force | Out-Null }\n"
-            "        New-ItemProperty -Path $dp -Name 'DeviceInterfaceGUIDs' -PropertyType MultiString -Value @($adbGuid) -Force | Out-Null\n"
-            "      }\n"
-            "    }\n"
-            "  }\n"
-            "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |\n"
-            "  Where-Object { $_.InstanceId -match '^USB\\\\(VID_22D9|VID_18D1)' -and ($_.Class -eq 'USBDevice' -or $_.Status -ne 'OK') } |\n"
-            "  ForEach-Object { pnputil.exe /restart-device $_.InstanceId | Out-Null }\n",
-            encoding="utf-8",
-        )
+    fix_script.write_text(
+        "$adbGuid = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'\n"
+        "$inf = Join-Path $PSScriptRoot 'usb_driver\\android_winusb.inf'\n"
+        "if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf | Out-Null }\n"
+        "Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\USB' -ErrorAction SilentlyContinue |\n"
+        "  Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' -and $_.PSChildName -notmatch 'PID_D001' } | ForEach-Object {\n"
+        "    Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {\n"
+        "      $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue\n"
+        "      if (($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42') {\n"
+        "        $dp = Join-Path $_.PSPath 'Device Parameters'\n"
+        "        if (-not (Test-Path $dp)) { New-Item $dp -Force | Out-Null }\n"
+        "        New-ItemProperty -Path $dp -Name 'DeviceInterfaceGUIDs' -PropertyType MultiString -Value @($adbGuid) -Force | Out-Null\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |\n"
+        "  Where-Object { $_.InstanceId -match '^USB\\\\(VID_22D9|VID_18D1)' -and $_.InstanceId -notmatch 'PID_D001' -and ($_.Class -eq 'USBDevice' -or $_.Status -ne 'OK') } |\n"
+        "  ForEach-Object { pnputil.exe /restart-device $_.InstanceId | Out-Null }\n",
+        encoding="utf-8",
+    )
     _log("  -> 检测到平板 Fastboot 接口在当前 Windows 上尚未绑定接口标识，请在弹出的管理员授权框中点击“是”...")
     elevate_cmd = (
         f"Start-Process -FilePath 'powershell.exe' -Verb RunAs "
@@ -1665,9 +1702,15 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     _log("  -> 正在等待平板内存安装器就绪并建立 USB 传输通道（约需 10~25 秒）...")
     with ExitStack() as conn_stack:
         with _ActivityHeartbeat("正在等待平板内存系统上线并建立 USB 连接"):
-            channel = conn_stack.enter_context(
-                transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120)
-            )
+            try:
+                channel = conn_stack.enter_context(
+                    transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120)
+                )
+            except TimeoutError as exc:
+                hint = _diagnose_installer_timeout(serial, fastboot)
+                if hint:
+                    raise TimeoutError(f"{exc}{hint}") from exc
+                raise
             if channel.command("ping") != "pong":
                 raise ValueError("无法连接平板安装器")
         live = json.loads(channel.command("info"))

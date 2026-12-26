@@ -67,7 +67,7 @@ echo "${up%.*}" >/run/installer-active
     if [ -r /proc/bootconfig ]; then
         sed 's/ = /=/;s/"//g' /proc/bootconfig
     fi
-} | tr ' ' '\n' | grep -E '^((androidboot|oplusboot)\.|(msm_drm|oplus_bsp_tp_custom)\.dsi_display0=|pad\.project_id=)' >/run/caihong/abl-cmdline
+} | tr ' ' '\n' | grep -E '^((androidboot|oplusboot)\.|(msm_drm|oplus_bsp_tp_custom)\.dsi_display0=|pad\.(project_id|serial)=)' >/run/caihong/abl-cmdline
 i=0
 until [ -b "$DISK" ]; do
     i=$((i+1))
@@ -77,7 +77,6 @@ done
 blockdev --setro "$DISK" || restart
 i=0
 while [ "$i" -lt 60 ]; do
-    set -- /sys/class/udc/*
     has_userdata=0
     for uev in /sys/class/block/sda*/uevent; do
         [ -r "$uev" ] || continue
@@ -86,7 +85,7 @@ while [ "$i" -lt 60 ]; do
             break
         fi
     done
-    [ -e "$1" ] && [ "$has_userdata" -eq 1 ] && break
+    [ "$has_userdata" -eq 1 ] && break
     i=$((i+1))
     sleep 1
 done
@@ -115,7 +114,7 @@ is_firmware_dependent_ko() {
 load_modules() {
     stage_mode="${1:-all}"
     pass=0
-    while [ "$pass" -lt 5 ]; do
+    while [ "$pass" -lt 8 ]; do
         loaded=0
         for ko in /lib/modules/*.ko; do
             [ -f "$ko" ] || continue
@@ -133,26 +132,44 @@ load_modules() {
 load_modules storage
 PYTHONPATH=/opt/caihong python3 -m installer.device_firmware --stage-linux /run/fw --upstream-dir /opt/caihong/upstream-ath12k >/run/caihong/firmware.log 2>&1 || :
 load_modules all
-if [ -x /bin/pad-installer-ui ]; then
-    i=0
-    until [ -e /dev/fb0 ] || [ "$i" -ge 5 ]; do
-        i=$((i+1))
-        sleep 1
-    done
-fi
+for rp in /sys/class/remoteproc/remoteproc*/state; do
+    [ -f "$rp" ] || continue
+    if [ "$(cat "$rp" 2>/dev/null)" = "offline" ]; then
+        echo start >"$rp" 2>/dev/null || :
+    fi
+done
 if grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||
    grep -qw 'pad\.wifi_setup=1' /run/caihong/mode 2>/dev/null; then
+    if [ -x /bin/pad-installer-ui ]; then
+        i=0
+        until [ -e /dev/fb0 ] || [ "$i" -ge 10 ]; do
+            i=$((i+1))
+            sleep 1
+        done
+    fi
     touch /run/caihong/wifi
     python3 /opt/caihong/installer/tablet_setup.py </dev/null >/run/caihong/setup.log 2>&1 &
-elif [ -x /bin/pad-installer-ui ] && [ -e /dev/fb0 ]; then
-    python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1 &
+elif [ -x /bin/pad-installer-ui ]; then
+    (
+        i=0
+        until [ -e /dev/fb0 ] || [ "$i" -ge 30 ]; do
+            i=$((i+1))
+            sleep 1
+        done
+        if [ -e /dev/fb0 ]; then
+            exec python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1
+        fi
+    ) &
 fi
 g=/sys/kernel/config/usb_gadget/caihong
 mkdir -p "$g"
-echo 0x18d1 >"$g/idVendor"
-echo 0xd001 >"$g/idProduct"
+echo 0x1d6b >"$g/idVendor"
+echo 0x0104 >"$g/idProduct"
 mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
-serial=$(sed -n 's/^androidboot\.serialno=//p;s/^oplusboot\.serialno=//p' /run/caihong/abl-cmdline | head -n 1)
+serial=$(sed -n 's/^oplusboot\.serialno=//p;s/^androidboot\.serialno=//p;s/^pad\.serial=//p' /run/caihong/abl-cmdline | head -n 1)
+case "$serial" in
+    ''|*[!A-Za-z0-9_.-]*) serial=caihong-installer ;;
+esac
 echo "$serial" >"$g/strings/0x409/serialnumber"
 echo 'OnePlus Pad Pro RAM Installer' >"$g/strings/0x409/product"
 echo 'OnePlus' >"$g/strings/0x409/manufacturer"
@@ -160,14 +177,19 @@ echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
 echo 100 >"$g/configs/c.1/MaxPower"
 mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
-# 等 Type-C 方向稳定后只绑定一次，避免主机丢失刚打开的端口。
+# 等 UDC 与 Type-C 角色切换稳定后只绑定一次，避免主机丢失刚打开的端口。
 i=0
-until [ -e /sys/class/typec/port0-partner ] || [ "$i" -ge 15 ]; do
+while [ "$i" -lt 30 ]; do
+    set -- /sys/class/udc/*
+    [ -e "$1" ] && [ -e /sys/class/typec/port0-partner ] && break
+    [ -e "$1" ] && [ "$i" -ge 15 ] && break
     i=$((i+1))
     sleep 1
 done
 set -- /sys/class/udc/*
-echo "${1##*/}" >"$g/UDC"
+if [ -e "$1" ]; then
+    echo "${1##*/}" >"$g/UDC"
+fi
 while :; do
     {
         stty raw -echo && python3 /opt/caihong/installer/tablet_server.py

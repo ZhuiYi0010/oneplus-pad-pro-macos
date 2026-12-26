@@ -158,24 +158,60 @@ class FramedTransport:
         return self._upload(source, target, offset, sha256)
 
 
+INSTALLER_USB_VID_PIDS = (("1d6b", "0104"), ("18d1", "d001"))
+_WIN_USB_DEVICE_RE = re.compile(r"VID_(?:1D6B&PID_0104|18D1&PID_D001)(?:&MI_\w+)?", re.I)
+
+
 def discover_posix_ports(serial=None):
     if sys.platform == "darwin":
         tree = plistlib.loads(subprocess.check_output(["ioreg", "-a", "-p", "IOService"]))
-        def walk(node, identity=None):
+        def walk(node, identity=None, vid=None, pid=None):
             identity = node.get("USB Serial Number", identity)
+            vid = node.get("idVendor", vid)
+            pid = node.get("idProduct", pid)
             name = node.get("IOCalloutDevice", "")
-            if name.startswith("/dev/cu.usbmodem") and (not serial or identity == serial):
-                yield name
+            if name.startswith("/dev/cu.usbmodem"):
+                yield name, identity, vid, pid
             for child in node.get("IORegistryEntryChildren", []):
-                yield from walk(child, identity)
-        return sorted(port for root in tree for port in walk(root))
-    result = []
+                yield from walk(child, identity, vid, pid)
+        entries = [row for root in tree for row in walk(root)]
+        exact = sorted({name for name, ident, _, _ in entries if not serial or ident == serial})
+        if exact or not serial:
+            return exact
+        fallback = sorted({
+            name for name, ident, vid, pid in entries
+            if (ident == "caihong-installer"
+                or (isinstance(vid, int) and isinstance(pid, int)
+                    and (f"{vid:04x}", f"{pid:04x}") in INSTALLER_USB_VID_PIDS))
+        })
+        return fallback if len(fallback) == 1 else []
+    exact = []
+    fallback = []
     for port in Path("/dev").glob("ttyACM*"):
         device = (Path("/sys/class/tty") / port.name / "device").resolve()
-        if not serial or any((p / "serial").is_file() and (p / "serial").read_text().strip() == serial
-                             for p in (device, *device.parents)):
-            result.append(str(port))
-    return sorted(result)
+        chain = (device, *device.parents)
+        dev_serial = next(
+            ((p / "serial").read_text().strip() for p in chain if (p / "serial").is_file()),
+            "",
+        )
+        if not serial or dev_serial == serial:
+            exact.append(str(port))
+            continue
+        vid_pid = next(
+            (
+                ((p / "idVendor").read_text().strip().lower(),
+                 (p / "idProduct").read_text().strip().lower())
+                for p in chain
+                if (p / "idVendor").is_file() and (p / "idProduct").is_file()
+            ),
+            None,
+        )
+        if dev_serial == "caihong-installer" or vid_pid in INSTALLER_USB_VID_PIDS:
+            fallback.append(str(port))
+    if exact or not serial:
+        return sorted(exact)
+    fallback = sorted(fallback)
+    return fallback if len(fallback) == 1 else []
 
 
 class _PosixPort(io.RawIOBase):
@@ -238,22 +274,30 @@ def discover_windows_com_ports(serial=None):
         except OSError:
             return ""
 
-    ports = set()
+    def _matches_serial(inst_name: str, target_serial: str) -> bool:
+        low = inst_name.casefold()
+        want = target_serial.casefold()
+        return low == want or low.startswith(want + "&")
+
+    exact_ports = set()
+    all_installer_ports = set()
     try:
         with reg.OpenKey(reg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
             live = {reg.EnumValue(key, i)[1].upper() for i in range(reg.QueryInfoKey(key)[1])}
     except FileNotFoundError:
         return []
     with reg.OpenKey(reg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\USB") as usb:
-        devices = [name for name in children(usb)
-                   if re.fullmatch(r"VID_18D1&PID_D001(?:&MI_\w+)?", name, re.I)]
+        devices = [name for name in children(usb) if _WIN_USB_DEVICE_RE.fullmatch(name)]
         containers = set()
         if serial:
             for device in devices:
                 if "&MI_" not in device.upper():
                     try:
-                        with reg.OpenKey(usb, device + "\\" + serial) as parent:
-                            containers.add(value(parent, "ContainerID"))
+                        with reg.OpenKey(usb, device) as dev_key:
+                            for inst in children(dev_key):
+                                if _matches_serial(inst, serial):
+                                    with reg.OpenKey(dev_key, inst) as parent:
+                                        containers.add(value(parent, "ContainerID").casefold())
                     except FileNotFoundError:
                         pass
             containers.discard("")
@@ -264,16 +308,23 @@ def discover_windows_com_ports(serial=None):
                         with reg.OpenKey(key, name) as item:
                             if value(item, "Service").lower() != "usbser":
                                 continue
-                            if (serial and name.casefold() != serial.casefold()
-                                    and value(item, "ContainerID") not in containers):
-                                continue
                             with reg.OpenKey(item, "Device Parameters") as params:
                                 port = value(params, "PortName").upper()
-                                if port in live and re.fullmatch(r"COM[1-9]\d*", port):
-                                    ports.add(port)
+                            if port not in live or not re.fullmatch(r"COM[1-9]\d*", port):
+                                continue
+                            all_installer_ports.add(port)
+                            if (not serial or _matches_serial(name, serial)
+                                    or value(item, "ContainerID").casefold() in containers):
+                                exact_ports.add(port)
                     except FileNotFoundError:
                         continue
-    return sorted(ports)
+    if exact_ports or not serial:
+        return sorted(exact_ports)
+    # 若因 Windows USB 集线器改写实例名或平板引导参数未带序列号导致注册表键名未直接命中，
+    # 当主机上仅存在唯一一个在线安装器 usbser 串口时返回该端口，连接后由上层 info 命令核对真实序列号。
+    if len(all_installer_ports) == 1:
+        return sorted(all_installer_ports)
+    return []
 
 
 class _WindowsPort(io.RawIOBase):

@@ -156,7 +156,7 @@ function Ensure-WindowsUsbDriver {
             return
         }
         $pnpMatches = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-            $_.InstanceId -match '^USB\\(VID_22D9|VID_18D1)' -and (
+            $_.InstanceId -match '^USB\\(VID_22D9|VID_18D1)' -and $_.InstanceId -notmatch 'PID_D001' -and (
                 $_.Class -eq 'USBDevice' -or $_.FriendlyName -match 'ADB|Android' -or $_.Status -ne 'OK'
             )
         })
@@ -182,10 +182,10 @@ $adbGuid = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'
 $inf = Join-Path $PSScriptRoot 'usb_driver\android_winusb.inf'
 if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf | Out-Null }
 Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' -ErrorAction SilentlyContinue |
-  Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' } | ForEach-Object {
+  Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' -and $_.PSChildName -notmatch 'PID_D001' } | ForEach-Object {
     Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
       $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-      if ($p.Service -ieq 'WINUSB' -or ($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42') {
+      if (($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42') {
         $dp = Join-Path $_.PSPath 'Device Parameters'
         if (-not (Test-Path $dp)) { New-Item $dp -Force | Out-Null }
         New-ItemProperty -Path $dp -Name 'DeviceInterfaceGUIDs' -PropertyType MultiString -Value @($adbGuid) -Force | Out-Null
@@ -193,7 +193,7 @@ Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' -ErrorAction SilentlyCon
     }
   }
 Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
-  Where-Object { $_.InstanceId -match '^USB\\(VID_22D9|VID_18D1)' -and ($_.Class -eq 'USBDevice' -or $_.Status -ne 'OK') } |
+  Where-Object { $_.InstanceId -match '^USB\\(VID_22D9|VID_18D1)' -and $_.InstanceId -notmatch 'PID_D001' -and ($_.Class -eq 'USBDevice' -or $_.Status -ne 'OK') } |
   ForEach-Object { pnputil.exe /restart-device $_.InstanceId | Out-Null }
 '@ | Set-Content -LiteralPath $fixScript -Encoding UTF8
         Write-Host "请在弹出的 Windows 管理员权限提示框中点击“是”以完成 USB 接口绑定..." -ForegroundColor Yellow

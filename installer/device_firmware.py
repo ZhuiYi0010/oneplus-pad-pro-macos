@@ -383,7 +383,7 @@ def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int]:
         gpu = nodes.get(parent, {})
         compatible = gpu.get("compatible", b"").split(b"\0")
         if "compatible" in gpu:
-            if b"qcom,adreno-gpu-gen7-9-1" not in compatible:
+            if not any(tag in compatible for tag in (b"qcom,adreno-gpu-gen7-9-1", b"qcom,adreno-43051401")):
                 continue
         elif parent.rsplit("/", 1)[-1].split("@")[0] not in ("gpu", "kgsl-3d0"):
             continue
@@ -593,7 +593,8 @@ def _extract_fdt_board_id_word(fdt_bytes: bytes | None) -> int | None:
                 return None
             if len(raw) < 4 or len(raw) % 4:
                 raise ValueError("触控 FDT 板号被截断")
-            return struct.unpack_from(">I", raw)[0]
+            word = struct.unpack_from(">I", raw)[0]
+            return word or None
     return None
 
 
@@ -1207,6 +1208,18 @@ def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
         dest,
         validator=None,
     )
+    dsp_dest = dest / "qcom/sm8650/Oneplus/caihong"
+    for r in search_roots:
+        if not r.is_dir():
+            continue
+        for stem in ("adsp", "adsp_dtb", "cdsp", "cdsp_dtb"):
+            for item in sorted(r.glob(f"{stem}.*")):
+                if item.is_file() and not (dsp_dest / item.name).exists():
+                    _copy_if_exists(item, dsp_dest / item.name, copied, dest)
+            mdt_src = dsp_dest / f"{stem}.mdt"
+            mbn_dst = dsp_dest / f"{stem}.mbn"
+            if mdt_src.is_file() and mdt_src.stat().st_size > 0 and not mbn_dst.exists():
+                _copy_if_exists(mdt_src, mbn_dst, copied, dest)
     tp_dir = fw / "tp"
     if tp_dir.is_dir():
         src_rank = 0 if source_name.startswith("odm") else 1
@@ -1658,12 +1671,15 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
                             dest,
                             validator=None,
                         )
-                        for item in sorted(image_dir.glob("adsp.*")):
-                            if item.is_file():
-                                _copy_if_exists(item, dest / "qcom/sm8650/Oneplus/caihong" / item.name, copied, dest)
-                        for item in sorted(image_dir.glob("cdsp.*")):
-                            if item.is_file():
-                                _copy_if_exists(item, dest / "qcom/sm8650/Oneplus/caihong" / item.name, copied, dest)
+                        dsp_dest = dest / "qcom/sm8650/Oneplus/caihong"
+                        for stem in ("adsp", "adsp_dtb", "cdsp", "cdsp_dtb"):
+                            for item in sorted(image_dir.glob(f"{stem}.*")):
+                                if item.is_file():
+                                    _copy_if_exists(item, dsp_dest / item.name, copied, dest)
+                            mdt_src = dsp_dest / f"{stem}.mdt"
+                            mbn_dst = dsp_dest / f"{stem}.mbn"
+                            if mdt_src.is_file() and mdt_src.stat().st_size > 0 and not mbn_dst.exists():
+                                _copy_if_exists(mdt_src, mbn_dst, copied, dest)
             except (OSError, subprocess.SubprocessError) as exc:
                 warnings.append(f"modem_{slot}: {exc}")
         else:
