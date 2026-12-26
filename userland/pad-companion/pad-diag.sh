@@ -72,6 +72,7 @@ ROTATE_LOCKED=$(read_default "org.opd2404.rotated" "Locked")
 OSK_MODE=$(read_default "org.opd2404.osk" "OskMode")
 POGO_MAC_MODS=$(read_sysctl "hw.opd2404_pogo_mac_mods")
 TORCH_PCT=$(read_sysctl "hw.opd2404_torch")
+NIGHT_SHIFT_K=$(read_sysctl "hw.opd2404_night_shift_kelvin")
 CRASHLOG_STATUS=$(read_sysctl "hw.opd2404_crashlog_status")
 
 [ -n "$PEN_STATUS" ] || PEN_STATUS="unavailable"
@@ -87,6 +88,7 @@ CRASHLOG_STATUS=$(read_sysctl "hw.opd2404_crashlog_status")
 [ -n "$OSK_MODE" ] || OSK_MODE="always"
 [ -n "$POGO_MAC_MODS" ] || POGO_MAC_MODS="unavailable"
 [ -n "$TORCH_PCT" ] || TORCH_PCT="unavailable"
+[ -n "$NIGHT_SHIFT_K" ] || NIGHT_SHIFT_K="unavailable"
 [ -n "$CRASHLOG_STATUS" ] || CRASHLOG_STATUS="unavailable"
 
 if [ "$JSON_MODE" -eq 1 ]; then
@@ -105,6 +107,7 @@ if [ "$JSON_MODE" -eq 1 ]; then
     printf '"osk_mode":"%s",' "$(json_escape "$OSK_MODE")"
     printf '"pogo_mac_mods":"%s",' "$(json_escape "$POGO_MAC_MODS")"
     printf '"torch_pct":"%s",' "$(json_escape "$TORCH_PCT")"
+    printf '"night_shift_kelvin":"%s",' "$(json_escape "$NIGHT_SHIFT_K")"
     printf '"crashlog_status":"%s"' "$(json_escape "$CRASHLOG_STATUS")"
     printf '}\n'
 else
@@ -121,5 +124,6 @@ else
     printf 'OSK Mode:            %s\n' "$OSK_MODE"
     printf 'Pogo Mac Modifiers:  %s\n' "$POGO_MAC_MODS"
     printf 'Rear Torch:          %s%%\n' "$TORCH_PCT"
+    printf 'Night Shift:         %s K\n' "$NIGHT_SHIFT_K"
     printf 'Crashlog Blackbox:   %s\n' "$CRASHLOG_STATUS"
 fi

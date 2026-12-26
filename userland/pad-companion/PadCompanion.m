@@ -1028,6 +1028,40 @@ static NSImage *PadCreateMenuBarIcon(void) {
                                                        @"Battery Charge Limit (Driver Update Required)")]];
     }
 
+    int nightShiftK = 0;
+    if (PadReadSysctlInt(OPD2404_SYSCTL_NIGHT_SHIFT_K, &nightShiftK)) {
+        int clampedK = opd2404_night_shift_clamp_kelvin(nightShiftK);
+        int bucketK = opd2404_night_shift_bucket_kelvin(clampedK);
+        NSString *nsTitle = (clampedK > 0)
+            ? [NSString stringWithFormat:PadL(@"夜览护眼（%dK）", @"Night Shift (%dK)"), clampedK]
+            : PadL(@"夜览护眼（已关闭）", @"Night Shift (Off)");
+        NSMenuItem *nsRoot = [[NSMenuItem alloc] initWithTitle:nsTitle action:nil keyEquivalent:@""];
+        NSMenu *nsSub = [[NSMenu alloc] initWithTitle:nsTitle];
+
+        static const int kNightPresets[4] = { 0, 4800, 3800, 3000 };
+        for (int i = 0; i < 4; ++i) {
+            int k = kNightPresets[i];
+            NSString *kTitle = nil;
+            if (k == 0) kTitle = PadL(@"关闭（标准色温）", @"Off (Standard)");
+            else if (k == 4800) kTitle = PadL(@"4800K（柔和暖色）", @"4800K (Mild Warm)");
+            else if (k == 3800) kTitle = PadL(@"3800K（舒适护眼）", @"3800K (Comfortable)");
+            else kTitle = PadL(@"3000K（深度暖色）", @"3000K (Deep Warm)");
+
+            NSMenuItem *kItem = [[NSMenuItem alloc] initWithTitle:kTitle
+                                                           action:@selector(actionSetNightShift:)
+                                                    keyEquivalent:@""];
+            kItem.target = self;
+            kItem.representedObject = @(k);
+            kItem.state = (bucketK == k) ? NSControlStateValueOn : NSControlStateValueOff;
+            [nsSub addItem:kItem];
+        }
+        nsRoot.submenu = nsSub;
+        [self.menu addItem:nsRoot];
+    } else {
+        [self.menu addItem:[self disabledInfoItem:PadL(@"夜览护眼（需新版显示驱动）",
+                                                       @"Night Shift (Display Driver Update Required)")]];
+    }
+
     [self.menu addItem:[self toggleItem:PadL(@"反转鼠标滚动方向", @"Reverse Mouse Scroll")
                                  action:@selector(actionToggleReverseMouse:)
                                 checked:_scrollCtx.reverseMouse]];
@@ -1496,6 +1530,17 @@ static NSImage *PadCreateMenuBarIcon(void) {
                   featureLabel:PadL(@"电池养护上限", @"Battery Charge Limit")];
 }
 
+- (void)actionSetNightShift:(id)sender {
+    NSMenuItem *item = [sender isKindOfClass:[NSMenuItem class]] ? (NSMenuItem *)sender : nil;
+    NSNumber *num = [item.representedObject isKindOfClass:[NSNumber class]] ? item.representedObject : nil;
+    if (!num) return;
+    int kelvin = num.intValue;
+    if (!opd2404_night_shift_is_valid_preset(kelvin)) return;
+    [self writeKernelIntSysctl:OPD2404_SYSCTL_NIGHT_SHIFT_K
+                         value:kelvin
+                  featureLabel:PadL(@"夜览护眼", @"Night Shift")];
+}
+
 - (void)actionToggleOskFocusMode:(id)sender {
     (void)sender;
     BOOL next = !PadOskFocusModeEnabled();
@@ -1589,6 +1634,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     BOOL hasTorch = PadReadSysctlInt("hw.opd2404_torch", &torchPct);
     int chargeLimitPct = 0;
     BOOL hasChargeLimit = PadReadSysctlInt(OPD2404_SYSCTL_CHARGE_LIMIT_PCT, &chargeLimitPct);
+    int nightShiftK = 0;
+    BOOL hasNightShift = PadReadSysctlInt(OPD2404_SYSCTL_NIGHT_SHIFT_K, &nightShiftK);
 
     const char *updStateStr = "unknown";
     if (self.lastUpdateState == PAD_UPDATE_STATE_UP_TO_DATE) updStateStr = "up_to_date";
@@ -1606,6 +1653,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [out appendFormat:@"OSK Mode: %@\n", PadOskFocusModeEnabled() ? @"focus" : @"always"];
     [out appendFormat:@"Pogo Mac Keys: %@\n", hasMacKeys ? (macKeysVal ? @"enabled" : @"disabled") : @"unavailable"];
     [out appendFormat:@"Charge Limit: %@\n", hasChargeLimit ? [NSString stringWithFormat:@"%d%%", chargeLimitPct] : @"unavailable"];
+    [out appendFormat:@"Night Shift: %@\n",
+                      hasNightShift ? (nightShiftK > 0 ? [NSString stringWithFormat:@"%dK", nightShiftK] : @"off") : @"unavailable"];
     [out appendFormat:@"Rear Torch: %@\n", hasTorch ? [NSString stringWithFormat:@"%d%%", torchPct] : @"unavailable"];
     [out appendFormat:@"Update Preflight: state=%s remote=%@ prerelease=%@\n\n",
                       updStateStr, self.lastCheckedTag ?: @"none", self.lastCheckedPrerelease ? @"yes" : @"no"];
