@@ -164,10 +164,30 @@ class FramedTransport:
                     self.on_progress(done_bytes, total_bytes)
                 except Exception as exc:
                     progress_error = exc
-        end_line = self._line()
-        if end_line != f"FEND {expected_seq}":
+        for _ in range(SERIAL_ARQ_RETRIES + 1):
+            end_line = self._line()
+            if end_line == f"FEND {expected_seq}":
+                break
+            fields = end_line.split()
+            if (expected_seq > 0 and len(fields) == 6 and fields[0] == "F"
+                    and fields[1].isdecimal() and int(fields[1]) == expected_seq - 1
+                    and fields[2] in ("Z", "R") and fields[3].isdecimal()
+                    and fields[4].isdecimal()):
+                wire_len = int(fields[4])
+                try:
+                    want_crc = int(fields[5], 16)
+                except ValueError:
+                    want_crc = -1
+                if 0 < wire_len <= max(frame_max, 65536) and want_crc >= 0:
+                    wire = self._read_exact(wire_len)
+                    if (zlib.crc32(wire) & 0xFFFFFFFF) == want_crc:
+                        _write(self.writer, f"OK {expected_seq - 1}\n".encode("ascii"))
+                        continue
             self.close()
             raise ConnectionError("备份分块结束标记不匹配")
+        else:
+            self.close()
+            raise ConnectionError("备份分块结束标记重试超限")
         return progress_error
 
     def _send_zready(self, payload, total_bytes: int, frame_max: int):
