@@ -11,7 +11,7 @@ Not a virtual machine, remote desktop, or emulator: the macOS XNU kernel runs di
 
 [简体中文](README.md) | **English**
 
-[Highlights](#highlights) · [Hardware Support](#hardware-support) · [Measured Benchmarks](#measured-benchmarks) · [Installation](#installation) · [FAQ](docs/FAQ.md) · [Changelog](CHANGELOG.md) · [How It Works](#how-it-works) · [Credits](#credits) · [License](#license)
+[Highlights](#highlights) · [Hardware Support](#hardware-support) · [Measured Benchmarks](#measured-benchmarks) · [Installation](#installation) · [FAQ](docs/FAQ.en.md) · [Changelog](CHANGELOG.md) · [How It Works](#how-it-works) · [Credits](#credits) · [License](#license)
 
 </div>
 
@@ -146,7 +146,7 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 ### Further Documentation & Building from Source
 
 - **Installation, Downgrade Prep, Dual-Boot & Restore**: [docs/INSTALL.en.md](docs/INSTALL.en.md) ([简体中文](docs/INSTALL.md))
-- **FAQ & Troubleshooting**: [docs/FAQ.md](docs/FAQ.md)
+- **FAQ & Troubleshooting**: [docs/FAQ.en.md](docs/FAQ.en.md) ([简体中文](docs/FAQ.md))
 - **AI Agent Install / Upgrade / Restore Contract**: [docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md)
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 - **Cross-Compilation Toolchain & Signing**: [toolchain/README.md](toolchain/README.md)

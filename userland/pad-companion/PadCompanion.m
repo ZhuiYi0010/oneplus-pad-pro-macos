@@ -951,6 +951,31 @@ static NSImage *PadCreateMenuBarIcon(void) {
                                  action:@selector(actionToggleOskFocusMode:)
                                 checked:PadOskFocusModeEnabled()]];
 
+    int macKeysVal = 0;
+    if (PadReadSysctlInt(OPD2404_SYSCTL_POGO_MAC_KEYS, &macKeysVal)) {
+        [self.menu addItem:[self toggleItem:PadL(@"磁吸键盘 Mac 键位归位（Command/Option）", @"Mac Keyboard Modifier Layout (Cmd/Opt)")
+                                     action:@selector(actionToggleMacKeys:)
+                                    checked:(macKeysVal != 0)]];
+    } else {
+        [self.menu addItem:[self disabledInfoItem:PadL(@"磁吸键盘 Mac 键位归位（需新版键盘驱动）",
+                                                       @"Mac Keyboard Layout (Driver Update Required)")]];
+    }
+
+    int autoMinHz = 0;
+    if (PadReadSysctlInt(OPD2404_SYSCTL_PANEL_AUTO_MIN, &autoMinHz)) {
+        BOOL idleDrop = opd2404_panel_idle_drop_is_enabled(autoMinHz);
+        NSString *hzTitle = idleDrop
+            ? [NSString stringWithFormat:PadL(@"屏幕空闲自适应降频（下限 %d Hz）", @"Adaptive Idle Refresh (Min %d Hz)"), autoMinHz]
+            : [NSString stringWithFormat:PadL(@"提笔防断触模式（锁定 ≥%d Hz）", @"Stylus Anti-Drop Mode (≥%d Hz)"),
+                                         autoMinHz > 0 ? autoMinHz : 120];
+        [self.menu addItem:[self toggleItem:hzTitle
+                                     action:@selector(actionToggleIdleDrop:)
+                                    checked:!idleDrop]];
+    } else {
+        [self.menu addItem:[self disabledInfoItem:PadL(@"提笔防断触 / 空闲降频（当前内核不支持）",
+                                                       @"Stylus Anti-Drop / Idle Refresh (Unsupported Kernel)")]];
+    }
+
     [self.menu addItem:[self toggleItem:PadL(@"反转鼠标滚动方向", @"Reverse Mouse Scroll")
                                  action:@selector(actionToggleReverseMouse:)
                                 checked:_scrollCtx.reverseMouse]];
@@ -1280,6 +1305,73 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self applyTorchPercent:num.intValue];
 }
 
+- (void)writeKernelIntSysctl:(const char *)key value:(int)val featureLabel:(NSString *)label {
+    if (!opd2404_sysctl_key_is_allowed_write(key)) return;
+    if (sysctlbyname(key, NULL, NULL, &val, sizeof(val)) == 0) {
+        [self rebuildMenu];
+        return;
+    }
+    int err = errno;
+    if (err == EPERM || err == EACCES) {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = [NSString stringWithFormat:
+            PadL(@"切换“%@”需要管理员权限", @"Administrator Privileges Required for %@"), label];
+        alert.informativeText = [NSString stringWithFormat:
+            PadL(@"修改内核参数 %s=%d 需要管理员授权。点击“授权并应用”立即生效，或在终端执行：\nsudo sysctl -w %s=%d",
+                 @"Updating kernel parameter %s=%d requires administrator privileges. Click Authorize to apply now, or run:\nsudo sysctl -w %s=%d"),
+            key, val, key, val];
+        [alert addButtonWithTitle:PadL(@"授权并应用", @"Authorize & Apply")];
+        [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            NSString *appleScript = [NSString stringWithFormat:
+                @"do shell script \"/usr/sbin/sysctl -w %s=%d\" with administrator privileges", key, val];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSTask *task = [[NSTask alloc] init];
+                task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+                task.arguments = @[@"-e", appleScript];
+                NSError *launchErr = nil;
+                if ([task launchAndReturnError:&launchErr]) {
+                    [task waitUntilExit];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self rebuildMenu];
+                });
+            });
+        }
+        return;
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *fail = [[NSAlert alloc] init];
+    fail.alertStyle = NSAlertStyleInformational;
+    fail.messageText = [NSString stringWithFormat:PadL(@"无法切换“%@”", @"Unable to Toggle %@"), label];
+    fail.informativeText = PadL(@"当前内核驱动未启用该控制接口，请更新至新版内核后重试。",
+                                @"This control interface is not active in the running kernel.");
+    [fail addButtonWithTitle:PadL(@"好", @"OK")];
+    [fail runModal];
+}
+
+- (void)actionToggleMacKeys:(id)sender {
+    (void)sender;
+    int cur = 0;
+    if (!PadReadSysctlInt(OPD2404_SYSCTL_POGO_MAC_KEYS, &cur)) return;
+    int next = opd2404_pogo_mac_keys_toggle_target(cur);
+    [self writeKernelIntSysctl:OPD2404_SYSCTL_POGO_MAC_KEYS
+                         value:next
+                  featureLabel:PadL(@"磁吸键盘 Mac 键位归位", @"Mac Keyboard Layout")];
+}
+
+- (void)actionToggleIdleDrop:(id)sender {
+    (void)sender;
+    int cur = 30;
+    if (!PadReadSysctlInt(OPD2404_SYSCTL_PANEL_AUTO_MIN, &cur)) return;
+    int next = opd2404_panel_idle_drop_toggle_target(cur);
+    [self writeKernelIntSysctl:OPD2404_SYSCTL_PANEL_AUTO_MIN
+                         value:next
+                  featureLabel:PadL(@"提笔防断触 / 空闲降频", @"Stylus Anti-Drop / Idle Refresh")];
+}
+
 - (void)actionToggleOskFocusMode:(id)sender {
     (void)sender;
     BOOL next = !PadOskFocusModeEnabled();
@@ -1353,7 +1445,43 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
     PadBatteryMetrics bat = PadReadBatteryMetrics();
     NSString *batLine = PadBatterySummaryText(&bat);
-    [out appendFormat:@"[Battery]\n%@\n\n", batLine ?: @"unavailable"];
+    PadChargerDetail chg = PadReadChargerDetail();
+    NSString *chgLine = PadChargerSummaryText(&bat, &chg);
+    [out appendFormat:@"[Battery]\n%@\n", batLine ?: @"unavailable"];
+    if (chgLine) {
+        [out appendFormat:@"%@\n", chgLine];
+    }
+    [out appendString:@"\n"];
+
+    int touchRotDeg = -1;
+    BOOL hasTouchRot = PadReadSysctlInt(OPD2404_SYSCTL_TOUCH_ROTATION, &touchRotDeg);
+    int panelHz = 0;
+    BOOL hasPanelHz = PadReadSysctlInt("hw.opd2404_panel_hz", &panelHz);
+    int autoMinHz = -1;
+    BOOL hasAutoMinHz = PadReadSysctlInt(OPD2404_SYSCTL_PANEL_AUTO_MIN, &autoMinHz);
+    int macKeysVal = -1;
+    BOOL hasMacKeys = PadReadSysctlInt(OPD2404_SYSCTL_POGO_MAC_KEYS, &macKeysVal);
+    int torchPct = 0;
+    BOOL hasTorch = PadReadSysctlInt("hw.opd2404_torch", &torchPct);
+
+    const char *updStateStr = "unknown";
+    if (self.lastUpdateState == PAD_UPDATE_STATE_UP_TO_DATE) updStateStr = "up_to_date";
+    else if (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE) updStateStr = "update_available";
+    else if (self.lastUpdateState == PAD_UPDATE_STATE_ERROR) updStateStr = "error";
+
+    [out appendString:@"[UX & Companion Summary]\n"];
+    [out appendFormat:@"Thermal Pressure: %@\n", PadThermalLabel()];
+    [out appendFormat:@"Low Power Mode: %@\n", [NSProcessInfo processInfo].lowPowerModeEnabled ? @"enabled" : @"disabled"];
+    [out appendFormat:@"Auto-Rotate Lock: %@\n", PadAutoRotateIsLocked() ? @"locked" : @"unlocked"];
+    [out appendFormat:@"Touch Rotation: %@\n", hasTouchRot ? [NSString stringWithFormat:@"%d deg", touchRotDeg] : @"unavailable"];
+    [out appendFormat:@"Panel Refresh: %@ (auto_min_hz=%@)\n",
+                      hasPanelHz ? [NSString stringWithFormat:@"%d Hz", panelHz] : @"unavailable",
+                      hasAutoMinHz ? [NSString stringWithFormat:@"%d", autoMinHz] : @"unavailable"];
+    [out appendFormat:@"OSK Mode: %@\n", PadOskFocusModeEnabled() ? @"focus" : @"always"];
+    [out appendFormat:@"Pogo Mac Keys: %@\n", hasMacKeys ? (macKeysVal ? @"enabled" : @"disabled") : @"unavailable"];
+    [out appendFormat:@"Rear Torch: %@\n", hasTorch ? [NSString stringWithFormat:@"%d%%", torchPct] : @"unavailable"];
+    [out appendFormat:@"Update Preflight: state=%s remote=%@ prerelease=%@\n\n",
+                      updStateStr, self.lastCheckedTag ?: @"none", self.lastCheckedPrerelease ? @"yes" : @"no"];
 
     static const char *const kDiagKeys[] = {
         "hw.opd2404_cpufreq_status",
@@ -1371,8 +1499,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [out appendFormat:@"[%s]\n%@\n\n", kDiagKeys[i], val ?: @"(unavailable)"];
     }
 
-    int torchPct = 0;
-    if (PadReadSysctlInt("hw.opd2404_torch", &torchPct)) {
+    if (hasTorch) {
         [out appendFormat:@"[hw.opd2404_torch]\n%d%%\n\n", torchPct];
     }
 
