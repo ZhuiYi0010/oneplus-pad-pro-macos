@@ -260,26 +260,65 @@ class Wave9ParallelWizardDownloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tablet_setup.checked_layout(info, dual_v2, "reinstall")
 
-        # 触控向导 welcome 对纯 macOS 布局开放 can_upgrade / can_reinstall，对普通双系统仍关闭
+        # 触控向导 welcome 与 select_action 对纯 macOS 布局放行 upgrade / reinstall，对普通双系统仍阻断
         out_pure = io.StringIO()
         ctrl_pure = wizard_controller.WizardController(
             out_pure,
-            device_info=lambda: dict(info, android_gib=layout.MIN_PURE_MACOS_ANDROID_GIB, pure_macos_layout=True),
+            device_info=lambda: dict(info, android_gib=layout.MIN_PURE_MACOS_ANDROID_GIB, macos_gib=195, pure_macos_layout=True),
             host_marker=self.tmp / "h1", beat=Mock(),
+            runner=lambda *_a, **_kw: __import__("types").SimpleNamespace(stdout=""),
         )
         ctrl_pure.handle({"event": "ready"})
         w_pure = json.loads(out_pure.getvalue().splitlines()[-1])
         self.assertEqual((w_pure["can_upgrade"], w_pure["can_reinstall"]), (1, 1))
+        ctrl_pure.handle({"event": "select_action", "action": "upgrade"})
+        self.assertEqual(json.loads(out_pure.getvalue().splitlines()[-1])["screen"], "network")
+        ctrl_pure.handle({"event": "back"})
+        ctrl_pure.handle({"event": "select_action", "action": "reinstall"})
+        self.assertEqual(json.loads(out_pure.getvalue().splitlines()[-1])["screen"], "network")
 
         out_dual = io.StringIO()
         ctrl_dual = wizard_controller.WizardController(
             out_dual,
-            device_info=lambda: dict(info, android_gib=64),
+            device_info=lambda: dict(info, android_gib=64, macos_gib=135),
             host_marker=self.tmp / "h2", beat=Mock(),
+            runner=lambda *_a, **_kw: __import__("types").SimpleNamespace(stdout=""),
         )
         ctrl_dual.handle({"event": "ready"})
         w_dual = json.loads(out_dual.getvalue().splitlines()[-1])
         self.assertEqual((w_dual["can_upgrade"], w_dual["can_reinstall"]), (0, 0))
+        with patch.object(tablet_setup, "disk_lock_status", return_value="readonly"):
+            ctrl_dual.handle({"event": "select_action", "action": "upgrade"})
+            self.assertEqual(json.loads(out_dual.getvalue().splitlines()[-1])["code"], "ota_snapshot")
+
+        # 写前预检 _unlock：纯 macOS 布局允许 metadata_blank 升级/重装，普通双系统仍拒绝
+        for action in ("upgrade", "reinstall"):
+            rt_pure = tablet_setup.TabletRuntime()
+            rt_pure.action = action
+            rt_pure.slot = "a"
+            rt_pure.before = pure_v2
+            rt_pure.device = dict(info)
+            rt_pure.initial_gpt = (pure_v2.primary, pure_v2.backup)
+            rt_pure.writable = True
+            rt_pure.metadata_erased = False
+            rt_pure.disk = Mock()
+            rt_pure.disk.read_gpt.return_value = rt_pure.initial_gpt
+            with patch.object(rt_pure, "info", return_value=dict(info)):
+                rt_pure._unlock()
+
+            rt_dual = tablet_setup.TabletRuntime()
+            rt_dual.action = action
+            rt_dual.slot = "a"
+            rt_dual.before = dual_v2
+            rt_dual.device = dict(info)
+            rt_dual.initial_gpt = (dual_v2.primary, dual_v2.backup)
+            rt_dual.writable = True
+            rt_dual.metadata_erased = False
+            rt_dual.disk = Mock()
+            rt_dual.disk.read_gpt.return_value = rt_dual.initial_gpt
+            with patch.object(rt_dual, "info", return_value=dict(info)):
+                with self.assertRaises(ValueError):
+                    rt_dual._unlock()
 
     def test_r3_d04_install_pending_allows_wizard_probe_and_keeps_lock_on_failed_repair(self):
         from installer import boot_slot

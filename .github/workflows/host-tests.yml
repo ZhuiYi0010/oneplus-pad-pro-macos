@@ -62,6 +62,7 @@ jobs:
           EOF
           g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ - <<'EOF'
           #include "boot/stage0/handoff.h"
+          #include "boot/stage0/stage0_fdt.h"
           #include "boot/guard/boot_guard.h"
           #include "boot/picker_ui.h"
           #include "boot/handoff_policy.h"
@@ -115,6 +116,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install Python test dependencies
+        run: python -m pip install --no-cache-dir cryptography
       - name: Run Windows cp1252 strict core installer tests
         shell: pwsh
         run: |

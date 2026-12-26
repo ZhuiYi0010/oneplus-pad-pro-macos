@@ -517,7 +517,11 @@ class WizardController:
                 if self.action == "install" and self.kind == "stock":
                     self.storage()
                 elif self.kind == "installed_v2" and self.action in ("upgrade", "reinstall", "restore"):
-                    if self._ota_blocked(allow_blank_restore=(self.action == "restore")):
+                    allow_blank = (
+                        self.action == "restore"
+                        or (self.action in ("upgrade", "reinstall") and self._is_pure_macos_installed())
+                    )
+                    if self._ota_blocked(allow_blank_restore=allow_blank):
                         return
                     self.android, self.macos = self.info["android_gib"], self.info["macos_gib"]
                     self.pure_macos = False

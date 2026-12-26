@@ -1823,16 +1823,17 @@ class TabletRuntime:
 
     def _unlock(self):
         current = self.info(allow_erased_metadata=self.metadata_erased)
-        allow_blank_restore = bool(
-            self.action == "restore"
-            and layout.detect_layout(self.before) == "installed_v2"
+        allow_blank_metadata = bool(
+            layout.detect_layout(self.before) == "installed_v2"
             and current.get("ota_unknown_reason") == "metadata_blank"
             and not current.get("ota_snapshot_pending")
+            and (self.action == "restore"
+                 or (self.action in ("upgrade", "reinstall") and is_pure_macos_layout(self.before)))
         )
         executor._preflight(
             current,
             expected_slot=self.slot,
-            allow_erased_metadata=(self.metadata_erased or allow_blank_restore),
+            allow_erased_metadata=(self.metadata_erased or allow_blank_metadata),
         )
         for field in ("serial", "source_model", "project_id", "android_api", "os_version", "wifi_sha256", "firmware_sha256"):
             if self.device.get(field) != current.get(field):
