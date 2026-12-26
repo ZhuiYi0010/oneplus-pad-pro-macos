@@ -128,20 +128,21 @@ class TouchWizardTests(unittest.TestCase):
 
     def test_locked_requires_explicit_erase(self):
         self.controller.probe.side_effect = f2fs_shrink.F2fsMetadataLockedError("locked")
-        storage = self.start()
-        self.assertEqual((storage["screen"], storage["f2fs_locked"], storage["keep_android"]),
-                         ("storage", 1, 0))
-        self.send("confirm")
-        self.assertEqual(self.send("next_storage", keep_android=0)["code"], "f2fs_locked")
-        self.execute.assert_not_called()
-        self.send("back")
-        self.send("select_action", action="install")
-        self.send("set_storage", keep_android=0, android_gib=storage["android_gib"])
-        self.send("next_storage", keep_android=0)
-        self.assertEqual(self.send("join_wifi", ssid="Guest")["keep_android"], 0)
-        self.execute.assert_not_called()
-        self.send("confirm")
-        self.assertIs(self.execute.call_args.args[0]["erase_userdata"], True)
+        with patch.object(tablet_setup, "disk_lock_status", return_value="readonly"):
+            storage = self.start()
+            self.assertEqual((storage["screen"], storage["f2fs_locked"], storage["keep_android"]),
+                             ("storage", 1, 0))
+            self.send("confirm")
+            self.assertEqual(self.send("next_storage", keep_android=0)["code"], "f2fs_locked")
+            self.execute.assert_not_called()
+            self.send("back")
+            self.send("select_action", action="install")
+            self.send("set_storage", keep_android=0, android_gib=storage["android_gib"])
+            self.send("next_storage", keep_android=0)
+            self.assertEqual(self.send("join_wifi", ssid="Guest")["keep_android"], 0)
+            self.execute.assert_not_called()
+            self.send("confirm")
+            self.assertIs(self.execute.call_args.args[0]["erase_userdata"], True)
 
     def test_upgrade_restore_and_back(self):
         self.info.update(layout="installed_v2", android_gib=64, macos_gib=120)

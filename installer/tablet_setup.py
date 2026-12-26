@@ -450,6 +450,11 @@ def device_info(*, allow_erased_metadata: bool = False):
                 ram_gib=baseline.ram_class(int(ram[1]) << 10) if ram else 0)
 
 
+def _sync_fs():
+    if hasattr(os, "sync"):
+        os.sync()
+
+
 def plan_install_layout(table, data_gib=None, android_gib=None, *, pure_macos=False):
     if layout.detect_layout(table) != "stock":
         raise ValueError("首次安装需要原厂布局")
@@ -473,8 +478,12 @@ def checked_layout(info, table, action, data_gib=None, android_gib=None, *, pure
     executor._preflight(info, allow_erased_metadata=allow_blank_restore)
     if action not in ACTIONS:
         raise ValueError("未知操作")
-    if pure_macos and action != "install":
-        raise ValueError("纯 macOS 单系统布局仅适用于首次安装")
+    if pure_macos:
+        if action != "install":
+            raise ValueError("纯 macOS 单系统布局仅适用于首次安装")
+        if android_gib is not None and android_gib != layout.MIN_PURE_MACOS_ANDROID_GIB:
+            raise ValueError("纯 macOS 单系统布局不支持自定义 Android 分区大小")
+        android_gib = None
     if data_gib is not None and (action != "install" or type(data_gib) is not int
                                  or data_gib < layout.CFG["min_data_gib"]):
         raise ValueError("首次安装的 Data 分区至少需要 32 GiB")
@@ -589,7 +598,7 @@ def recover_install_gpt(expected):
     """Explicitly confirmed GPT repair only. Never erase or hook boot here."""
     disk = LocalDisk()
     with work_lock(RUN):
-        boot_slot.check_restart(RUN)
+        boot_slot.check_restart(RUN, allow_install_pending=True)
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("提交前磁盘必须只读")
         before, target, record = read_interrupted_install(disk, disk.query(), disk.read_gpt())
@@ -605,7 +614,7 @@ def recover_install_gpt(expected):
                 raise ValueError("提交前设备发生变化")
             executor._apply(disk, before, target, mixed_only=True)
         finally:
-            os.sync()
+            _sync_fs()
             _run("blockdev", "--setro", DISK)
             if _run("blockdev", "--getro", DISK) != "1":
                 raise RuntimeError("修复后磁盘只读锁回读失败")
@@ -797,7 +806,7 @@ class LocalDisk:
             src = Path(tmp) / "restore.json"
             atomic_write(src, json.dumps(record, sort_keys=True).encode())
             _run("mcopy", "-o", "-i", node, src, RESTORE_RECEIPT)
-            os.sync()
+            _sync_fs()
             saved = Path(tmp) / "readback.json"
             _run("mcopy", "-i", node, RESTORE_RECEIPT, saved)
             if saved.read_bytes() != src.read_bytes():
@@ -1524,7 +1533,7 @@ class TabletRuntime:
     def _lock_read_only(self):
         try:
             if self.writable:
-                os.sync()
+                _sync_fs()
                 _run("blockdev", "--setro", DISK)
                 if _run("blockdev", "--getro", DISK) != "1":
                     raise RuntimeError("磁盘只读锁回读失败")
@@ -1535,6 +1544,11 @@ class TabletRuntime:
                 undo = undo_directory()
                 if undo is None or (undo / "exported").is_file():
                     boot_slot.clear_reboot_block(root=RUN)
+                if (getattr(self, "_rollback_clean", False)
+                        and (undo is None or (undo / "exported").is_file())
+                        and not (RUN / boot_slot.REBOOT_BLOCK).exists()):
+                    boot_slot.clear_install_pending(root=RUN)
+                    self._rollback_clean = False
         except Exception as exc:
             self.read_only = False
             self.lock_failure = str(exc)
@@ -1586,7 +1600,7 @@ class TabletRuntime:
     def reboot(self, mode):
         with work_lock(RUN):
             self.check_reboot()
-            os.sync()
+            _sync_fs()
             if mode == "fastboot":
                 _run("reboot-bootloader")
             else:
@@ -1643,6 +1657,7 @@ class TabletRuntime:
         self.prepared = {}
         self.fw_blobs = None
         self.lock_failure = None
+        self._rollback_clean = False
         self.failure = None
         self.read_only = None
         if isinstance(self.disk, LocalDisk):
@@ -1762,9 +1777,11 @@ class TabletRuntime:
                         raise ValueError("平板触控、图形、视频或无线固件与在线检查记录不一致")
                     if device_firmware.wifi_digest(files) != expected:
                         raise ValueError("平板选用的无线固件与本次预缩容记录不一致")
-        self.release = self.work / "release"
+        # 将发布包下载目录放在会话外受控缓存（RUN/release-cache/v<ver>），以便 Wi-Fi 下载中断后跨会话按 Range 续传并经 SHA-256 核验复用。
+        safe_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", str(params.get("version") or "unknown"))
+        self.release = (RUN / "release-cache" / f"v{safe_ver}") if params.get("wifi_ssid") else (self.work / "release")
         self.cache = self.work / "apple"
-        self.release.mkdir(parents=True)
+        self.release.mkdir(parents=True, exist_ok=True)
         self.cache.mkdir()
 
     def _needs_hardware(self):
@@ -2158,6 +2175,11 @@ class TabletRuntime:
                         atomic_write(retained / "install-state.json",
                                      (opts["work"] / "install-state.json").read_bytes())
                     raise RuntimeError(f"请勿重启，先用 export-undo 导出 {retained}。{exc}") from exc
+                raise
+            except Exception:
+                # 升级失败但已干净回滚（未保留 upgrade-undo 且无紧急阻断锁），待只读回锁核验通过后清除 install-pending。
+                if not retained.is_dir() and not (RUN / boot_slot.REBOOT_BLOCK).exists():
+                    self._rollback_clean = True
                 raise
             if retained.is_dir():
                 self._drop_undo()

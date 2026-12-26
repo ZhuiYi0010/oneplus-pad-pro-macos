@@ -125,7 +125,8 @@ class FramedTransport:
                     retries = 0
                     _write(self.writer, f"OK {seq}\n".encode("ascii"))
                     continue
-                if seq != expected_seq or raw_len <= 0 or done_bytes + raw_len > total_bytes:
+                max_raw_frame = max(frame_max, 256 << 10)
+                if seq != expected_seq or raw_len <= 0 or raw_len > max_raw_frame or done_bytes + raw_len > total_bytes:
                     raise ValueError("帧序号或长度不匹配")
                 wire = self._read_exact(wire_len)
                 if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
@@ -133,7 +134,7 @@ class FramedTransport:
                 if mode == "Z":
                     decomp = zlib.decompressobj()
                     raw_chunk = decomp.decompress(wire, raw_len + 1)
-                    if not decomp.eof or decomp.unconsumed_tail or len(raw_chunk) != raw_len:
+                    if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw_chunk) != raw_len:
                         raise ValueError("解压长度不匹配")
                 else:
                     raw_chunk = wire

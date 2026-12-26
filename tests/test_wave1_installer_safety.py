@@ -67,6 +67,7 @@ class RebootBlockAndEmergencyHoldTests(unittest.TestCase):
         rt = tablet_setup.TabletRuntime()
         rt.writable = True
         with patch.object(tablet_setup, "RUN", self.run_dir), \
+                patch.object(tablet_setup.os, "sync", create=True), \
                 patch.object(boot_slot, "HOLD_PATH", self.run_dir / "installer-hold"), \
                 patch.object(tablet_setup, "_run", side_effect=RuntimeError("setro failed")):
             with self.assertRaises(RuntimeError):

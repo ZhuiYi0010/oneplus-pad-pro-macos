@@ -583,7 +583,7 @@ static void render_confirm(void)
                       g_st.auto_login, 1, COL_SUCCESS);
 
         snprintf(line, sizeof(line), "%s：%s", L("时区", "Time Zone"),
-                 g_st.time_zone[0] ? g_st.time_zone : "Asia/Shanghai");
+                 g_st.time_zone[0] ? g_st.time_zone : (g_st.lang == UI_LANG_EN ? "UTC" : "Asia/Shanghai"));
         draw_card_btn("btn_tz", 1230, 984, 1480, 132, line,
                       L("轻触切换独立时区（不随语言强制变更）", "Tap to switch timezone independently"),
                       0, 1, COL_ACCENT);
@@ -592,13 +592,17 @@ static void render_confirm(void)
     if (is_seed && g_st.active_field != FIELD_NONE) {
         render_virtual_keyboard();
     } else {
+        int pass_empty = (is_seed && g_st.pass_edited && g_st.account_pass[0] == '\0');
         draw_text_px(sx(320), sy(is_seed ? 1210 : 1220), sx(2680),
-                     !pass_match && is_seed
-                         ? L("两次输入的管理员密码不一致，请核对后再确认开始写入",
-                             "Admin password and confirmation do not match")
-                         : L("先另存个人数据和原厂备份。向导的临时记录重启后失效，请勿断电。",
-                             "Back up files and stock images separately. Temporary logs expire on reboot. Keep power connected."),
-                     0, (!pass_match && is_seed) ? COL_DANGER : COL_AMBER, COL_BG);
+                     pass_empty
+                         ? L("管理员密码不能为空，请输入密码并确认后再开始写入",
+                             "Admin password cannot be empty; enter and confirm a password")
+                         : (!pass_match && is_seed
+                             ? L("两次输入的管理员密码不一致，请核对后再确认开始写入",
+                                 "Admin password and confirmation do not match")
+                             : L("先另存个人数据和原厂备份。向导的临时记录重启后失效，请勿断电。",
+                                 "Back up files and stock images separately. Temporary logs expire on reboot. Keep power connected.")),
+                     0, ((pass_empty || !pass_match) && is_seed) ? COL_DANGER : COL_AMBER, COL_BG);
 
         draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回修改", "Back"), 0, 1);
         draw_pill_btn("btn_confirm", 1980, 1880, 780, 108,
@@ -1095,7 +1099,8 @@ static void activate_button(const char *id)
     if (strcmp(id, "btn_confirm") == 0) {
         const char *lang_code = (g_st.lang == UI_LANG_ZH) ? "zh-Hans" : "en";
         int is_seed = (strcmp(g_st.action, "install") == 0 || strcmp(g_st.action, "reinstall") == 0);
-        if (is_seed && strcmp(g_st.account_pass, g_st.account_pass_confirm) != 0) {
+        if (is_seed && (strcmp(g_st.account_pass, g_st.account_pass_confirm) != 0 ||
+                        (g_st.pass_edited && g_st.account_pass[0] == '\0'))) {
             render_all();
             return;
         }
@@ -1107,10 +1112,13 @@ static void activate_button(const char *id)
         g_st.confirm_armed = 0;
         g_st.active_field = FIELD_NONE;
         if (is_seed) {
+            const char *disp_tz = g_st.time_zone[0]
+                ? g_st.time_zone
+                : (g_st.lang == UI_LANG_EN ? "UTC" : "Asia/Shanghai");
             json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
             json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
-            if (g_st.tz_edited) {
-                json_escape(g_st.time_zone[0] ? g_st.time_zone : "Asia/Shanghai", e3, sizeof(e3));
+            if (g_st.tz_edited || g_st.lang == UI_LANG_EN) {
+                json_escape(disp_tz, e3, sizeof(e3));
                 snprintf(buf, sizeof(buf),
                          "{\"event\":\"confirm\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d,\"language\":\"%s\",\"time_zone\":\"%.63s\"}",
                          e1, e2, g_st.auto_login, lang_code, e3);
@@ -1140,8 +1148,10 @@ static void activate_button(const char *id)
             dst = g_st.account_user; cap = sizeof(g_st.account_user);
             if (cap > 32U) cap = 32U;
         } else if (g_st.active_field == FIELD_PASS) {
+            g_st.pass_edited = 1;
             dst = g_st.account_pass; cap = sizeof(g_st.account_pass);
         } else if (g_st.active_field == FIELD_PASS_CONFIRM) {
+            g_st.pass_edited = 1;
             dst = g_st.account_pass_confirm; cap = sizeof(g_st.account_pass_confirm);
         }
         size_t len = strlen(dst);
@@ -1390,9 +1400,22 @@ struct ev_dev {
     int primary_slot;
     int active_mask;
     int multi_cancel;
-    int last_x, last_y, touch_down;
+    int last_x, last_y, down_x, down_y, touch_down;
     long long down_ms;
 };
+
+static int point_hits_button(int x, int y, const char *id)
+{
+    for (int i = 0; i < g_btn_count; ++i) {
+        if (!g_btns[i].enabled) continue;
+        if (strcmp(g_btns[i].id, id) == 0 &&
+            x >= g_btns[i].x && x < g_btns[i].x + g_btns[i].w &&
+            y >= g_btns[i].y && y < g_btns[i].y + g_btns[i].h) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static long long mono_ms(void)
 {
@@ -1451,6 +1474,8 @@ static void reset_touch_state(struct ev_dev *d)
     d->primary_slot = -1;
     d->multi_cancel = 0;
     d->touch_down = 0;
+    d->down_x = -1;
+    d->down_y = -1;
 }
 #endif
 
@@ -1587,10 +1612,12 @@ int main(int argc, char **argv)
                         } else if (ev.code == ABS_MT_POSITION_X || ev.code == ABS_X) {
                             if (ev.code == ABS_X || d->primary_slot < 0 || d->cur_slot == d->primary_slot) {
                                 d->last_x = (int)((long long)(ev.value - d->min_x) * g_cv.w / (d->max_x - d->min_x));
+                                if (d->touch_down && d->down_x < 0) d->down_x = d->last_x;
                             }
                         } else if (ev.code == ABS_MT_POSITION_Y || ev.code == ABS_Y) {
                             if (ev.code == ABS_Y || d->primary_slot < 0 || d->cur_slot == d->primary_slot) {
                                 d->last_y = (int)((long long)(ev.value - d->min_y) * g_cv.h / (d->max_y - d->min_y));
+                                if (d->touch_down && d->down_y < 0) d->down_y = d->last_y;
                             }
                         } else if (ev.code == ABS_MT_TRACKING_ID) {
                             int bit = (d->cur_slot >= 0 && d->cur_slot < MAX_MT_SLOTS) ? (1 << d->cur_slot) : 1;
@@ -1599,6 +1626,8 @@ int main(int argc, char **argv)
                                     d->primary_slot = d->cur_slot;
                                     d->multi_cancel = 0;
                                     d->touch_down = 1;
+                                    d->down_x = -1;
+                                    d->down_y = -1;
                                     d->down_ms = mono_ms();
                                 } else if (d->cur_slot != d->primary_slot) {
                                     d->multi_cancel = 1;
@@ -1608,10 +1637,14 @@ int main(int argc, char **argv)
                                 d->active_mask &= ~bit;
                                 if (d->active_mask == 0) {
                                     int fire = d->touch_down && !d->multi_cancel && d->last_x >= 0 && d->last_y >= 0;
+                                    int start_x = d->down_x >= 0 ? d->down_x : d->last_x;
+                                    int start_y = d->down_y >= 0 ? d->down_y : d->last_y;
                                     long long held = mono_ms() - d->down_ms;
                                     reset_touch_state(d);
                                     if (fire) {
-                                        if (held >= 1200LL && g_st.screen == SCREEN_CONFIRM) {
+                                        if (held >= 1200LL && g_st.screen == SCREEN_CONFIRM &&
+                                            point_hits_button(start_x, start_y, "btn_confirm") &&
+                                            point_hits_button(d->last_x, d->last_y, "btn_confirm")) {
                                             g_st.confirm_armed = 1;
                                         }
                                         handle_tap_px(d->last_x, d->last_y);

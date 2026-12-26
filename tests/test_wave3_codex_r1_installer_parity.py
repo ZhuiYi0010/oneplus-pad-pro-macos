@@ -84,7 +84,7 @@ class CodexR1InstallerParityTests(unittest.TestCase):
         self.assertIn("invalid reserve map count", dxe)
         self.assertIn("failed reading reserve map entry", dxe)
         self.assertIn("unsupported /reserved-memory cell widths", dxe)
-        self.assertIn('AsciiStrCmp (StatusProp, "disabled") == 0', dxe)
+        self.assertIn('AsciiStrnCmp (StatusProp, "disabled", 8) == 0', dxe)
         self.assertIn("(PropLen % StrideBytes) != 0", dxe)
 
     def test_wsl2_worktree_git_env_helper(self):

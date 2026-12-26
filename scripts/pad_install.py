@@ -65,7 +65,12 @@ _STAGE_DESCRIPTIONS = {
 
 
 def _log(message: str) -> None:
-    print(message, flush=True)
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = str(message).encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, flush=True)
 
 
 def _is_tty(stream=None) -> bool:
@@ -374,8 +379,11 @@ def _host_device_lock_dir(serial: str, cache_dir: Path | None = None) -> Path:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(serial or "").strip())
     if not safe:
         raise ValueError("缺少有效设备序列号，无法建立主机互斥锁")
-    base = Path(cache_dir) if cache_dir is not None else ROOT / ".cache/pad-installer"
-    return base / "locks" / safe
+    # 同一设备使用独立于 --cache-dir 的固定锁目录，防止跨缓存目录并发操作同一平板。
+    _ = cache_dir
+    override = os.environ.get("PAD_INSTALLER_LOCK_DIR", "").strip()
+    base = Path(override) if override else ROOT / ".cache/pad-installer/locks"
+    return base / safe
 
 
 @contextmanager
@@ -633,7 +641,8 @@ def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
                     has_online = True
                     break
         if not has_online:
-            _try_recover_idle_ram_installer(serial)
+            with host_device_lock(serial):
+                _try_recover_idle_ram_installer(serial)
 
     def query(*command):
         return _tool("adb", adb, serial, *command)
@@ -692,7 +701,7 @@ def plan_bootstrap(args, info):
     wizard = args.mode == "tablet-wizard"
     if args.action not in tablet_setup.ACTIONS:
         raise ValueError("未知操作")
-    if args.action == "install" and not wizard:
+    if args.action in ("install", "reinstall") and not wizard:
         seed_check = dict(
             user=args.account_user,
             password=args.account_password,
@@ -708,8 +717,8 @@ def plan_bootstrap(args, info):
         macos_seed.normalize_settings(seed_check)
     if args.action == "restore" and args.keep_android_data:
         raise ValueError("恢复原厂布局需要清空数据")
-    if args.action == "upgrade" and args.erase_userdata:
-        raise ValueError("升级不允许清空 Android 数据")
+    if args.action in ("upgrade", "reinstall") and args.erase_userdata:
+        raise ValueError("升级或仅重装 macOS 不允许清空 Android 数据")
     erase = args.action == "restore" or args.erase_userdata
     if args.android_gib is not None and (args.action != "install" or
                                          args.android_gib < layout.CFG["min_android_gib"]):
@@ -762,6 +771,10 @@ def plan_bootstrap(args, info):
             steps.append("根镜像传输、解密或校验中断时暂存区可能已写入，需保留外部备份")
             steps.append("平板下载并校验根镜像" if wifi else "通过 USB 分块写入并校验根镜像")
             steps.append("组装根镜像和 Data 卷，提交分区表及双系统引导")
+        elif args.action == "reinstall":
+            steps.append("保留 Android 数据，清除并重装 macOS 系统与数据卷（现有 macOS 个人数据将被覆盖）")
+            steps.append("平板下载并校验根镜像" if wifi else "通过 USB 分块写入并校验根镜像")
+            steps.append("重建 macOS 根镜像、Data 卷、ESP 与双系统引导")
         else:
             steps.append("保留上一版 EFI，更新引导并保留数据卷")
     steps.append("校验写入结果并锁定磁盘")
@@ -2162,12 +2175,15 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                 print("此模式在缩容前仅核验离线套件，Apple 输入、真实预链接和最终插件大小需在平板下载后核验。")
         if args.mode == "tablet-wizard" or plan["wifi"]:
             print("向导和联网交接仅在可读取原厂分区时导出电脑备份，请核对本次打印的目录。")
+    elif args.action == "reinstall":
+        print("警告：仅重装 macOS 会保留 Android 数据，但会清除并覆盖现有 macOS 系统与 Data 个人数据，请先独立备份。")
     for index, step in enumerate(plan["steps"], 1):
         print(f"{index}. {step}")
     if args.dry_run:
         print("只读预览完成")
         return plan
-    if not args.yes and confirm("确认继续？[y/N] ").strip().lower() not in ("y", "yes"):
+    prompt = "确认清除并重装 macOS？[y/N] " if args.action == "reinstall" else "确认继续？[y/N] "
+    if not args.yes and confirm(prompt).strip().lower() not in ("y", "yes"):
         print("已取消")
         return plan
     with host_device_lock(serial, cache_dir=getattr(args, "cache_dir", None)):
@@ -2183,7 +2199,7 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
                   keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
                   android_gib=plan["android_gib"], data_gib=plan["data_gib"],
                   host_utc=int(time.time()))
-    if args.action == "install":
+    if args.action in ("install", "reinstall"):
         params.update(account_user=args.account_user, account_password=args.account_password,
                       auto_login=not args.no_auto_login)
         if not plan["wifi"] and args.wifi_ssid:
@@ -2198,7 +2214,7 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
         if psk is None and not args.yes:
             psk = getpass.getpass("Wi-Fi 密码（开放网络留空）  ")
         tablet_setup.wifi_config(ssid, psk, security=getattr(args, "wifi_security", None))
-        if args.action == "install":
+        if args.action in ("install", "reinstall"):
             macos_seed.format_wifi_profile(ssid, psk, getattr(args, "wifi_security", None))
         params.update(wifi_ssid=ssid, wifi_psk=psk, proxy=args.tablet_proxy,
                       ipsw=args.ipsw, release_base=args.release_base)
@@ -2206,7 +2222,7 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
             params["wifi_security"] = args.wifi_security
     digest, uploads = _cache_inputs(args, plan)
     plan["image_digest"] = digest
-    if args.mode == "host-usb" and args.action == "install":
+    if args.mode == "host-usb" and args.action in ("install", "reinstall"):
         params["root_uploads"] = {
             name: {"size": path.stat().st_size, "sha256": sha}
             for path, name, sha in uploads if name.endswith((".aea", ".raw.dmg"))
@@ -2409,21 +2425,29 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
                     post_info = json.loads(channel.command("info"))
             safe_to_reboot = (
                 isinstance(post_info, dict)
-                and post_info.get("disk_lock", "readonly") == "readonly"
-                and not post_info.get("rollback_pending")
-                and not post_info.get("install_pending")
-                and not post_info.get("reboot_blocked")
+                and post_info.get("disk_lock") == "readonly"
+                and isinstance(post_info.get("rollback_pending"), bool)
+                and not post_info["rollback_pending"]
+                and isinstance(post_info.get("install_pending"), bool)
+                and not post_info["install_pending"]
+                and isinstance(post_info.get("reboot_blocked"), bool)
+                and not post_info["reboot_blocked"]
             )
             if not safe_to_reboot:
                 _log("  -> 警告：平板当前处于紧急恢复保护态（回滚挂起 / 写盘未完结 / 磁盘只读未确认），已禁止自动重启；请保持供电与 USB 连接，切勿强制重启，先运行 export-undo 或核实分区表状态。")
             else:
                 auto_rebooted = False
+                reboot_failed = False
                 if isinstance(channel, (usb_transport.WindowsSerialTransport, usb_transport.PosixSerialTransport)):
-                    with suppress(Exception):
+                    try:
                         channel.command("reboot normal")
                         auto_rebooted = True
+                    except Exception:
+                        reboot_failed = True
                 if auto_rebooted:
                     _log("  -> 提示：平板内置闪存已锁定为只读保护状态，并已自动通知平板安全重启回到原厂系统。")
+                elif reboot_failed:
+                    _log("  -> 警告：平板内置闪存已锁定为只读保护状态，但自动重启命令未成功确认；请先核实平板状态后再决定是否重启。")
                 else:
                     _log("  -> 提示：平板内置闪存已锁定为只读保护状态；若平板仍停留在内存安装环境，同时长按「电源键 + 音量上键」10~12 秒即可重启回到 Android。")
             raise

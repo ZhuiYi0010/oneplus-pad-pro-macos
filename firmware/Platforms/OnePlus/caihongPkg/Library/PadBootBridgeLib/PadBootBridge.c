@@ -195,6 +195,13 @@ PadBootBridgeReadGuard (OUT struct boot_guard *Guard)
   if (AllSlotsReadFailed (&mDisk)) {
     return mDisk.SlotReadErr[0];
   }
+  // 当两槽均未解码出有效记录且任一槽发生 I/O 读取异常时，不得伪装成全零初始状态，必须返回错误暂停自动引导。
+  if (EFI_ERROR (mDisk.SlotReadErr[0])) {
+    return mDisk.SlotReadErr[0];
+  }
+  if (EFI_ERROR (mDisk.SlotReadErr[1])) {
+    return mDisk.SlotReadErr[1];
+  }
   return EFI_SUCCESS;
 }
 

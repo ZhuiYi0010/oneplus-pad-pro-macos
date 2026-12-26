@@ -279,7 +279,8 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
                         if ack:
                             ack(f"OK {seq}")
                         continue
-                    if seq != expected_seq or not (0 < raw_len <= remaining):
+                    max_raw_frame = max(flow_window, 1 << 20)
+                    if seq != expected_seq or not (0 < raw_len <= min(remaining, max_raw_frame)):
                         raise ValueError("上传帧序号或长度异常")
                     wire = _read_exact_server(reader, wire_len, timeout=min(8.0, idle_timeout))
                     if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
@@ -287,7 +288,7 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
                     if mode == "Z":
                         decomp = zlib.decompressobj()
                         chunk = decomp.decompress(wire, raw_len + 1)
-                        if not decomp.eof or decomp.unconsumed_tail or len(chunk) != raw_len:
+                        if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(chunk) != raw_len:
                             raise ValueError("上传帧解压长度不符")
                     else:
                         chunk = wire

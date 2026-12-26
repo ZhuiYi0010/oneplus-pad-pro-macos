@@ -62,7 +62,7 @@ WIFI_PROFILE = WIFI_PROFILE_DIR + "/profile"
 SYSTEM_PREFS = "Library/Preferences/SystemConfiguration/preferences.plist"
 MIGRATION_UNBLOCK_PLIST = "Library/LaunchDaemons/org.opd2404.migration-unblock.plist"
 PAD_COMPANION_APP_LINK = "Applications/PadCompanion.app"
-PAD_COMPANION_APP_TARGET = "/private/var/ngpu/Library/Application Support/PadCompanion/PadCompanion.app"
+PAD_COMPANION_APP_TARGET = "/private/var/ngpu/Applications/PadCompanion.app"
 IMMUTABLE_PATHS = frozenset({SETUP, "private/var/db/.AppleSetupDone"})
 SYMLINK = 0o120755
 KCPASSWORD_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
@@ -264,10 +264,15 @@ def generate_seed_entries(settings, originals=None, *, now=None):
             "DidSeeApplePaySetup": True,
         }, mode=0o444)
         yield home + "/.skipbuddy", b"", 0o600, 501, 20
-        # 升级后账户迁移守护进程挂起超时自救放行：等待 45 秒若仍阻塞登录则补写完成标记并终止卡死助手。
+        # 升级后账户迁移守护进程挂起超时自救放行：按系统版本隔离标记，仅在确认迁移进程实际启动且连续 45 秒停滞后才恢复。
         migration_script = (
-            "marker=/private/var/db/.opd2404-migration-unblocked; "
+            "ver=$(sw_vers -buildVersion 2>/dev/null || echo unknown); "
+            "marker=/private/var/db/.opd2404-migration-unblocked-$ver; "
             "[ -f \"$marker\" ] && exit 0; "
+            "seen=0; w=0; while [ \"$w\" -lt 15 ]; do "
+            "if pgrep -x 'Setup Assistant' >/dev/null 2>&1 || pgrep -x mbusersetupd >/dev/null 2>&1; then seen=1; break; fi; "
+            "sleep 1; w=$((w+1)); done; "
+            "if [ \"$seen\" -eq 1 ]; then "
             "i=0; while [ \"$i\" -lt 45 ]; do "
             "pgrep -x 'Setup Assistant' >/dev/null 2>&1 || pgrep -x mbusersetupd >/dev/null 2>&1 || break; "
             "sleep 1; i=$((i+1)); done; "
@@ -275,10 +280,10 @@ def generate_seed_entries(settings, originals=None, *, now=None):
             "touch /private/var/db/.AppleSetupDone 2>/dev/null || true; "
             "pkill -x mbusersetupd 2>/dev/null || true; "
             "pkill -x 'Setup Assistant' 2>/dev/null || true; "
+            "fi; touch \"$marker\" 2>/dev/null || true; "
             "fi; "
             "chflags uchg /private/var/db/.AppleSetupDone "
-            "'/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist' 2>/dev/null || true; "
-            "touch \"$marker\" 2>/dev/null || true"
+            "'/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist' 2>/dev/null || true"
         )
         migration_daemon = {
             "Label": "org.opd2404.migration-unblock",
@@ -523,7 +528,7 @@ def seed_mounted_data(data_mount, os_mount, settings=None, *, apply_ownership=No
             copy_tree(user_template / part, home, replace_files=True, apply_ownership=ownership, owner=(501, 20))
 
     # 链接替换前只读取需要合并的记录，避免在 Linux 上解析指向 macOS 的绝对链接。
-    paths = [STAFF, ADMIN, DISABLED, DISABLED_USER, LOGIN, KEYBOARD_TYPE, SETUP, UPDATE, GLOBAL]
+    paths = [STAFF, ADMIN, DISABLED, DISABLED_USER, LOGIN, KEYBOARD_TYPE, SETUP, UPDATE, GLOBAL, SYSTEM_PREFS]
     paths.extend(f"Users/{settings['user']}/{name}" for name in (GLOBAL, HITOOLBOX, ACCESS))
     paths.extend(p.relative_to(data).as_posix() for p in _checked_path(data, USERS).glob("*.plist"))
     originals = {}
