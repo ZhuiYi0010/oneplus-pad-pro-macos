@@ -5,6 +5,10 @@
 
 ---
 
+## v0.6.59
+
+- 达成 Round 5 双引擎（Gemini × Codex）正式双签 Conditional Go 后完成最终收官打磨：补齐 Clang 24 严格告警下的拔电 Clamshell 运行时断言，彻底清理变更日志字符格式并纳入自动化卫生门禁测试。
+- 为免 `sudo` 硬件诊断脚本 `pad-diag.sh` 新增 `--check` 简洁健康自检模式，并同步全部 6 份中英文核心文档与最新实装特性零漂移对齐。
 ## v0.6.58
 
 - 全面清零 Round 4 双引擎审查全部 8 项发现（含唯一 P1）：修正 PadDpuColor.inc 夜览硬件矩阵成员访问为 product.m.q[row * 3 + col] 并改用 __int128 保留 Q32.32 64 位定点精度，补齐夜览色温切换主动触发 PCC 硬件矩阵刷新与真实 g++ -std=c++17 编译运行时回归测试；补齐 PadPmicGlink.cpp 电量原始值 <= 10000 上界校验与 PadSc8547.cpp 独立本次/上次充电峰值功率隔离，过滤状态栏冷启 `battery` 空历史显示。
