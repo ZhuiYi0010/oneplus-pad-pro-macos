@@ -590,11 +590,6 @@ class _WindowsPort(io.RawIOBase):
         if not ok:
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def set_timeout(self, seconds: float) -> float:
-        prev = self.timeout
-        self.timeout = max(0.05, float(seconds))
-        return prev
-
     def readable(self):
         return True
 
@@ -660,7 +655,7 @@ class AdbTransport(FramedTransport):
                 self.process.wait()
 
 
-def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120):
+def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120, *, on_status=None):
     if transport not in ("auto", "serial", "adb"):
         raise ValueError("未知 USB 传输方式")
     if transport == "adb" and not serial:
@@ -670,6 +665,7 @@ def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120)
     adapter = WindowsSerialTransport if windows else PosixSerialTransport
     deadline = time.monotonic() + timeout
     last = None
+    announced_port = None
     while True:
         try:
             if transport != "adb":
@@ -680,11 +676,15 @@ def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120)
                 if len(ports) > 1:
                     raise RuntimeError("发现多个安装器，请指定串口")
                 if ports:
-                    return adapter(ports[0], timeout)
+                    chosen = ports[0]
+                    if on_status and chosen != announced_port:
+                        announced_port = chosen
+                        on_status(chosen)
+                    return adapter(chosen, timeout)
             if transport == "adb" or (transport == "auto" and serial and not port):
                 return AdbTransport(serial, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             last = exc
         if time.monotonic() >= deadline:
             raise TimeoutError("等待平板安装器超时") from last
-        time.sleep(0.5)
+        time.sleep(0.25)

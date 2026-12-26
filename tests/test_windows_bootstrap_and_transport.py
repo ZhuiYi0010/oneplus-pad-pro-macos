@@ -272,6 +272,28 @@ class ProtocolTests(TemporaryCase):
         self.assertFalse(t.is_alive())
         self.assertFalse(srv_errs)
 
+    def test_windows_port_invokes_win32_set_comm_timeouts(self):
+        # 防止 _WindowsPort.set_timeout 被遮蔽导致未调用 SetCommTimeouts 而令 ReadFile 阻塞凑满 1 MiB 缓冲
+        calls = []
+        fake_k32 = MagicMock()
+        fake_k32.CreateFileW.return_value = 0x1234
+        fake_k32.SetupComm.side_effect = lambda _h, iq, oq: (calls.append(("SetupComm", iq, oq)), 1)[1]
+        fake_k32.GetCommState.return_value = 1
+        fake_k32.SetCommState.side_effect = lambda *_a: (calls.append(("SetCommState",)), 1)[1]
+        fake_k32.SetCommTimeouts.side_effect = lambda _h, tp: (calls.append(("SetCommTimeouts", tuple(tp))), 1)[1]
+        fake_k32.CloseHandle.return_value = 1
+
+        with patch.object(usb_transport.ctypes, "WinDLL", return_value=fake_k32):
+            wp = usb_transport._WindowsPort("COM7", 120)
+            try:
+                wp.set_timeout(3.0)
+            finally:
+                wp.close()
+        timeout_calls = [c for c in calls if c[0] == "SetCommTimeouts"]
+        self.assertEqual(len(timeout_calls), 2)
+        self.assertEqual(timeout_calls[0][1], (0xFFFFFFFF, 0xFFFFFFFF, 120000, 0, 120000))
+        self.assertEqual(timeout_calls[1][1], (0xFFFFFFFF, 0xFFFFFFFF, 3000, 0, 3000))
+
 
 class ImageTests(TemporaryCase):
     def test_extract_and_clone_overlay(self):

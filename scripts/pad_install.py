@@ -2164,21 +2164,42 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         _log("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")
         return plan
     request = json.dumps(params, separators=(",", ":"))
-    _log("  -> 正在等待平板内存安装器就绪并建立 USB 传输通道（约需 10~25 秒）...")
+    _log("  -> [连接 1/4] 正在等待平板内存系统启动并枚举 USB 串口（通常约 8~15 秒）...")
     with ExitStack() as conn_stack:
-        with _ActivityHeartbeat("正在等待平板内存系统上线并建立 USB 连接"):
+        detected_port_holder = {"port": None}
+
+        def _on_port_detected(port_name: str) -> None:
+            detected_port_holder["port"] = port_name
+
+        with _ActivityHeartbeat("正在等待平板内存安装器 USB 串口上线"):
             try:
-                channel = conn_stack.enter_context(
-                    transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120)
-                )
+                accepts_status = False
+                with suppress(TypeError, ValueError):
+                    sig_p = inspect.signature(transport_factory).parameters
+                    accepts_status = "on_status" in sig_p
+                tf_kwargs = dict(transport=args.transport, port=args.port, serial=serial, timeout=90)
+                if accepts_status:
+                    tf_kwargs["on_status"] = _on_port_detected
+                channel = conn_stack.enter_context(transport_factory(**tf_kwargs))
             except TimeoutError as exc:
                 hint = _diagnose_installer_timeout(serial, fastboot)
                 if hint:
                     raise TimeoutError(f"{exc}{hint}") from exc
                 raise
-            if channel.command("ping") != "pong":
+        port_note = f" ({detected_port_holder['port']})" if detected_port_holder["port"] else ""
+        _log(f"  -> [连接 2/4] 已打开平板 USB 传输通道{port_note}，正在发送协议握手 (ping)...")
+        with _ActivityHeartbeat("正在等待平板安装服务响应握手"):
+            prev_ping_to = channel._set_io_timeout(15.0) if hasattr(channel, "_set_io_timeout") else None
+            try:
+                pong = channel.command("ping")
+            finally:
+                if prev_ping_to is not None:
+                    channel._set_io_timeout(prev_ping_to)
+            if pong != "pong":
                 raise ValueError("无法连接平板安装器")
-        live = json.loads(channel.command("info"))
+        _log("  -> [连接 3/4] 协议握手通过，正在读取并核对平板实时硬件信息、槽位与 OTA 状态...")
+        with _ActivityHeartbeat("正在读取平板实时硬件与分区状态"):
+            live = json.loads(channel.command("info"))
         if (live.get("model") and live["model"] != plan["info"]["model"]) or not baseline.supported_soc(live.get("soc")):
             raise ValueError("平板型号或 SoC 与预检不一致")
         if live.get("serial") != serial:
@@ -2190,7 +2211,8 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
         if live.get("ota_snapshot_pending"):
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
-        _log(f"  -> 已连接平板内存安装器（序列号 {serial}，活动槽 {slot.upper()} 核验通过）。")
+        batt_disp = f"，实时电量 {live['battery_percent']}%" if live.get("battery_percent") is not None else ""
+        _log(f"  -> [连接 4/4] 已连接平板内存安装器（序列号 {serial}，活动槽 {slot.upper()} 核验通过{batt_disp}）。")
         if plan["wifi"]:
             params["host_utc"] = int(time.time())
             _log("[5/6] 正在向平板交接 Wi-Fi 网络与安装配置...")
