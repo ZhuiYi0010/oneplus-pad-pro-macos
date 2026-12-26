@@ -107,7 +107,7 @@ Please read https://raw.githubusercontent.com/xin1104/oneplus-pad-pro-macos/main
 - **OnePlus Pad Pro (`OPD2404`)** 256 GB or 512 GB (**12 GB or 16 GB RAM**) with an unlocked bootloader; global **OnePlus Pad 2 (`OPD2403`)** has experimental recognition with automatic model and project-ID verification in the installer
 - A host computer (Windows, macOS, or Linux — no Linux host required) with Google Platform-Tools (`fastboot` / `adb`) and a reliable USB-C cable
 - Internet-connected Wi-Fi: the tablet downloads ~13 GiB of macOS system files directly from Apple's official servers plus ~140 MiB of board drivers from this repository's GitHub Releases
-- Charger: flashing is blocked below **30%** battery when unplugged (or below **15%** when plugged in); see [docs/INSTALL.md](docs/INSTALL.md) for full details
+- Charger: flashing is blocked below **30%** battery when unplugged (or below **15%** when plugged in); see [docs/INSTALL.en.md](docs/INSTALL.en.md) for full details
 - `installer.img` from this repository's [**Releases**](https://github.com/xin1104/oneplus-pad-pro-macos/releases)
 
 > **Choosing an Installation Method**:
@@ -145,7 +145,7 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 
 ### Further Documentation & Building from Source
 
-- **Installation, Downgrade Prep, Dual-Boot & Restore**: [docs/INSTALL.md](docs/INSTALL.md)
+- **Installation, Downgrade Prep, Dual-Boot & Restore**: [docs/INSTALL.en.md](docs/INSTALL.en.md) ([简体中文](docs/INSTALL.md))
 - **FAQ & Troubleshooting**: [docs/FAQ.md](docs/FAQ.md)
 - **AI Agent Install / Upgrade / Restore Contract**: [docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md)
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)
