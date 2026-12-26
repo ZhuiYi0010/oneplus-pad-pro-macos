@@ -385,7 +385,7 @@ DisarmWatchdog (VOID)
   }
 }
 
-STATIC BOOLEAN
+STATIC BOOLEAN __attribute__((unused))
 ArmWatchdog (UINTN Bark, UINTN Bite)
 {
   UINTN State = 0;
@@ -1899,6 +1899,12 @@ PrepareWatchedHandoff (VOID)
     MicroSecondDelay (27000000ULL);
     DEBUG ((DEBUG_ERROR, "OPD2404-PROBE: watchdog expiry unobserved, falling back to firmware reset\n"));
   }
+#elif PAD_DESKTOP_RELEASE
+  DisarmWatchdog ();
+  LogEntryTreeMemory ();
+  LogAppsSmmuStream (0x60);
+  ReadPadUfsBoot ();
+  return EFI_SUCCESS;
 #else
   if (RefreshWatchdog () || ArmWatchdog (PAD_WDT_BARK_MS, PAD_WDT_BITE_MS)) {
     DEBUG ((DEBUG_WARN, "OPD2404-PROBE: watchdog stays armed across ExitBootServices\n"));
@@ -2052,9 +2058,11 @@ ProbeExitBootServices (EFI_EVENT Event, VOID *Context)
     }
   }
 #endif
-  gBS->SetTimer (mDeadline, TimerCancel, 0);
-  gBS->CloseEvent (mDeadline);
-  mDeadline = NULL;
+  if (mDeadline != NULL) {
+    gBS->SetTimer (mDeadline, TimerCancel, 0);
+    gBS->CloseEvent (mDeadline);
+    mDeadline = NULL;
+  }
 }
 
 EFI_STATUS EFIAPI
@@ -2084,6 +2092,7 @@ PadProbeResetEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     return Status;
   }
 
+#if !PAD_DESKTOP_RELEASE
   Status = gBS->SetTimer (mDeadline, TimerRelative, PAD_DEADLINE_SECONDS * 10000000ULL);
   if (EFI_ERROR (Status)) {
     gBS->CloseEvent (ExitEvent);
@@ -2092,6 +2101,7 @@ PadProbeResetEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
   }
 
   DEBUG ((DEBUG_WARN, "OPD2404-PROBE: firmware cold-reset deadline armed for %u seconds\n", PAD_DEADLINE_SECONDS));
+#endif
 #if PAD_PROBE_UFS_FAT
   EFI_EVENT HandoffEvent;
   Status = gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, SaveHandoffLog, NULL, &mPadHandoff, &HandoffEvent);
@@ -2154,7 +2164,7 @@ PadProbeResetEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
   RegisterExceptionReset ();
 #endif
 #if PAD_PROBE_HANDOFF_WATCHDOG
-#if PAD_PROBE_HANDOFF_WATCHDOG == 1 || PAD_DISPLAY_HANDOFF
+#if (PAD_PROBE_HANDOFF_WATCHDOG == 1 && !PAD_DESKTOP_RELEASE) || PAD_DISPLAY_HANDOFF
   if (ArmWatchdog (PAD_WDT_BARK_MS, PAD_WDT_BITE_MS)) {
     DEBUG ((DEBUG_WARN, "OPD2404-PROBE: watchdog armed in DXE before UFS and kernel loading\n"));
   }

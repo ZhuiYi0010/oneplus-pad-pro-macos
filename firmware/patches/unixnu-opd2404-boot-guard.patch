@@ -1,20 +1,77 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git UniXNUPkg/Library/UniXNULib/Boot.c UniXNUPkg/Library/UniXNULib/Boot.c
+index 4b1e737..c066144 100755
+--- a/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -6,6 +6,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include <Library/PadBootBridgeLib.h>
+ 
+ #include <Guid/Fdt.h>
+ #include <Protocol/UniXNULoader.h>
+@@ -117,6 +118,12 @@ UniXNUBootEntry (
+ 
+   UniXNULog ("boot: entry '%a' (%s)", (Entry->Id != NULL) ? Entry->Id : "?", Entry->Title);
+ 
++  if (pad_id_equal (Entry->Id, "android")) {
++    return PadBootBridgeRequestAndroidAndReset ();
++  }
++  if (pad_id_equal (Entry->Id, "fastboot")) {
++    return PadBootBridgeRequestFastbootAndReset ();
++  }
+   if (Entry->KextConfigError) {
+     UniXNULog ("kext: invalid entry configuration; boot refused");
+     return EFI_INVALID_PARAMETER;
+@@ -199,6 +206,10 @@ UniXNUBootEntry (
+   UniXNULog ("boot: starting %s", Entry->Path);
+   ExitData     = NULL;
+   ExitDataSize = 0;
++  if (Entry->Type == UniXNUEntryLinux && pad_id_equal (Entry->Id, "linux")) {
++    PadBootBridgeRecordLinuxAttempt ();
++  }
++  PadBootBridgeWatchdogKick ();
+   Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
+   UniXNULog ("boot: %s returned %r", Entry->Path, Status);
+   if (ExitData != NULL) {
+diff --git UniXNUPkg/Library/UniXNULib/Internal.h UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220..d9ebb4c 100644
+--- a/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -21,6 +21,7 @@
+ #include <Library/UefiLib.h>
+ #include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Protocol/GraphicsOutput.h>
++#include <Library/PadUiPicker.h>
+ #include <Protocol/UniXNUMenuPlugin.h>
+ #include <Protocol/UniXNULoader.h>
+ #include <Protocol/LoadedImage.h>
+@@ -548,6 +549,8 @@ typedef struct {
+   CHAR16                          Info[96];         ///< Injection summary line.
+   CHAR16                          Notice[96];       ///< Result of the last boot attempt.
+   CHAR16                          SourceHint[96];   ///< Cached config source label for footer.
++  CONST UNIXNU_CONFIG             *PadMenu;
++  enum picker_notice_id           PadNotice;
+ } UNIXNU_UI;
+ 
+ /**
+diff --git UniXNUPkg/Library/UniXNULib/Main.c UniXNUPkg/Library/UniXNULib/Main.c
+index c54a57a..f7821af 100755
 --- a/UniXNUPkg/Library/UniXNULib/Main.c
 +++ b/UniXNUPkg/Library/UniXNULib/Main.c
 @@ -6,6 +6,7 @@
  **/
-
+ 
  #include "Internal.h"
 +#include <Library/PadBootBridgeLib.h>
-
+ 
  #include <Protocol/SerialIo.h>
-
-@@ -44,6 +45,69 @@
-     Size = AsciiStrLen (Line);
-     mSerial->Write (mSerial, &Size, Line);
+ 
+@@ -46,6 +47,70 @@ UniXNULog (
    }
-+}
-+
+ }
+ 
 +STATIC VOID EFIAPI
 +PadMenuTick (EFI_EVENT Event, VOID *Context)
 +{
@@ -43,10 +100,11 @@
 +  for (Index = 0; Index < Config->EntryCount; ++Index) {
 +    UNIXNU_ENTRY *Entry = &Config->Entries[Index];
 +    Ids[Index] = Entry->Id;
-+    if (Index < 32 && (pad_id_equal (Entry->Id, "fastboot") ||
++    if (Index < 32 && !pad_id_equal (Entry->Id, "android") &&
++        (pad_id_equal (Entry->Id, "fastboot") ||
 +                       pad_id_equal (Entry->Id, "shutdown") || pad_id_equal (Entry->Id, "reset") ||
 +                       (Entry->Type == UniXNUEntryAction &&
-+                        (Entry->Action == UniXNUActionShutdown || Entry->Action == UniXNUActionReset)))) {
++         (Entry->Action == UniXNUActionShutdown || Entry->Action == UniXNUActionReset)))) {
 +      UtilMask |= 1U << Index;
 +    }
 +    if (Entry->Type == UniXNUEntryXnu) {
@@ -76,17 +134,19 @@
 +    UnicodeSPrint (Ui->Notice, sizeof (Ui->Notice), L"%a", Notice);
 +  }
 +  return EFI_SUCCESS;
- }
-
++}
++
  EFI_STATUS
-@@ -61,12 +125,21 @@
+ EFIAPI
+ UniXNURun (
+@@ -61,12 +126,21 @@ UniXNURun (
    BOOLEAN          Countdown;
    UNIXNU_ENTRY         *Entry;
    UNIXNU_ENTRY         BootCopy;
 +  struct stage0_record Record;
 +  CONST struct stage0_record *Handoff;
 +  EFI_EVENT        PadTimer;
-
+ 
    //
    // A boot manager waits for people; the 5 minute BDS watchdog does not.
    //
@@ -101,10 +161,10 @@
    UniXNULog (
      "UniXNU %a starting as %a, firmware %s rev 0x%x",
      UNIXNU_VERSION_STRING,
-@@ -106,7 +179,14 @@
+@@ -106,7 +180,14 @@ UniXNURun (
    UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
    UniXNUInjectAcpi (&Config, &Stats);
-
+ 
 +  PadBootBridgeWatchdogKick ();
 +  PadBootBridgeInit ();
 +  PadBootBridgeClearLauncher ();
@@ -113,13 +173,13 @@
 +  if (EFI_ERROR (Status)) {
 +    return Status;
 +  }
-
+ 
    UnicodeSPrint (
      Ui.Info,
-@@ -118,8 +198,18 @@
+@@ -118,8 +199,18 @@ UniXNURun (
      (UINT32)Stats.AcpiInstalled
      );
-
+ 
 +  // 菜单及确认对话框可无限等待。启动系统前停止定时器。
 +  Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, PadMenuTick, NULL, &PadTimer);
 +  if (EFI_ERROR (Status)) {
@@ -135,10 +195,10 @@
      Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
      Entry  = &Config.Entries[Index];
      BootCopy = *Entry;
-@@ -154,10 +244,16 @@
+@@ -154,10 +245,16 @@ UniXNURun (
        continue;
      }
-
+ 
 +    gBS->SetTimer (PadTimer, TimerCancel, 0);
 +    PadBootBridgeWatchdogKick ();
      Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
@@ -149,112 +209,26 @@
 +    Config.FallbackTimeout = MAX_UINTN;
 +    Ui.PadNotice = pad_id_equal (Entry->Id, "fastboot") ?
 +                   PICKER_NOTICE_FASTBOOT_FAILED : PICKER_NOTICE_PAUSED_GENERIC;
-
+ 
      //
      // The payload returned or failed: back to the menu, without the
---- a/UniXNUPkg/Library/UniXNULib/Boot.c
-+++ b/UniXNUPkg/Library/UniXNULib/Boot.c
-@@ -6,6 +6,7 @@
- **/
-
- #include "Internal.h"
-+#include <Library/PadBootBridgeLib.h>
-
- #include <Guid/Fdt.h>
- #include <Protocol/UniXNULoader.h>
-@@ -117,6 +118,12 @@
-
-   UniXNULog ("boot: entry '%a' (%s)", (Entry->Id != NULL) ? Entry->Id : "?", Entry->Title);
-
-+  if (pad_id_equal (Entry->Id, "android")) {
-+    return PadBootBridgeRequestAndroidAndReset ();
-+  }
-+  if (pad_id_equal (Entry->Id, "fastboot")) {
-+    return PadBootBridgeRequestFastbootAndReset ();
-+  }
-   if (Entry->KextConfigError) {
-     UniXNULog ("kext: invalid entry configuration; boot refused");
-     return EFI_INVALID_PARAMETER;
-@@ -199,6 +206,10 @@
-   UniXNULog ("boot: starting %s", Entry->Path);
-   ExitData     = NULL;
-   ExitDataSize = 0;
-+  if (Entry->Type == UniXNUEntryLinux && pad_id_equal (Entry->Id, "linux")) {
-+    PadBootBridgeRecordLinuxAttempt ();
-+  }
-+  PadBootBridgeWatchdogKick ();
-   Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
-   UniXNULog ("boot: %s returned %r", Entry->Path, Status);
-   if (ExitData != NULL) {
---- a/UniXNUPkg/Library/UniXNULib/Internal.h
-+++ b/UniXNUPkg/Library/UniXNULib/Internal.h
-@@ -21,6 +21,7 @@
- #include <Library/UefiLib.h>
- #include <Library/UefiRuntimeServicesTableLib.h>
- #include <Protocol/GraphicsOutput.h>
-+#include <Library/PadUiPicker.h>
- #include <Protocol/UniXNUMenuPlugin.h>
- #include <Protocol/UniXNULoader.h>
- #include <Protocol/LoadedImage.h>
-@@ -548,6 +549,8 @@
-   CHAR16                          Info[96];         ///< Injection summary line.
-   CHAR16                          Notice[96];       ///< Result of the last boot attempt.
-   CHAR16                          SourceHint[96];   ///< Cached config source label for footer.
-+  CONST UNIXNU_CONFIG             *PadMenu;
-+  enum picker_notice_id           PadNotice;
- } UNIXNU_UI;
-
- /**
---- a/UniXNUPkg/Library/UniXNULib/Ui.c
-+++ b/UniXNUPkg/Library/UniXNULib/Ui.c
-@@ -724,6 +724,13 @@
-   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
-   CHAR16                         Line[128];
-
-+  if (Ui->PadMenu == Config && PadUiPickerIsActive ()) {
-+    CHAR8 Title[128];
-+    AsciiSPrint (Title, sizeof (Title), "%s", Config->Title);
-+    PadUiPickerDrawFrame (Title, Ui->PadNotice);
-+    return;
-+  }
-+
-   if (Ui->Mode == UniXNUUiText) {
-     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
-     gST->ConOut->ClearScreen (gST->ConOut);
-@@ -845,6 +852,19 @@
-   CONST CHAR16                   *Tag;
-   CHAR16                         Line[160];
-
-+  if (Ui->PadMenu == Config && PadUiPickerIsActive ()) {
-+    if (Index == PadUiPickerLangSlot ()) {
-+      PadUiPickerDrawSlot ((UINT32)Index, NULL, NULL, Selected);
-+    } else if (Index < Config->EntryCount) {
-+      CHAR8 Title[128];
-+      Entry = &Config->Entries[Index];
-+      AsciiSPrint (Title, sizeof (Title), "%s", Entry->Title);
-+      PadUiPickerDrawSlot ((UINT32)Index, Entry->Type == UniXNUEntryXnu ? "macos" : Entry->Id,
-+                           Title, Selected);
-+    }
-+    return;
-+  }
-+
-   if (Index >= Ui->VisibleRows) {
-     return;
-   }
+diff --git UniXNUPkg/Library/UniXNULib/Menu.c UniXNUPkg/Library/UniXNULib/Menu.c
+index e3e4619..7c4ec80 100755
 --- a/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -12,6 +12,7 @@
+@@ -12,6 +12,8 @@
  **/
-
+ 
  #include "Internal.h"
++#include <Library/PadBootBridgeLib.h>
 +#include <Protocol/AbsolutePointer.h>
-
+ 
  #define TICK_MS             100
  #define DEFAULT_ROTATE_SEC  2
-@@ -68,6 +69,13 @@
+@@ -68,6 +70,13 @@ DrawCountdown (
  {
    CHAR16  Line[128];
-
+ 
 +  if (Ui->PadMenu == Config && PadUiPickerIsActive ()) {
 +    CHAR8 Title[128];
 +    AsciiSPrint (Title, sizeof (Title), "%s", Config->Entries[Config->DefaultIndex].Title);
@@ -265,7 +239,7 @@
    if (RemainingMs >= 0) {
      UnicodeSPrint (
        Line,
-@@ -92,7 +100,12 @@
+@@ -92,7 +101,13 @@ UniXNUMenuRun (
  {
    EFI_STATUS     Status;
    EFI_EVENT      Timer;
@@ -274,15 +248,16 @@
 +  EFI_ABSOLUTE_POINTER_PROTOCOL *Touch = NULL;
 +  UINTN          TouchEvent = MAX_UINTN;
 +  BOOLEAN        TouchDown = FALSE;
++  BOOLEAN        HwKeys;
 +  BOOLEAN        Cards;
 +  BOOLEAN        Activate;
    UINTN          EventCount;
    UINTN          Signaled;
    EFI_INPUT_KEY  Key;
-@@ -107,9 +120,16 @@
+@@ -107,9 +122,17 @@ UniXNUMenuRun (
    INTN           LastShownSecond;
    UINTN          Count;
-
+ 
 -  Count    = Config->EntryCount;
 +  Cards = Ui->PadMenu == Config && PadUiPickerIsActive ();
 +  Count = Cards ? PadUiPickerSlotCount () : Config->EntryCount;
@@ -294,14 +269,15 @@
 +                Touch->Mode->AbsoluteMaxY <= Touch->Mode->AbsoluteMinY)) {
 +    Touch = NULL;
 +  }
-+  HasInput = (CountInputDevices () > 0) || (Touch != NULL);
-
++  HwKeys   = PadBootBridgeKeysInit ();
++  HasInput = (CountInputDevices () > 0) || (Touch != NULL) || HwKeys;
+ 
    if (!Countdown) {
      RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
-@@ -129,14 +149,18 @@
+@@ -129,14 +152,18 @@ UniXNUMenuRun (
      UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
    }
-
+ 
 -  UniXNUUiDrawStatus (
 -    Ui,
 -    1,
@@ -323,12 +299,12 @@
 +      UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
 +    }
    }
-
+ 
    UniXNULog (
-@@ -167,6 +191,11 @@
+@@ -167,6 +194,11 @@ UniXNUMenuRun (
      Events[EventCount++] = gST->ConIn->WaitForKey;
    }
-
+ 
 +  if (Touch != NULL) {
 +    TouchEvent = EventCount;
 +    Events[EventCount++] = Touch->WaitForInput;
@@ -337,15 +313,18 @@
    UserActive      = FALSE;
    RotateAccum     = 0;
    LastShownSecond = -2;
-@@ -183,6 +212,7 @@
+@@ -183,8 +215,9 @@ UniXNUMenuRun (
        break;
      }
-
+ 
 +    Activate = FALSE;
      Previous = Selected;
-     if (Signaled == 0) {
+-    if (Signaled == 0) {
++    if (Signaled == 0 && !(HwKeys && PadBootBridgePollKey (&Key))) {
        if (RemainingMs > 0) {
-@@ -201,6 +231,35 @@
+         RemainingMs -= TICK_MS;
+         if (RemainingMs <= 0) {
+@@ -201,8 +234,37 @@ UniXNUMenuRun (
            Selected    = (Selected + 1) % Count;
          }
        }
@@ -379,11 +358,14 @@
 +      Selected = (UINTN)Hit;
 +      Activate = (Tap == PICKER_TAP_ACTIVATE || Tap == PICKER_TAP_LANG);
      } else {
-       if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-      if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++      if (Signaled != 0 && EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
          continue;
-@@ -217,23 +276,36 @@
        }
-
+ 
+@@ -217,23 +279,36 @@ UniXNUMenuRun (
+       }
+ 
        if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {
 -        Selected = (Selected + Count - 1) % Count;
 +        Selected = Cards ? picker_step_focus ((UINT32)Selected, (UINT32)Count, picker_resolve_key (PICKER_KEY_VOL_UP))
@@ -421,17 +403,57 @@
 +      LastShownSecond = -2;
 +      continue;
      }
-
+ 
      if (Selected != Previous) {
-@@ -244,7 +316,7 @@
-
+@@ -244,7 +319,7 @@ UniXNUMenuRun (
+ 
    gBS->SetTimer (Timer, TimerCancel, 0);
    gBS->CloseEvent (Timer);
 -  return Selected;
 +  return Selected < Config->EntryCount ? Selected : Config->DefaultIndex;
  }
-
+ 
  //
+diff --git UniXNUPkg/Library/UniXNULib/Ui.c UniXNUPkg/Library/UniXNULib/Ui.c
+index 30cbb96..861bb6b 100644
+--- a/UniXNUPkg/Library/UniXNULib/Ui.c
++++ b/UniXNUPkg/Library/UniXNULib/Ui.c
+@@ -724,6 +724,13 @@ UniXNUUiDrawFrame (
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer;
+   CHAR16                         Line[128];
+ 
++  if (Ui->PadMenu == Config && PadUiPickerIsActive ()) {
++    CHAR8 Title[128];
++    AsciiSPrint (Title, sizeof (Title), "%s", Config->Title);
++    PadUiPickerDrawFrame (Title, Ui->PadNotice);
++    return;
++  }
++
+   if (Ui->Mode == UniXNUUiText) {
+     gST->ConOut->EnableCursor (gST->ConOut, FALSE);
+     gST->ConOut->ClearScreen (gST->ConOut);
+@@ -845,6 +852,19 @@ UniXNUUiDrawEntry (
+   CONST CHAR16                   *Tag;
+   CHAR16                         Line[160];
+ 
++  if (Ui->PadMenu == Config && PadUiPickerIsActive ()) {
++    if (Index == PadUiPickerLangSlot ()) {
++      PadUiPickerDrawSlot ((UINT32)Index, NULL, NULL, Selected);
++    } else if (Index < Config->EntryCount) {
++      CHAR8 Title[128];
++      Entry = &Config->Entries[Index];
++      AsciiSPrint (Title, sizeof (Title), "%s", Entry->Title);
++      PadUiPickerDrawSlot ((UINT32)Index, Entry->Type == UniXNUEntryXnu ? "macos" : Entry->Id,
++                           Title, Selected);
++    }
++    return;
++  }
++
+   if (Index >= Ui->VisibleRows) {
+     return;
+   }
+diff --git UniXNUPkg/Library/UniXNULib/UniXNULib.inf UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index 2128590..8a0f88f 100644
 --- a/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 +++ b/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
 @@ -33,8 +33,10 @@
@@ -439,7 +461,7 @@
    MdePkg/MdePkg.dec
    UniXNUPkg/UniXNUPkg.dec
 +  caihongPkg/caihong.dec
-
+ 
  [LibraryClasses]
 +  PadBootBridgeLib
    BaseLib
@@ -447,7 +469,7 @@
    DebugLib
 @@ -54,6 +56,7 @@
    gUniXNUBlockSliceGuid        ## SOMETIMES_PRODUCES
-
+ 
  [Protocols]
 +  gEfiAbsolutePointerProtocolGuid   ## SOMETIMES_CONSUMES
    gEfiAcpiTableProtocolGuid         ## SOMETIMES_CONSUMES

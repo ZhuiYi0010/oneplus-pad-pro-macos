@@ -489,6 +489,8 @@ def main():
     parser.add_argument('--output', type=Path, help='Output boot image path')
     parser.add_argument('--usb-log', action='store_true', help='Build the private USB log-and-reset firmware')
     parser.add_argument('--ufs-boot', action='store_true', help='Build the firmware carrier for the internal UFS boot partition')
+    parser.add_argument('--desktop-release', action='store_true',
+                        help='Build the regular user-facing UFS desktop firmware without diagnostic reset timers or armed kernel watchdog')
     parser.add_argument('--charger-adsp', action=argparse.BooleanOptionalAction, default=None,
                         help='Start the stock charging ADSP at handoff (default for a regular UFS desktop boot)')
     parser.add_argument('--ufs-entry-trace', nargs='?', const='constructors', choices=UFS_TRACE_STOPS,
@@ -532,6 +534,17 @@ def main():
     checkpoints.add_argument('--trace-ufs-descriptor-return', action='store_const', const='descriptor',
                              dest='ufs_wake_checkpoint', help='Reset after the first stock device descriptor query returns')
     opts = parser.parse_args()
+    if opts.desktop_release:
+        opts.ufs_boot = True
+        opts.ufs_read_check = True
+        opts.ufs_ready_fix = True
+        opts.ufs_fat_check = True
+        opts.handoff_watchdog = 'boot'
+        opts.keep_firmware_display = True
+        opts.claim_scanout_clocks = True
+        opts.claim_scanout_supplies = True
+        if opts.charger_adsp is None:
+            opts.charger_adsp = True
     if opts.usb_log and opts.target != 'DEBUG':
         parser.error('USB log export requires a DEBUG firmware build')
     if opts.usb_log and opts.ufs_boot:
@@ -617,6 +630,10 @@ def main():
             build_dir = 'Build/caihongChargerAdspPkg'
             probe_dir /= 'charger-adsp'
             context_firmware['defines']['PAD_CHARGER_ADSP'] = '1'
+        if opts.desktop_release:
+            build_dir = 'Build/caihongDesktopReleasePkg'
+            probe_dir /= 'desktop-release'
+            context_firmware['defines']['PAD_DESKTOP_RELEASE'] = '1'
         context_firmware['defines'].update(PAD_UFS_BOOT='1', PAD_PROBE_OUTPUT=build_dir)
         if opts.ufs_read_check:
             context_firmware['defines']['PAD_PROBE_UFS_READ'] = '1'
@@ -789,14 +806,17 @@ def main():
                                                             'expect_tg0': 2, 'expect_tg1': 1, 'expect_mmu_enabled': True}
                 if opts.handoff_watchdog:
                     qualify = opts.handoff_watchdog == 'qualify'
-                    report['handoff_watchdog'] = {'mode': opts.handoff_watchdog, 'backend': 'Gunyah virtual watchdog',
-                                                  'bark_ms': 8000 if qualify else 28000,
-                                                  'bite_ms': 12000 if qualify else 32000,
+                    report['handoff_watchdog'] = {'mode': 'desktop-release' if opts.desktop_release else opts.handoff_watchdog,
+                                                  'backend': 'Gunyah virtual watchdog',
+                                                  'bark_ms': 0 if opts.desktop_release else (8000 if qualify else 28000),
+                                                  'bite_ms': 0 if opts.desktop_release else (12000 if qualify else 32000),
                                                   'firmware_fallback_seconds': 27 if qualify else None,
-                                                  'arm_in_board_dxe': not qualify or opts.display_handoff_report,
-                                                  'refresh_before_exit_boot_services': not qualify,
-                                                  'kept_armed_at_exit_boot_services': not qualify,
+                                                  'arm_in_board_dxe': False if opts.desktop_release else (not qualify or opts.display_handoff_report),
+                                                  'refresh_before_exit_boot_services': False if opts.desktop_release else (not qualify),
+                                                  'kept_armed_at_exit_boot_services': False if opts.desktop_release else (not qualify),
                                                   'physical_expiry_verified': False}
+                if opts.desktop_release:
+                    report['desktop_release'] = True
                 if opts.trace_ufs_read_failure:
                     report['ufs_gpt_read_check']['failure_delay_seconds'] = {
                         **UFS_TRACE_DELAYS['open-failure'], 'dxe_exception': 20, 'stock_assertion': other_assert_delay,

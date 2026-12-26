@@ -3,9 +3,12 @@
 #define PAD_BOOT_BRIDGE_LIB_H
 
 #include <Uefi.h>
+#include <Protocol/SimpleTextIn.h>
 #include <PadBoot/handoff_policy.h>
 
 EFI_STATUS EFIAPI PadBootBridgeInit (VOID);
+BOOLEAN EFIAPI PadBootBridgeKeysInit (VOID);
+BOOLEAN EFIAPI PadBootBridgePollKey (OUT EFI_INPUT_KEY *Key);
 BOOLEAN EFIAPI PadBootBridgeConsumeHandoff (OUT struct stage0_record *Record);
 EFI_STATUS EFIAPI PadBootBridgeReadGuard (OUT struct boot_guard *Guard);
 EFI_STATUS EFIAPI PadBootBridgeRecordDarwinAttempt (IN BOOLEAN UsedPrev);

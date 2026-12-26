@@ -241,12 +241,30 @@ PadBootBridgeEvaluateMenu (
                                    Handoff, &Guard, PadBootBridgeHasPrevSlot (MacVolume));
 }
 
-/* 对应 board.toml 的 SM8650 SPMI v7 窗口，只允许 EE 0 拥有的 PMK8550 SDAM2。 */
-#define SPMI_CORE  0x0C400000U
-#define SPMI_CNFG  0x0C42D000U
-#define SPMI_OBSV  0x0C440000U
-#define SPMI_CHNL  0x0C500000U
-#define SDAM_PPID  0x071U
+/* 对应 board.toml 的 SM8650 SPMI v7 窗口：写通道仅允许 EE 0 拥有的 PMK8550 SDAM2，按键走只读 Observer 通道。 */
+#define SPMI_CORE           0x0C400000U
+#define SPMI_CNFG           0x0C42D000U
+#define SPMI_OBSV           0x0C440000U
+#define SPMI_CHNL           0x0C500000U
+#define SDAM_PPID           0x071U
+#define PON_PPID            0x013U
+#define VOL_DOWN_GPIO_PPID  0x18DU
+#define PMIC_INT_RT_STS     0x10U
+#define PON_POWER_BIT       0x80U
+#define PON_VOL_UP_BIT      0x40U
+#define GPIO_VOL_DOWN_BIT   0x01U
+
+#define PAD_KEY_VOL_UP      (1U << 0)
+#define PAD_KEY_VOL_DOWN    (1U << 1)
+#define PAD_KEY_POWER       (1U << 2)
+#define PAD_KEY_ALL_MASK    (PAD_KEY_VOL_UP | PAD_KEY_VOL_DOWN | PAD_KEY_POWER)
+
+STATIC BOOLEAN mKeysReady;
+STATIC UINTN   mPonApid;
+STATIC BOOLEAN mHasVolDownApid;
+STATIC UINTN   mVolDownApid;
+STATIC UINT32  mHeldMask;
+STATIC UINT32  mArmedMask;
 
 STATIC EFI_STATUS
 FindSdam (OUT UINTN *Apid)
@@ -267,6 +285,43 @@ FindSdam (OUT UINTN *Apid)
 }
 
 STATIC EFI_STATUS
+FindObserverApid (UINT16 Ppid, OUT UINTN *Apid)
+{
+  UINTN   Index;
+  UINTN   Best      = 0;
+  BOOLEAN Found     = FALSE;
+  BOOLEAN BestIsEe0 = FALSE;
+  UINT32  Count     = MmioRead32 (SPMI_CORE + 4) & 0x7FFU;
+
+  if ((MmioRead32 (SPMI_CORE) >> 28) != 7U || Count == 0U || Count > 1024U) {
+    return EFI_UNSUPPORTED;
+  }
+  for (Index = 0; Index < Count; ++Index) {
+    UINT32 Entry = MmioRead32 (SPMI_CORE + 0x2000U + Index * 4U);
+    UINT32 Owner;
+
+    if (Entry == 0U || ((Entry >> 8) & 0xFFFU) != Ppid) {
+      continue;
+    }
+    Owner = MmioRead32 (SPMI_CNFG + Index * 4U) & 7U;
+    if (!Found || (Owner == 0U && !BestIsEe0)) {
+      Best      = Index;
+      Found     = TRUE;
+      BestIsEe0 = (Owner == 0U);
+    }
+    if (Owner == 0U && (Entry & BIT24) != 0U) {
+      *Apid = Index;
+      return EFI_SUCCESS;
+    }
+  }
+  if (!Found) {
+    return EFI_NOT_FOUND;
+  }
+  *Apid = Best;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS
 SpmiCommand (UINTN Channel, UINT32 Command)
 {
   UINTN Left;
@@ -280,6 +335,112 @@ SpmiCommand (UINTN Channel, UINT32 Command)
     gBS->Stall (1);
   }
   return EFI_TIMEOUT;
+}
+
+STATIC EFI_STATUS
+ReadObserver8 (UINTN Apid, UINT8 Offset, OUT UINT8 *Value)
+{
+  UINTN      Read   = SPMI_OBSV + Apid * 0x20U;
+  EFI_STATUS Status = SpmiCommand (Read, (1U << 27) | ((UINT32)Offset << 4));
+
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  *Value = (UINT8)MmioRead32 (Read + 0x18U);
+  return EFI_SUCCESS;
+}
+
+STATIC BOOLEAN
+SampleHardwareKeys (OUT UINT32 *OutMask)
+{
+  UINT8  Pon  = 0U;
+  UINT8  Gpio = 0xFFU;
+  UINT32 Mask = 0U;
+
+  if (EFI_ERROR (ReadObserver8 (mPonApid, PMIC_INT_RT_STS, &Pon))) {
+    return FALSE;
+  }
+  if ((Pon & PON_POWER_BIT) != 0U) {
+    Mask |= PAD_KEY_POWER;
+  }
+  if ((Pon & PON_VOL_UP_BIT) != 0U) {
+    Mask |= PAD_KEY_VOL_UP;
+  }
+  if (mHasVolDownApid && !EFI_ERROR (ReadObserver8 (mVolDownApid, PMIC_INT_RT_STS, &Gpio))) {
+    if ((Gpio & GPIO_VOL_DOWN_BIT) == 0U) {
+      Mask |= PAD_KEY_VOL_DOWN;
+    }
+  }
+  *OutMask = Mask;
+  return TRUE;
+}
+
+BOOLEAN EFIAPI
+PadBootBridgeKeysInit (VOID)
+{
+  UINT32 First  = 0U;
+  UINT32 Second = 0U;
+
+  mKeysReady      = FALSE;
+  mHasVolDownApid = !EFI_ERROR (FindObserverApid (VOL_DOWN_GPIO_PPID, &mVolDownApid));
+  if (EFI_ERROR (FindObserverApid (PON_PPID, &mPonApid)) || !SampleHardwareKeys (&First)) {
+    return FALSE;
+  }
+  if (First != 0U) {
+    gBS->Stall (5000);
+    if (SampleHardwareKeys (&Second)) {
+      First |= Second;
+    }
+  }
+  /* 进入菜单前已按住不放的按键需先观察到松开后才重新武装，防止开机长按进菜单时误触发移动或确认。 */
+  mHeldMask  = First;
+  mArmedMask = (~First) & PAD_KEY_ALL_MASK;
+  mKeysReady = TRUE;
+  return TRUE;
+}
+
+BOOLEAN EFIAPI
+PadBootBridgePollKey (OUT EFI_INPUT_KEY *Key)
+{
+  UINT32 Mask1     = 0U;
+  UINT32 Mask2     = 0U;
+  UINT32 Stable    = 0U;
+  UINT32 Triggered = 0U;
+
+  if (!mKeysReady || Key == NULL || !SampleHardwareKeys (&Mask1)) {
+    return FALSE;
+  }
+  Stable = Mask1;
+  if (Mask1 != mHeldMask) {
+    gBS->Stall (15000);
+    if (!SampleHardwareKeys (&Mask2)) {
+      return FALSE;
+    }
+    Stable = (mHeldMask & (Mask1 ^ Mask2)) | (Mask1 & Mask2);
+  }
+  mArmedMask |= (~Stable) & PAD_KEY_ALL_MASK;
+  Triggered   = Stable & (~mHeldMask) & mArmedMask;
+  mHeldMask   = Stable;
+
+  if ((Triggered & PAD_KEY_VOL_UP) != 0U) {
+    mArmedMask      &= ~PAD_KEY_VOL_UP;
+    Key->ScanCode    = SCAN_UP;
+    Key->UnicodeChar = CHAR_NULL;
+    return TRUE;
+  }
+  if ((Triggered & PAD_KEY_VOL_DOWN) != 0U) {
+    mArmedMask      &= ~PAD_KEY_VOL_DOWN;
+    Key->ScanCode    = SCAN_DOWN;
+    Key->UnicodeChar = CHAR_NULL;
+    return TRUE;
+  }
+  if ((Triggered & PAD_KEY_POWER) != 0U) {
+    mArmedMask      &= ~PAD_KEY_POWER;
+    Key->ScanCode    = SCAN_NULL;
+    Key->UnicodeChar = CHAR_CARRIAGE_RETURN;
+    return TRUE;
+  }
+  return FALSE;
 }
 
 STATIC EFI_STATUS

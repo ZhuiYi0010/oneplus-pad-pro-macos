@@ -117,6 +117,64 @@ class CoreAuditRegressionTests(unittest.TestCase):
         self.assertIn("ABS_MT_SLOT", ui_src)
         self.assertIn("KB_LAYER_SYM2", ui_src)
 
+    def test_uefi_desktop_release_spmi_keys_and_dualboot_menu_contracts(self):
+        # v0.6.48: 桌面正式版 UEFI 必须禁用诊断截止复位与遗留跨内核看门狗，并启用 SPMI Observer 按键轮询与 Android 卡片归类
+        from installer import prebuilt
+
+        dsc = (ROOT / "firmware/Platforms/OnePlus/caihongPkg/caihong.dsc").read_text(encoding="utf-8")
+        self.assertIn("DEFINE PAD_DESKTOP_RELEASE", dsc)
+        self.assertIn("-DPAD_DESKTOP_RELEASE=$(PAD_DESKTOP_RELEASE)", dsc)
+
+        probe_dxe = (ROOT / "firmware/Platforms/OnePlus/caihongPkg/Drivers/PadProbeResetDxe/PadProbeResetDxe.c").read_text(encoding="utf-8")
+        self.assertIn("#elif PAD_DESKTOP_RELEASE", probe_dxe)
+        self.assertIn("(PAD_PROBE_HANDOFF_WATCHDOG == 1 && !PAD_DESKTOP_RELEASE)", probe_dxe)
+
+        probe_py = (ROOT / "scripts/build_pad_firmware_probe.py").read_text(encoding="utf-8")
+        self.assertIn("--desktop-release", probe_py)
+        self.assertIn("PAD_DESKTOP_RELEASE", probe_py)
+
+        bridge_c = (ROOT / "firmware/Platforms/OnePlus/caihongPkg/Library/PadBootBridgeLib/PadBootBridge.c").read_text(encoding="utf-8")
+        self.assertIn("PadBootBridgeKeysInit", bridge_c)
+        self.assertIn("PadBootBridgePollKey", bridge_c)
+        self.assertIn("0x013U", bridge_c)
+        self.assertIn("0x18DU", bridge_c)
+
+        guard_patch = (ROOT / "firmware/patches/unixnu-opd2404-boot-guard.patch").read_text(encoding="utf-8")
+        self.assertIn('!pad_id_equal (Entry->Id, "android")', guard_patch)
+        self.assertIn("PadBootBridgeKeysInit ()", guard_patch)
+        self.assertIn("PadBootBridgePollKey (&Key)", guard_patch)
+
+        sample_toml = (
+            'version = 1\n'
+            '[boot]\n'
+            'timeout = 3\n'
+            'default = "xnu"\n'
+            '[kits]\n'
+            'autoload = false\n'
+            '[[entry]]\n'
+            'id = "xnu"\n'
+            'title = "OPD2404 macOS"\n'
+            'type = "xnu"\n'
+            'path = "Payloads/kernel.macho"\n'
+            'args = "-v gpu-addon=1 opd2404-a750-clock-observe=1"\n'
+            '[[entry]]\n'
+            'id = "android"\n'
+            'title = "Android"\n'
+            'type = "action"\n'
+            'action = "reset"\n'
+            '[[entry]]\n'
+            'id = "fastboot"\n'
+            'title = "Fastboot"\n'
+            'type = "action"\n'
+            'action = "reset"\n'
+            '[[entry]]\n'
+            'id = "shutdown"\n'
+            'title = "Power off"\n'
+            'type = "action"\n'
+            'action = "shutdown"\n'
+        )
+        self.assertEqual(prebuilt.audit_boot_config(sample_toml), sample_toml)
+
 
 if __name__ == "__main__":
     unittest.main()
