@@ -921,11 +921,11 @@ PROJECT_KEYS = ("oplusboot.prjname", "androidboot.project_name", "androidboot.pr
 def _project_value(raw):
     if not raw:
         return None
-    if re.fullmatch(rb"[0-9]{5,6}\0?", raw):
-        return raw.rstrip(b"\0").decode()
+    if re.fullmatch(rb"(?:[0-9]{5,6}|(?:0[xX])?[0-9a-fA-F]{4})\0?", raw):
+        return baseline.normalize_project_id(raw.rstrip(b"\0").decode())
     if len(raw) == 4:
         value, = struct.unpack(">I", raw)
-        return str(value) if value else None
+        return baseline.normalize_project_id(str(value)) if value else None
     raise ValueError("设备树项目号编码无效")
 
 
@@ -935,7 +935,11 @@ def dt_identity(model, compatible):
 
 
 def resolve_project(text, properties):
-    values = {v for k, _, v in (token.partition("=") for token in text.split()) if k in PROJECT_KEYS and v}
+    values = {
+        norm
+        for k, _, v in (token.partition("=") for token in text.split())
+        if k in PROJECT_KEYS and (norm := baseline.normalize_project_id(v))
+    }
     for key in PROJECT_PROPS:
         if key in properties:
             value = _project_value(properties[key])
@@ -983,21 +987,28 @@ def _read_runtime_board_hints(abl_cmdline_path="/run/caihong/abl-cmdline",
 
 def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
                                  project_explicit: bool = True,
-                                 source_rank: int = 1) -> tuple[int, int, int, str]:
-    """统一为电脑端与平板端的 NT36532 触控固件路径打分：项目号精确匹配 > 面板厂标识 > ODM 定制层 > 字典序。"""
+                                 source_rank: int = 1) -> tuple[int | float, int, int, str]:
+    """统一为电脑端与平板端的 NT36532 触控固件路径打分：精确项目号 > 原厂同板共享目录(23926) > 通用路径 > 拒绝异项目。"""
     parts = [seg for seg in posix_path.replace("\\", "/").split("/") if seg]
     filename_upper = parts[-1].upper() if parts else ""
-    prj = (project_id or "").strip()
+    prj = baseline.normalize_project_id(project_id) or ""
     dir_parts = parts[:-1]
     ids = {seg for seg in dir_parts if re.fullmatch(r"\d{5,6}", seg)}
     ids.update(re.findall(r"(?:^|[_-])(?:PRJ|PROJECT)[_-]?(\d{5,6})(?=[_.-]|$)", filename_upper))
     # A leading project field followed by the panel vendor is unambiguous.
     # Keep bare version/date suffixes out of board selection.
     ids.update(re.findall(r"^FW_NT36532[_-](\d{5,6})[_-](?:CSOT|HUAXING)(?:[_.-]|$)", filename_upper))
-    if ids and (not project_explicit or ids != {prj}):
-        prj_rank = 2
-    elif project_explicit and prj and prj in ids:
-        prj_rank = 0
+    shared_dirs = set(baseline.CFG.get("shared_touch_project_dirs", ("23926",)))
+    supported_prjs = set(baseline.CFG.get("supported_project_ids", ("23926",)))
+    if ids:
+        if not project_explicit or not prj:
+            prj_rank: int | float = 2
+        elif ids == {prj}:
+            prj_rank = 0
+        elif prj in supported_prjs and ids <= shared_dirs:
+            prj_rank = 0.5
+        else:
+            prj_rank = 2
     else:
         prj_rank = 1
     panel_rank = 0 if ("HUAXING" in filename_upper or "CSOT" in filename_upper) else 1

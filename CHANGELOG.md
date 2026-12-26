@@ -5,6 +5,11 @@
 
 ---
 
+## v0.6.32
+
+- 补齐一加平板 Pro 原厂设备树声明的全部 4 个量产项目号支持（工程基线 `23926`、国行量产版 `OPD2404` / `OP5D77L1` `23927`、海外量产版 `OPD2403` `23976` / `23978` 及十六进制别名）与原厂 `/odm/firmware/tp/23926` 共享触控固件目录映射，修复量产零售版设备预检误报项目号不匹配的缺陷。
+- 升级 Windows 引导脚本（`scripts/win_install.ps1`）：缺失 `adb` / `fastboot` 时自动从 Google 官方镜像下载便携版 Platform-Tools；针对全新 Windows 电脑自动给一加 USB 接口挂载通用 `WinUSB` 而漏写 `DeviceInterfaceGUIDs` 的问题，新增按需自动提权配置 ADB 与 Fastboot 驱动能力。
+
 ## v0.6.31
 
 - 重构首页说明与全套安装排障文档，将仅需 `fastboot boot installer.img` 启动平板 3K 触控界面连 Wi-Fi 独立安装的极简流程作为首选入口，并清晰区分与电脑端一键引导（保留原厂 Android 数据在线无损缩容 / USB 推送）的适用边界。

@@ -109,9 +109,32 @@ except ImportError:
 }
 
 function Ensure-PlatformTools {
-    $localDir = Join-Path $RepoRoot ".cache\platform-tools"
-    if (Test-Path -LiteralPath $localDir) {
-        $env:PATH = "$localDir;$env:PATH"
+    $cacheRoot = Join-Path $RepoRoot ".cache"
+    $localDir = Join-Path $cacheRoot "platform-tools"
+    $nestedDir = Join-Path $localDir "platform-tools"
+    foreach ($candidate in @($localDir, $nestedDir)) {
+        if (Test-Path -LiteralPath (Join-Path $candidate "adb.exe")) {
+            $env:PATH = "$candidate;$env:PATH"
+            break
+        }
+    }
+    $adb = Get-Command "adb" -ErrorAction SilentlyContinue
+    $fastboot = Get-Command "fastboot" -ErrorAction SilentlyContinue
+    if ($adb -and $fastboot) {
+        return $true
+    }
+    Write-Host "未检测到 Android Platform-Tools（adb / fastboot），正在从 Google 官方服务器自动下载便携版..." -ForegroundColor Cyan
+    try {
+        New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
+        $zipPath = Join-Path $cacheRoot "platform-tools-win.zip"
+        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zipPath -UseBasicParsing
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $cacheRoot -Force
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath (Join-Path $localDir "adb.exe")) {
+            $env:PATH = "$localDir;$env:PATH"
+        }
+    } catch {
+        Write-Host "自动下载 Android Platform-Tools 失败：$($_.Exception.Message)" -ForegroundColor Yellow
     }
     $adb = Get-Command "adb" -ErrorAction SilentlyContinue
     $fastboot = Get-Command "fastboot" -ErrorAction SilentlyContinue
@@ -121,6 +144,66 @@ function Ensure-PlatformTools {
         return $false
     }
     return $true
+}
+
+function Ensure-WindowsUsbDriver {
+    try {
+        $adbOut = & adb devices 2>$null
+        $fbOut = & fastboot devices 2>$null
+        $hasAdbDev = ($adbOut | Where-Object { $_ -match '^\S+\s+(device|unauthorized|recovery)\b' }).Count -gt 0
+        $hasFbDev = ($fbOut | Where-Object { $_ -match '^\S+\s+fastboot\b' }).Count -gt 0
+        if ($hasAdbDev -or $hasFbDev) {
+            return
+        }
+        $pnpMatches = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+            $_.InstanceId -match '^USB\\(VID_22D9|VID_18D1)' -and (
+                $_.Class -eq 'USBDevice' -or $_.FriendlyName -match 'ADB|Android' -or $_.Status -ne 'OK'
+            )
+        })
+        if ($pnpMatches.Count -eq 0) {
+            return
+        }
+        Write-Host "检测到一加平板已连接 USB，但当前 Windows 缺少 Android ADB / Fastboot 接口标识，正在自动配置驱动..." -ForegroundColor Cyan
+        $cacheRoot = Join-Path $RepoRoot ".cache"
+        New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
+        $infPath = Join-Path $cacheRoot "usb_driver\android_winusb.inf"
+        if (-not (Test-Path -LiteralPath $infPath)) {
+            try {
+                $usbZip = Join-Path $cacheRoot "usb_driver_win.zip"
+                Invoke-WebRequest -Uri "https://dl.google.com/android/repository/latest_usb_driver_windows.zip" -OutFile $usbZip -UseBasicParsing
+                Expand-Archive -LiteralPath $usbZip -DestinationPath $cacheRoot -Force
+                Remove-Item -LiteralPath $usbZip -Force -ErrorAction SilentlyContinue
+            } catch {
+            }
+        }
+        $fixScript = Join-Path $cacheRoot "fix_oneplus_usb.ps1"
+        @'
+$adbGuid = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'
+$inf = Join-Path $PSScriptRoot 'usb_driver\android_winusb.inf'
+if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf | Out-Null }
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' -ErrorAction SilentlyContinue |
+  Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' } | ForEach-Object {
+    Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+      $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+      if ($p.Service -ieq 'WINUSB' -or ($p.CompatibleIDs -join ';') -match 'Class_ff&SubClass_42') {
+        $dp = Join-Path $_.PSPath 'Device Parameters'
+        if (-not (Test-Path $dp)) { New-Item $dp -Force | Out-Null }
+        New-ItemProperty -Path $dp -Name 'DeviceInterfaceGUIDs' -PropertyType MultiString -Value @($adbGuid) -Force | Out-Null
+      }
+    }
+  }
+Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+  Where-Object { $_.InstanceId -match '^USB\\(VID_22D9|VID_18D1)' -and ($_.Class -eq 'USBDevice' -or $_.Status -ne 'OK') } |
+  ForEach-Object { pnputil.exe /restart-device $_.InstanceId | Out-Null }
+'@ | Set-Content -LiteralPath $fixScript -Encoding UTF8
+        Write-Host "请在弹出的 Windows 管理员权限提示框中点击“是”以完成 USB 接口绑定..." -ForegroundColor Yellow
+        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $fixScript) -Wait
+        & adb kill-server 2>$null | Out-Null
+        Start-Sleep -Seconds 2
+        & adb start-server 2>$null | Out-Null
+        Write-Host "USB 接口绑定已完成。若平板屏幕弹出“允许 USB 调试吗？”，请勾选始终允许并点确定。" -ForegroundColor Green
+    } catch {
+    }
 }
 
 function Detect-SystemProxy {
@@ -174,6 +257,8 @@ if (-not $py) {
 if (-not (Ensure-PlatformTools)) {
     exit 1
 }
+
+Ensure-WindowsUsbDriver
 
 $effectiveProxy = Detect-SystemProxy
 

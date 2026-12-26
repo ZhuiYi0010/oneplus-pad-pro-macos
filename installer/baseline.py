@@ -503,7 +503,24 @@ def supported_soc(value):
     return not value or bool(re.fullmatch(r"SM8650(?:-[A-Z]{2})?", str(value).strip().upper()))
 
 
-_KNOWN_MARKETING_NAMES = frozenset({"oneplus pad pro", "oneplus pad 2"})
+_KNOWN_MARKETING_NAMES = frozenset({"oneplus pad pro", "oneplus pad 2", "ossi"})
+_CAIHONG_HEX_PROJECTS = {
+    "5d76": "23926",
+    "5d77": "23927",
+    "5da8": "23976",
+    "5daa": "23978",
+}
+
+
+def normalize_project_id(value: str | None) -> str | None:
+    """将同板原厂 4 位十六进制项目号别名（如 5D77 / 0x5d77）统一规范化为 5 位十进制项目号。"""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    key = cleaned.lower().removeprefix("0x")
+    return _CAIHONG_HEX_PROJECTS.get(key, cleaned)
 
 
 def android_hardware(props):
@@ -511,13 +528,13 @@ def android_hardware(props):
     prod_model = (props.get("ro.product.model") or "").strip()
     vendor_model = (props.get("ro.product.vendor.model") or "").strip()
     if prod_model and vendor_model and prod_model != vendor_model:
-        # 第三方精简/魔改 ColorOS 15 ROM 可能将 ro.product.model 改为营销名而保留只读 vendor 硬件型号；
+        # 第三方精简/魔改或 GKI OSSI 系统层可能将 ro.product.model 设为营销名/ossi 而保留只读 vendor 硬件型号；
         # 仍严格拒绝不同硬件型号之间的冲突（如 OPD2404 vs OPD2403 或其他机型）。
         if not (vendor_model in CFG["supported_models"] and prod_model.casefold() in _KNOWN_MARKETING_NAMES):
             raise ValueError("Android 产品与厂商机型不一致")
     model = vendor_model or prod_model or None
-    projects = {props[k].strip() for k in ("ro.boot.prjname", "ro.boot.project_name", "ro.separate.soft")
-                if props.get(k)}
+    projects = {normalize_project_id(props[k]) for k in ("ro.boot.prjname", "ro.boot.project_name", "ro.separate.soft")
+                if normalize_project_id(props.get(k))}
     if len(projects) > 1:
         raise ValueError("设备项目号相互冲突")
     soc = props.get("ro.soc.model")

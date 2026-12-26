@@ -207,6 +207,32 @@ class InstallGuardrails(unittest.TestCase):
     def test_explicit_board_and_version_conflicts(self):
         for path in ("999999/FW_NT36532.bin", "FW_NT36532_PRJ99999.img", "FW_NT36532_99999_CSOT.img"):
             self.assertEqual(device_firmware.score_nt36532_candidate_path(path, "23926")[0], 2)
+            self.assertEqual(device_firmware.score_nt36532_candidate_path(path, "23927")[0], 2)
+        # 国行量产版 OPD2404 / OP5D77L1 (23927 / 0x5D77) 与海外量产版 OPD2403 (23976 / 23978)
+        for retail_prj in ("23927", "5D77", "0x5d77", "23976", "23978"):
+            norm = baseline.normalize_project_id(retail_prj)
+            self.assertIn(norm, baseline.CFG["supported_project_ids"])
+            hw = baseline.android_hardware({
+                "ro.product.model": "ossi",
+                "ro.product.vendor.model": "OPD2404",
+                "ro.boot.prjname": retail_prj,
+                "ro.separate.soft": norm,
+                "ro.soc.model": "SM8650",
+            })
+            self.assertEqual(hw["project_id"], norm)
+            self.assertEqual(hw["model"], "OPD2404")
+            shared_score = device_firmware.score_nt36532_candidate_path(
+                "/odm/firmware/tp/23926/FW_NT36532_HUAXING.img", retail_prj, project_explicit=True
+            )
+            exact_score = device_firmware.score_nt36532_candidate_path(
+                f"/odm/firmware/tp/{norm}/FW_NT36532_HUAXING.img", retail_prj, project_explicit=True
+            )
+            generic_score = device_firmware.score_nt36532_candidate_path(
+                "/odm/firmware/tp/FW_NT36532_HUAXING.img", retail_prj, project_explicit=True
+            )
+            self.assertLess(exact_score[0], shared_score[0])
+            self.assertLess(shared_score[0], generic_score[0])
+            self.assertLess(shared_score[0], 2)
         for version in (dict(android_api=34), dict(os_version="14"), dict(android_api=35, os_version="16")):
             with self.assertRaises(ValueError):
                 baseline.check_android_version(version)
