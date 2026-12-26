@@ -3,7 +3,7 @@
 
 [简体中文](INSTALL.md) | **English**
 
-This guide covers device preflight checks, stock firmware alignment and anti-rollback (ARB) safety, dual-boot installation, data-preserving upgrades, OS switching, and brick-protection recovery on **OnePlus Pad Pro (`OPD2404`)** and **OnePlus Pad 2 (`OPD2403`)**.
+This guide covers device preflight checks, stock firmware alignment and anti-rollback (ARB) safety, dual-boot installation, data-preserving upgrades, OS switching, and brick-protection recovery on **OnePlus Pad Pro (`OPD2404`)** and **OnePlus Pad 2 (`OPD2403`)**. For troubleshooting and daily usage questions, see [FAQ.en.md](FAQ.en.md).
 
 > **Risk Notice**: Unlocking the bootloader, cross-major-version downgrades, erase-mode installation, and restoring stock Android erase personal data. First-time host-assisted installation defaults to **lossless online F2FS shrinking** to preserve stock Android data, but you must still back up all important files to a computer or cloud before modifying partitions or bootloaders.
 

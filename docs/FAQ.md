@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 常见问题与排障指南（FAQ）
 
+**简体中文** | [English](FAQ.en.md)
+
 本文汇总一加平板 Pro（`OPD2404` / 海外版 OnePlus Pad 2 `OPD2403`）在刷机前准备、双系统安装、日常使用及恢复原厂 Android 过程中的高频问题与排查方法。完整安装流程请同时参阅 [中文安装指南](INSTALL.md) 或 [English Installation Guide](INSTALL.en.md)。
 
 ## 快速分层导航

@@ -19,7 +19,10 @@
 #define OPD2404_OSK_PREFS_MODE_KEY  "OskMode"
 #define OPD2404_OSK_NOTIFY_NAME     "org.opd2404.osk.prefs"
 
-#define OPD2404_TORCH_BIN_PATH      "/private/var/ngpu/bin/pad-torch"
+#define OPD2404_TORCH_BIN_PATH          "/private/var/ngpu/bin/pad-torch"
+#define OPD2404_SYSCTL_POGO_MAC_KEYS    "hw.opd2404_pogo_mac_mods"
+#define OPD2404_SYSCTL_PANEL_AUTO_MIN   "hw.opd2404_panel_auto_min_hz"
+#define OPD2404_SYSCTL_TOUCH_ROTATION   "hw.opd2404_touch_rotation"
 
 #define OPD2404_COMPANION_PREF_KEEP_AWAKE      "KeepAwake"
 #define OPD2404_COMPANION_PREF_REV_MOUSE       "ReverseMouseScroll"
@@ -572,6 +575,25 @@ static inline PadUpdateState opd2404_classify_update_state(const char *current_v
 
 static inline bool opd2404_maintenance_should_suggest_upgrade(const PadMaintenancePreflight *pf) {
     return pf && pf->state == PAD_UPDATE_STATE_AVAILABLE;
+}
+
+/* 键盘 Mac 键位归位与屏幕空闲降频 / 提笔防断触策略 */
+static inline bool opd2404_panel_idle_drop_is_enabled(int auto_min_hz) {
+    return auto_min_hz > 0 && auto_min_hz < 120;
+}
+
+static inline int opd2404_panel_idle_drop_toggle_target(int current_auto_min_hz) {
+    return opd2404_panel_idle_drop_is_enabled(current_auto_min_hz) ? 120 : 30;
+}
+
+static inline int opd2404_pogo_mac_keys_toggle_target(int current_val) {
+    return current_val ? 0 : 1;
+}
+
+static inline bool opd2404_sysctl_key_is_allowed_write(const char *key) {
+    if (!key) return false;
+    return strcmp(key, OPD2404_SYSCTL_POGO_MAC_KEYS) == 0 ||
+           strcmp(key, OPD2404_SYSCTL_PANEL_AUTO_MIN) == 0;
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */
