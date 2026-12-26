@@ -827,29 +827,79 @@ def _format_dm_linear_table(super_dev: Path, extents: list[tuple[int, int]]) -> 
     return "\n".join(lines) + "\n"
 
 
+def _resolve_dm_block_node(dm_name: str, *,
+                           mapper_dir: Path = Path("/dev/mapper"),
+                           sys_block: Path = Path("/sys/class/block"),
+                           dev_dirs: tuple[Path, ...] = (Path("/dev"), Path("/dev/block")),
+                           wait_seconds: float = 0.0) -> Path:
+    """在无 udevd 的极简内存安装环境中优先从 sysfs 反查 /dev/dm-* 原生块设备节点，并兼容 /dev/mapper/<name>。"""
+    mapper_node = Path(mapper_dir) / dm_name
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        if sys_block.is_dir():
+            with suppress(OSError):
+                for entry in sorted(sys_block.glob("dm-*"), key=lambda p: p.name):
+                    name_file = entry / "dm/name"
+                    if not name_file.is_file():
+                        continue
+                    with suppress(OSError):
+                        if name_file.read_text(encoding="utf-8", errors="replace").strip() == dm_name:
+                            for d_root in dev_dirs:
+                                cand = Path(d_root) / entry.name
+                                if cand.exists():
+                                    return cand
+        if mapper_node.exists():
+            return mapper_node
+        if time.monotonic() >= deadline:
+            return mapper_node
+        time.sleep(0.05)
+
+
 @contextmanager
 def mount_super_partition_ro(super_dev: Path, partition_name: str, *,
-                             slot: str | None = None, runner=subprocess.run):
-    """以只读方式通过 dmsetup 线性映射并挂载 super 中的 EROFS/EXT4 逻辑分区，退出时彻底清理。"""
+                             slot: str | None = None, runner=subprocess.run,
+                             mapper_dir: Path = Path("/dev/mapper"),
+                             sys_block: Path = Path("/sys/class/block"),
+                             dev_dirs: tuple[Path, ...] = (Path("/dev"), Path("/dev/block"))):
+    """以只读方式通过 dmsetup 线性映射并挂载 super 中的 EROFS/EXT4/F2FS 逻辑分区，退出时彻底清理。"""
     extents = parse_lp_linear_extents(super_dev, partition_name, slot=slot)
     table = _format_dm_linear_table(super_dev, extents)
     dm_name = f"caihong_ro_{re.sub(r'[^A-Za-z0-9_]', '_', partition_name)}_{os.getpid()}"
-    dm_node = Path("/dev/mapper") / dm_name
     mnt = Path(tempfile.mkdtemp(prefix=f"caihong-{partition_name}-"))
+    dm_kwargs = {"env": {**os.environ, "DM_DISABLE_UDEV": "1"}} if runner is subprocess.run else {}
     created = False
     mounted = False
     try:
         runner(["dmsetup", "create", "--readonly", dm_name], input=table, text=True, check=True,
-               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+               stdout=subprocess.PIPE, stderr=subprocess.PIPE, **dm_kwargs)
         created = True
-        for fs_type, opts in (("erofs", "ro"), ("ext4", "ro,noload")):
+        dm_node = _resolve_dm_block_node(
+            dm_name,
+            mapper_dir=mapper_dir,
+            sys_block=sys_block,
+            dev_dirs=dev_dirs,
+            wait_seconds=1.0 if runner is subprocess.run else 0.0,
+        )
+        if runner is subprocess.run and not dm_node.exists():
+            with suppress(OSError, subprocess.SubprocessError):
+                runner(["dmsetup", "mknodes", dm_name], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, **dm_kwargs)
+            dm_node = _resolve_dm_block_node(
+                dm_name, mapper_dir=mapper_dir, sys_block=sys_block, dev_dirs=dev_dirs, wait_seconds=0.5
+            )
+        mount_errors: list[str] = []
+        for fs_type, opts in (("erofs", "ro"), ("ext4", "ro,noload"), ("f2fs", "ro,norecovery")):
             res = runner(["mount", "-t", fs_type, "-o", opts, str(dm_node), str(mnt)],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if res.returncode == 0:
                 mounted = True
                 break
+            err_msg = (getattr(res, "stderr", "") or "").strip()
+            if err_msg:
+                mount_errors.append(f"{fs_type}: {err_msg.splitlines()[-1]}")
         if not mounted:
-            raise RuntimeError(f"无法以只读方式挂载 {partition_name}")
+            detail = f" ({'; '.join(mount_errors)})" if mount_errors else ""
+            raise RuntimeError(f"无法以只读方式挂载 {partition_name} [{dm_node}]{detail}")
         yield mnt
     finally:
         if mounted:
@@ -857,7 +907,7 @@ def mount_super_partition_ro(super_dev: Path, partition_name: str, *,
                 runner(["umount", str(mnt)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if created:
             with suppress(OSError, subprocess.SubprocessError):
-                runner(["dmsetup", "remove", dm_name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                runner(["dmsetup", "remove", dm_name], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **dm_kwargs)
         with suppress(OSError):
             mnt.rmdir()
 

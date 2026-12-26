@@ -5,6 +5,12 @@
 
 ---
 
+## v0.6.40
+
+- 修复平板内存安装环境只读挂载 `super` 动态分区（`vendor` / `odm`）以提取 Adreno 750 图形固件的设备节点解析与压缩文件系统兼容性：
+  - 在无 `udevd` 守护进程的极简内存安装环境中显式关闭 `libdevmapper` 对 `udev` 规则同步的隐式依赖（`DM_DISABLE_UDEV=1`），并直接从内核 `sysfs` 反查 `/dev/dm-*` 原生块设备节点（同时兼容 `/dev/mapper/*` 与 `dmsetup mknodes` 回退），消除 `dmsetup create` 成功后因 `/dev/mapper` 别名未生成导致的逻辑分区只读挂载失败；
+  - 为内存安装器主线 Linux 7.4 内核增量启用 EROFS ZSTD 压缩（`CONFIG_EROFS_FS_ZIP_ZSTD`）与 F2FS 压缩只读支持，完整兼容原厂及各类三方重打包 ColorOS 15 / 16 动态分区镜像，并在挂载异常时输出底层文件系统诊断摘要。
+
 ## v0.6.39
 
 - 修复平板内存安装器在主线 Linux 7.4 内核下的电池电量与充电状态识别：兼容高通主线电池管理驱动的 `qcom-battmgr-bat` / `qcom-battmgr-usb` / `qcom-battmgr-ac` 电源节点与 ADSP `pmic_glink` 启动轮询等待，并支持电脑端在线核验电量安全交接兜底，消除满电真机进入 `[5/6]` 时误报“电量至少需要 30%”的问题。

@@ -785,6 +785,80 @@ class DeviceFirmwareTests(unittest.TestCase):
         self.assertNotIn(b"\r", init_bytes)
         self.assertIn(b"separate_gpu_kms=1", init_bytes)
         self.assertIn(b"wake_display_backlight", init_bytes)
+        self.assertIn(b"DM_DISABLE_UDEV=1", init_bytes)
+
+    def test_mount_super_partition_ro_resolves_sysfs_dm_node_without_udev(self):
+        from types import SimpleNamespace
+
+        # 构造带 vendor_b 线性区段的标准 2 槽 super 镜像
+        g_zero = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, bytes(32), 65536, 2, 4096)
+        g_hdr = struct.pack("<II32sIII", df.LP_METADATA_GEOMETRY_MAGIC, 52, hashlib.sha256(g_zero).digest(), 65536, 2, 4096)
+        super_buf = bytearray(512 << 10)
+        super_buf[4096:4096 + 52] = g_hdr
+        super_buf[8192:8192 + 52] = g_hdr
+        meta_b = _encode_lp_metadata([("vendor_b", [(128, 600)])])
+        off_b = 12288 + 65536 * 1
+        super_buf[off_b:off_b + len(meta_b)] = meta_b
+        super_img = self.root / "super-dm-test.img"
+        super_img.write_bytes(super_buf)
+
+        fake_sys_block = self.root / "sys_block"
+        fake_dev = self.root / "dev"
+        fake_mapper = self.root / "dev_mapper"
+        fake_sys_block.mkdir()
+        fake_dev.mkdir()
+        fake_mapper.mkdir()
+
+        calls = []
+
+        def fake_runner(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd[0] == "dmsetup" and cmd[1] == "create":
+                dm_name = cmd[-1]
+                # 模拟无 udevd 的 initramfs：仅生成 /sys/class/block/dm-0/dm/name 与 /dev/dm-0，不生成 /dev/mapper/<name>
+                dm0_sys = fake_sys_block / "dm-0/dm"
+                dm0_sys.mkdir(parents=True, exist_ok=True)
+                (dm0_sys / "name").write_text(dm_name + "\n", encoding="utf-8")
+                (fake_dev / "dm-0").write_bytes(b"")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if cmd[0] == "mount":
+                fs_type = cmd[2]
+                src_dev = cmd[5]
+                self.assertEqual(Path(src_dev), fake_dev / "dm-0")
+                if fs_type == "erofs":
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=32, stdout="", stderr="wrong fs")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with df.mount_super_partition_ro(
+            super_img,
+            "vendor_b",
+            slot="b",
+            runner=fake_runner,
+            mapper_dir=fake_mapper,
+            sys_block=fake_sys_block,
+            dev_dirs=(fake_dev,),
+        ) as mnt:
+            self.assertTrue(mnt.is_dir())
+        self.assertTrue(any(c[:2] == ["dmsetup", "remove"] for c in calls))
+
+        # 验证全部文件系统均挂载失败时包含设备节点与底层错误原因
+        def fail_mount_runner(cmd, **_kwargs):
+            if cmd[0] == "mount":
+                return SimpleNamespace(returncode=32, stdout="", stderr=f"{cmd[2]} bad superblock")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with self.assertRaisesRegex(RuntimeError, r"erofs: erofs bad superblock.*f2fs: f2fs bad superblock"):
+            with df.mount_super_partition_ro(
+                super_img,
+                "vendor_b",
+                slot="b",
+                runner=fail_mount_runner,
+                mapper_dir=fake_mapper,
+                sys_block=fake_sys_block,
+                dev_dirs=(fake_dev,),
+            ):
+                pass
 
 
 if __name__ == "__main__":
