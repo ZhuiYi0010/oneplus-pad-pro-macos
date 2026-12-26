@@ -95,8 +95,14 @@ int main(void) {
         self.assertIn("SYSCTL_PROC(_hw, OID_AUTO, opd2404_charge_policy_status,", ks)
         sc = (ROOT / "package/PadSc8547.cpp").read_text(encoding="utf-8")
         self.assertIn('#include "PadChargePolicy.h"', sc)
-        self.assertIn("opd2404_sc8547_eval_policy", sc)
+        self.assertIn("extern \"C\" bool opd2404_sc8547_eval_policy", sc)
         self.assertIn("opd2404_sc8547_policy_report", sc)
+
+        # Gemini-R2-03: 验证 PadPmicGlink.cpp 周期轮询主循环真实调用 opd2404_sc8547_eval_policy 并在限流/停充时执行 PMIC 停充
+        glink = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
+        self.assertIn("opd2404_sc8547_eval_policy(socPct, tempDeciC, evalProto, vbusMv, ibusMa)", glink)
+        self.assertIn("if (!limitPolicyAllow)", glink)
+        self.assertIn("enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);", glink)
 
     def test_crash_blackbox_readonly_sysctl_and_bounds(self):
         ks = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
@@ -107,6 +113,12 @@ int main(void) {
         self.assertIn("SYSCTL_PROC(_hw, OID_AUTO, opd2404_crashlog_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,", ks)
         self.assertIn("state=corrupt_len", ks)
         self.assertIn("state=corrupt_crc", ks)
+        # Gemini-R2-04: 验证启动期保留内存回读与 pad_halt_restart 关机/重启/崩溃写入调用链
+        self.assertIn("pad_blackbox_init_reserved();", ks)
+        self.assertIn('PE_parse_boot_argn("opd2404-blackbox-pa"', ks)
+        self.assertIn("g_opd2404_blackbox_persist", ks)
+        self.assertIn('opd2404_blackbox_record_summary(type, 0u, uptime_s, "platform_halt", 13u);', ks)
+        self.assertIn("opd2404_blackbox_record_summary(type, is_panic, uptime_s, tag, strlen(tag));", ks)
 
     def test_codex_r1_camera_uvc_and_torch_lifecycle_hardening(self):
         cam = (ROOT / "package/PadCamera.cpp").read_text(encoding="utf-8")

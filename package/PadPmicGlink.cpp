@@ -29,6 +29,8 @@ bool opd2404_usb_active(void) __attribute__((weak_import));
 bool opd2404_dp_is_active(void) __attribute__((weak_import));
 bool opd2404_sc8547_init(void) __attribute__((weak_import));
 bool opd2404_sc8547_set_pdqc_config(void) __attribute__((weak_import));
+bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t protocol,
+                                uint32_t vbusMv, uint32_t ibusMa) __attribute__((weak_import));
 unsigned opd2404_sc8547_report(char *, size_t) __attribute__((weak_import));
 extern volatile int32_t opd2404_thermal_now[5] __attribute__((weak_import));
 }
@@ -285,6 +287,44 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     const bool isCdp = !isPd && !isQc && !isVooc && (adap == 3);
 
     if (s->chg.thermalSuspended) {
+        if (s->chg.pdRequestedMv > 5000u) {
+            enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
+            s->chg.pdRequestedMv = 5000u;
+        }
+        if (s->chg.qcRequestedMv > 5000u) {
+            enqueueSetCmd(s, kBatterySet, kBattPropQcConfig, 5000u);
+            s->chg.qcRequestedMv = 5000u;
+        }
+        if (!(valid & (1u << ChargerEnabled)) || v[ChargerEnabled] != 0) {
+            enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);
+            s->weSuspendedCharger = true;
+        }
+        s->chg.hvStage = kHvIdle;
+        s->chg.targetIclUa = 500000u;
+        s->chg.targetFccUa = 0u;
+        return;
+    }
+
+    // 接入 SC8547A 电池养护上限（hw.opd2404_charge_limit_pct）与电芯温控阶梯评估
+    const int socPct = (valid & (1u << Capacity)) ? static_cast<int>(v[Capacity]) : -1;
+    const int tempDeciC = static_cast<int>(temp / 10);
+    const uint32_t vbusMv = vbusUv > 0 ? static_cast<uint32_t>(vbusUv / 1000) : 0u;
+    const uint32_t ibusMa = ((valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0)
+        ? static_cast<uint32_t>(v[UsbCurrent] / 1000) : 0u;
+    uint8_t evalProto = s->chg.mode;
+    if (evalProto == 0u) {
+        if (isVooc) evalProto = 9u;
+        else if (isPd) evalProto = (vbusMv >= 7800u) ? 6u : 5u;
+        else if (isQc) evalProto = (vbusMv >= 7800u) ? 8u : 7u;
+        else if (isDcp) evalProto = 3u;
+        else if (isTypeC) evalProto = 4u;
+        else if (isCdp) evalProto = 2u;
+        else evalProto = 1u;
+    }
+    const bool limitPolicyAllow = (&opd2404_sc8547_eval_policy != nullptr)
+        ? opd2404_sc8547_eval_policy(socPct, tempDeciC, evalProto, vbusMv, ibusMa)
+        : true;
+    if (!limitPolicyAllow) {
         if (s->chg.pdRequestedMv > 5000u) {
             enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
             s->chg.pdRequestedMv = 5000u;

@@ -281,7 +281,7 @@ extern "C" bool opd2404_sc8547_set_pdqc_config(void)
     return ok;
 }
 
-extern "C" void opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t protocol,
+extern "C" bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t protocol,
                                            uint32_t vbusMv, uint32_t ibusMa)
 {
     const int limitPct = (&opd2404_charge_limit_pct != nullptr)
@@ -299,7 +299,9 @@ extern "C" void opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t pr
     if (curPowerMw > gSc.peakPowerMw) {
         gSc.peakPowerMw = curPowerMw;
     }
+    const bool allowCharging = gSc.lastPolicy.allow_charging;
     if (gSc.lock) IOLockUnlock(gSc.lock);
+    return allowCharging;
 }
 
 extern "C" unsigned opd2404_sc8547_policy_report(char *out, size_t room)
