@@ -85,9 +85,9 @@ struct HapSpmi {
     int ptnOwner = -1;
 };
 
-static bool hapSpmiOpen(HapSpmi &s)
+static bool hapSpmiOpen(HapSpmi &s, bool needWrite)
 {
-    if (!mapWindow(s.core, kSpmiCoreBase, 0x3000u) || !mapWindow(s.cnfg, kSpmiCnfgBase, 0x2000u)) {
+    if (!mapWindow(s.core, kSpmiCoreBase, 0x3000u) || !mapWindow(s.cnfg, kSpmiCnfgBase, 0x1000u)) {
         unmapWindow(s.core);
         unmapWindow(s.cnfg);
         return false;
@@ -105,9 +105,12 @@ static bool hapSpmiOpen(HapSpmi &s)
         }
     }
     int maxApid = s.cfgApid > s.ptnApid ? s.cfgApid : s.ptnApid;
+    const bool writeOk = !needWrite ||
+        (s.cfgApid >= 0 && s.cfgOwner == 0 &&
+         mapWindow(s.chn, kSpmiChnBase + 0x1000ULL * uint32_t(s.cfgApid), 0x1000u));
     if (s.cfgApid < 0 || maxApid < 0 ||
         !mapWindow(s.obs, kSpmiObsBase, 0x20u * uint32_t(maxApid + 1)) ||
-        !mapWindow(s.chn, kSpmiChnBase, 0x1000u * uint32_t(maxApid + 1))) {
+        !writeOk) {
         unmapWindow(s.core);
         unmapWindow(s.cnfg);
         unmapWindow(s.obs);
@@ -127,7 +130,7 @@ static void hapSpmiClose(HapSpmi &s)
 
 static bool spmiRead(const HapSpmi &s, int apid, uint8_t reg, uint8_t *out)
 {
-    if (apid < 0) return false;
+    if (apid < 0 || !s.obs.va) return false;
     volatile uint32_t *ch = s.obs.va + (0x20u * uint32_t(apid)) / 4u;
     ch[0] = spmiCmd(1u, reg);
     if (!spmiWait(ch)) return false;
@@ -137,8 +140,8 @@ static bool spmiRead(const HapSpmi &s, int apid, uint8_t reg, uint8_t *out)
 
 static bool spmiWrite(const HapSpmi &s, int apid, uint8_t reg, uint8_t val)
 {
-    if (apid < 0) return false;
-    volatile uint32_t *ch = s.chn.va + (0x1000u * uint32_t(apid)) / 4u;
+    if (apid < 0 || apid != s.cfgApid || s.cfgOwner != 0 || !s.chn.va) return false;
+    volatile uint32_t *ch = s.chn.va;
     ch[4] = val;
     __asm__ volatile("dsb sy" ::: "memory");
     ch[0] = spmiCmd(0u, reg);
@@ -176,7 +179,7 @@ static void probeLocked()
     if (gHap.probed) return;
     gHap.probed = true;
     HapSpmi s{};
-    if (!hapSpmiOpen(s)) return;
+    if (!hapSpmiOpen(s, false)) return;
     gHap.cfgApid = s.cfgApid;
     gHap.ptnApid = s.ptnApid;
     gHap.cfgOwner = s.cfgOwner;
@@ -234,7 +237,7 @@ extern "C" int opd2404_haptics_pulse(int pct)
         return -19; // ENODEV
     }
     HapSpmi s{};
-    if (!hapSpmiOpen(s)) {
+    if (!hapSpmiOpen(s, true)) {
         gHap.writeErrs++;
         IOLockUnlock(gHap.lock);
         return -5; // EIO

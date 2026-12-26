@@ -1068,14 +1068,15 @@ extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
     }
 
     const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
+    const bool hasNvramSlot = padNvramLayoutValid();
     // The existing panic transport reserves the last command slot when the
     // controller has multiple slots. A single-slot host may have live DMA.
-    if (token && gHost.ready && gSlotCount >= 2 &&
+    if ((token || hasNvramSlot) && gHost.ready && gSlotCount >= 2 &&
         !__atomic_exchange_n(&padPanicStarted, 1, __ATOMIC_RELAXED)) {
         auto &sample = padPanicSample;
         memset(&sample, 0, sizeof(sample));
         memcpy(sample.magic, "PADBTPAN", sizeof(sample.magic));
-        sample.token = token;
+        sample.token = token ? token : 0x4f50443234303450ULL;
         sample.sequence = kPadPanicSector;
         sample.displayStage = &native_legacy_stage ? native_legacy_stage : 0;
         sample.ufsStep = native_ufs_root_step;
@@ -1114,9 +1115,13 @@ extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
         }
         sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
 
-        if (padTraceFirst) {
-            gHostPanic = true;
+        gHostPanic = true;
+        if (token && padTraceFirst) {
             hostWrite4k(0, padTraceFirst + kPadPanicSector, 1, &sample, true);
+        }
+        if (hasNvramSlot) {
+            // 持久化最后一次内核崩溃快照至 macos_nvram 扇区 3（与扇区 0..1 启动守卫及扇区 2 RTC 校准严格隔离）。
+            hostWrite4k(0, gPadNvramFirst + 3ULL, 1, &sample, true);
         }
     }
 
@@ -1756,12 +1761,13 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
         (void)PadGunyahWatchdog::call(0x86000005, 3);
     }
     const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
-    if (token && gHost.ready && gSlotCount >= 2 &&
+    const bool hasNvramSlot = padNvramLayoutValid();
+    if ((token || hasNvramSlot) && gHost.ready && gSlotCount >= 2 &&
         !__atomic_exchange_n(&padPanicStarted, 1, __ATOMIC_RELAXED)) {
         auto &sample = padPanicSample;
         memset(&sample, 0, sizeof(sample));
         memcpy(sample.magic, "PADBTPAN", sizeof(sample.magic));
-        sample.token = token;
+        sample.token = token ? token : 0x4f50443234303450ULL;
         sample.sequence = kPadPanicSector;
         sample.displayStage = &native_legacy_stage ? native_legacy_stage : 0;
         sample.ufsStep = native_ufs_root_step;
@@ -1783,9 +1789,12 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
             used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
         }
         sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
-        if (padTraceFirst) {
-            gHostPanic = true;
+        gHostPanic = true;
+        if (token && padTraceFirst) {
             hostWrite4k(0, padTraceFirst + kPadPanicSector, 1, &sample, true);
+        }
+        if (hasNvramSlot) {
+            hostWrite4k(0, gPadNvramFirst + 3ULL, 1, &sample, true);
         }
     }
     padSafeEmergencyReset(0u, false);
@@ -1814,7 +1823,11 @@ extern "C" int opd2404_watchdog_arm_sec(int seconds)
 
 extern "C" void opd2404_wdt_sleep_tick(void)
 {
-    // IRQ-safe pet of both Layer 0 (PMK8550 40s PMIC WDT) and Layer 2 (Gunyah 28s WDT).
+    // IRQ-safe pet of Layer 0 (PMK8550 40s PMIC WDT), Layer 1 (ArmCpu per-core timer WDT),
+    // and optional Layer 2 (Gunyah 28s WDT when supported by host firmware).
+    if (&armcpu_wdt_last_pet_cnt) {
+        __atomic_store_n(&armcpu_wdt_last_pet_cnt, PadGunyahWatchdog::counter(), __ATOMIC_RELEASE);
+    }
     if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
         if (padPmicSpmiAcquire(true)) {
             if (padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u)) {
@@ -2300,17 +2313,25 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                 }
             }
 
-            if (!PadGunyahWatchdog::enabled()) {
+            // Always pet Layer 1 per-CPU timer IRQ watchdog after health checks pass,
+            // independent of whether the host Gunyah hypervisor exposes guest WDT SMCs
+            // (ColorOS 15+ firmware disables guest Gunyah WDT SMC 0x86000006..0x86000008).
+            if (&armcpu_wdt_last_pet_cnt) {
+                __atomic_store_n(&armcpu_wdt_last_pet_cnt, PadGunyahWatchdog::counter(), __ATOMIC_RELEASE);
+            }
+
+            static bool gunyahEnableAttempted = false;
+            static bool gunyahSupported = true;
+            if (gunyahSupported && !PadGunyahWatchdog::enabled() && !gunyahEnableAttempted) {
+                gunyahEnableAttempted = true;
                 (void)PadGunyahWatchdog::call(0x86000008, 28000, 32000);
                 (void)PadGunyahWatchdog::call(0x86000005, 3);
+                gunyahSupported = PadGunyahWatchdog::enabled();
             }
-            if (PadGunyahWatchdog::refresh()) {
-                __atomic_add_fetch(&padWatchdogRefreshes, 1, __ATOMIC_RELAXED);
-                if (&armcpu_wdt_last_pet_cnt) {
-                    __atomic_store_n(&armcpu_wdt_last_pet_cnt, PadGunyahWatchdog::counter(), __ATOMIC_RELEASE);
+            if (gunyahSupported) {
+                if (PadGunyahWatchdog::refresh()) {
+                    __atomic_add_fetch(&padWatchdogRefreshes, 1, __ATOMIC_RELAXED);
                 }
-            } else if (!keepForever) {
-                break;
             }
             IOSleep(4000);
         }

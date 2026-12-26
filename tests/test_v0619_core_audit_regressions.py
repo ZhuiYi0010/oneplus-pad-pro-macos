@@ -236,6 +236,32 @@ class CoreAuditRegressionTests(unittest.TestCase):
         self.assertEqual(boot_guard.macos_action(reloaded, has_previous=True), "primary")
         self.assertEqual(bytes(nvram[8192:8200]), b"RTC_KEEP")
 
+    def test_v0652_kernel_timer_watchdog_unconditional_pet_and_spmi_ee0_guards(self):
+        trace_src = (ROOT / "package/PadUfsBootTrace.inc").read_text(encoding="utf-8")
+        # 1) Layer 1 armcpu_wdt_last_pet_cnt 必须在健康检查后无条件更新，不得嵌套在 PadGunyahWatchdog::refresh() 内部
+        wdt_loop_start = trace_src.index("static void padRefreshBootWatchdog")
+        wdt_loop_body = trace_src[wdt_loop_start:]
+        pet_pos = wdt_loop_body.index("__atomic_store_n(&armcpu_wdt_last_pet_cnt")
+        gunyah_refresh_pos = wdt_loop_body.index("if (PadGunyahWatchdog::refresh())")
+        self.assertLess(pet_pos, gunyah_refresh_pos)
+        sleep_tick_start = trace_src.index('extern "C" void opd2404_wdt_sleep_tick(void)')
+        sleep_tick_end = trace_src.index('extern "C" void opd2404_wdt_sleep_prepare(void)')
+        self.assertIn("armcpu_wdt_last_pet_cnt", trace_src[sleep_tick_start:sleep_tick_end])
+        # 2) macos_nvram 崩溃快照只能写第 3 扇区（gPadNvramFirst + 3ULL），严禁触碰 0..1 启动守卫与 2 号 RTC 扇区
+        self.assertGreaterEqual(trace_src.count("gPadNvramFirst + 3ULL"), 2)
+        for forbidden_slot in ("gPadNvramFirst + 0", "gPadNvramFirst + 1", "gPadNvramFirst + 2"):
+            self.assertNotIn(forbidden_slot, trace_src)
+        # 3) USB / Haptics / Camera 的 SPMI 0x0c500000 写通道必须校验 EE 0 所有权并单页 0x1000 映射
+        usb_src = (ROOT / "package/PadUsbDwc3.cpp").read_text(encoding="utf-8")
+        self.assertIn("bestOwner != 0", usb_src)
+        self.assertIn("0x0c500000ULL + 0x1000ULL * static_cast<uint32_t>(s.apid), 0x1000ULL", usb_src)
+        hap_src = (ROOT / "package/PadHaptics.cpp").read_text(encoding="utf-8")
+        self.assertIn("s.cfgOwner == 0", hap_src)
+        self.assertIn("kSpmiChnBase + 0x1000ULL * uint32_t(s.cfgApid), 0x1000u", hap_src)
+        cam_src = (ROOT / "package/PadCamera.cpp").read_text(encoding="utf-8")
+        self.assertIn("s.owner == 0", cam_src)
+        self.assertIn("0x0c500000ULL + 0x1000ULL * uint32_t(s.apid), 0x1000u", cam_src)
+
 
 if __name__ == "__main__":
     unittest.main()

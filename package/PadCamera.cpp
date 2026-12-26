@@ -1103,6 +1103,7 @@ static void afProbeAndInitLocked()
 struct FlashSpmi {
     Window core, cnfg, obs, chn;
     int apid = -1;
+    int owner = -1;
 };
 
 static inline uint32_t flashSpmiCmd(uint8_t op, uint8_t reg)
@@ -1131,16 +1132,17 @@ static bool flashSpmiRead(const FlashSpmi &s, uint8_t reg, uint8_t *out)
 
 static bool flashSpmiWrite(const FlashSpmi &s, uint8_t reg, uint8_t val)
 {
-    volatile uint32_t *ch = s.chn.va + (0x1000u * uint32_t(s.apid)) / 4u;
+    if (!s.chn.va || s.owner != 0) return false;
+    volatile uint32_t *ch = s.chn.va;
     ch[4] = val;
     barrier();
     ch[0] = flashSpmiCmd(0u, reg);
     return flashSpmiWait(ch);
 }
 
-static bool flashSpmiOpen(FlashSpmi &s)
+static bool flashSpmiOpen(FlashSpmi &s, bool needWrite)
 {
-    if (!mapWindow(s.core, 0x0c400000ULL, 0x3000u) || !mapWindow(s.cnfg, 0x0c42d000ULL, 0x2000u)) {
+    if (!mapWindow(s.core, 0x0c400000ULL, 0x3000u) || !mapWindow(s.cnfg, 0x0c42d000ULL, 0x1000u)) {
         unmapWindow(s.core);
         unmapWindow(s.cnfg);
         return false;
@@ -1150,16 +1152,27 @@ static bool flashSpmiOpen(FlashSpmi &s)
         const uint32_t map = s.core.va[(0x2000u + 4u * i) / 4u];
         if (((map >> 8) & 0xfffu) != 0x1eeu) continue; // PM8550 SID 1, base 0xee00
         const int owner = int(s.cnfg.va[i] & 7u);
-        if (s.apid < 0 || owner == 0) s.apid = int(i);
+        if (s.apid < 0 || owner == 0) {
+            s.apid = int(i);
+            s.owner = owner;
+        }
     }
     if (s.apid < 0 ||
-        !mapWindow(s.obs, 0x0c440000ULL, 0x20u * uint32_t(s.apid + 1)) ||
-        !mapWindow(s.chn, 0x0c500000ULL, 0x1000u * uint32_t(s.apid + 1))) {
+        !mapWindow(s.obs, 0x0c440000ULL, 0x20u * uint32_t(s.apid + 1))) {
         unmapWindow(s.core);
         unmapWindow(s.cnfg);
         unmapWindow(s.obs);
-        unmapWindow(s.chn);
         return false;
+    }
+    if (needWrite) {
+        if (s.owner != 0 ||
+            !(s.owner == 0 && mapWindow(s.chn, 0x0c500000ULL + 0x1000ULL * uint32_t(s.apid), 0x1000u))) {
+            unmapWindow(s.core);
+            unmapWindow(s.cnfg);
+            unmapWindow(s.obs);
+            unmapWindow(s.chn);
+            return false;
+        }
     }
     return true;
 }
@@ -1175,7 +1188,7 @@ static void flashSpmiClose(FlashSpmi &s)
 static void torchProbeLocked()
 {
     FlashSpmi s{};
-    if (!flashSpmiOpen(s)) return;
+    if (!flashSpmiOpen(s, false)) return;
     gCam.torchApid = s.apid;
     uint8_t type = 0, sub = 0, rev = 0, st1 = 0, st2 = 0, en = 0;
     if (flashSpmiRead(s, 0x04u, &type) && flashSpmiRead(s, 0x05u, &sub)) {
@@ -1202,7 +1215,7 @@ static int torchSetPctLocked(int pct)
         if (!gCam.torchPresent) return ENODEV;
     }
     FlashSpmi s{};
-    if (!flashSpmiOpen(s)) return EIO;
+    if (!flashSpmiOpen(s, true)) return EIO;
     bool ok = true;
     if (pct == 0) {
         ok = flashSpmiWrite(s, 0x4eu, 0x00u) && // CHAN_EN = 0

@@ -254,7 +254,8 @@ bool spmiWait(volatile uint32_t *ch) {
 }
 
 bool spmiRead(const Spmi &s, uint8_t addr, uint8_t *out) {
-    volatile uint32_t *ch = s.obs + (0x20u * static_cast<uint32_t>(s.apid)) / 4;
+    if (!s.obs) return false;
+    volatile uint32_t *ch = s.obs;
     ch[0] = spmiCmd(1, addr);
     if (!spmiWait(ch)) return false;
     *out = static_cast<uint8_t>(ch[6]);
@@ -262,7 +263,8 @@ bool spmiRead(const Spmi &s, uint8_t addr, uint8_t *out) {
 }
 
 bool spmiWrite(const Spmi &s, uint8_t addr, uint8_t value) {
-    volatile uint32_t *ch = s.chn + (0x1000u * static_cast<uint32_t>(s.apid)) / 4;
+    if (!s.chn) return false;
+    volatile uint32_t *ch = s.chn;
     ch[4] = value;
     barrier();
     ch[0] = spmiCmd(0, addr);
@@ -271,42 +273,65 @@ bool spmiWrite(const Spmi &s, uint8_t addr, uint8_t value) {
 
 bool repeater(bool init, bool host) {
     Region core = {}, cnfg = {}, obs = {}, chn = {};
-    if (!mapRegion(core, 0xc400000, 0x3000) || !mapRegion(cnfg, 0xc42d000, 0x2000)) {
+    if (!mapRegion(core, 0xc400000, 0x3000) || !mapRegion(cnfg, 0xc42d000, 0x1000)) {
         if (core.map) core.map->release();
         if (cnfg.map) cnfg.map->release();
         return false;
     }
     Spmi s = {core.va, cnfg.va, nullptr, nullptr, -1};
+    int bestOwner = -1;
     const uint32_t count = core.va[0x4 / 4] & 0x7ffu;
     for (uint32_t i = 0; i < count && i < 1024; ++i) {
         const uint32_t map = core.va[(0x2000 + 4 * i) / 4];
         if (((map >> 8) & 0xfffu) != 0x7fdu) continue; // PM8550B SID 7, 0xfd00
         const int owner = static_cast<int>(cnfg.va[i] & 7u);
-        if (s.apid < 0 || owner == 0) s.apid = static_cast<int>(i);
+        if (s.apid < 0 || owner == 0) {
+            s.apid = static_cast<int>(i);
+            bestOwner = owner;
+        }
     }
-    bool ok = s.apid >= 0 &&
-              mapRegion(obs, 0xc440000, 0x20ULL * static_cast<uint32_t>(s.apid + 1)) &&
-              mapRegion(chn, 0xc500000, 0x1000ULL * static_cast<uint32_t>(s.apid + 1));
-    if (ok) {
-        s.obs = obs.va;
-        s.chn = chn.va;
-        if (init) {
-            ok = spmiWrite(s, kPadRepeaterEnable, kPadRepeaterEnableBit);
+    bool ok = false;
+    if (s.apid >= 0) {
+        const uint64_t obsPa = 0x0c440000ULL + 0x20ULL * static_cast<uint32_t>(s.apid);
+        const uint64_t obsBase = obsPa & ~0xfffULL;
+        const uint32_t obsOffWords = static_cast<uint32_t>((obsPa - obsBase) / sizeof(uint32_t));
+        const bool hasObs = mapRegion(obs, obsBase, 0x1000ULL);
+        if (hasObs) {
+            s.obs = obs.va + obsOffWords;
         }
-        const auto *tune = host ? kPadRepeaterTuneHost : kPadRepeaterTuneDevice;
-        const size_t tuneCount = host ? (sizeof(kPadRepeaterTuneHost) / sizeof(kPadRepeaterTuneHost[0]))
-                                      : (sizeof(kPadRepeaterTuneDevice) / sizeof(kPadRepeaterTuneDevice[0]));
-        for (size_t i = 0; i < tuneCount && ok; ++i) {
-            ok = spmiWrite(s, tune[i].offset, tune[i].value);
-        }
-        const uint8_t force = host ? static_cast<uint8_t>(1u << 6) : 0u; // F_CLK_19P2M_EN / V_CLK_19P2M_EN
-        ok = ok && spmiWrite(s, kPadRepeaterForceEn5, force) && spmiWrite(s, kPadRepeaterForceVal5, force);
-        if (init) {
-            IODelay(50);
+        if (bestOwner != 0) {
+            // 非 EE 0 拥有的 eUSB2 Repeater 由 ADSP / Charger 固件托管，仅走只读 Observer 采样，绝不映射或直写 0x0c500000。
             uint8_t status = 0;
-            ok = ok && spmiRead(s, kPadRepeaterStatus, &status);
-            native_usb_stats[8] = static_cast<uint32_t>(status) | (static_cast<uint32_t>(s.apid) << 16);
-            ok = ok && ((status & kPadRepeaterOk) != 0);
+            if (hasObs && spmiRead(s, kPadRepeaterStatus, &status)) {
+                native_usb_stats[8] = static_cast<uint32_t>(status) |
+                                      (static_cast<uint32_t>(bestOwner & 0xff) << 8) |
+                                      (static_cast<uint32_t>(s.apid) << 16);
+            } else {
+                native_usb_stats[8] = (static_cast<uint32_t>(bestOwner & 0xff) << 8) |
+                                      (static_cast<uint32_t>(s.apid) << 16);
+            }
+            ok = true;
+        } else if (hasObs && mapRegion(chn, 0x0c500000ULL + 0x1000ULL * static_cast<uint32_t>(s.apid), 0x1000ULL)) {
+            s.chn = chn.va;
+            ok = true;
+            if (init) {
+                ok = spmiWrite(s, kPadRepeaterEnable, kPadRepeaterEnableBit);
+            }
+            const auto *tune = host ? kPadRepeaterTuneHost : kPadRepeaterTuneDevice;
+            const size_t tuneCount = host ? (sizeof(kPadRepeaterTuneHost) / sizeof(kPadRepeaterTuneHost[0]))
+                                          : (sizeof(kPadRepeaterTuneDevice) / sizeof(kPadRepeaterTuneDevice[0]));
+            for (size_t i = 0; i < tuneCount && ok; ++i) {
+                ok = spmiWrite(s, tune[i].offset, tune[i].value);
+            }
+            const uint8_t force = host ? static_cast<uint8_t>(1u << 6) : 0u; // F_CLK_19P2M_EN / V_CLK_19P2M_EN
+            ok = ok && spmiWrite(s, kPadRepeaterForceEn5, force) && spmiWrite(s, kPadRepeaterForceVal5, force);
+            if (init) {
+                IODelay(50);
+                uint8_t status = 0;
+                ok = ok && spmiRead(s, kPadRepeaterStatus, &status);
+                native_usb_stats[8] = static_cast<uint32_t>(status) | (static_cast<uint32_t>(s.apid) << 16);
+                ok = ok && ((status & kPadRepeaterOk) != 0);
+            }
         }
     }
     Region *regions[] = {&core, &cnfg, &obs, &chn};
