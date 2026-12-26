@@ -17,6 +17,11 @@
 
 enum PadOskAction { PAD_OSK_NONE = 0, PAD_OSK_SHOW = 1, PAD_OSK_HIDE = 2 };
 enum PadOskMode { PAD_OSK_MODE_ALWAYS = 0, PAD_OSK_MODE_FOCUS = 1 };
+enum PadOskFocusQuery {
+    PAD_OSK_FOCUS_NOT_TEXT = 0,
+    PAD_OSK_FOCUS_TEXT_INPUT = 1,
+    PAD_OSK_FOCUS_QUERY_FAILED = 2
+};
 
 typedef struct {
     bool initialized;
@@ -188,14 +193,17 @@ static inline PadOskDecision opd2404_osk_evaluate(PadOskPolicy *p, unsigned cove
 }
 
 /*
- * 扩展评估策略：支持按需自动升降（PAD_OSK_MODE_FOCUS）。
- * 在登录窗口或辅助功能焦点不可用时自动安全降级为常驻模式，防止登录页或未授权环境下无法输入。
+ * 焦点感知扩展评估策略（Codex-R2-32）：
+ * - 严格区分 AX 焦点查询临时失败（PAD_OSK_FOCUS_QUERY_FAILED -> 保持现状）与真实失焦；
+ * - 焦点模式同样遵守用户的手动隐藏意图（manualHidden），不被轮询强弹；
+ * - 在登录窗口或辅助功能不可用时自动安全降级为常驻模式。
  */
-static inline PadOskDecision opd2404_osk_evaluate_ex(PadOskPolicy *p, unsigned coverCount,
-                                                     unsigned externalCount, bool oskEnabled,
-                                                     bool switchControlActive,
-                                                     enum PadOskMode mode, bool focusCapable,
-                                                     bool textInputFocused, bool inLoginWindow) {
+static inline PadOskDecision opd2404_osk_evaluate_focus(PadOskPolicy *p, unsigned coverCount,
+                                                        unsigned externalCount, bool oskEnabled,
+                                                        bool switchControlActive,
+                                                        enum PadOskMode mode, bool focusCapable,
+                                                        enum PadOskFocusQuery focusQuery,
+                                                        bool manualHidden, bool inLoginWindow) {
     if (mode != PAD_OSK_MODE_FOCUS || inLoginWindow || !focusCapable) {
         return opd2404_osk_evaluate(p, coverCount, externalCount, oskEnabled, switchControlActive);
     }
@@ -218,10 +226,17 @@ static inline PadOskDecision opd2404_osk_evaluate_ex(PadOskPolicy *p, unsigned c
         } else if (changed) {
             out.reason = wasInit ? "already-hidden" : "startup-already-hidden";
         }
-    } else if (textInputFocused) {
+    } else if (focusQuery == PAD_OSK_FOCUS_QUERY_FAILED) {
+        /* 临时查询失败保持现状，绝不误判为真实失焦 */
+        out.reason = "focus-query-failed";
+    } else if (focusQuery == PAD_OSK_FOCUS_TEXT_INPUT) {
         if (!oskEnabled) {
-            out.action = PAD_OSK_SHOW;
-            out.reason = "focus-text-input";
+            if (manualHidden) {
+                out.reason = "focus-manual-hidden";
+            } else {
+                out.action = PAD_OSK_SHOW;
+                out.reason = "focus-text-input";
+            }
         } else {
             out.reason = "focus-already-shown";
         }
@@ -234,4 +249,20 @@ static inline PadOskDecision opd2404_osk_evaluate_ex(PadOskPolicy *p, unsigned c
         }
     }
     return out;
+}
+
+/*
+ * 扩展评估策略：支持按需自动升降（PAD_OSK_MODE_FOCUS）。
+ * 在登录窗口或辅助功能焦点不可用时自动安全降级为常驻模式，防止登录页或未授权环境下无法输入。
+ */
+static inline PadOskDecision opd2404_osk_evaluate_ex(PadOskPolicy *p, unsigned coverCount,
+                                                     unsigned externalCount, bool oskEnabled,
+                                                     bool switchControlActive,
+                                                     enum PadOskMode mode, bool focusCapable,
+                                                     bool textInputFocused, bool inLoginWindow) {
+    return opd2404_osk_evaluate_focus(
+        p, coverCount, externalCount, oskEnabled, switchControlActive,
+        mode, focusCapable,
+        textInputFocused ? PAD_OSK_FOCUS_TEXT_INPUT : PAD_OSK_FOCUS_NOT_TEXT,
+        false, inLoginWindow);
 }

@@ -873,7 +873,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
     [self.menu addItem:[self disabledInfoItem:[stateParts componentsJoinedByString:@" · "]]];
 
-    NSString *pencilRaw = PadReadSysctlString("hw.opd2404_pencil_status", 1024);
+    NSString *pencilRaw = PadReadSysctlString(OPD2404_SYSCTL_PEN_STATUS, 1024);
+    if (!pencilRaw || pencilRaw.length == 0) {
+        pencilRaw = PadReadSysctlString("hw.opd2404_pencil_status", 1024);
+    }
     PadPencilSummary pen;
     if (pencilRaw && opd2404_parse_pencil_summary(pencilRaw.UTF8String, &pen) && pen.attached) {
         NSString *penText = (pen.soc_percent >= 0)
@@ -1242,6 +1245,86 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (void)reportPrivilegedOutcome:(PadPrivExecOutcome)outcome
+                   featureLabel:(NSString *)label
+                       errText:(NSString *)errText
+                      expected:(int)expected
+                        actual:(int)actual {
+    [self rebuildMenu];
+    if (outcome == PAD_PRIV_OK) return;
+
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    if (outcome == PAD_PRIV_CANCELLED) {
+        alert.messageText = [NSString stringWithFormat:
+            PadL(@"已取消“%@”授权", @"Authorization Cancelled for %@"), label];
+        alert.informativeText = PadL(@"未修改任何硬件设置，当前状态保持不变。",
+                                     @"No hardware setting was changed.");
+    } else if (outcome == PAD_PRIV_VERIFY_MISMATCH) {
+        alert.messageText = [NSString stringWithFormat:
+            PadL(@"“%@”未生效", @"%@ Did Not Take Effect"), label];
+        alert.informativeText = [NSString stringWithFormat:
+            PadL(@"命令已执行，但回读内核状态仍为 %d（目标 %d），请检查驱动日志或稍后重试。",
+                 @"Command completed, but kernel readback is still %d (expected %d). Check driver logs and retry."),
+            actual, expected];
+    } else {
+        alert.messageText = [NSString stringWithFormat:
+            PadL(@"执行“%@”失败", @"Failed to Apply %@"), label];
+        alert.informativeText = (errText.length > 0)
+            ? errText
+            : PadL(@"管理员授权进程未能完成，请重试或在终端执行对应命令。",
+                   @"The privileged helper did not complete. Retry or run the command in Terminal.");
+    }
+    [alert addButtonWithTitle:PadL(@"好", @"OK")];
+    [alert runModal];
+}
+
+- (void)runAuthorizedShellCommand:(NSString *)shellCmd
+                      verifySysctl:(const char *)verifyKey
+                       expectedVal:(int)expectedVal
+                      featureLabel:(NSString *)label {
+    NSString *appleScript = [NSString stringWithFormat:
+        @"do shell script \"%@\" with administrator privileges", shellCmd];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *authTask = [[NSTask alloc] init];
+        authTask.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        authTask.arguments = @[@"-e", appleScript];
+        NSPipe *errPipe = [NSPipe pipe];
+        authTask.standardError = errPipe;
+
+        NSError *authErr = nil;
+        BOOL launched = [authTask launchAndReturnError:&authErr];
+        int status = -1;
+        NSString *errText = @"";
+        if (launched) {
+            [authTask waitUntilExit];
+            status = authTask.terminationStatus;
+            NSData *errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+            if (errData.length > 0) {
+                errText = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
+            }
+        } else {
+            errText = authErr.localizedDescription ?: @"";
+        }
+
+        BOOL cancelled = ([errText rangeOfString:@"User canceled" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                          [errText rangeOfString:@"(-128)"].location != NSNotFound);
+        int actualVal = expectedVal;
+        BOOL hasReadback = (verifyKey != NULL) && PadReadSysctlInt(verifyKey, &actualVal);
+        PadPrivExecOutcome outcome = opd2404_classify_priv_exec(
+            launched, status, cancelled, hasReadback, expectedVal, actualVal);
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self reportPrivilegedOutcome:outcome
+                             featureLabel:label
+                                  errText:errText
+                                 expected:expectedVal
+                                   actual:actualVal];
+        });
+    });
+}
+
 - (void)applyTorchPercent:(int)targetPct {
     int clamped = opd2404_torch_clamp_percent(targetPct);
     if (access(OPD2404_TORCH_BIN_PATH, X_OK) != 0) {
@@ -1312,20 +1395,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
                     NSString *shellCmd = (clamped == 0)
                         ? [NSString stringWithFormat:@"%s off", OPD2404_TORCH_BIN_PATH]
                         : [NSString stringWithFormat:@"%s on %d", OPD2404_TORCH_BIN_PATH, clamped];
-                    NSString *appleScript = [NSString stringWithFormat:
-                        @"do shell script \"%@\" with administrator privileges", shellCmd];
-                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                        NSTask *authTask = [[NSTask alloc] init];
-                        authTask.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-                        authTask.arguments = @[@"-e", appleScript];
-                        NSError *authErr = nil;
-                        if ([authTask launchAndReturnError:&authErr]) {
-                            [authTask waitUntilExit];
-                        }
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [self rebuildMenu];
-                        });
-                    });
+                    [self runAuthorizedShellCommand:shellCmd
+                                       verifySysctl:"hw.opd2404_torch"
+                                        expectedVal:clamped
+                                       featureLabel:PadL(@"后置手电筒", @"Rear Torch")];
                 }
             } else {
                 alert.messageText = PadL(@"无法调节后置手电筒", @"Unable to Control Rear Torch");
@@ -1374,20 +1447,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [alert addButtonWithTitle:PadL(@"授权并应用", @"Authorize & Apply")];
         [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
         if ([alert runModal] == NSAlertFirstButtonReturn) {
-            NSString *appleScript = [NSString stringWithFormat:
-                @"do shell script \"/usr/sbin/sysctl -w %s=%d\" with administrator privileges", key, val];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                NSTask *task = [[NSTask alloc] init];
-                task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-                task.arguments = @[@"-e", appleScript];
-                NSError *launchErr = nil;
-                if ([task launchAndReturnError:&launchErr]) {
-                    [task waitUntilExit];
-                }
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self rebuildMenu];
-                });
-            });
+            NSString *shellCmd = [NSString stringWithFormat:@"/usr/sbin/sysctl -w %s=%d", key, val];
+            [self runAuthorizedShellCommand:shellCmd
+                               verifySysctl:key
+                                expectedVal:val
+                               featureLabel:label];
         }
         return;
     }
@@ -1550,6 +1614,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         "hw.opd2404_cpufreq_status",
         "hw.opd2404_thermal_status",
         "hw.opd2404_sensors_status",
+        OPD2404_SYSCTL_PEN_STATUS,
         "hw.opd2404_pencil_status",
         "hw.opd2404_charger_status",
         OPD2404_SYSCTL_CHARGE_POLICY_STATUS,
