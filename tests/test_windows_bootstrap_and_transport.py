@@ -459,6 +459,63 @@ class BootstrapTests(TemporaryCase):
         self.assertEqual([c.args[1] for c in disk.write_partition.call_args_list], [boot, stock])
         self.assertEqual(disk.digest.call_count, 2)
 
+    def test_transport_progress_and_busy_callbacks(self):
+        events = []
+        source = self.base / "multi.bin"
+        data = b"p" * (usb_transport.CHUNK + 4096)
+        source.write_bytes(data)
+        pipe_in = io.BytesIO(
+            b"BEGIN I1\nBUSY\nREADY\n" + hashlib.sha256(data).hexdigest().encode() + b"\nEND I1 0\n"
+            b"BEGIN I2\nBUSY\nDATA 7\npayload\nEND I2 0\n"
+        )
+        pipe_out = io.BytesIO()
+        transport = usb_transport.FramedTransport(pipe_in, pipe_out)
+        transport.on_progress = lambda done, total: events.append(("progress", done, total))
+        transport.on_busy = lambda: events.append(("busy",))
+        transport.send_file(source, "release/multi.bin")
+        downloaded = io.BytesIO()
+        transport.command("recovery-file demo", download=downloaded, size=7)
+        self.assertEqual(downloaded.getvalue(), b"payload")
+        self.assertIn(("busy",), events)
+        self.assertIn(("progress", len(data), len(data)), events)
+        self.assertIn(("progress", 7, 7), events)
+
+    def test_cli_progress_bar_and_cross_version_apple_cache_reuse(self):
+        class TtyBuffer(io.StringIO):
+            def isatty(self):
+                return True
+
+        tty_buf = TtyBuffer()
+        with cli._CliProgressBar("推送 apple/OS.aea", 10 << 20, stream=tty_buf) as bar:
+            bar.update(0, 10 << 20)
+            bar.update(10 << 20, 10 << 20)
+        rendered = tty_buf.getvalue()
+        self.assertIn("[####################] 100.0%", rendered)
+        self.assertTrue(rendered.endswith("\n"))
+
+        # 非 UTF-8 窄编码（如 cp1252 + replace）输出安全
+        raw_bytes = io.BytesIO()
+        cp1252_stream = io.TextIOWrapper(raw_bytes, encoding="cp1252", errors="replace")
+        with cli._CliProgressBar("下载 OS", 32 << 20, stream=cp1252_stream) as non_tty_bar:
+            non_tty_bar.update(16 << 20, 32 << 20)
+            non_tty_bar.update(32 << 20, 32 << 20)
+        cp1252_stream.flush()
+        self.assertIn(b"50%", raw_bytes.getvalue())
+        self.assertIn(b"100%", raw_bytes.getvalue())
+
+        # 跨小版本 Apple 缓存自动关联（跳过 .partial 临时文件）
+        old_apple = self.cache / "v0.6.32/apple"
+        old_apple.mkdir(parents=True)
+        (old_apple / "094-12345.dmg.aea").write_bytes(b"aea-content")
+        (old_apple / "094-12345.dmg.aea.json").write_text("{}", encoding="utf-8")
+        (old_apple / "incomplete.aea.partial").write_bytes(b"half")
+        new_apple = self.cache / "v0.6.33/apple"
+        reused = cli._reuse_cached_apple_components(self.cache, new_apple)
+        self.assertEqual(reused, 1)
+        self.assertEqual((new_apple / "094-12345.dmg.aea").read_bytes(), b"aea-content")
+        self.assertTrue((new_apple / "094-12345.dmg.aea.json").is_file())
+        self.assertFalse((new_apple / "incomplete.aea.partial").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

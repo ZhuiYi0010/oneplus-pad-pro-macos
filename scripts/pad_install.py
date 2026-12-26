@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack, suppress
 import getpass
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -36,6 +38,275 @@ UPSTREAM_WCN7850_FILES = (
     ("m3.bin", "fw_m3", "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055"),
     ("board-2.bin", "fw_b2", "1480382c72a15c07bfd49881e50260150418f40459955662921e42198ec0d3ee"),
 )
+
+_STAGE_DESCRIPTIONS = {
+    "backup_verified": "原厂引导与分区表备份核验完成",
+    "shrink_start": "正在离线检查并无损收缩 Android 数据卷...",
+    "userdata_shrunk": "Android 数据卷离线无损缩容完成",
+    "scratch_start": "正在初始化平板安装高速暂存区...",
+    "scratch_staged": "平板安装高速暂存区已就绪",
+    "root_write_start": "正在流式解密并将 macOS 根镜像写入系统分区...",
+    "root_verified": "macOS 系统根分区写入与整卷 SHA-256 回读校验通过",
+    "data_seed_start": "正在格式化 macOS APFS 数据卷并写入初始账户与系统预置...",
+    "data_seeded": "macOS APFS 数据卷初始化完成",
+    "esp_and_nvram_staged": "双系统 EFI 启动分区（含原厂恢复备份）与 NVRAM 写入完成",
+    "gpt_written": "正在提交双系统 GPT 分区表并执行主备表回读核对...",
+    "gpt_committed": "双系统 GPT 分区表已原子提交并通过校验",
+    "userdata_erased": "已按选择清空 Android userdata 分区",
+    "metadata_erased": "已按选择重置 Android metadata 分区",
+    "boot_committed": "已将双系统引导程序挂接至当前活动槽并通过回读校验",
+    "boot_slot_active_marked": "当前活动引导槽位状态标记与核验完成",
+    "boot_slot_verified": "当前活动引导槽位启动状态核验完成",
+    "upgrade_committed": "macOS 启动组件无损升级已提交并通过回读校验",
+    "restore_gpt_resume": "正在继续恢复未完成的原厂 GPT 分区表事务...",
+    "restore_committed": "原厂 Android 分区表与引导镜像已完整恢复",
+}
+
+
+def _log(message: str) -> None:
+    print(message, flush=True)
+
+
+def _is_tty(stream=None) -> bool:
+    target = sys.stdout if stream is None else stream
+    try:
+        return bool(hasattr(target, "isatty") and target.isatty())
+    except Exception:
+        return False
+
+
+def _fmt_bytes(num_bytes: int | float) -> str:
+    value = float(max(0, num_bytes))
+    for unit in ("B", "KiB", "MiB"):
+        if value < 1024.0 or unit == "B" and value < 1024.0:
+            return f"{int(value)} B" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{value:.2f} GiB"
+
+
+def _fmt_duration(seconds: float) -> str:
+    secs = max(0, int(seconds + 0.5))
+    mins, sec = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{sec:02d}"
+    return f"{mins:02d}:{sec:02d}"
+
+
+class _CliProgressBar:
+    """跨平台纯 ASCII 终端实时进度条，兼容 Windows PowerShell / CMD / 非 UTF-8 编码与非 TTY 日志流。"""
+
+    def __init__(self, label: str, total: int | None = None, *, stream=None, width: int = 20):
+        self.label = label
+        self.total = total if (total is not None and total > 0) else None
+        self.stream = sys.stdout if stream is None else stream
+        self.tty = _is_tty(self.stream)
+        self.width = width
+        self._anchor_time: float | None = None
+        self._anchor_done: int = 0
+        self._last_render: float = 0.0
+        self._last_len: int = 0
+        self._last_milestone: int = 0
+        self._active_line: bool = False
+        self._finished: bool = False
+        self._current_done: int = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None:
+            self.clear_inline()
+        elif not self._finished and self._current_done > 0:
+            self.finish()
+        return False
+
+    def clear_inline(self) -> None:
+        if self.tty and self._active_line:
+            self.stream.write("\n")
+            self.stream.flush()
+            self._active_line = False
+            self._last_len = 0
+
+    def update(self, done: int, total: int | None = None) -> None:
+        if self._finished:
+            return
+        if total is not None and total > 0:
+            self.total = total
+        done = max(0, int(done))
+        if self.total is not None:
+            done = min(done, self.total)
+        self._current_done = done
+        now = time.monotonic()
+        if self._anchor_time is None:
+            self._anchor_time = now
+            self._anchor_done = done
+        is_complete = self.total is not None and done >= self.total
+        if self.tty:
+            if not is_complete and (now - self._last_render) < 0.15:
+                return
+            self._last_render = now
+            line = self._format_line(done, now)
+            pad = " " * max(0, self._last_len - len(line))
+            self.stream.write("\r" + line + pad)
+            self.stream.flush()
+            self._last_len = len(line)
+            self._active_line = True
+            if is_complete:
+                self.stream.write("\n")
+                self.stream.flush()
+                self._active_line = False
+                self._finished = True
+        else:
+            if self.total is None or self.total < (8 << 20):
+                return
+            pct = int(done * 100 // self.total)
+            milestone = (pct // 25) * 25
+            if milestone >= 25 and milestone > self._last_milestone:
+                self._last_milestone = milestone
+                print(f"    {self.label}: {pct}% ({_fmt_bytes(done)} / {_fmt_bytes(self.total)})",
+                      file=self.stream, flush=True)
+                if milestone >= 100:
+                    self._finished = True
+
+    def finish(self) -> None:
+        if self._finished:
+            return
+        target = self.total if self.total is not None else self._current_done
+        if self.tty:
+            now = time.monotonic()
+            if self._anchor_time is None:
+                self._anchor_time = now
+                self._anchor_done = target
+            line = self._format_line(target, now, force_complete=True)
+            pad = " " * max(0, self._last_len - len(line))
+            self.stream.write("\r" + line + pad + "\n")
+            self.stream.flush()
+            self._active_line = False
+        self._finished = True
+
+    def _format_line(self, done: int, now: float, *, force_complete: bool = False) -> str:
+        elapsed = max(0.0, now - (self._anchor_time or now))
+        delta = max(0, done - self._anchor_done)
+        speed = (delta / elapsed) if elapsed >= 0.25 and delta > 0 else 0.0
+        speed_str = f"{speed / (1 << 20):.1f} MB/s" if speed >= (1 << 19) else (
+            f"{speed / 1024.0:.0f} KB/s" if speed > 0 else "-- MB/s"
+        )
+        if self.total:
+            ratio = 1.0 if force_complete else min(1.0, done / self.total)
+            filled = int(ratio * self.width)
+            bar = "#" * filled + "-" * (self.width - filled)
+            pct = ratio * 100.0
+            if ratio >= 1.0:
+                eta_str = f"用时 {_fmt_duration(elapsed)}"
+            elif speed > 0:
+                eta_str = f"剩余 {_fmt_duration((self.total - done) / speed)}"
+            else:
+                eta_str = "剩余 --:--"
+            return (f"    {self.label}  [{bar}] {pct:5.1f}%  "
+                    f"{_fmt_bytes(done)} / {_fmt_bytes(self.total)}  {speed_str}  {eta_str}")
+        return f"    {self.label}  已传输 {_fmt_bytes(done)}  {speed_str}"
+
+
+class _ActivityHeartbeat:
+    """在长耗时阻塞步骤（如在线 F2FS 缩容、等待内存系统握手）期间于 TTY 终端显示实时耗时提示。"""
+
+    def __init__(self, label: str, *, delay: float = 3.0, interval: float = 3.0, stream=None):
+        self.label = label
+        self.delay = delay
+        self.interval = interval
+        self.stream = sys.stdout if stream is None else stream
+        self.tty = _is_tty(self.stream)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_len = 0
+
+    def _worker(self) -> None:
+        start = time.monotonic()
+        if self._stop.wait(self.delay):
+            return
+        while not self._stop.is_set():
+            elapsed = time.monotonic() - start
+            msg = f"    [进行中] {self.label}（已用时 {_fmt_duration(elapsed)}）..."
+            pad = " " * max(0, self._last_len - len(msg))
+            try:
+                self.stream.write("\r" + msg + pad)
+                self.stream.flush()
+                self._last_len = len(msg)
+            except Exception:
+                return
+            if self._stop.wait(self.interval):
+                break
+
+    def __enter__(self):
+        if self.tty:
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self.tty and self._last_len > 0:
+            try:
+                self.stream.write("\r" + (" " * self._last_len) + "\r")
+                self.stream.flush()
+            except Exception:
+                pass
+            self._last_len = 0
+        return False
+
+
+def _file_sha256_with_progress(path: Path, label: str | None = None) -> str:
+    size = path.stat().st_size
+    if size < (32 << 20) or not label:
+        return file_sha256(path)
+    digest = hashlib.sha256()
+    done = 0
+    with path.open("rb") as stream, _CliProgressBar(label, size) as bar:
+        while chunk := stream.read(4 << 20):
+            digest.update(chunk)
+            done += len(chunk)
+            bar.update(done, size)
+    return digest.hexdigest()
+
+
+def _reuse_cached_apple_components(cache_root: Path, target_apple_dir: Path) -> int:
+    """自动关联同缓存根目录下其他小版本已下载完成的 Apple 官方 IPSW 组件（后续仍经 SHA-256 严格核验）。"""
+    reused = 0
+    if not cache_root.is_dir():
+        return 0
+    try:
+        candidates = sorted(
+            (p / "apple" for p in cache_root.iterdir()
+             if p.is_dir() and p.name.startswith("v") and (p / "apple") != target_apple_dir and (p / "apple").is_dir()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return 0
+    if not candidates:
+        return 0
+    target_apple_dir.mkdir(parents=True, exist_ok=True)
+    for src_dir in candidates:
+        try:
+            entries = list(src_dir.iterdir())
+        except OSError:
+            continue
+        for item in entries:
+            if item.name.endswith(".partial") or item.is_symlink() or not item.is_file():
+                continue
+            dest = target_apple_dir / item.name
+            if dest.exists():
+                continue
+            try:
+                os.link(item, dest)
+                if not item.name.endswith((".json", ".pem", ".header")):
+                    reused += 1
+            except OSError:
+                continue
+    return reused
 
 
 def _fetch_upstream_wcn7850(cache_dir: Path, proxy: str | None = None) -> dict[str, tuple[int, bytes]]:
@@ -314,26 +585,52 @@ def _cache_inputs(args, plan):
     cache_release = args.mode == "host-usb" and args.action != "restore"
     uploads = []
     if cache_release or not args.installer_img:
-        manifest = prebuilt.download_release(
-            release, version=plan["version"], release_base=args.release_base,
-            assets=None if cache_release else [prebuilt.INSTALLER_NAME], proxy=args.proxy)
+        _log(f"[1/6] 正在获取并校验板级预编译发布包 (v{plan['version']})...")
+        active_bars: dict[str, _CliProgressBar] = {}
+        downloaded_names: set[str] = set()
+
+        def _on_release_progress(name: str, done: int, size: int | None) -> None:
+            downloaded_names.add(name)
+            bar = active_bars.get(name)
+            if bar is None:
+                for prev in active_bars.values():
+                    prev.finish()
+                active_bars.clear()
+                bar = _CliProgressBar(f"下载 {name}", size)
+                active_bars[name] = bar
+            bar.update(done, size)
+
+        try:
+            manifest = prebuilt.download_release(
+                release, version=plan["version"], release_base=args.release_base,
+                assets=None if cache_release else [prebuilt.INSTALLER_NAME], proxy=args.proxy,
+                progress_cb=_on_release_progress)
+        finally:
+            for prev in active_bars.values():
+                prev.clear_inline()
+            active_bars.clear()
+        if not downloaded_names:
+            _log("  -> 发布包已命中本地缓存并通过 SHA-256 校验。")
         if (args.action != "restore"
                 and isinstance(manifest, dict) and isinstance(manifest.get("archives"), dict)
                 and not {"boot", "kernel", "userland"} <= manifest["archives"].keys()):
             raise ValueError("发布包缺少启动、内核或用户组件")
         if cache_release:
+            _log("  -> 正在审计发布包签名清单与内核组件完整性...")
             prebuilt.verify_release_dir(release, audit=True)
             names = [prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME]
             names += [item["filename"] for item in manifest["archives"].values()]
             if "installer" in manifest:
                 names.append(prebuilt.INSTALLER_NAME)
             uploads.extend((release / name, "release/" + name) for name in names)
+    else:
+        _log(f"[1/6] 正在校验指定的本地安装镜像 ({plan['image']})...")
     image = plan["image"]
     inspect_installer_img(image, action=args.action)
     embedded = extract_ramdisk_file(image, "opt/caihong/VERSION").decode("ascii").strip()
     if embedded != plan["version"]:
         raise ValueError(f"安装镜像内置版本 {embedded!r} 与所选版本 {plan['version']!r} 不一致")
-    digest = file_sha256(image)
+    digest = _file_sha256_with_progress(image, f"校验 {image.name}")
     if args.installer_img:
         sidecar = image.with_name(image.name + ".sha256")
         sums = image.parent / prebuilt.SUMS_NAME
@@ -343,8 +640,55 @@ def _cache_inputs(args, plan):
         elif sums.is_file() and image.name == prebuilt.INSTALLER_NAME:
             if prebuilt._parse_sums(sums.read_bytes()).get(image.name) != digest:
                 raise ValueError("本地安装镜像 SHA-256 不符")
+    _log(f"  -> 安装镜像核验通过 (v{embedded})。")
     if cache_release:
-        apple = tablet_setup.fetch_apple(args.ipsw, plan["cache"] / "apple", args.action, args.proxy, host=True)
+        apple_dir = plan["cache"] / "apple"
+        _log("[2/6] 正在准备 Apple 官方 macOS 系统镜像组件（按需拉取并支持断点缓存复用）...")
+        reused = _reuse_cached_apple_components(args.cache_dir, apple_dir)
+        if reused > 0:
+            _log(f"  -> 已发现并关联本地历史缓存中的 {reused} 个 Apple 系统组件，将逐一校验复用。")
+        _log("  -> 正在连接 Apple 官方服务器读取 IPSW 组件目录清单...")
+        apple_bar: dict[str, _CliProgressBar | None] = {"bar": None}
+
+        def _on_apple_event(event: str, idx: int, total_cnt: int, comp: str,
+                            fname: str, done_or_size: int, total_or_raw: int, *, cached: bool = False) -> None:
+            current_bar = apple_bar["bar"]
+            if event == "start":
+                if current_bar is not None:
+                    current_bar.clear_inline()
+                    apple_bar["bar"] = None
+            elif event == "progress":
+                if current_bar is None:
+                    current_bar = _CliProgressBar(f"[{idx}/{total_cnt}] 下载 {comp} ({fname})", total_or_raw)
+                    apple_bar["bar"] = current_bar
+                current_bar.update(done_or_size, total_or_raw)
+            elif event == "done":
+                if current_bar is not None:
+                    current_bar.finish()
+                    apple_bar["bar"] = None
+                    _log(f"  -> [{idx}/{total_cnt}] {comp} 下载并校验完成 ({_fmt_bytes(total_or_raw)})。")
+                elif cached:
+                    _log(f"  -> [{idx}/{total_cnt}] {comp} 已命中本地缓存并通过校验 ({_fmt_bytes(total_or_raw)})。")
+                else:
+                    _log(f"  -> [{idx}/{total_cnt}] {comp} 提取并校验完成 ({_fmt_bytes(total_or_raw)})。")
+            elif event == "key":
+                _log(f"  -> [{idx}/{total_cnt}] 正在获取并核验 {comp} 的 Apple 官方 AEA 解密密钥...")
+
+        apple_kwargs = {"host": True}
+        try:
+            sig_params = inspect.signature(tablet_setup.fetch_apple).parameters
+            if "event_cb" in sig_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            ):
+                apple_kwargs["event_cb"] = _on_apple_event
+        except (TypeError, ValueError):
+            pass
+        try:
+            apple = tablet_setup.fetch_apple(args.ipsw, apple_dir, args.action, args.proxy, **apple_kwargs)
+        finally:
+            if apple_bar["bar"] is not None:
+                apple_bar["bar"].clear_inline()
+                apple_bar["bar"] = None
         # 确保全部引导组件与 AEA 解密密钥排在根镜像窗口之前上传，使平板在首次改盘前完成全套预检
         small_apple = []
         window_apple = []
@@ -356,7 +700,13 @@ def _cache_inputs(args, plan):
                 small_apple.append(entry)
         uploads.extend(small_apple)
         uploads.extend(window_apple)
-    return digest, [(path, target, file_sha256(path)) for path, target in uploads]
+    else:
+        _log("[2/6] 当前模式无需在电脑端预下载 Apple 根镜像组件。")
+    if uploads:
+        large_count = sum(1 for p, _ in uploads if p.stat().st_size >= (32 << 20))
+        if large_count > 0:
+            _log("  -> 正在生成待传输大镜像的本地 SHA-256 校验清单...")
+    return digest, [(path, target, _file_sha256_with_progress(path, f"校验 {target}")) for path, target in uploads]
 
 
 def _online_target_bytes(table, args, minimum):
@@ -547,7 +897,9 @@ def export_undo(channel, folder, serial):
             raise ValueError(f"无效的升级前镜像清单 {name}")
         dest = folder / name
         if not dest.exists():
-            with dest.open("xb") as out:
+            with dest.open("xb") as out, _CliProgressBar(f"导出回滚镜像 {name}", size) as bar:
+                prev_cb = getattr(channel, "on_progress", None)
+                channel.on_progress = bar.update
                 try:
                     channel.command("undo-file " + name, download=out, size=size)
                     out.flush()
@@ -556,6 +908,8 @@ def export_undo(channel, folder, serial):
                     out.close()
                     dest.unlink(missing_ok=True)
                     raise
+                finally:
+                    channel.on_progress = prev_cb
         if (dest.is_symlink() or not dest.is_file() or dest.stat().st_size != size
                 or file_sha256(dest) != entry["sha256"]):
             raise ValueError(f"电脑端文件与升级前镜像不符 {name}，请换空目录重试")
@@ -590,11 +944,21 @@ def _export_recovery(channel, plan, action, serial, slot):
             raise ValueError("备份文件长度无效")
         dest = folder / name
         with dest.open("xb") as out:
-            channel.command("recovery-file " + name, download=out, size=size)
+            if size >= (2 << 20):
+                with _CliProgressBar(f"回传原厂备份 {name}", size) as bar:
+                    prev_cb = getattr(channel, "on_progress", None)
+                    channel.on_progress = bar.update
+                    try:
+                        channel.command("recovery-file " + name, download=out, size=size)
+                    finally:
+                        channel.on_progress = prev_cb
+            else:
+                channel.command("recovery-file " + name, download=out, size=size)
             out.flush()
             os.fsync(out.fileno())
         if file_sha256(dest) != entry["sha256"]:
             raise ValueError(f"电脑回读备份摘要不匹配 {name}")
+    _log(f"  -> 原厂引导与分区表备份已回传至电脑并通过双端 SHA-256 校验（共 {len(names)} 个文件）。")
     manifest = json.loads((folder / "manifest.json").read_bytes())
     if (manifest["serial"] != serial or manifest["disk_guid"] != record["disk_guid"]
             or executor._check_manifest_slot(manifest, {"current_slot": slot}) != slot
@@ -700,14 +1064,17 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     def shell(command, **kwargs):
         return _tool("adb", adb, serial, "shell", command, **kwargs)
 
+    _log("[3/6] 正在执行 Android 在线环境核验与无损分区准备...")
+    _log("  -> 正在检测 Android Root 权限（请留意平板屏幕，若弹出 Root/Magisk 授权提示请点击“允许”）...")
     su = host.detect_android_su(shell)
     if su is None:
         if not plan["keep_android_data"]:
             return None
         if args.mode == "tablet-wizard":
-            print("未获得 Android Shell Root 权限，无法在线预缩容加密卷。可在平板上选择清空模式并分配容量。")
+            _log("未获得 Android Shell Root 权限，无法在线预缩容加密卷。可在平板上选择清空模式并分配容量。")
             return None
         raise ValueError("保留原厂数据需要 Android Shell Root 权限，或使用 --erase-userdata 清空数据")
+    _log("  -> 已获得 Android Root 权限。")
 
     def root(command, **kwargs):
         return shell(host.root_command(su, command), **kwargs)
@@ -778,7 +1145,9 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         return dict(sha256=digest, sources=sources, **proof)
 
     payloads = {} if args.mode == "host-usb" else None
+    _log("  -> 正在核验本机设备树及原厂图形、无线、触控与视频固件...")
     plan["wifi_evidence"] = verify_firmware(payloads)
+    _log("  -> 本机设备树与原厂必需固件核验通过。")
     wifi_id = plan["wifi_evidence"]["sha256"]
     proof = plan["wifi_evidence"]
     evidence = f"pad.wifi_sha256={wifi_id} pad.firmware_sha256={proof['firmware_sha256']}"
@@ -838,6 +1207,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     )
     blocks = f2fs_shrink.compute_online_resize_blocks(sb, target, min_bytes=hard_min)
     if blocks is not None:
+        _log("  -> 正在检查当前槽引导结构并核对发布包根策略...")
         boot_snapshot = _online_boot_snapshot(slot, root, read)
         release = plan["release"]
         if args.mode != "host-usb":
@@ -876,7 +1246,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                 assemble._compose_components(paths, stage, install_id="0" * 32)
                 # Use exactly the release kit and pinned input that will run on the tablet.
                 if os.name == "nt" and not shutil.which("lzfse"):
-                    print("提示：当前 Windows 主机未安装 lzfse，已跳过本机预链接试跑，将在平板端 ARM64 Linux 环境执行实际预链接。")
+                    _log("  -> 提示：当前 Windows 主机未安装 lzfse，已跳过本机预链接试跑，将在平板端 ARM64 Linux 环境执行实际预链接。")
                 else:
                     try:
                         assemble._prelink(SimpleNamespace(inputs=paths), stage)
@@ -884,8 +1254,10 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
                     except FileNotFoundError as exc:
                         raise ValueError(f"在线缩容前预链接失败，请检查 lzfse 和内核输入。{exc}") from exc
             else:
-                print("已核对离线预链接套件。平板下载模式尚未验证 Apple 输入、实际预链接或最终插件大小。")
-            checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
+                _log("  -> 已核对离线预链接套件。平板下载模式尚未验证 Apple 输入、实际预链接或最终插件大小。")
+            _log(f"  -> 正在读取并回读备份原厂分区表与当前活动槽 ({slot.upper()} 槽) 引导镜像（约需 10~25 秒）...")
+            with _ActivityHeartbeat(f"正在通过 ADB 备份并回读校验 {slot.upper()} 槽原厂引导镜像"):
+                checkpoint_stage, folder = _backup_online(plan, info, table, root, read, target)
             _preflight_online_boot(plan["image"], plan.get("extra_files"), stage, folder / f"boot_{slot}.img",
                                    (evidence + " " + _version_args(info)).strip())
         if verify_firmware() != plan["wifi_evidence"]:
@@ -951,11 +1323,20 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
             if hashlib.sha256(raw_boot).hexdigest() != file_sha256(original):
                 raise ValueError(f"缩容前原厂引导分区发生变化 {part}")
         del raw_boot
+        _log(
+            f"  -> 正在在线无损收缩 Android /data 数据分区"
+            f"（原容量 {_fmt_bytes(u_part.size_bytes)} -> 目标 {_fmt_bytes(target)}，有效数据 {_fmt_bytes(used)}，请保持 USB 连接）..."
+        )
         checkpoint_stage("shrink_start")
-        _run_online_resize(plan["image"], blocks, root, push, node)
+        with _ActivityHeartbeat("Android /data 在线无损搬移与缩容执行中"):
+            _run_online_resize(plan["image"], blocks, root, push, node)
         checkpoint_stage("resize_returned")
+        _log("  -> Android /data 在线无损缩容已完成，正在刷新磁盘缓冲并复核超级块...")
     elif standalone:
+        _log(f"  -> Android /data 当前容量已满足要求，正在备份 {slot.upper()} 槽原厂引导镜像...")
         _backup_online(plan, info, table, root, read, None)
+    else:
+        _log("  -> Android /data 当前容量已满足双系统目标边界，无需重复缩容。")
     root("sync", timeout=120)
     root(f"blockdev --flushbufs {raw}", timeout=120)
     new_sb = _online_superblocks(read(node, head_blocks))
@@ -969,6 +1350,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     token = f2fs_shrink.format_pre_shrunk_token(shrunk, used, digest)
     if blocks is not None:
         checkpoint_stage("volume_verified")
+    _log(f"  -> Android 数据卷在线核验通过（缩容后对齐边界 {_fmt_bytes(shrunk)}）。")
     return f"{f2fs_shrink.PRE_SHRUNK_CMDLINE_KEY}={token} {evidence}"
 
 
@@ -984,9 +1366,11 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
     serial = info["serial"]
     if file_sha256(plan["image"]) != digest:
         raise ValueError("安装镜像已改变")
+    _log("[4/6] 正在引导平板进入内存安装环境（纯内存临时启动，尚未改写分区表）...")
     with ExitStack() as stack:
         image = plan["image"]
         if extra_cmdline is not None or extra_files:
+            _log("  -> 正在打包带本机预检凭证的临时启动镜像...")
             folder = stack.enter_context(tempfile.TemporaryDirectory())
             image = clone_with_extra_cmdline(
                 image, Path(folder) / "installer-boot.img",
@@ -994,11 +1378,16 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
         if info["mode"] != "fastboot":
             if info["mode"] == "recovery" and _tool("adb", adb, serial, "shell", host.HOLD_STATUS) != "0":
                 raise RuntimeError("Recovery 引导盘事务挂起或状态未知，请勿重启或关机")
+            _log("  -> 正在将平板重启至 Fastboot 引导加载程序...")
             _tool("adb", adb, serial, "reboot", "bootloader")
-        live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
+        _log("  -> 正在等待 Fastboot 设备上线并复查解锁状态与活动槽位...")
+        with _ActivityHeartbeat("正在等待平板进入 Fastboot 模式"):
+            live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
         if live["current_slot"] != info["current_slot"]:
             raise ValueError("引导加载程序活动槽位与预检不一致")
+        _log(f"  -> Fastboot 核验通过（{live['current_slot'].upper()} 槽），正在发送并启动内存安装镜像 ({_fmt_bytes(image.stat().st_size)})...")
         _tool("fastboot", fastboot, serial, "boot", image, timeout=180)
+        _log("  -> 内存安装镜像已发送，平板正在引导启动。")
 
 
 def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subprocess.run,
@@ -1040,6 +1429,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     if not args.yes and confirm("确认继续？[y/N] ").strip().lower() not in ("y", "yes"):
         print("已取消")
         return plan
+    _log("\n========== 开始执行安装流程 ==========")
     params = dict(action=args.action, version=plan["version"], serial=serial, confirmed=True,
                   keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
                   android_gib=plan["android_gib"], data_gib=plan["data_gib"],
@@ -1080,20 +1470,29 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     if extra_files:
         plan["extra_files"] = extra_files
     extra = prepare_encrypted_userdata_online(info, args, plan, adb=adb)
+    if extra is None and not plan.get("android_backup"):
+        standalone = args.mode in ("tablet-wizard", "tablet-wifi")
+        if info["mode"] != "device" or args.action != "install" or (not plan["keep_android_data"] and not standalone):
+            _log("[3/6] 当前模式无需执行 Android 在线预缩容，直接进入内存引导阶段。")
     plan.pop("extra_files", None)
     plan.pop("root_uploads", None)
     plan.pop("apple_paths", None)
     extra = " ".join(filter(None, (extra, _version_args(info)))) or None
     if args.action == "install" and (args.mode == "tablet-wizard" or plan["wifi"]) and not plan.get("android_backup"):
-        print("本次没有电脑端原厂备份。继续前请确认另有独立备份，平板临时日志重启后失效。")
+        _log("本次没有电脑端原厂备份。继续前请确认另有独立备份，平板临时日志重启后失效。")
     _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra, extra_files=extra_files)
     if args.mode == "tablet-wizard":
-        print("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")
+        _log("平板触控安装向导已启动，请在平板屏幕上完成容量分配与后续操作")
         return plan
     request = json.dumps(params, separators=(",", ":"))
-    with transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120) as channel:
-        if channel.command("ping") != "pong":
-            raise ValueError("无法连接平板安装器")
+    _log("  -> 正在等待平板内存安装器就绪并建立 USB 传输通道（约需 10~25 秒）...")
+    with ExitStack() as conn_stack:
+        with _ActivityHeartbeat("正在等待平板内存系统上线并建立 USB 连接"):
+            channel = conn_stack.enter_context(
+                transport_factory(transport=args.transport, port=args.port, serial=serial, timeout=120)
+            )
+            if channel.command("ping") != "pong":
+                raise ValueError("无法连接平板安装器")
         live = json.loads(channel.command("info"))
         if (live.get("model") and live["model"] != plan["info"]["model"]) or not baseline.supported_soc(live.get("soc")):
             raise ValueError("平板型号或 SoC 与预检不一致")
@@ -1106,26 +1505,108 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
             raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
         if live.get("ota_snapshot_pending"):
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
+        _log(f"  -> 已连接平板内存安装器（序列号 {serial}，活动槽 {slot.upper()} 核验通过）。")
         if plan["wifi"]:
             params["host_utc"] = int(time.time())
+            _log("[5/6] 正在向平板交接 Wi-Fi 网络与安装配置...")
             channel.command("wifi-setup " + json.dumps(params, separators=(",", ":")))
-            print("平板已接手下载与安装")
+            _log("[6/6] 平板已接手下载与安装")
             return plan
         stage = None
+        busy_state = {"label": "平板正在处理事务", "start": time.monotonic(), "inline_len": 0}
+        tty_out = _is_tty(sys.stdout)
+
+        def _clear_busy_inline() -> None:
+            if tty_out and busy_state["inline_len"] > 0:
+                sys.stdout.write("\r" + (" " * busy_state["inline_len"]) + "\r")
+                sys.stdout.flush()
+                busy_state["inline_len"] = 0
+
+        def _set_busy_phase(label: str) -> None:
+            _clear_busy_inline()
+            busy_state["label"] = label
+            busy_state["start"] = time.monotonic()
+
+        def _on_busy() -> None:
+            if not tty_out:
+                return
+            elapsed = time.monotonic() - busy_state["start"]
+            msg = f"    [进行中] {busy_state['label']}（已用时 {_fmt_duration(elapsed)}，请勿断开 USB）..."
+            pad = " " * max(0, busy_state["inline_len"] - len(msg))
+            sys.stdout.write("\r" + msg + pad)
+            sys.stdout.flush()
+            busy_state["inline_len"] = len(msg)
+
         try:
+            _log("[5/6] 正在核对平板原厂恢复备份并通过 USB 推送系统安装载荷...")
+            _log("  -> 平板端正在执行磁盘只读预检并生成原厂引导备份...")
+            channel.on_busy = _on_busy
+            _set_busy_phase("平板端只读预检与原厂备份生成中")
             channel.command("unlock-disk " + request)
-            stage = _export_recovery(channel, plan, args.action, serial, slot)
-            for path, target, sha in uploads:
-                if target.endswith((".aea", ".raw.dmg")):
-                    channel.send_window(path, target, 0, sha)
-                else:
-                    channel.send_file(path, target, sha)
+            _clear_busy_inline()
+            raw_stage = _export_recovery(channel, plan, args.action, serial, slot)
+
+            def stage(name: str) -> None:
+                raw_stage(name)
+                _clear_busy_inline()
+                desc = _STAGE_DESCRIPTIONS.get(name)
+                if desc:
+                    _log(f"  -> [平板状态] {desc}")
+                    busy_state["label"] = desc
+                    busy_state["start"] = time.monotonic()
+
+            channel.on_stage = stage
+            if uploads:
+                total_files = len(uploads)
+                total_bytes = sum(p.stat().st_size for p, _, _ in uploads)
+                _log(f"  -> 开始通过 USB 向平板传输安装载荷（共 {total_files} 个文件，总计 {_fmt_bytes(total_bytes)}）...")
+                announced_prelink = False
+                for idx, (path, target, sha) in enumerate(uploads, 1):
+                    is_window = target.endswith((".aea", ".raw.dmg"))
+                    if is_window and not announced_prelink:
+                        announced_prelink = True
+                        _log("  -> 平板正在预链接内核并准备高速暂存卷（首次写入大镜像前约需 15~30 秒）...")
+                        _set_busy_phase("平板端内核预链接与暂存卷准备中")
+                    fsize = path.stat().st_size
+                    if fsize >= (2 << 20):
+                        with _CliProgressBar(f"[{idx}/{total_files}] 推送 {target}", fsize) as bar:
+                            def _upload_prog(done_b: int, total_b: int, _bar=bar) -> None:
+                                _clear_busy_inline()
+                                _bar.update(done_b, total_b)
+
+                            channel.on_progress = _upload_prog
+                            try:
+                                if is_window:
+                                    channel.send_window(path, target, 0, sha)
+                                else:
+                                    channel.send_file(path, target, sha)
+                            finally:
+                                channel.on_progress = None
+                    else:
+                        if is_window:
+                            channel.send_window(path, target, 0, sha)
+                        else:
+                            channel.send_file(path, target, sha)
+                        _clear_busy_inline()
+                        _log(f"  -> [{idx}/{total_files}] 已推送并校验 {target} ({_fmt_bytes(fsize)})")
+                _log("  -> 全部安装文件已通过 USB 传输并通过平板端 SHA-256 校验。")
             if args.action != "restore":
+                _log("[6/6] 平板正在组装写入 macOS 系统分区并提交双系统引导（请勿拔线或断电）...")
                 params["host_utc"] = int(time.time())
                 assemble_req = json.dumps(params, separators=(",", ":"))
+                _set_busy_phase("平板正在解密写入根分区与初始化数据卷")
                 channel.command("run-assemble " + assemble_req)
+                _clear_busy_inline()
+                _log("  -> 系统分区组装完成，正在提交双系统分区表与活动槽引导并执行回读校验...")
+            else:
+                _log("[6/6] 平板正在恢复原厂 Android 分区表与引导并执行回读校验（请勿拔线或断电）...")
+            _set_busy_phase("平板正在提交分区表与引导镜像并回读校验")
             channel.command("run-apply " + json.dumps(params, separators=(",", ":")))
+            _clear_busy_inline()
         except BaseException as primary:
+            _clear_busy_inline()
+            channel.on_progress = None
+            channel.on_busy = None
             try:
                 channel.command("lock-disk")
                 if stage:
@@ -1134,9 +1615,12 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                 raise RuntimeError(f"{primary}，清理失败，须核实磁盘只读状态 {cleanup}") from primary
             raise
         else:
+            channel.on_progress = None
+            channel.on_busy = None
             channel.command("lock-disk")
             stage("complete")
-    print("操作完成")
+    _log("========== 全部流程执行完毕 ==========")
+    _log("操作完成（内置闪存已重新锁定为只读保护状态，现在可重启平板进入双系统引导菜单）")
     return plan
 
 

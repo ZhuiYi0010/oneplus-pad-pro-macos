@@ -925,7 +925,7 @@ def _verify_archive_key(stream, *, key=None, proxy=None):
     return key
 
 
-def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=None, before_roots=None):
+def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=None, before_roots=None, event_cb=None):
     """主机缓存原始成员。平板联网时先在内存中取齐并校验引导输入，准备暂存卷后再流式解密根镜像。"""
     files = {}
     target_dir = Path(directory)
@@ -937,16 +937,46 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
             required_members.extend(apple_inputs.ROOT_COMPONENTS)
         for key in required_members:
             fetcher.member(key)
+        total_items = len(required_members)
+        item_index = 0
+        current_item_cb = None
         # 按 ZIP 成员的实际压缩字节累计，跳过目录和重复请求的流量。
-        if progress and fetcher.remote:
+        if (progress or event_cb) and fetcher.remote:
             sizes = {key: fetcher.zip.getinfo(fetcher.member(key)).compress_size for key in required_members}
             total = sum(sizes.values())
             completed = 0
-            fetcher.stream.progress = lambda n: progress(completed + n, total)
+
+            def _on_stream_progress(n):
+                if progress:
+                    progress(completed + n, total)
+                if current_item_cb:
+                    current_item_cb(n)
+
+            fetcher.stream.progress = _on_stream_progress
         for component in assemble.BOOT_INPUTS:
-            source = fetcher.extract_member(component)
+            item_index += 1
+            member_path = fetcher.member(component)
+            info = fetcher.zip.getinfo(member_path)
+            member_filename = member_path.rsplit("/", 1)[-1]
+            transfer_bytes = info.compress_size if fetcher.remote else info.file_size
+            before_fetched = fetcher.stats.get("bytes_fetched", 0)
+            if event_cb:
+                event_cb("start", item_index, total_items, component, member_filename, transfer_bytes, info.file_size)
+                if fetcher.remote:
+                    current_item_cb = (
+                        lambda n, idx=item_index, comp=component, fname=member_filename, total_b=transfer_bytes:
+                        event_cb("progress", idx, total_items, comp, fname, min(n, total_b), total_b)
+                    )
+            try:
+                source = fetcher.extract_member(component)
+            finally:
+                current_item_cb = None
             files[component] = source
-            if progress and fetcher.remote:
+            if event_cb:
+                fetched_delta = fetcher.stats.get("bytes_fetched", 0) - before_fetched
+                event_cb("done", item_index, total_items, component, source.name, transfer_bytes, info.file_size,
+                         cached=(fetcher.remote and fetched_delta == 0))
+            if (progress or event_cb) and fetcher.remote:
                 completed += sizes[component]
         if action == "install":
             keys = {}
@@ -976,28 +1006,54 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
                         if migrated.is_file():
                             files[comp] = migrated
             for name in apple_inputs.ROOT_COMPONENTS:
+                item_index += 1
+                member_path = fetcher.member(name)
+                info = fetcher.zip.getinfo(member_path)
+                member_filename = member_path.rsplit("/", 1)[-1]
+                transfer_bytes = info.compress_size if fetcher.remote else info.file_size
+                before_fetched = fetcher.stats.get("bytes_fetched", 0)
+                if event_cb:
+                    event_cb("start", item_index, total_items, name, member_filename, transfer_bytes, info.file_size)
+                    if fetcher.remote:
+                        current_item_cb = (
+                            lambda n, idx=item_index, comp=name, fname=member_filename, total_b=transfer_bytes:
+                            event_cb("progress", idx, total_items, comp, fname, min(n, total_b), total_b)
+                        )
                 digest = layout.BOARD["root"][name.lower() + "_image_sha256"]
                 dest = name + ".raw.dmg"
-                if not host:
-                    files[dest] = fetcher.extract_to_file_or_window(
-                        name, target_dir / dest, expected_sha256=digest, key_file=keys.get(name))
-                elif fetcher.member(name).lower().endswith(".aea"):
-                    source = fetcher.extract_member(name)
-                    key = target_dir / (name + ".pem")
-                    subprocess.run([sys.executable, ROOT / "tools/apple_aea.py", "fetch-key",
-                                    source, "-o", key], env=apple_inputs._proxy_env(proxy), check=True)
-                    from tools import apple_aea
-                    header = target_dir / (name + ".header")
-                    with source.open("rb") as stream:
-                        _, auth, _ = apple_aea.metadata(stream)
-                        stream.seek(0)
-                        atomic_write(header, stream.read(12 + len(auth)))
-                    files[header.name] = header
-                    files[name + ".aea"] = source
-                    files[key.name] = key
-                else:
-                    files[dest] = fetcher.extract_member(name, expected_sha256=digest)
-                if progress and fetcher.remote:
+                try:
+                    if not host:
+                        files[dest] = fetcher.extract_to_file_or_window(
+                            name, target_dir / dest, expected_sha256=digest, key_file=keys.get(name))
+                    elif member_path.lower().endswith(".aea"):
+                        source = fetcher.extract_member(name)
+                        current_item_cb = None
+                        if event_cb:
+                            fetched_delta = fetcher.stats.get("bytes_fetched", 0) - before_fetched
+                            event_cb("done", item_index, total_items, name, source.name, transfer_bytes, info.file_size,
+                                     cached=(fetcher.remote and fetched_delta == 0))
+                            event_cb("key", item_index, total_items, name, source.name, 0, 0)
+                        key = target_dir / (name + ".pem")
+                        subprocess.run([sys.executable, ROOT / "tools/apple_aea.py", "fetch-key",
+                                        source, "-o", key], env=apple_inputs._proxy_env(proxy), check=True)
+                        from tools import apple_aea
+                        header = target_dir / (name + ".header")
+                        with source.open("rb") as stream:
+                            _, auth, _ = apple_aea.metadata(stream)
+                            stream.seek(0)
+                            atomic_write(header, stream.read(12 + len(auth)))
+                        files[header.name] = header
+                        files[name + ".aea"] = source
+                        files[key.name] = key
+                    else:
+                        files[dest] = fetcher.extract_member(name, expected_sha256=digest)
+                finally:
+                    current_item_cb = None
+                if event_cb and not (host and member_path.lower().endswith(".aea")):
+                    fetched_delta = fetcher.stats.get("bytes_fetched", 0) - before_fetched
+                    event_cb("done", item_index, total_items, name, dest, transfer_bytes, info.file_size,
+                             cached=(fetcher.remote and fetched_delta == 0))
+                if (progress or event_cb) and fetcher.remote:
                     completed += sizes[name]
     return files
 

@@ -36,6 +36,8 @@ class FramedTransport:
         self.writer = reader if writer is None else writer
         self.seq = 0
         self.on_stage = None
+        self.on_progress = None
+        self.on_busy = None
 
     def __enter__(self):
         return self
@@ -87,12 +89,20 @@ class FramedTransport:
                 if download is None or line != f"DATA {size}":
                     self.close()
                     raise ConnectionError("备份下载长度与清单不一致")
+                total_bytes = size
+                done_bytes = 0
                 while size:
                     data = self.reader.read(min(CHUNK, size))
                     if not data or download.write(data) != len(data):
                         self.close()
                         raise EOFError("备份传输中断")
                     size -= len(data)
+                    done_bytes += len(data)
+                    if self.on_progress and progress_error is None:
+                        try:
+                            self.on_progress(done_bytes, total_bytes)
+                        except Exception as exc:
+                            progress_error = exc
                 download = None
             elif line.startswith("STAGE "):
                 if self.on_stage and progress_error is None:
@@ -104,6 +114,8 @@ class FramedTransport:
             elif line == "READY":
                 if payload is None:
                     raise ConnectionError("意外的上传请求")
+                total_bytes = size
+                done_bytes = 0
                 while size:
                     block = payload.read(min(CHUNK, size))
                     if not block:
@@ -111,8 +123,20 @@ class FramedTransport:
                         raise EOFError("上传文件提前结束")
                     _write(self.writer, block)
                     size -= len(block)
+                    done_bytes += len(block)
+                    if self.on_progress and progress_error is None:
+                        try:
+                            self.on_progress(done_bytes, total_bytes)
+                        except Exception as exc:
+                            progress_error = exc
                 payload = None
-            elif line != "BUSY":
+            elif line == "BUSY":
+                if self.on_busy and progress_error is None:
+                    try:
+                        self.on_busy()
+                    except Exception as exc:
+                        progress_error = exc
+            else:
                 lines.append(line)
 
     def _upload(self, source, target, offset, sha256):
