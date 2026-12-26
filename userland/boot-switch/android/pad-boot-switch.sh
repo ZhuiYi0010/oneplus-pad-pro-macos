@@ -1,6 +1,9 @@
+#!/system/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # 使用 /system/bin/sh 执行。
 set -eu
+PATH=/system/bin:/vendor/bin
+export PATH
 
 fail() {
     echo "boot-switch: $*" >&2

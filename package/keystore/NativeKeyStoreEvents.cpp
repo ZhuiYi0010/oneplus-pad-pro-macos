@@ -68,6 +68,8 @@ extern "C" __attribute__((weak)) void native_aks_keybag_free_scratch(void *ptr, 
 }
 extern "C" __attribute__((weak)) void native_aks_keybag_lock(void) {}
 extern "C" __attribute__((weak)) void native_aks_keybag_unlock(void) {}
+extern "C" __attribute__((weak)) void native_aks_kdf_lock(void) {}
+extern "C" __attribute__((weak)) void native_aks_kdf_unlock(void) {}
 extern "C" __attribute__((weak)) int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
     (void)uaddr;
     (void)dst;
@@ -112,21 +114,33 @@ struct KeybagLockGuard {
     KeybagLockGuard &operator=(const KeybagLockGuard &) = delete;
 };
 
+struct KdfLockGuard {
+    KdfLockGuard() { native_aks_kdf_lock(); }
+    ~KdfLockGuard() { native_aks_kdf_unlock(); }
+    KdfLockGuard(const KdfLockGuard &) = delete;
+    KdfLockGuard &operator=(const KdfLockGuard &) = delete;
+};
+
 struct KeybagSnapshot {
     bool initialized = false;
     bool corrupted = false;
     bool hasPasscode = false;
+    uint32_t blockedRemainingSec = 0;
     uint8_t salt[unixnu::aks_keybag::kSaltBytes] = {};
     unixnu::aks_keybag::KdfParams kdf;
 };
 
+unixnu::aks_keybag::KeybagCallbacks makeKeybagCallbacks();
+
 KeybagSnapshot snapshotKeybag() {
+    auto cb = makeKeybagCallbacks();
     KeybagLockGuard guard;
     KeybagSnapshot s;
     s.initialized = gKeybag.isInitialized();
     s.corrupted = gKeybag.isCorrupted();
     s.hasPasscode = gKeybag.hasPasscode();
     if (s.initialized && s.hasPasscode) {
+        s.blockedRemainingSec = gKeybag.blockedRemainingSec(cb);
         memcpy(s.salt, gKeybag.activeSalt(), sizeof s.salt);
         s.kdf = gKeybag.activeKdfParams();
     }
@@ -202,12 +216,16 @@ bool deviceKey(uint8_t key[32]) {
     if (!ready) {
         uint8_t id[32];
         size_t n = native_aks_device_id(id, sizeof id);
-        if (!n) return false;
+        if (!n) {
+            unixnu::aks_crypto::wipeMemory(id, sizeof id);
+            return false;
+        }
         static const char domain[] = "UniXNU AppleKeyStore v1";
         Sha256 hash;
         hash.update(domain, sizeof domain - 1);
         hash.update(id, n);
         hash.final(cached);
+        unixnu::aks_crypto::wipeMemory(id, sizeof id);
         ready = true;
     }
     for (unsigned i = 0; i < 32; ++i) key[i] = cached[i];
@@ -221,6 +239,7 @@ void wrapTag(const uint8_t key[32], const uint8_t *plain, size_t n, uint8_t tag[
     if (plain && n) hash.update(plain, n);
     hash.final(digest);
     for (size_t i = 0; i < kTagBytes; ++i) tag[i] = digest[i];
+    unixnu::aks_crypto::wipeMemory(digest, sizeof digest);
 }
 void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8_t *in, uint8_t *out, size_t n) {
     const uint8_t label = 'S';
@@ -231,6 +250,7 @@ void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8
         hash.update(key, 32); hash.update(&label, 1); hash.update(tag, kTagBytes); hash.update(counter, 4);
         hash.final(digest);
         for (size_t i = 0; i < 32 && at + i < n; ++i) out[at + i] = in[at + i] ^ digest[i];
+        unixnu::aks_crypto::wipeMemory(digest, sizeof digest);
     }
 }
 void sha256Parts(const uint8_t *p0, size_t n0, const uint8_t *p1, size_t n1,
@@ -264,6 +284,7 @@ bool refKeyRandomBytes(uint8_t *dst, size_t len) {
         hash.final(digest);
         size_t take = (len - off < 32) ? (len - off) : 32;
         memcpy(dst + off, digest, take);
+        unixnu::aks_crypto::wipeMemory(digest, sizeof digest);
     }
     unixnu::aks_refkey::wipeBytes(key, sizeof key);
     return true;
@@ -334,6 +355,8 @@ IOReturn wrapKey(IOExternalMethodArguments *args) {
     wrapTag(key, (const uint8_t *)args->structureInput, n, blob);
     wrapStream(key, blob, (const uint8_t *)args->structureInput, blob + kTagBytes, n);
     IOReturn rc = writeOutput(args, blob, kTagBytes + n);
+    unixnu::aks_crypto::wipeMemory(key, sizeof key);
+    unixnu::aks_crypto::wipeMemory(blob, sizeof blob);
     if (rc == kIOReturnSuccess) args->scalarOutput[0] = args->scalarInput[1];
     return rc;
 }
@@ -370,7 +393,11 @@ IOReturn unwrapKey(IOExternalMethodArguments *args) {
     wrapTag(key, plain, n, tag);
     uint8_t difference = 0;
     for (size_t i = 0; i < kTagBytes; ++i) difference |= (uint8_t)(tag[i] ^ blob[i]);
-    return difference ? kAksError : writeOutput(args, plain, n);
+    IOReturn rc = difference ? kAksError : writeOutput(args, plain, n);
+    unixnu::aks_crypto::wipeMemory(key, sizeof key);
+    unixnu::aks_crypto::wipeMemory(plain, sizeof plain);
+    unixnu::aks_crypto::wipeMemory(tag, sizeof tag);
+    return rc;
 }
 IOReturn bagUuid(IOExternalMethodArguments *args) {
     uint8_t key[32], digest[32];
@@ -379,7 +406,10 @@ IOReturn bagUuid(IOExternalMethodArguments *args) {
     Sha256 hash;
     hash.update(key, 32); hash.update(&label, 1); hash.final(digest);
     args->scalarOutputCount = 0;
-    return writeOutput(args, digest, 16);
+    IOReturn rc = writeOutput(args, digest, 16);
+    unixnu::aks_crypto::wipeMemory(key, sizeof key);
+    unixnu::aks_crypto::wipeMemory(digest, sizeof digest);
+    return rc;
 }
 IOReturn refKeyCall(IOExternalMethodArguments *args) {
     if (!refKeyEnabled()) return kAksUnsupported;
@@ -466,13 +496,15 @@ extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint
 
 extern "C" int32_t native_aks_verify_passcode_kernel(const uint8_t *passcode, size_t len) {
     if (!keybagModeEnabled()) return (int32_t)kAksUnsupported;
+    KdfLockGuard kdfGuard;
     KeybagSnapshot snap = snapshotKeybag();
     if (!snap.initialized) return (int32_t)kAksUnsupported;
     if (snap.corrupted) return (int32_t)unixnu::aks_keybag::kStatusNotPermitted;
     if (!snap.hasPasscode) return (int32_t)kAksNotFound;
+    if (snap.blockedRemainingSec > 0u) return (int32_t)unixnu::aks_keybag::kStatusBlocked;
     auto cb = makeKeybagCallbacks();
     unixnu::aks_keybag::PreparedKey prep;
-    // Run slow KDF outside the keybag lock so concurrent wrap/unwrap stays non-blocking.
+    // Serialized under KdfLockGuard after backoff verification so scratch allocation is bounded.
     if (!unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(cb, passcode, len, snap.salt, snap.kdf, prep)) {
         return (int32_t)kIOReturnBadArgument;
     }
@@ -484,9 +516,11 @@ extern "C" int32_t native_aks_set_passcode_kernel(const uint8_t *oldPass, size_t
                                                   const uint8_t *newPass, size_t newLen,
                                                   uint32_t kdfId) {
     if (!keybagModeEnabled()) return (int32_t)kAksUnsupported;
+    KdfLockGuard kdfGuard;
     KeybagSnapshot snap = snapshotKeybag();
     if (!snap.initialized) return (int32_t)kAksUnsupported;
     if (snap.corrupted) return (int32_t)unixnu::aks_keybag::kStatusNotPermitted;
+    if (snap.hasPasscode && snap.blockedRemainingSec > 0u) return (int32_t)unixnu::aks_keybag::kStatusBlocked;
     auto cb = makeKeybagCallbacks();
     unixnu::aks_keybag::PreparedKey oldPrep;
     const unixnu::aks_keybag::PreparedKey *oldPtr = nullptr;
@@ -514,10 +548,12 @@ extern "C" int32_t native_aks_set_passcode_kernel(const uint8_t *oldPass, size_t
 
 extern "C" int32_t native_aks_remove_passcode_kernel(const uint8_t *oldPass, size_t oldLen) {
     if (!keybagModeEnabled()) return (int32_t)kAksUnsupported;
+    KdfLockGuard kdfGuard;
     KeybagSnapshot snap = snapshotKeybag();
     if (!snap.initialized) return (int32_t)kAksUnsupported;
     if (snap.corrupted) return (int32_t)unixnu::aks_keybag::kStatusNotPermitted;
     if (!snap.hasPasscode) return (int32_t)unixnu::aks_keybag::kStatusSuccess;
+    if (snap.blockedRemainingSec > 0u) return (int32_t)unixnu::aks_keybag::kStatusBlocked;
     auto cb = makeKeybagCallbacks();
     unixnu::aks_keybag::PreparedKey oldPrep;
     if (!unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(cb, oldPass, oldLen, snap.salt, snap.kdf, oldPrep)) {
@@ -653,7 +689,17 @@ extern "C" size_t native_aks_encode_config(uint8_t *out, size_t capacity, const 
 
 class AppleKeyStoreUserClient final : public IOUserClient {
     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
+    bool clientPrivileged = false;
 public:
+    bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
+        if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+        clientPrivileged = (clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+#else
+        clientPrivileged = true;
+#endif
+        return true;
+    }
     IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
                             OSObject *, void *) override {
@@ -668,6 +714,7 @@ public:
             break;
         case kSelLockDevice:
         case kSelLockDeviceNow: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             const bool kbActive = keybagModeEnabled();
             KeybagSnapshot snap = kbActive ? snapshotKeybag() : KeybagSnapshot{};
             const bool useKb = kbActive && snap.initialized && snap.hasPasscode;
@@ -691,8 +738,10 @@ public:
             break;
         }
         case kSelUnlockDevice: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             args->scalarOutputCount = 0;
             if (keybagModeEnabled()) {
+                KdfLockGuard kdfGuard;
                 KeybagSnapshot snap = snapshotKeybag();
                 if (snap.initialized && snap.hasPasscode) {
                     const uint8_t *pass = static_cast<const uint8_t *>(args->structureInput);
@@ -700,6 +749,10 @@ public:
                     if (!pass || passLen == 0u) {
                         KeybagLockGuard guard;
                         rc = gKeybag.isLocked() ? kAksNotPermitted : kIOReturnSuccess;
+                        break;
+                    }
+                    if (snap.blockedRemainingSec > 0u) {
+                        rc = static_cast<IOReturn>(unixnu::aks_keybag::kStatusBlocked);
                         break;
                     }
                     auto cb = makeKeybagCallbacks();
@@ -787,9 +840,12 @@ public:
                 hu.update(key, 32); hu.update(&ul, 1); hu.final(uuuid);
                 gp = guuid;
                 up = uuuid;
+                unixnu::aks_crypto::wipeMemory(key, sizeof key);
             }
             uint8_t der[192];
             size_t n = native_aks_encode_config(der, sizeof der, gp, up);
+            unixnu::aks_crypto::wipeMemory(guuid, sizeof guuid);
+            unixnu::aks_crypto::wipeMemory(uuuid, sizeof uuuid);
             if (!n) { rc = kIOReturnNoSpace; break; }
             rc = writeOutput(args, der, n);
             break;
@@ -800,6 +856,7 @@ public:
             rc = kIOReturnSuccess;
             break;
         case kSelChangeSecret: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 12 || !args->scalarInput ||
                 args->scalarOutputCount < 1 || !args->scalarOutput) {
@@ -865,6 +922,7 @@ public:
             break;
         }
         case kSelVerifyPassword: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 5 || !args->scalarInput) {
                 rc = kIOReturnBadArgument;
@@ -874,6 +932,7 @@ public:
                 rc = kAksNotFound;
                 break;
             }
+            KdfLockGuard kdfGuard;
             KeybagSnapshot snap = snapshotKeybag();
             if (!snap.initialized) break;
             if (snap.corrupted) {
@@ -882,6 +941,10 @@ public:
             }
             if (!snap.hasPasscode) {
                 rc = kAksNotFound;
+                break;
+            }
+            if (snap.blockedRemainingSec > 0u) {
+                rc = static_cast<IOReturn>(unixnu::aks_keybag::kStatusBlocked);
                 break;
             }
             const uint64_t packedAddr = args->scalarInput[2];
@@ -922,6 +985,7 @@ public:
             break;
         }
         case kSelSaveBag: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0) {
                 rc = kIOReturnBadArgument;
@@ -945,6 +1009,7 @@ public:
             break;
         }
         case kSelLoadBag: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 0 || args->scalarOutputCount < 1 || !args->scalarOutput) {
                 rc = kIOReturnBadArgument;
@@ -962,6 +1027,7 @@ public:
             break;
         }
         case kSelStashCreate: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 2 || !args->scalarInput ||
                 args->scalarOutputCount < 1 || !args->scalarOutput) {
@@ -986,6 +1052,7 @@ public:
         }
         case kSelRefKey: rc = refKeyCall(args); break;
         case kSelFvNewAccessToken: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0) {
                 rc = kIOReturnBadArgument;
@@ -1029,6 +1096,7 @@ public:
             break;
         }
         case kSelFvNewVerifier: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0) {
                 rc = kIOReturnBadArgument;
@@ -1074,6 +1142,7 @@ public:
             break;
         }
         case kSelFvOwnersExist: {
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             if (args->scalarInputCount != 4 || !args->scalarInput || args->scalarOutputCount != 0) {
                 rc = kIOReturnBadArgument;
@@ -1176,11 +1245,14 @@ public:
             }
             uint8_t der[256];
             size_t n = native_aks_encode_fv_blob_state(der, sizeof der, kid, id);
+            unixnu::aks_crypto::wipeMemory(kid, sizeof kid);
+            unixnu::aks_crypto::wipeMemory(id, sizeof id);
             if (!n) { rc = kIOReturnNoSpace; break; }
             rc = writeOutput(args, der, n);
             break;
         }
         case kSelChangeSecretEpilogue:
+            if (!clientPrivileged) { rc = kIOReturnNotPrivileged; break; }
             if (!keybagModeEnabled()) break;
             args->scalarOutputCount = 0;
             {
@@ -1223,6 +1295,7 @@ public:
             }
             uint8_t der[384];
             size_t n = native_aks_encode_internal_state(der, sizeof der, native_aks_lock_state(), up);
+            unixnu::aks_crypto::wipeMemory(uuuid, sizeof uuuid);
             if (!n) { rc = kIOReturnNoSpace; break; }
             rc = writeOutput(args, der, n);
             break;

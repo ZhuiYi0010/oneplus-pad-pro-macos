@@ -142,6 +142,7 @@ int native_aks_passcode_reset(void) {
 }
 #ifdef SHENG_HAVE_AKS_KEYBAG_FILE
 static IOLock *volatile gKeybagLock = nullptr;
+static IOLock *volatile gKdfLock = nullptr;
 static IOLock *keybag_lock_get(void) {
     IOLock *lk = __atomic_load_n(&gKeybagLock, __ATOMIC_ACQUIRE);
     if (!lk) {
@@ -149,6 +150,22 @@ static IOLock *keybag_lock_get(void) {
         if (!created) return nullptr;
         IOLock *expected = nullptr;
         if (__atomic_compare_exchange_n(&gKeybagLock, &expected, created, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lk = created;
+        } else {
+            IOLockFree(created);
+            lk = expected;
+        }
+    }
+    return lk;
+}
+static IOLock *kdf_lock_get(void) {
+    IOLock *lk = __atomic_load_n(&gKdfLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *created = IOLockAlloc();
+        if (!created) return nullptr;
+        IOLock *expected = nullptr;
+        if (__atomic_compare_exchange_n(&gKdfLock, &expected, created, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             lk = created;
         } else {
@@ -167,6 +184,12 @@ void native_aks_keybag_lock(void) {
 }
 void native_aks_keybag_unlock(void) {
     if (IOLock *lk = __atomic_load_n(&gKeybagLock, __ATOMIC_ACQUIRE)) IOLockUnlock(lk);
+}
+void native_aks_kdf_lock(void) {
+    if (IOLock *lk = kdf_lock_get()) IOLockLock(lk);
+}
+void native_aks_kdf_unlock(void) {
+    if (IOLock *lk = __atomic_load_n(&gKdfLock, __ATOMIC_ACQUIRE)) IOLockUnlock(lk);
 }
 // Bind directly to XNU's _copyin symbol to avoid colliding with the copyin() fortify macro in libkern/copyio.h.
 extern "C" int sheng_xnu_copyin(uint64_t uaddr, void *kaddr, size_t len) __asm__("_copyin") __attribute__((weak_import));
@@ -264,6 +287,8 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
                 memcpy(cachedFileId, loaded, sizeof(cachedFileId));
                 cachedFileValid = true;
             }
+            volatile uint8_t *vp = loaded;
+            for (size_t i = 0; i < sizeof(loaded); ++i) vp[i] = 0;
         }
         if (cachedFileValid) {
             memcpy(out, cachedFileId, sizeof(cachedFileId));

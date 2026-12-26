@@ -8,7 +8,7 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>if [ -x /private/var/ngpu/bin/boot-switch ]; then exec /private/var/ngpu/bin/boot-switch daemon; else exec /usr/local/bin/boot-switch daemon; fi</string>
+        <string>if [ -x /private/var/ngpu/bin/boot-switch ]; then exec /private/var/ngpu/bin/boot-switch daemon; fi; exit 1</string>
     </array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>

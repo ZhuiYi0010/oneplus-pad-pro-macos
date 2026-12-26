@@ -6,20 +6,21 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <sys/kauth.h>
 #include "PadAudioAbi.h"
 
 extern "C" IOBufferMemoryDescriptor *opd2404_audio_memory(uint32_t type);
 extern "C" int opd2404_audio_request(uint32_t selector);
-extern "C" vm_offset_t phystokv(uint64_t pa);
-extern "C" uint64_t pmap_find_pa(void *pmap, uint64_t va);
 
 extern "C" {
 volatile int32_t opd2404_audio_service_stats[8];
 volatile uint64_t opd2404_audio_clock_stats[4];
 }
 
-// Updates CoreAudio's cached 24 MHz host clock constant in the shared cache backing page
-// to match SM8650's 19.2 MHz ARM generic timer frequency (prevents 26.7 ms vs 21.3 ms drift).
+static volatile uint32_t gActiveAudioClient = 0;
+
+// Updates CoreAudio's cached 24 MHz host clock constant in a caller-writable mapping
+// to match SM8650's ARM generic timer frequency using locked writable memory descriptors.
 static IOReturn setHostClock(task_t task, uint64_t address)
 {
     constexpr uint64_t kApple24Mhz = 0x4176e36000000000ULL; // 24000000.0
@@ -27,41 +28,54 @@ static IOReturn setHostClock(task_t task, uint64_t address)
     opd2404_audio_clock_stats[2] = 0;
     opd2404_audio_clock_stats[3] = 0;
     opd2404_audio_clock_stats[0] = 1;
-    if ((address & 7) || address < 0x180000000ULL || address >= 0x400000000ULL)
+    if (!task || (address & 7u) || address < 0x180000000ULL || address >= 0x400000000ULL)
         return kIOReturnBadArgument;
-    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(address, 8, kIODirectionOut, task);
+    IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(
+        address, sizeof(uint64_t), kIODirectionInOut, task);
     if (!memory) return kIOReturnNoMemory;
     opd2404_audio_clock_stats[0] = 2;
-    IOReturn r = memory->prepare();
+    IOReturn r = memory->prepare(kIODirectionInOut);
     if (r != kIOReturnSuccess) {
         memory->release();
         return r;
     }
     uint64_t seen = 0;
     opd2404_audio_clock_stats[0] = 3;
-    r = copyin(address, &seen, 8) ? kIOReturnNotReadable : kIOReturnNoResources;
+    if (memory->readBytes(0, &seen, sizeof(seen)) != sizeof(seen)) {
+        memory->complete(kIODirectionInOut);
+        memory->release();
+        return kIOReturnNotReadable;
+    }
     opd2404_audio_clock_stats[3] = seen;
-    const uint64_t pa = (r == kIOReturnNoResources) ? pmap_find_pa(get_task_pmap(task), address) : 0;
-    opd2404_audio_clock_stats[2] = pa;
-    if (pa) {
-        opd2404_audio_clock_stats[0] = 4;
-        volatile uint64_t *value = reinterpret_cast<volatile uint64_t *>(phystokv(pa));
-        mach_timebase_info_data_t tb{};
-        clock_timebase_info(&tb);
-        const uint64_t hz = 1000000000ULL * tb.denom / tb.numer;
-        const unsigned top = 63 - static_cast<unsigned>(__builtin_clzll(hz));
-        const uint64_t bits = (static_cast<uint64_t>(1023 + top) << 52) |
-                              ((hz << (52 - top)) & ((1ULL << 52) - 1));
-        r = kIOReturnUnsupported;
-        if (*value == seen && (seen == kApple24Mhz || seen == bits)) {
-            opd2404_audio_clock_stats[0] = 5;
-            *value = bits;
+    opd2404_audio_clock_stats[0] = 4;
+    mach_timebase_info_data_t tb{};
+    clock_timebase_info(&tb);
+    if (!tb.numer || !tb.denom) {
+        memory->complete(kIODirectionInOut);
+        memory->release();
+        return kIOReturnInternalError;
+    }
+    const uint64_t hz = 1000000000ULL * tb.denom / tb.numer;
+    if (!hz) {
+        memory->complete(kIODirectionInOut);
+        memory->release();
+        return kIOReturnInternalError;
+    }
+    const unsigned top = 63 - static_cast<unsigned>(__builtin_clzll(hz));
+    const uint64_t bits = (static_cast<uint64_t>(1023 + top) << 52) |
+                          ((hz << (52 - top)) & ((1ULL << 52) - 1));
+    r = kIOReturnUnsupported;
+    if (seen == kApple24Mhz || seen == bits) {
+        opd2404_audio_clock_stats[0] = 5;
+        if (memory->writeBytes(0, &bits, sizeof(bits)) == sizeof(bits)) {
             __asm__ volatile("dsb sy" ::: "memory");
             opd2404_audio_clock_stats[0] = 0;
             r = kIOReturnSuccess;
+        } else {
+            r = kIOReturnNotWritable;
         }
     }
-    memory->complete();
+    memory->complete(kIODirectionInOut);
     memory->release();
     return r;
 }
@@ -82,27 +96,57 @@ OSDefineMetaClassAndStructors(ShengAudio, IOService)
 class ShengAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengAudioUserClient)
     task_t owner = nullptr;
+    bool ownsSession = false;
+
+    static bool callerAuthorized(void *security) {
+        if (clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess)
+            return true;
+        // macOS coreaudiod and audio driver helpers run under reserved _coreaudiod UID 202.
+        constexpr uid_t kCoreAudioUid = 202u;
+        return kauth_cred_getuid(kauth_cred_get()) == kCoreAudioUid;
+    }
+
+    void releaseSession() {
+        if (!ownsSession) return;
+        ownsSession = false;
+        opd2404_audio_request(ShengAudioStopOutput);
+        opd2404_audio_request(ShengAudioStopInput);
+        opd2404_audio_request(PadAudioStopDpOutput);
+        opd2404_audio_request(PadAudioStopHphOutput);
+        __atomic_store_n(&gActiveAudioClient, 0u, __ATOMIC_RELEASE);
+    }
+
 public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
+        if (!task || !callerAuthorized(security)) return false;
         if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
         owner = task;
         return true;
     }
     bool start(IOService *provider) override {
         if (!OSDynamicCast(ShengAudio, provider) || !IOUserClient::start(provider)) return false;
+        uint32_t expected = 0u;
+        if (!__atomic_compare_exchange_n(&gActiveAudioClient, &expected, 1u, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            IOUserClient::stop(provider);
+            return false;
+        }
+        ownsSession = true;
         opd2404_audio_service_stats[1] = opd2404_audio_service_stats[1] + 1;
         return true;
     }
+    void stop(IOService *provider) override {
+        releaseSession();
+        IOUserClient::stop(provider);
+    }
     IOReturn clientClose() override {
-        opd2404_audio_request(ShengAudioStopOutput);
-        opd2404_audio_request(ShengAudioStopInput);
-        opd2404_audio_request(PadAudioStopDpOutput);
-        opd2404_audio_request(PadAudioStopHphOutput);
+        releaseSession();
         opd2404_audio_service_stats[2] = opd2404_audio_service_stats[2] + 1;
         terminate();
         return kIOReturnSuccess;
     }
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
+        if (!options || !memory) return kIOReturnBadArgument;
         IOBufferMemoryDescriptor *m = opd2404_audio_memory(type);
         if (!m) return kIOReturnBadArgument;
         *options = 0;
@@ -112,7 +156,9 @@ public:
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
-        if (selector == ShengAudioSetHostClock && args->scalarInputCount == 1 && !args->structureInputSize)
+        if (!args) return kIOReturnBadArgument;
+        if (selector == ShengAudioSetHostClock && args->scalarInputCount == 1 &&
+            args->scalarInput && !args->structureInputSize)
             return setHostClock(owner, args->scalarInput[0]);
         if (selector > PadAudioStopHphOutput || args->scalarInputCount || args->structureInputSize)
             return kIOReturnBadArgument;

@@ -279,8 +279,8 @@ class BootHandoffTests(unittest.TestCase):
         self.assertEqual(config["ProgramArguments"][:2], ["/bin/sh", "-c"])
         script = config["ProgramArguments"][2]
         self.assertIn("[ -x /private/var/ngpu/bin/boot-switch ]", script)
-        self.assertLess(script.index("/private/var/ngpu/bin/boot-switch clear-attempts"),
-                        script.index("/usr/local/bin/boot-switch clear-attempts"))
+        self.assertIn("/private/var/ngpu/bin/boot-switch clear-attempts", script)
+        self.assertNotIn("/usr/local/bin", script)
         self.assertEqual(plistlib.loads(build.SRC.with_name("entitlements.plist").read_bytes()), {})
 
     def test_macho_cdhash(self):

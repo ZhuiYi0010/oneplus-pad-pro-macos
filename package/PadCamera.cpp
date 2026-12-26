@@ -292,6 +292,7 @@ struct CaptureStats {
 
 struct CameraState {
     IOLock  *lock = nullptr;
+    IOLock  *snapLock = nullptr;
     uint32_t stage = 0;
     int32_t  err = 0;
     uint32_t rpmhMask = 0;
@@ -2104,6 +2105,7 @@ extern "C" void opd2404_camera_start(void)
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
     gCam.lock = IOLockAlloc();
+    gCam.snapLock = IOLockAlloc();
     thread_t thr = nullptr;
     if (kernel_thread_start(cameraWorker, nullptr, &thr) == KERN_SUCCESS)
         thread_deallocate(thr);
@@ -2312,25 +2314,38 @@ extern "C" void opd2404_camera_stream_close(uint32_t camIdx)
 
 extern "C" int opd2404_camera_capture_test(int sensorSel)
 {
-    if (!gCam.lock) return EINVAL;
+    if (!gCam.lock || !gCam.snapLock) return EINVAL;
     if (sensorSel == 10 || sensorSel == 11) {
         // Live end-to-end streaming snapshot via exact UVC streaming path:
         // 10 = Rear SC1320CS (kOpdCamRear), 11 = Front SC820CS (kOpdCamFront)
         const uint32_t camIdx = (sensorSel == 10) ? kOpdCamRear : kOpdCamFront;
-        if (!gCam.snapYuy2) {
-            gCam.snapYuy2 = static_cast<uint8_t *>(IOMallocData(kOpdCamOutYuy2Bytes));
-            if (!gCam.snapYuy2) return ENOMEM;
-        }
-        gCam.snapBytes = 0;
+        uint8_t *staging = static_cast<uint8_t *>(IOMallocData(kOpdCamOutYuy2Bytes));
+        if (!staging) return ENOMEM;
         int rc = opd2404_camera_stream_open(camIdx);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            IOFreeData(staging, kOpdCamOutYuy2Bytes);
+            return rc;
+        }
         uint32_t seq = 0;
         for (int f = 0; f < 25; ++f) {
-            rc = opd2404_camera_stream_grab_yuy2(camIdx, gCam.snapYuy2, &seq);
+            rc = opd2404_camera_stream_grab_yuy2(camIdx, staging, &seq);
             if (rc != 0) break;
         }
-        if (rc == 0) gCam.snapBytes = kOpdCamOutYuy2Bytes;
         opd2404_camera_stream_close(camIdx);
+        IOLockLock(gCam.snapLock);
+        if (rc == 0) {
+            if (!gCam.snapYuy2) {
+                gCam.snapYuy2 = staging;
+                staging = nullptr;
+            } else {
+                memcpy(gCam.snapYuy2, staging, kOpdCamOutYuy2Bytes);
+            }
+            gCam.snapBytes = kOpdCamOutYuy2Bytes;
+        } else {
+            gCam.snapBytes = 0;
+        }
+        IOLockUnlock(gCam.snapLock);
+        if (staging) IOFreeData(staging, kOpdCamOutYuy2Bytes);
         return rc;
     }
     if (sensorSel < 1 || sensorSel > 4) return EINVAL;
@@ -2341,9 +2356,36 @@ extern "C" int opd2404_camera_capture_test(int sensorSel)
 
 extern "C" const void *opd2404_camera_snapshot_buf(size_t *outLen)
 {
-    if (!outLen || !gCam.snapYuy2 || !gCam.snapBytes) return nullptr;
-    *outLen = gCam.snapBytes;
-    return gCam.snapYuy2;
+    if (!outLen || !gCam.snapLock) return nullptr;
+    IOLockLock(gCam.snapLock);
+    const void *buf = (gCam.snapYuy2 && gCam.snapBytes) ? gCam.snapYuy2 : nullptr;
+    *outLen = buf ? gCam.snapBytes : 0;
+    IOLockUnlock(gCam.snapLock);
+    return buf;
+}
+
+extern "C" int opd2404_camera_snapshot_copy(void *dst, size_t cap, size_t *outLen)
+{
+    if (!outLen || !gCam.snapLock) return EINVAL;
+    IOLockLock(gCam.snapLock);
+    if (!gCam.snapYuy2 || !gCam.snapBytes) {
+        *outLen = 0;
+        IOLockUnlock(gCam.snapLock);
+        return ENOENT;
+    }
+    const size_t bytes = gCam.snapBytes;
+    *outLen = bytes;
+    if (!dst) {
+        IOLockUnlock(gCam.snapLock);
+        return 0;
+    }
+    if (cap < bytes) {
+        IOLockUnlock(gCam.snapLock);
+        return ENOMEM;
+    }
+    memcpy(dst, gCam.snapYuy2, bytes);
+    IOLockUnlock(gCam.snapLock);
+    return 0;
 }
 
 extern "C" int opd2404_camera_get_focus(void)

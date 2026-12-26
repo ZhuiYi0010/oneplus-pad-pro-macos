@@ -21,7 +21,7 @@ while [ "$i" -lt 60 ]; do
             if [ -x /private/var/ngpu/bin/boot-switch ]; then
                 exec /private/var/ngpu/bin/boot-switch clear-attempts
             fi
-            exec /usr/local/bin/boot-switch clear-attempts
+            exit 1
         fi
     fi
     /bin/sleep 1

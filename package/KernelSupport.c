@@ -67,6 +67,7 @@ extern unsigned opd2404_iris33_report(char *, size_t) __attribute__((weak_import
 extern size_t opd2404_camera_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_camera_capture_test(int) __attribute__((weak_import));
 extern const void *opd2404_camera_snapshot_buf(size_t *) __attribute__((weak_import));
+extern int opd2404_camera_snapshot_copy(void *, size_t, size_t *) __attribute__((weak_import));
 extern unsigned opd2404_usb_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_usb_get_role(void) __attribute__((weak_import));
 extern int opd2404_usb_set_role(int) __attribute__((weak_import));
@@ -539,6 +540,31 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_display_sleep, CTLTYPE_INT | CTLFLAG_RW | CTL
 static int
 pad_camera_frame SYSCTL_HANDLER_ARGS
 {
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (opd2404_camera_snapshot_copy) {
+        size_t len = 0;
+        int rc = opd2404_camera_snapshot_copy(NULL, 0, &len);
+        if (rc != 0) {
+            return rc;
+        }
+        if (!len || len > (4u * 1024u * 1024u)) {
+            return ENOENT;
+        }
+        if (!req->oldptr) {
+            return SYSCTL_OUT(req, NULL, len);
+        }
+        void *tmp = kalloc_data(len, Z_WAITOK);
+        if (!tmp) {
+            return ENOMEM;
+        }
+        size_t copied = 0;
+        rc = opd2404_camera_snapshot_copy(tmp, len, &copied);
+        int error = (rc == 0 && copied > 0) ? SYSCTL_OUT(req, tmp, copied) : (rc ? rc : ENOENT);
+        kfree_data(tmp, len);
+        return error;
+    }
     if (!opd2404_camera_snapshot_buf) {
         return ENODEV;
     }
@@ -550,7 +576,7 @@ pad_camera_frame SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, buf, len);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_camera_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, pad_camera_frame, "S", "OPD2404 last captured 1280x720 YUY2 camera frame");
+    NULL, 0, pad_camera_frame, "S", "OPD2404 last captured 1280x720 YUY2 camera frame (root only)");
 
 static int
 pad_usb_status SYSCTL_HANDLER_ARGS
@@ -1582,6 +1608,7 @@ pad_dpu_ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS
     int active = ready ? __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) : 0;
     const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (requested < 0 || requested > 2) return EINVAL;
     if (requested && !ready) return ENOTSUP;
     __atomic_store_n(&opd2404_dpu_ubwc_scanout, requested, __ATOMIC_RELAXED);
@@ -1597,6 +1624,7 @@ pad_timed_present_sysctl SYSCTL_HANDLER_ARGS
     int active = __atomic_load_n(&opd2404_timed_present_mode, __ATOMIC_RELAXED);
     const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (requested != 0 && requested != 1) return EINVAL;
     __atomic_store_n(&opd2404_timed_present_mode, requested, __ATOMIC_RELAXED);
     return 0;
@@ -1611,6 +1639,7 @@ pad_relbuf_notify_sysctl SYSCTL_HANDLER_ARGS
     int active = __atomic_load_n(&opd2404_relbuf_notify_mode, __ATOMIC_RELAXED);
     const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (requested != 0 && requested != 1) return EINVAL;
     __atomic_store_n(&opd2404_relbuf_notify_mode, requested, __ATOMIC_RELAXED);
     return 0;
@@ -1627,6 +1656,9 @@ pad_set_boolean(int *mode, struct sysctl_req *req)
     int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) {
         return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
     }
     if (requested != 0 && requested != 1) {
         return EINVAL;
@@ -1726,6 +1758,7 @@ pad_gpu_level_bound(int *slot, struct sysctl_req *req)
     int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
     const int error = sysctl_handle_int(NULL, &value, 0, req);
     if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (value < 0 || value > 12) return EINVAL;
     __atomic_store_n(slot, value, __ATOMIC_RELAXED);
     return 0;
