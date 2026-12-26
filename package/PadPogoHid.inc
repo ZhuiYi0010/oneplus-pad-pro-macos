@@ -776,6 +776,7 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
                     wirelessSearchHeld = false;
                     wirelessSearchCombo = false;
                     if (shortTap) pulseWirelessInputSourceSwitch(wirelessCover);
+                    else (void)submitWirelessMergedKeys(wirelessCover);
                     rc = 0;
                     break;
                 }

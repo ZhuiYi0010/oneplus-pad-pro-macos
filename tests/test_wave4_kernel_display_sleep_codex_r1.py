@@ -28,7 +28,7 @@ class Wave4KernelDisplaySleepCodexR1Tests(unittest.TestCase):
         self.assertIn("uint32_t seq = 0, active = 0;", src)
         self.assertIn("uint64_t kSeed = 0, anchor = 0, st = 0, ht = 0, wraps = 0;", src)
         self.assertIn("bool consistent = false;", src)
-        self.assertIn("else if (gLastValidClk[idx].valid)", src)
+        self.assertIn("else if (__atomic_load_n(&gLastValidClk[idx].valid, __ATOMIC_ACQUIRE))", src)
 
     def test_codex_r1_13_boot_healthy_same_pid_and_clear_retry(self):
         plist_path = ROOT / "userland/boot-switch/org.opd2404.boot-healthy.plist"

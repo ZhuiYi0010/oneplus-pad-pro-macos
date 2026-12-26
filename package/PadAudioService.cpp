@@ -97,6 +97,7 @@ class ShengAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengAudioUserClient)
     task_t owner = nullptr;
     bool ownsSession = false;
+    uint32_t activeStreams = 0;
 
     static bool callerAuthorized(void *security) {
         if (clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess)
@@ -109,10 +110,11 @@ class ShengAudioUserClient : public IOUserClient {
     void releaseSession() {
         if (!ownsSession) return;
         ownsSession = false;
-        opd2404_audio_request(ShengAudioStopOutput);
-        opd2404_audio_request(ShengAudioStopInput);
-        opd2404_audio_request(PadAudioStopDpOutput);
-        opd2404_audio_request(PadAudioStopHphOutput);
+        const uint32_t owned = __atomic_exchange_n(&activeStreams, 0u, __ATOMIC_ACQ_REL);
+        if (owned & ShengAudioOutputRunning) opd2404_audio_request(ShengAudioStopOutput);
+        if (owned & ShengAudioInputRunning)  opd2404_audio_request(ShengAudioStopInput);
+        if (owned & PadAudioDpRunning)       opd2404_audio_request(PadAudioStopDpOutput);
+        if (owned & PadAudioHphRunning)      opd2404_audio_request(PadAudioStopHphOutput);
         __atomic_store_n(&gActiveAudioClient, 0u, __ATOMIC_RELEASE);
     }
 
@@ -166,6 +168,17 @@ public:
         if (opd2404_audio_request(selector)) {
             opd2404_audio_service_stats[4] = opd2404_audio_service_stats[4] + 1;
             return kIOReturnNotReady;
+        }
+        switch (selector) {
+        case ShengAudioStartOutput:  __atomic_or_fetch(&activeStreams, ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
+        case ShengAudioStopOutput:   __atomic_and_fetch(&activeStreams, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
+        case ShengAudioStartInput:   __atomic_or_fetch(&activeStreams, ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
+        case ShengAudioStopInput:    __atomic_and_fetch(&activeStreams, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
+        case PadAudioStartDpOutput:  __atomic_or_fetch(&activeStreams, PadAudioDpRunning, __ATOMIC_ACQ_REL); break;
+        case PadAudioStopDpOutput:   __atomic_and_fetch(&activeStreams, ~PadAudioDpRunning, __ATOMIC_ACQ_REL); break;
+        case PadAudioStartHphOutput: __atomic_or_fetch(&activeStreams, PadAudioHphRunning, __ATOMIC_ACQ_REL); break;
+        case PadAudioStopHphOutput:  __atomic_and_fetch(&activeStreams, ~PadAudioHphRunning, __ATOMIC_ACQ_REL); break;
+        default: break;
         }
         return kIOReturnSuccess;
     }

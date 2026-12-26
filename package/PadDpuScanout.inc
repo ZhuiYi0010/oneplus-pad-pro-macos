@@ -1689,8 +1689,11 @@ static void padAutoHzIdleFired(OSObject *owner, IOTimerEventSource *) {
     const uint64_t swapIdleNs = self->padAutoLastSwapNs && nowNs >= self->padAutoLastSwapNs
         ? (nowNs - self->padAutoLastSwapNs) : 3000000000ULL;
     const uint64_t idleNs = swapIdleNs < inputIdleNs ? swapIdleNs : inputIdleNs;
-    const unsigned target = (self->padActivePanelHz > 60u) ? (idleNs >= 400000000ULL ? 60u : 0u)
-                                                           : (idleNs >= 2000000000ULL ? minHz : 0u);
+    unsigned target = (self->padActivePanelHz > 60u) ? (idleNs >= 400000000ULL ? 60u : 0u)
+                                                     : (idleNs >= 2000000000ULL ? minHz : 0u);
+    if (target && target < minHz) {
+        target = minHz;
+    }
     if (target && target != self->padActivePanelHz) {
         const IOReturn rc = self->padSwitchPanelHzAsync(target, 2u);
         if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(50);

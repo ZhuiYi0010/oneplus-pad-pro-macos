@@ -12,6 +12,7 @@ uint64_t padAutoResLastAbs = 0;
 pad_timed_present::PeriodEstimator padPeriodByHz[7]{};
 bool padPenInRange = false;
 uint64_t padPenLastLiftAbs = 0;
+unsigned padPenSavedHz = 0;
 static constexpr uint64_t kPadPenLiftHoldNs = 1500000000ULL; // 抬笔后 1.5s 防掉帧缓冲窗
 
 static unsigned padResolveIdleMinHz() {
@@ -37,12 +38,25 @@ unsigned padResolvePenCapHz(unsigned maxHz, uint64_t nowAbs) const {
 void padObservePenActivity(bool inRange) {
     const uint64_t nowAbs = mach_absolute_time();
     const bool wasInRange = __atomic_exchange_n(&padPenInRange, inRange, __ATOMIC_ACQ_REL);
-    if (!inRange && wasInRange) {
-        __atomic_store_n(&padPenLastLiftAbs, nowAbs, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) == 0 || padBlanked || padDcsAsleep) {
+        return;
     }
-    if (__atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) != 0 &&
-        padActivePanelHz > 120u && !padBlanked && !padDcsAsleep) {
-        (void)padSwitchPanelHzAsync(120u, 1u);
+    if (inRange) {
+        if (!wasInRange && padPenSavedHz == 0u) {
+            padPenSavedHz = padActivePanelHz ? padActivePanelHz : 120u;
+        }
+        /* 入笔即刻切至 120Hz（兼容从 30/60Hz 升频与从 144Hz 降频防断触） */
+        if (padActivePanelHz != 120u) {
+            (void)padSwitchPanelHzAsync(120u, 1u);
+        }
+    } else if (wasInRange) {
+        __atomic_store_n(&padPenLastLiftAbs, nowAbs, __ATOMIC_RELEASE);
+        /* 非自动模式下抬笔恢复原固定刷新率，自动模式交由 padAutoHzTimer 保持窗后自然恢复 */
+        const int autoMode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+        if (autoMode == 0 && padPenSavedHz != 0u && padPenSavedHz != padActivePanelHz) {
+            (void)padSwitchPanelHzAsync(padPenSavedHz, 1u);
+        }
+        padPenSavedHz = 0u;
     }
 }
 

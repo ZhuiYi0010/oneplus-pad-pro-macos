@@ -632,6 +632,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                                 (void)opd2404_pogo_keys(keyboard, press);
                                 (void)opd2404_pogo_keys(keyboard, release);
                                 POGO_COUNT(reports);
+                            } else {
+                                (void)submitMergedKeys(keyboard);
                             }
                         }
                         uint16_t hidUsage = 0;
@@ -752,6 +754,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                     activeConsumer = 0;
                 }
                 backAsEsc = false;
+                searchHeld = false;
+                searchCombo = false;
                 memset(lastKeys, 0, sizeof(lastKeys));
                 if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
                     IOLockLock(l);

@@ -549,7 +549,12 @@ void worker(void *,wait_result_t) {
                     ++autoRecoverCount;
                     ADD(sleepRecoveries, 1);
                     IOSleep(150);
-                    __atomic_store_n(&request, 1u, __ATOMIC_RELEASE);
+                    unsigned expectedZero = 0u;
+                    if (__atomic_compare_exchange_n(&request, &expectedZero, 1u, false,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        /* 有界立即重新进入主循环执行自愈，避免落入 UINT64_MAX 无限等待 */
+                        deadline = 0;
+                    }
                 }
             } else {
                 deadline=qbt_deadline(controller);

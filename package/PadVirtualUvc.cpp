@@ -895,18 +895,12 @@ public:
                 lastSeq = 0;
             }
 
-            bool grabOk = true;
-            if (frameOff >= kUvcFrameBytes) {
+            bool grabOk = (openCam < kOpdCamCount);
+            if (grabOk && frameOff >= kUvcFrameBytes) {
                 // Grab next debayered 1280x720 YUY2 frame from SM8650 CamSS
-                if (openCam < kOpdCamCount) {
-                    const int grabRc = opd2404_camera_stream_grab_yuy2(openCam, yuy2Buf, &lastSeq);
-                    if (grabRc != 0) {
-                        grabOk = false;
-                    }
-                } else {
-                    for (size_t i = 0; i < kUvcFrameBytes; i += 2) {
-                        yuy2Buf[i] = 0x20u; yuy2Buf[i + 1] = 0x80u;
-                    }
+                const int grabRc = opd2404_camera_stream_grab_yuy2(openCam, yuy2Buf, &lastSeq);
+                if (grabRc != 0) {
+                    grabOk = false;
                 }
                 if (grabOk) {
                     frameOff = 0;

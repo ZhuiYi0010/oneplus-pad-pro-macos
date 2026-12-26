@@ -32,6 +32,7 @@ static os_log_t gLog;
 static PadPowerGuard gGuard;
 static PadLpmState gLpm;
 static bool gDesiredLpm = false;
+static bool gLpmRetryPending = false;
 static io_connect_t gRootPowerPort = IO_OBJECT_NULL;
 static IONotificationPortRef gPowerNotifyPort = NULL;
 static io_object_t gPowerNotifier = IO_OBJECT_NULL;
@@ -64,30 +65,34 @@ static void apply_lpm_state(bool enabled) {
     int curGpu = 0;
     bool haveGpu = read_sysctl_int("hw.opd2404_gpu_max_level", &curGpu);
 
-    /* 同步 CPU 大核/超大核低电量甜点频段上限（可由 hw.opd2404_cpu_lpm_max_mhz 配置） */
+    /* 同步 CPU 大核/超大核低电量甜点频段上限（保留用户显式配置 0=关闭限频语义） */
     int curCpuCap = 0;
-    (void)read_sysctl_int("hw.opd2404_cpu_lpm_max_mhz", &curCpuCap);
-    int targetCpuCap = opd2404_lpm_cpu_cap_mhz(enabled, curCpuCap);
-    if (enabled && targetCpuCap > 0 && curCpuCap != targetCpuCap) {
-        (void)write_sysctl_int("hw.opd2404_cpu_lpm_max_mhz", targetCpuCap);
+    bool haveCpuCap = read_sysctl_int("hw.opd2404_cpu_lpm_max_mhz", &curCpuCap);
+    int targetCpuCap = opd2404_lpm_cpu_cap_mhz_ex(enabled, haveCpuCap, curCpuCap);
+    bool cpuCapOk = true;
+    if (enabled && targetCpuCap > 0 && (!haveCpuCap || curCpuCap != targetCpuCap)) {
+        cpuCapOk = write_sysctl_int("hw.opd2404_cpu_lpm_max_mhz", targetCpuCap);
     }
 
     /* 写入统一低电量标志 hw.opd2404_lpm（驱动层联动 CPU 大核/超大核甜点限频与 L3/DDR 节能） */
     int lpmFlag = enabled ? 1 : 0;
-    if (write_sysctl_int("hw.opd2404_lpm", lpmFlag)) {
+    bool lpmFlagOk = write_sysctl_int("hw.opd2404_lpm", lpmFlag);
+    if (lpmFlagOk) {
         os_log(gLog, "低电量联动：hw.opd2404_lpm=%d（CPU 大核甜点上限 %d MHz）",
                lpmFlag, enabled ? targetCpuCap : 0);
     }
 
     PadLpmPlan plan = opd2404_lpm_plan(&gLpm, enabled, haveGpu, curGpu);
-    bool writeOk = true;
+    bool gpuWriteOk = true;
     if (plan.write_gpu) {
-        writeOk = write_sysctl_int("hw.opd2404_gpu_max_level", plan.gpu_max_level);
-        if (writeOk) {
+        gpuWriteOk = write_sysctl_int("hw.opd2404_gpu_max_level", plan.gpu_max_level);
+        if (gpuWriteOk) {
             os_log(gLog, "低电量联动：设置 GPU 上限档位 -> %d（原值 %d）", plan.gpu_max_level, curGpu);
         }
     }
-    opd2404_lpm_commit(&gLpm, &plan, writeOk);
+    bool allOk = gpuWriteOk && lpmFlagOk && cpuCapOk && !plan.defer_commit;
+    opd2404_lpm_commit(&gLpm, &plan, allOk);
+    gLpmRetryPending = !allOk;
 }
 
 static void sync_thermal_pressure(void) {
@@ -285,7 +290,7 @@ int main(int argc, char **argv) {
                                                          repeats:YES
                                                            block:^(NSTimer * _Nonnull t) {
             (void)t;
-            if (opd2404_lpm_needs_retry(&gLpm, gDesiredLpm)) {
+            if (gLpmRetryPending || opd2404_lpm_needs_retry(&gLpm, gDesiredLpm)) {
                 apply_lpm_state(gDesiredLpm);
             }
             poll_battery_guard();

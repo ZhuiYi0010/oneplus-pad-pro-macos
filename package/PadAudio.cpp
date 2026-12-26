@@ -2446,27 +2446,43 @@ extern "C" IOBufferMemoryDescriptor *opd2404_audio_memory(uint32_t type)
     return m;
 }
 
+static volatile uint32_t gAudioStreamRefs[4];
+
+static void audioRefStart(unsigned idx, uint32_t bit, bool startClk, unsigned clkIdx)
+{
+    const uint32_t prev = __atomic_fetch_add(&gAudioStreamRefs[idx], 1u, __ATOMIC_ACQ_REL);
+    if (prev == 0u) {
+        if (startClk) clkStartSession(clkIdx);
+        __atomic_or_fetch(&gAudio.want, bit, __ATOMIC_ACQ_REL);
+    }
+}
+
+static void audioRefStop(unsigned idx, uint32_t bit)
+{
+    uint32_t cur = __atomic_load_n(&gAudioStreamRefs[idx], __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&gAudioStreamRefs[idx], &cur, cur - 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur == 1u) {
+                __atomic_and_fetch(&gAudio.want, ~bit, __ATOMIC_ACQ_REL);
+            }
+            return;
+        }
+    }
+}
+
 extern "C" int opd2404_audio_request(uint32_t selector)
 {
     if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return -1;
     switch (selector) {
-    case ShengAudioStartOutput:
-        clkStartSession(PadAudioClkSpeaker);
-        __atomic_or_fetch(&gAudio.want, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
-        break;
-    case ShengAudioStopOutput:   __atomic_and_fetch(&gAudio.want, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
-    case ShengAudioStartInput:   __atomic_or_fetch(&gAudio.want, ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
-    case ShengAudioStopInput:    __atomic_and_fetch(&gAudio.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
-    case PadAudioStartDpOutput:
-        clkStartSession(PadAudioClkDp);
-        __atomic_or_fetch(&gAudio.want, PadAudioDpRunning, __ATOMIC_ACQ_REL);
-        break;
-    case PadAudioStopDpOutput:   __atomic_and_fetch(&gAudio.want, ~PadAudioDpRunning, __ATOMIC_ACQ_REL); break;
-    case PadAudioStartHphOutput:
-        clkStartSession(PadAudioClkHph);
-        __atomic_or_fetch(&gAudio.want, PadAudioHphRunning, __ATOMIC_ACQ_REL);
-        break;
-    case PadAudioStopHphOutput:  __atomic_and_fetch(&gAudio.want, ~PadAudioHphRunning, __ATOMIC_ACQ_REL); break;
+    case ShengAudioStartOutput:  audioRefStart(0u, ShengAudioOutputRunning, true, PadAudioClkSpeaker); break;
+    case ShengAudioStopOutput:   audioRefStop(0u, ShengAudioOutputRunning); break;
+    case ShengAudioStartInput:   audioRefStart(1u, ShengAudioInputRunning, false, 0u); break;
+    case ShengAudioStopInput:    audioRefStop(1u, ShengAudioInputRunning); break;
+    case PadAudioStartDpOutput:  audioRefStart(2u, PadAudioDpRunning, true, PadAudioClkDp); break;
+    case PadAudioStopDpOutput:   audioRefStop(2u, PadAudioDpRunning); break;
+    case PadAudioStartHphOutput: audioRefStart(3u, PadAudioHphRunning, true, PadAudioClkHph); break;
+    case PadAudioStopHphOutput:  audioRefStop(3u, PadAudioHphRunning); break;
     default:                     return -1;
     }
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);

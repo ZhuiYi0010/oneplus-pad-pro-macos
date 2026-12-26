@@ -32,6 +32,7 @@ bool opd2404_sc8547_set_pdqc_config(void) __attribute__((weak_import));
 bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t protocol,
                                 uint32_t vbusMv, uint32_t ibusMa) __attribute__((weak_import));
 unsigned opd2404_sc8547_report(char *, size_t) __attribute__((weak_import));
+void opd2404_clamshell_reevaluate(void) __attribute__((weak_import));
 extern volatile int32_t opd2404_thermal_now[5] __attribute__((weak_import));
 }
 
@@ -247,6 +248,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
         }
         s->chg.hvStage = kHvIdle;
         s->chg.mode = 0;
+        if (&opd2404_clamshell_reevaluate) opd2404_clamshell_reevaluate();
         return;
     }
 
@@ -1348,6 +1350,16 @@ extern "C" bool opd2404_charger_state(PadChargerState *out) {
     *out = trace.chg;
     IOLockUnlock(traceLock);
     return true;
+}
+
+extern "C" bool opd2404_external_power_connected(void) {
+    if (!traceLock || __atomic_load_n(&step, __ATOMIC_ACQUIRE) != 3) return false;
+    IOLockLock(traceLock);
+    const uint32_t valid = trace.reading.valid;
+    const bool online = ((valid & (1u << Online)) && trace.reading.value[Online] != 0) ||
+                        ((valid & (1u << UsbVoltage)) && trace.reading.value[UsbVoltage] >= 4000000);
+    IOLockUnlock(traceLock);
+    return online;
 }
 
 extern "C" int opd2404_fastchg_get_enable(void) {

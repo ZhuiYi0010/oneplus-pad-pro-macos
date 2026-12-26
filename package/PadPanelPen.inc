@@ -3,6 +3,9 @@
 #include "PadTouchRotation.h"
 extern "C" int opd2404_touch_get_rotation(void) __attribute__((weak_import));
 extern "C" void opd2404_panel_pen_activity(bool inRange) __attribute__((weak_import));
+extern "C" bool opd2404_dp_is_ready(void) __attribute__((weak_import));
+extern "C" int opd2404_pen_120hz __attribute__((weak_import));
+extern "C" bool opd2404_pencil_dock_state(bool *attachedOut, int *socOut) __attribute__((weak_import));
 
 class PadPanelPen : public PadTouchPointer {
     OSDeclareDefaultStructors(PadPanelPen)
@@ -13,6 +16,8 @@ public:
         char uuid[37]{};
         if (opd2404_builtin_display_uuid(uuid))
             setProperty("displayUUID", uuid);
+        setProperty("Built-In", true);
+        setProperty("HIDDefaultBehavior", true);
         return setProperty("DisplayIntegrated", true) && PadTouchPointer::start(provider);
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
@@ -57,6 +62,10 @@ OSDefineMetaClassAndStructors(PadPanelPen, PadTouchPointer)
 static PadPanelPen *panelPen;
 static PadTouchRotationState panelPenRot = {0u, 0u, 0u};
 static bool panelPenTipDown = false;
+static volatile uint32_t gPenInRange = 0u;
+static volatile uint64_t gPenLastContactAbs = 0ULL;
+static volatile uint32_t gPenBoundInternalOnly = 1u;
+static volatile uint32_t gPenDualScreenClamps = 0u;
 
 extern "C" void opd2404_pen_start(IOService *provider)
 {
@@ -74,6 +83,7 @@ extern "C" void opd2404_pen_start(IOService *provider)
 extern "C" void opd2404_pen_reset()
 {
     panelPenTipDown = false;
+    __atomic_store_n(&gPenInRange, 0u, __ATOMIC_RELEASE);
     if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(false);
     if (panelPen) panelPen->leaveRange();
 }
@@ -87,10 +97,13 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
     const unsigned pressure = (unsigned(p[5]) << 8) | p[6];
     if (p[0] == 0xff || (!pressure && !p[9] && !p[10])) {
         panelPenTipDown = false;
+        __atomic_store_n(&gPenInRange, 0u, __ATOMIC_RELEASE);
         if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(false);
         panelPen->leaveRange();
         return;
     }
+    __atomic_store_n(&gPenInRange, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenLastContactAbs, mach_absolute_time(), __ATOMIC_RELEASE);
     if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(true);
     const unsigned x = (unsigned(p[1]) << 8) | p[2], y = (unsigned(p[3]) << 8) | p[4];
     const int tiltX = int8_t(p[7]), tiltY = int8_t(p[8]);
@@ -113,6 +126,11 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
                                  29999u, 21199u, &outX, &outY);
         opd2404_pen_rotate_tilt(rot, outTiltX, outTiltY, &outTiltX, &outTiltY);
     }
+    /* 外接 DP 显示器激活时强制将手写笔坐标钳制并绑定在内屏逻辑坐标域内防跨屏漂移 */
+    const bool extDp = (&opd2404_dp_is_ready != nullptr) && opd2404_dp_is_ready();
+    __atomic_store_n(&gPenBoundInternalOnly, 1u, __ATOMIC_RELEASE);
+    if (outX > 29999u) { outX = 29999u; if (extDp) __atomic_fetch_add(&gPenDualScreenClamps, 1u, __ATOMIC_RELAXED); }
+    if (outY > 21199u) { outY = 21199u; if (extDp) __atomic_fetch_add(&gPenDualScreenClamps, 1u, __ATOMIC_RELAXED); }
     const uint8_t flags = uint8_t(2 | (pressure != 0) | ((p[11] & 3) << 2));
     const uint8_t report[] = {1, flags, uint8_t(outX), uint8_t(outX >> 8),
         uint8_t(outY), uint8_t(outY >> 8), p[6], p[5], uint8_t(outTiltX), uint8_t(outTiltY)};
@@ -124,4 +142,37 @@ extern "C" void opd2404_pen_stats(unsigned *reports, unsigned *errors)
     auto *pen = __atomic_load_n(&panelPen, __ATOMIC_ACQUIRE);
     *reports = pen ? __atomic_load_n(&pen->reports, __ATOMIC_RELAXED) : 0;
     *errors = pen ? __atomic_load_n(&pen->errors, __ATOMIC_RELAXED) : 0;
+}
+
+extern "C" unsigned opd2404_pen_status_report(char *out, size_t room)
+{
+    if (!out || !room) return 0;
+    bool attached = false;
+    int soc = -1;
+    if (&opd2404_pencil_dock_state) {
+        (void)opd2404_pencil_dock_state(&attached, &soc);
+    }
+    const uint64_t lastAbs = __atomic_load_n(&gPenLastContactAbs, __ATOMIC_ACQUIRE);
+    uint64_t lastMs = 0ULL;
+    if (lastAbs) {
+        uint64_t ns = 0ULL;
+        absolutetime_to_nanoseconds(lastAbs, &ns);
+        lastMs = ns / 1000000ULL;
+    }
+    unsigned reports = 0u, errors = 0u;
+    opd2404_pen_stats(&reports, &errors);
+    const int pen120 = (&opd2404_pen_120hz != nullptr)
+        ? __atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) : 1;
+    const bool extDp = (&opd2404_dp_is_ready != nullptr) && opd2404_dp_is_ready();
+    const int n = snprintf(out, room,
+        "pen: attached=%u soc=%d in_range=%u last_contact_ms=%llu pen_120hz=%d "
+        "ext_dp=%u bound_internal=%u clamps=%u reports=%u errors=%u\n",
+        attached ? 1u : 0u, soc,
+        __atomic_load_n(&gPenInRange, __ATOMIC_ACQUIRE),
+        static_cast<unsigned long long>(lastMs),
+        pen120, extDp ? 1u : 0u,
+        __atomic_load_n(&gPenBoundInternalOnly, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gPenDualScreenClamps, __ATOMIC_RELAXED),
+        reports, errors);
+    return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0;
 }

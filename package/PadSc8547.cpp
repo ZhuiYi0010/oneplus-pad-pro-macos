@@ -287,7 +287,8 @@ extern "C" bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t pr
     const int limitPct = (&opd2404_charge_limit_pct != nullptr)
         ? __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE)
         : OPD2404_CHARGE_LIMIT_DEFAULT_PCT;
-    if (gSc.lock) IOLockLock(gSc.lock);
+    IOLock *l = __atomic_load_n(&gSc.lock, __ATOMIC_ACQUIRE);
+    if (l) IOLockLock(l);
     const bool dualCpReady = gSc.ready && gSc.present[0] && gSc.present[1];
     gSc.lastSocPct = socPct;
     gSc.lastTempDeciC = tempDeciC;
@@ -300,7 +301,7 @@ extern "C" bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t pr
         gSc.peakPowerMw = curPowerMw;
     }
     const bool allowCharging = gSc.lastPolicy.allow_charging;
-    if (gSc.lock) IOLockUnlock(gSc.lock);
+    if (l) IOLockUnlock(l);
     return allowCharging;
 }
 
@@ -310,7 +311,8 @@ extern "C" unsigned opd2404_sc8547_policy_report(char *out, size_t room)
     const int limitPct = (&opd2404_charge_limit_pct != nullptr)
         ? __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE)
         : OPD2404_CHARGE_LIMIT_DEFAULT_PCT;
-    if (gSc.lock) IOLockLock(gSc.lock);
+    IOLock *l = __atomic_load_n(&gSc.lock, __ATOMIC_ACQUIRE);
+    if (l) IOLockLock(l);
     const int n = snprintf(out, room,
         "charge_policy: limit=%d%% suspended=%u allow_chg=%u allow_cp=%u tier=%u "
         "proto=%s max_ma=%u max_mw=%u cur_mw=%u peak_mw=%u soc=%d temp_dc=%d\n",
@@ -326,7 +328,7 @@ extern "C" unsigned opd2404_sc8547_policy_report(char *out, size_t room)
         gSc.peakPowerMw,
         gSc.lastSocPct,
         gSc.lastTempDeciC);
-    if (gSc.lock) IOLockUnlock(gSc.lock);
+    if (l) IOLockUnlock(l);
     return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0;
 }
 
