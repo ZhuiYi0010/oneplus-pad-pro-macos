@@ -1480,6 +1480,8 @@ struct opd2404_blackbox_record {
 
 static struct opd2404_blackbox_record g_opd2404_blackbox;
 static uint32_t g_opd2404_blackbox_valid = 0;
+static volatile struct opd2404_blackbox_record *g_opd2404_blackbox_persist = NULL;
+static uint64_t g_opd2404_blackbox_pa = 0;
 
 static uint32_t
 pad_blackbox_checksum(const struct opd2404_blackbox_record *rec, uint32_t clamped_len)
@@ -1490,6 +1492,38 @@ pad_blackbox_checksum(const struct opd2404_blackbox_record *rec, uint32_t clampe
         h = (h * 33u) ^ (uint8_t)rec->log[i];
     }
     return h;
+}
+
+static void
+pad_blackbox_init_reserved(void)
+{
+    uint64_t pa = 0;
+    if (!PE_parse_boot_argn("opd2404-blackbox-pa", &pa, sizeof(pa)) || pa == 0 || (pa & 0xfffULL) != 0) {
+        return;
+    }
+    vm_offset_t va = ml_io_map((vm_offset_t)pa, 0x1000u);
+    if (!va) {
+        return;
+    }
+    g_opd2404_blackbox_pa = pa;
+    g_opd2404_blackbox_persist = (volatile struct opd2404_blackbox_record *)va;
+
+    struct opd2404_blackbox_record prev;
+    const volatile uint8_t *src = (const volatile uint8_t *)va;
+    uint8_t *dst = (uint8_t *)&prev;
+    for (size_t i = 0; i < sizeof(prev); ++i) {
+        dst[i] = src[i];
+    }
+    if (prev.magic == OPD2404_BLACKBOX_MAGIC &&
+        prev.log_len <= OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u &&
+        pad_blackbox_checksum(&prev, prev.log_len) == prev.checksum) {
+        prev.log[prev.log_len] = '\0';
+        g_opd2404_blackbox = prev;
+        __atomic_store_n(&g_opd2404_blackbox_valid, 1u, __ATOMIC_RELEASE);
+    }
+    /* 清零持久槽位魔数，防止下次正常冷启重复回放旧记录 */
+    g_opd2404_blackbox_persist->magic = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 void opd2404_blackbox_record_summary(uint32_t reboot_reason, uint32_t panic_code,
@@ -1516,6 +1550,14 @@ opd2404_blackbox_record_summary(uint32_t reboot_reason, uint32_t panic_code,
     tmp.checksum = pad_blackbox_checksum(&tmp, tmp.log_len);
     g_opd2404_blackbox = tmp;
     __atomic_store_n(&g_opd2404_blackbox_valid, 1u, __ATOMIC_RELEASE);
+    if (g_opd2404_blackbox_persist) {
+        volatile uint8_t *dst = (volatile uint8_t *)g_opd2404_blackbox_persist;
+        const uint8_t *src = (const uint8_t *)&tmp;
+        for (size_t i = 0; i < sizeof(tmp); ++i) {
+            dst[i] = src[i];
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
 }
 
 static int
@@ -1524,7 +1566,9 @@ pad_crashlog_status SYSCTL_HANDLER_ARGS
     char text[512];
     if (__atomic_load_n(&g_opd2404_blackbox_valid, __ATOMIC_ACQUIRE) == 0u ||
         g_opd2404_blackbox.magic != OPD2404_BLACKBOX_MAGIC) {
-        snprintf(text, sizeof(text), "blackbox: state=clean reboot_reason=0 panic_code=0\n");
+        snprintf(text, sizeof(text),
+                 "blackbox: state=clean persist_pa=%#llx reboot_reason=0 panic_code=0\n",
+                 (unsigned long long)g_opd2404_blackbox_pa);
         return SYSCTL_OUT(req, text, strlen(text) + 1);
     }
     uint32_t safe_len = g_opd2404_blackbox.log_len;
@@ -1544,7 +1588,8 @@ pad_crashlog_status SYSCTL_HANDLER_ARGS
     }
     snippet[copy_len] = '\0';
     snprintf(text, sizeof(text),
-             "blackbox: state=valid reboot_reason=%#x panic_code=%#x uptime_s=%llu len=%u summary=\"%s\"\n",
+             "blackbox: state=valid persist_pa=%#llx reboot_reason=%#x panic_code=%#x uptime_s=%llu len=%u summary=\"%s\"\n",
+             (unsigned long long)g_opd2404_blackbox_pa,
              g_opd2404_blackbox.reboot_reason,
              g_opd2404_blackbox.panic_code,
              (unsigned long long)g_opd2404_blackbox.uptime_sec,
@@ -2042,15 +2087,25 @@ opd2404_publish_monotonic_clock(void)
 static int
 pad_halt_restart(unsigned int type)
 {
+    uint64_t freq = 0, cnt = 0, uptime_s = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r" (freq));
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r" (cnt));
+    if (freq > 0) {
+        uptime_s = cnt / freq;
+    }
     switch (type) {
     case kPEHaltCPU:
+        opd2404_blackbox_record_summary(type, 0u, uptime_s, "platform_halt", 13u);
         if (opd2404_pmic_wdt_disable) {
             opd2404_pmic_wdt_disable();
         }
         return (int32_t)pad_psci_system_off();
     case kPERestartCPU:
     case kPEPanicRestartCPU:
-    case kPEPanicRestartCPUNoCallouts:
+    case kPEPanicRestartCPUNoCallouts: {
+        const uint32_t is_panic = (type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) ? 1u : 0u;
+        const char *tag = is_panic ? "panic_restart" : "platform_restart";
+        opd2404_blackbox_record_summary(type, is_panic, uptime_s, tag, strlen(tag));
         if (opd2404_pmic_wdt_arm_emergency) {
             opd2404_pmic_wdt_arm_emergency(8);
         }
@@ -2067,6 +2122,7 @@ pad_halt_restart(unsigned int type)
             }
             return rc;
         }
+    }
     default:
         return -1;
     }
@@ -2078,6 +2134,7 @@ __startup_func
 static void
 pad_register_restart(void)
 {
+    pad_blackbox_init_reserved();
     if (PE_halt_restart == NULL) {
         PE_halt_restart = pad_halt_restart;
     }
