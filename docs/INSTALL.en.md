@@ -196,6 +196,14 @@ python3 scripts/pad_install.py update \
 
 Before writing, the updater backs up the working payload to `EFI/PREV/` on `unixnu-boot` and resets the `macos_nvram` attempt counter.
 
+For computer-free maintenance preflight and one-shot maintenance handoff verification, use [scripts/pad_maint_prepare.py](../scripts/pad_maint_prepare.py):
+
+```sh
+python3 scripts/pad_maint_prepare.py --verify-manifest <EFI/MAINT-dir>
+python3 scripts/pad_maint_prepare.py --verify-release <release-dir> --current-version <current-ver>
+python3 scripts/pad_maint_prepare.py --arm-handoff <EFI/MAINT-dir> --action upgrade
+```
+
 ---
 
 ## 7. Three-Layer Brick Protection & Restore to Stock

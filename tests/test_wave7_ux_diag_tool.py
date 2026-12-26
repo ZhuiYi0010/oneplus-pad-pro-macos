@@ -141,6 +141,17 @@ class Wave7UxDiagToolTests(unittest.TestCase):
                     f"文档 {doc.relative_to(ROOT)} 包含死链: {target} -> {resolved}",
                 )
 
+        # v0.6.58 文档与实装特性零漂移校验
+        self.assertIn("pad_maint_prepare.py", (ROOT / "docs/INSTALL.md").read_text(encoding="utf-8"))
+        self.assertIn("pad_maint_prepare.py", (ROOT / "docs/INSTALL.en.md").read_text(encoding="utf-8"))
+        for faq_path, hist_token in (
+            (ROOT / "docs/FAQ.md", "上次充电"),
+            (ROOT / "docs/FAQ.en.md", "Last Charge"),
+        ):
+            txt = faq_path.read_text(encoding="utf-8")
+            self.assertIn("Display P3", txt)
+            self.assertIn(hist_token, txt)
+
 
 if __name__ == "__main__":
     unittest.main()
