@@ -81,7 +81,53 @@ int main(void) {
 
         color = (ROOT / "package/PadDpuColor.inc").read_text(encoding="utf-8")
         self.assertIn("opd2404_night_shift_compute(nsKelvin)", color)
+        self.assertIn("product.m.q[idx]", color)
         self.assertIn("OPD2404_NIGHT_SHIFT_Q12_ONE", color)
+
+        if CXX:
+            ns_block = color[
+                color.index("const int nsKelvin ="):
+                color.index("const bool use = !pad_dpu::isUnityAffine(product);")
+            ]
+            harness = (
+                r"""
+#include <cassert>
+#include <cstdint>
+#include "package/PadDpuColor.h"
+#include "package/PadColorPolicy.h"
+
+extern "C" { int opd2404_night_shift_kelvin = 0; }
+
+static pad_dpu::AffineMatrix apply_ns(pad_dpu::AffineMatrix product, int kelvin) {
+    opd2404_night_shift_kelvin = kelvin;
+"""
+                + ns_block
+                + r"""
+    return product;
+}
+
+int main() {
+    auto off = apply_ns(pad_dpu::unityAffine, 0);
+    assert(pad_dpu::isUnityAffine(off));
+
+    auto warm = apply_ns(pad_dpu::unityAffine, 2700);
+    assert(!pad_dpu::isUnityAffine(warm));
+    assert(warm.m.q[0] == pad_dpu::one);
+    assert(warm.m.q[4] > 0 && warm.m.q[4] < pad_dpu::one);
+    assert(warm.m.q[8] > 0 && warm.m.q[8] < warm.m.q[4]);
+    assert(warm.m.q[1] == 0 && warm.m.q[2] == 0);
+    return 0;
+}
+"""
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / "dpu_color_nightshift"
+                subprocess.run(
+                    [CXX, "-std=c++17", "-Wall", "-Wextra", "-Wno-address", "-Werror", "-I", str(ROOT),
+                     "-x", "c++", "-", "-o", str(exe)],
+                    input=harness, text=True, check=True,
+                )
+                subprocess.run([str(exe)], check=True)
 
     def test_gemini_r3_01_fastchg_off_still_enforces_charge_limit(self):
         glink = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
