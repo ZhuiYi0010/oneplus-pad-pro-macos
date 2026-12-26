@@ -5,6 +5,12 @@
 
 ---
 
+## v0.6.46
+
+- 修复发布包中 UEFI 引导固件未启用内置 UFS 桌面正式构建配置导致首次重启后出现“亮着背光的纯黑屏”的问题：
+  - 切换为完整的 OPD2404 UFS 桌面正式版 UEFI 构建（`caihongChargerAdspPkg`：启用 `PAD_UFS_BOOT=1` 剔除二次引导冲突的 PMIC/充电驱动、注入 `UFSDxe` `NOT READY 04/02` 就绪唤醒补丁、启用 `ClockDxe` CESTA 内屏扫描时钟与电源轨保持补丁 `opd2404-clock-keep-display` / `opd2404-clock-claim-scanout`、开启充电 ADSP 交接与 32 秒硬件看门狗保护）；
+  - 增强 Fastboot 模式直连无损升级与恢复识别：当一加原厂 Bootloader `product` 仅返回平台名 `pineapple` 时，自动通过硬件项目号或本机同序列号备份记录识别 `OPD2404` / `OPD2403`，支持直接在 Fastboot 界面执行 `upgrade` 无损更新引导。
+
 ## v0.6.45
 
 - 修复骁龙 8 Gen 3（SM8650）遵循 Google GRF 架构的机型（系统层为 ColorOS 15 / 16 即 Android API 35 / 36，而原厂 `boot` 分区保留 Android 14 GKI 启动头）在生成并回读原厂备份清单 `manifest.json` 时，误将 GKI 启动头版本号与系统层 API 级别写入同一字段而触发“Android API 与系统版本冲突”的缺陷（同时兼容已生成的历史备份清单）。

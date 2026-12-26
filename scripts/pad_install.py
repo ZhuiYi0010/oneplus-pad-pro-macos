@@ -438,6 +438,30 @@ def _tool(name, runner, serial, *args, timeout=15, check=True):
     return "\n".join(s for s in (result.stdout, result.stderr) if s).strip()
 
 
+def _lookup_cached_device_identity(serial: str) -> tuple[str | None, str | None]:
+    """在纯 Fastboot 模式下（一加原厂 ABL product 仅返回 pineapple），从本机同序列号历史备份记录恢复已核实的零售型号与项目号。"""
+    if not serial:
+        return None, None
+    rec_root = ROOT / ".cache/pad-installer/recovery"
+    if not rec_root.is_dir():
+        return None, None
+    candidates = sorted(
+        rec_root.glob("*/transaction.json"),
+        key=lambda p: p.stat().st_mtime if p.is_file() else 0,
+        reverse=True,
+    )
+    for tx_file in candidates:
+        with suppress(OSError, ValueError, TypeError):
+            rec = json.loads(tx_file.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict) or rec.get("serial") != serial:
+                continue
+            mdl = rec.get("model")
+            prj = baseline.normalize_project_id(rec.get("project_id"))
+            if mdl in layout.CFG["supported_models"]:
+                return mdl, (prj if prj in layout.CFG["supported_project_ids"] else None)
+    return None, None
+
+
 def _fastboot_info(serial, runner, model=None):
     def variable(name):
         text = _tool("fastboot", runner, serial, "getvar", name)
@@ -451,14 +475,33 @@ def _fastboot_info(serial, runner, model=None):
     fb_model = ""
     with suppress(Exception):
         fb_model = variable("model")
+    fb_prj = None
+    for prj_var in ("prjname", "project_name", "project"):
+        with suppress(Exception):
+            cand_p = baseline.normalize_project_id(variable(prj_var))
+            if cand_p in layout.CFG["supported_project_ids"]:
+                fb_prj = cand_p
+                break
     product = fb_model if fb_model in layout.CFG["supported_models"] else variable("product")
     if model and product and re.fullmatch(r"OPD[0-9]+", product) and product != model:
         raise ValueError("引导加载程序报告的机型与预检不一致")
-    return dict(serial=serial, mode="fastboot", model=model or product,
-                current_slot=variable("current-slot").lstrip("_").lower(),
-                unlocked=variable("unlocked").lower() in ("yes", "true", "1"),
-                ram_gib=ram_gib,
-                battery_percent=None, charging=False)
+    resolved_model = model or (product if product in layout.CFG["supported_models"] else "")
+    if not resolved_model and fb_prj in layout.CFG["supported_project_ids"]:
+        resolved_model = "OPD2404" if fb_prj in ("23926", "23927") else "OPD2403"
+    if not resolved_model and runner is subprocess.run:
+        cached_model, cached_prj = _lookup_cached_device_identity(serial)
+        if cached_model:
+            resolved_model = cached_model
+            if not fb_prj and cached_prj:
+                fb_prj = cached_prj
+    out = dict(serial=serial, mode="fastboot", model=resolved_model or product,
+               current_slot=variable("current-slot").lstrip("_").lower(),
+               unlocked=variable("unlocked").lower() in ("yes", "true", "1"),
+               ram_gib=ram_gib,
+               battery_percent=None, charging=False)
+    if fb_prj:
+        out["project_id"] = fb_prj
+    return out
 
 
 def _check_device(info, *, action=None):

@@ -386,22 +386,59 @@ def clock_frame_observers(stock_clock, replacements):
     return fragments
 
 
+def _resolve_pinned_efi(uefi: Path, rel_path: str, expected_sha256: str, anchors: tuple[tuple[int, bytes], ...], label: str) -> tuple[Path, bytes]:
+    """定位解包后的原厂 DXE PE32 映像（兼容不同 FV 解包器输出的 section-00.efi / section-01.efi 编号），核对全文件摘要或全部补丁点机器码锚点。"""
+    direct = uefi / rel_path
+    if direct.is_file():
+        target = direct
+    else:
+        candidates = sorted(direct.parent.glob(f"{direct.parent.name}-section-*.efi"))
+        if len(candidates) != 1:
+            raise SystemExit(f"{label} PE32 section not found under {direct.parent}")
+        target = candidates[0]
+    raw = target.read_bytes()
+    if hashlib.sha256(raw).hexdigest() == expected_sha256:
+        return target, raw
+    for off, want in anchors:
+        if raw[off:off + len(want)] != want:
+            raise SystemExit(
+                f"{label} differs from reviewed OPD2404 layout at {off:#x}: "
+                f"expected {want.hex()}, got {raw[off:off + len(want)].hex()}"
+            )
+    return target, raw
+
+
 def build_ufs_variant(ctx, uefi, fragments, fault_images=None, keep_display=False, trace_clock=False,
                       trace_frames=False, claim_scanout=False):
     # Reimport and verify the unit's pinned drivers before applying the variant.
     subprocess.run([sys.executable, ROOT / 'scripts/prepare_pad_firmware.py'], check=True,
                    env=dict(os.environ, UNIXNU_UEFI=str(uefi), UNIXNU_DEVICE=str(ROOT)))
-    driver = uefi / UFS_DRIVER
-    original = driver.read_bytes()
-    if hashlib.sha256(original).hexdigest() != UFS_DRIVER_SHA256:
-        raise SystemExit('UFSDxe differs from the reviewed OPD2404 firmware binary')
+    def _w32(*words: int) -> bytes:
+        return b"".join(w.to_bytes(4, "little") for w in words)
+
+    ufs_anchors = (
+        (0xa460, _w32(0x7103429f, 0x540003a1, 0x94000545)),
+        (0xb97c, _w32(0xd10303ff)),
+        (0xba20, _w32(0x54fffe80)),
+        (0xbaa8, _w32(0xd102c3ff)),
+        (0x183e8, _w32(0x90000048)),
+    )
+    driver, original = _resolve_pinned_efi(uefi, UFS_DRIVER, UFS_DRIVER_SHA256, ufs_anchors, 'UFSDxe')
     patched = assemble_firmware_text('UFSDxe', original, 0x1e000, fragments, {0x1d800})
 
+    clock_anchors = (
+        (0x4034, _w32(0xd101c3ff)),
+        (0x47e0, _w32(0xa9bc7bfd)),
+        (0x5178, _w32(0xa9ba7bfd)),
+        (0x7d3c, _w32(0x94000a6e)),
+        (0xa6c8, _w32(0x97ffe65b)),
+        (0x13f02, b"disp_cc_mdss_mdp_clk\x00"),
+        (0x14784, b"gcc_disp_ahb_clk\x00"),
+        (0x14a4e, b"gcc_disp_hf_axi_clk\x00"),
+    )
     clock = uefi / CLOCK_DRIVER
     if keep_display or trace_clock:
-        stock_clock = clock.read_bytes()
-        if hashlib.sha256(stock_clock).hexdigest() != CLOCK_DRIVER_SHA256:
-            raise SystemExit('ClockDxe differs from the reviewed OPD2404 firmware binary')
+        clock, stock_clock = _resolve_pinned_efi(uefi, CLOCK_DRIVER, CLOCK_DRIVER_SHA256, clock_anchors, 'ClockDxe')
     if trace_clock:
         patched_clock = trace_clock_display(stock_clock)
     elif keep_display:
