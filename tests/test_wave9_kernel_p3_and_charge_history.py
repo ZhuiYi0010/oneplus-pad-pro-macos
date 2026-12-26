@@ -236,6 +236,7 @@ int main() {
     evaluateFastCharge(&s, r);
     assert(opd2404_sc8547_policy_report(report, sizeof(report)) > 0u);
     assert(strstr(report, "last_peak_mw=10000") != nullptr);
+    if (gClamshellReevalCalls == 0) return 19;
     return 0;
 }
 """
