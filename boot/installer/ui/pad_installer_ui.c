@@ -664,7 +664,17 @@ static void render_all(void)
     case SCREEN_HOST_USB: render_host_usb(); break;
     }
     if (!g_cv.headless && g_cv.fb_map && g_cv.pixels != g_cv.fb_map) {
-        memcpy(g_cv.fb_map, g_cv.pixels, (size_t)g_cv.h * (size_t)g_cv.stride_px * sizeof(uint32_t));
+        size_t fb_bytes = (size_t)g_cv.h * (size_t)g_cv.stride_px * sizeof(uint32_t);
+        memcpy(g_cv.fb_map, g_cv.pixels, fb_bytes);
+#if defined(__linux__)
+        if (g_cv.fb_fd >= 0) {
+            /* 同步触发 DRM fbdev 延迟脏区刷新上屏 */
+            ssize_t wr = pwrite(g_cv.fb_fd, g_cv.pixels, fb_bytes, 0);
+            if (wr < 0) {
+                errno = 0;
+            }
+        }
+#endif
     }
 }
 
@@ -1085,12 +1095,14 @@ static int init_display(int headless, int req_w, int req_h)
         if (fd >= 0) {
             struct fb_var_screeninfo vinfo;
             struct fb_fix_screeninfo finfo;
+            (void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
             if (ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) == 0 &&
                 ioctl(fd, FBIOGET_FSCREENINFO, &finfo) == 0 &&
                 vinfo.bits_per_pixel == 32 && vinfo.xres >= 800 && vinfo.yres >= 600) {
                 size_t map_sz = (size_t)finfo.line_length * (size_t)vinfo.yres;
                 void *map = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 if (map != MAP_FAILED) {
+                    (void)ioctl(fd, FBIOPAN_DISPLAY, &vinfo);
                     g_cv.fb_fd = fd;
                     g_cv.fb_map = map;
                     g_cv.fb_map_size = map_sz;

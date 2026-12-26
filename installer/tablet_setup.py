@@ -311,6 +311,47 @@ def detect_tablet_ota_snapshot(*, metadata_node=None, mapper_dir=Path("/dev/mapp
     return pending or unknown
 
 
+POWER_SUPPLY_ROOT = Path("/sys/class/power_supply")
+
+
+def _probe_power_supply(power_root: Path = POWER_SUPPLY_ROOT, *, wait_seconds: float = 0.0) -> tuple[int | None, bool]:
+    """探测电池电量与充电状态，兼容主线 Linux qcom-battmgr-bat / qcom-battmgr-usb 与下游 battery 节点。"""
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        entries: list[Path] = []
+        seen: set[str] = set()
+        for preferred in ("qcom-battmgr-bat", "battery", "qcom-battmgr-usb", "qcom-battmgr-ac", "qcom-battmgr-wls"):
+            entries.append(power_root / preferred)
+            seen.add(preferred)
+        if power_root.is_dir():
+            with suppress(OSError):
+                for item in sorted(power_root.iterdir(), key=lambda p: p.name):
+                    if item.name not in seen:
+                        entries.append(item)
+                        seen.add(item.name)
+        percent: int | None = None
+        charging = False
+        for entry in entries:
+            name_low = entry.name.lower()
+            ps_type = _read(entry / "type").strip().lower()
+            is_battery = ps_type == "battery" or (not ps_type and name_low in ("qcom-battmgr-bat", "battery"))
+            if is_battery:
+                if percent is None:
+                    cap = _read(entry / "capacity").strip()
+                    if cap.isdecimal() and 0 <= int(cap) <= 100:
+                        percent = int(cap)
+                if _read(entry / "status").strip() in ("Charging", "Full"):
+                    charging = True
+            if ps_type in ("usb", "mains", "wireless") or any(
+                tag in name_low for tag in ("usb", "ac", "mains", "wls", "wireless")
+            ):
+                if _read(entry / "online").strip() == "1":
+                    charging = True
+        if percent is not None or time.monotonic() >= deadline:
+            return percent, charging
+        time.sleep(0.25)
+
+
 def device_info(*, allow_erased_metadata: bool = False):
     cmdline_text = _read(RUN / "abl-cmdline")
     args = dict(item.split("=", 1) for item in cmdline_text.split() if "=" in item)
@@ -330,8 +371,6 @@ def device_info(*, allow_erased_metadata: bool = False):
     dt_socs = set(re.findall(r"QCOM,(SM[0-9]{4})", dt))
     if any(not baseline.supported_soc(soc) for soc in socs | dt_socs):
         raise ValueError("平板 SoC 与 SM8650 配置不一致")
-    battery = Path("/sys/class/power_supply/battery")
-    capacity = _read(battery / "capacity")
     disk = Path("/sys/class/block/sda")
     ram = re.search(r"MemTotal:\s+(\d+)", _read(Path("/proc/meminfo")))
     flags = (item.split("=", 1) for item in cmdline_text.split() if "=" in item)
@@ -344,12 +383,22 @@ def device_info(*, allow_erased_metadata: bool = False):
     if is_live_tablet:
         cmdline = _read(Path("/proc/cmdline"))
         for key in ("android_api", "os_version", "wifi_sha256", "source_model", "firmware_sha256",
-                    "project_id", "template_sha256"):
+                    "project_id", "template_sha256", "battery_percent", "charging"):
             values = [arg.partition("=")[2] for arg in cmdline.split() if arg.partition("=")[0] == "pad." + key]
             if values:
                 if len(values) != 1 or not values[0]:
                     raise ValueError("平板启动参数缺值或重复")
                 handed_off[key] = values[0]
+    if "battery_percent" in handed_off:
+        raw_bp = handed_off["battery_percent"]
+        if not raw_bp.isdecimal() or not (0 <= int(raw_bp) <= 100):
+            raise ValueError("安装器电量交接记录无效")
+    if "charging" in handed_off and handed_off["charging"] not in ("0", "1"):
+        raise ValueError("安装器充电状态交接记录无效")
+    live_pct, live_chg = _probe_power_supply(wait_seconds=4.0 if is_live_tablet else 0.0)
+    if live_pct is None and "battery_percent" in handed_off:
+        live_pct = int(handed_off["battery_percent"])
+        live_chg = live_chg or (handed_off.get("charging") == "1")
     properties = {}
     for key in device_firmware.PROJECT_PROPS:
         with suppress(FileNotFoundError):
@@ -394,8 +443,8 @@ def device_info(*, allow_erased_metadata: bool = False):
                 ota_unknown_reason=ota_reason,
                 ota_metadata_blank=(ota_reason == "metadata_blank"),
                 unlocked=baseline.flash_unlocked(flags),
-                battery_percent=int(capacity) if capacity.isdecimal() else None,
-                charging=_read(battery / "status") in ("Charging", "Full"),
+                battery_percent=live_pct,
+                charging=live_chg,
                 sector_size=int(_read(disk / "queue/logical_block_size") or 0),
                 total_sectors=int(_read(disk / "size") or 0) * 512 // layout.SECTOR,
                 ram_gib=baseline.ram_class(int(ram[1]) << 10) if ram else 0)

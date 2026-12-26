@@ -1771,6 +1771,8 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         min_pct = 15 if live_chg else 30
         if live_pct is None or not min_pct <= live_pct <= 100:
             raise ValueError(f"执行缩容前实时电量不足（至少需要 {min_pct}%），已保持原盘不动")
+        info["battery_percent"] = live_pct
+        info["charging"] = live_chg
         ota_p, ota_u = host.inspect_android_ota(props, shell, su)
         if ota_u:
             raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
@@ -1835,6 +1837,10 @@ def _version_args(info):
     ser = str(info.get("serial") or "").strip()
     if ser and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", ser):
         fields["serial"] = ser
+    batt = info.get("battery_percent")
+    if type(batt) is int and 0 <= batt <= 100:
+        fields["battery_percent"] = str(batt)
+        fields["charging"] = "1" if info.get("charging") else "0"
     return " ".join(f"pad.{key}={value}" for key, value in fields.items() if value)
 
 
@@ -2235,6 +2241,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
                     stage("session_closed_after_error")
             except Exception as cleanup:
                 raise RuntimeError(f"{primary}，清理失败，须核实磁盘只读状态 {cleanup}") from primary
+            _log("  -> 提示：平板内置闪存已锁定为只读保护状态；若平板仍停留在内存安装环境，长按电源键 8~12 秒即可重启回到 Android。")
             raise
         else:
             channel.on_progress = None

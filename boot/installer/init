@@ -121,12 +121,41 @@ load_modules() {
             if [ "$stage_mode" = "storage" ] && is_firmware_dependent_ko "$ko"; then
                 continue
             fi
+            if [ "${ko##*/}" = "msm.ko" ]; then
+                if insmod "$ko" separate_gpu_kms=1 2>/dev/null; then
+                    loaded=$((loaded+1))
+                fi
+                continue
+            fi
             if insmod "$ko" 2>/dev/null; then
                 loaded=$((loaded+1))
             fi
         done
         [ "$loaded" -gt 0 ] || break
         pass=$((pass+1))
+    done
+}
+wake_display_backlight() {
+    if [ -w /sys/class/graphics/fb0/blank ]; then
+        echo 0 >/sys/class/graphics/fb0/blank 2>/dev/null || :
+    fi
+    for bl in /sys/class/backlight/*; do
+        [ -d "$bl" ] || continue
+        if [ -w "$bl/bl_power" ]; then
+            echo 0 >"$bl/bl_power" 2>/dev/null || :
+        fi
+        if [ -w "$bl/brightness" ]; then
+            cur_b=$(cat "$bl/brightness" 2>/dev/null || echo 0)
+            max_b=$(cat "$bl/max_brightness" 2>/dev/null || echo 2047)
+            case "$cur_b" in ''|*[!0-9]*) cur_b=0 ;; esac
+            case "$max_b" in ''|*[!0-9]*|0) max_b=2047 ;; esac
+            min_b=$(( max_b / 3 ))
+            if [ "$cur_b" -lt "$min_b" ]; then
+                target_b=$(( max_b * 3 / 4 ))
+                [ "$target_b" -gt 0 ] || target_b=1
+                echo "$target_b" >"$bl/brightness" 2>/dev/null || :
+            fi
+        fi
     done
 }
 load_modules storage
@@ -146,6 +175,9 @@ if grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||
             i=$((i+1))
             sleep 1
         done
+        if [ -e /dev/fb0 ]; then
+            wake_display_backlight
+        fi
     fi
     touch /run/caihong/wifi
     python3 /opt/caihong/installer/tablet_setup.py </dev/null >/run/caihong/setup.log 2>&1 &
@@ -157,6 +189,8 @@ elif [ -x /bin/pad-installer-ui ]; then
             sleep 1
         done
         if [ -e /dev/fb0 ]; then
+            wake_display_backlight
+            ( sleep 1; wake_display_backlight; sleep 2; wake_display_backlight ) &
             exec python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1
         fi
     ) &

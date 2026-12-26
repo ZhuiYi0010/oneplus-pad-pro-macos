@@ -34,7 +34,8 @@ RUNTIME = {
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
 HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model",
-                "pad.project_id", "pad.firmware_sha256", "pad.template_sha256", "pad.serial"}
+                "pad.project_id", "pad.firmware_sha256", "pad.template_sha256", "pad.serial",
+                "pad.battery_percent", "pad.charging"}
 PRIVATE_PARTS = {".git", "__pycache__", "evidence", "private", "device.local.json", "device.json", "local.toml"}
 
 

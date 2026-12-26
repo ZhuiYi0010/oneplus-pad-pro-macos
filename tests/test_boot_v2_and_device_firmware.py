@@ -713,6 +713,79 @@ class DeviceFirmwareTests(unittest.TestCase):
             self.assertEqual((dsp_dir / f"{stem}.mbn").read_bytes(), f"MDT-{stem}".encode())
             self.assertEqual((dsp_dir / f"{stem}.b00").read_bytes(), f"B00-{stem}".encode())
 
+    def test_mainline_qcom_battmgr_power_supply_and_handoff_fallback(self):
+        # 1. 主线 Linux 7.4 qcom-battmgr-bat + qcom-battmgr-usb（不存在传统 /sys/class/power_supply/battery）
+        ps_root = self.root / "power_supply_mainline"
+        bat_dir = ps_root / "qcom-battmgr-bat"
+        usb_dir = ps_root / "qcom-battmgr-usb"
+        bat_dir.mkdir(parents=True)
+        usb_dir.mkdir(parents=True)
+        (bat_dir / "type").write_text("Battery\n", encoding="utf-8")
+        (bat_dir / "capacity").write_text("100\n", encoding="utf-8")
+        (bat_dir / "status").write_text("Not charging\n", encoding="utf-8")
+        (usb_dir / "type").write_text("USB\n", encoding="utf-8")
+        (usb_dir / "online").write_text("1\n", encoding="utf-8")
+        self.assertEqual(tablet_setup._probe_power_supply(ps_root), (100, True))
+
+        # 2. 自定义其他 Battery 节点名且未插线放电
+        ps_other = self.root / "power_supply_custom"
+        c_bat = ps_other / "pm8550b-fg"
+        c_bat.mkdir(parents=True)
+        (c_bat / "type").write_text("Battery\n", encoding="utf-8")
+        (c_bat / "capacity").write_text("73\n", encoding="utf-8")
+        (c_bat / "status").write_text("Discharging\n", encoding="utf-8")
+        self.assertEqual(tablet_setup._probe_power_supply(ps_other), (73, False))
+
+        # 3. 电脑端 _version_args 电量交接参数编码与 HANDOFF_KEYS 白名单一致
+        from unittest.mock import MagicMock
+        from tools.build_installer_img import HANDOFF_KEYS
+
+        self.assertIn("pad.battery_percent", HANDOFF_KEYS)
+        self.assertIn("pad.charging", HANDOFF_KEYS)
+        ver_args = cli._version_args({
+            "model": "OPD2404",
+            "serial": "TESTPAD01",
+            "project_id": "23927",
+            "android_api": 35,
+            "os_version": "15",
+            "battery_percent": 100,
+            "charging": True,
+        })
+        self.assertIn("pad.battery_percent=100", ver_args.split())
+        self.assertIn("pad.charging=1", ver_args.split())
+
+        # 4. 当主线 sysfs 尚未上报电量时，device_info 安全回退采用电脑端交接电量
+        fake_fields = {
+            "abl-cmdline": "androidboot.serialno=TESTPAD01 androidboot.slot_suffix=_b oplusboot.prjname=23927 androidboot.verifiedbootstate=orange",
+            "cmdline": "rdinit=/init msm.separate_gpu_kms=1 pad.source_model=OPD2404 pad.project_id=23927 pad.battery_percent=100 pad.charging=1",
+            "model": "OnePlus Pad Pro",
+            "compatible": "oneplus,caihong\0qcom,sm8650\0",
+            "meminfo": "MemTotal: 16000000 kB",
+            "logical_block_size": "4096",
+            "size": str(120_000_000 * 8),
+        }
+        fake_disk = MagicMock()
+        fake_disk.is_block_device.return_value = True
+        fake_run = self.root / "fake_run"
+        fake_run.mkdir()
+        (fake_run / "abl-cmdline").write_text(fake_fields["abl-cmdline"], encoding="utf-8")
+        with (
+            patch.object(tablet_setup, "DISK", fake_disk),
+            patch.object(tablet_setup, "RUN", fake_run),
+            patch.object(tablet_setup, "_probe_power_supply", return_value=(None, False)),
+            patch.object(tablet_setup, "_read", side_effect=lambda p: fake_fields.get(Path(p).name, "")),
+            patch.object(tablet_setup, "inspect_tablet_ota_snapshot_detailed", return_value=(False, False, "")),
+        ):
+            live_info = tablet_setup.device_info()
+        self.assertEqual(live_info["battery_percent"], 100)
+        self.assertTrue(live_info["charging"])
+
+        # 5. 确保 boot/installer/init 保持纯 LF 换行并包含 separate_gpu_kms=1 与背光唤醒逻辑
+        init_bytes = (cli.ROOT / "boot/installer/init").read_bytes()
+        self.assertNotIn(b"\r", init_bytes)
+        self.assertIn(b"separate_gpu_kms=1", init_bytes)
+        self.assertIn(b"wake_display_backlight", init_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
