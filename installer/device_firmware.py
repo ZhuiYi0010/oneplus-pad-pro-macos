@@ -1000,12 +1000,32 @@ def _read_runtime_board_hints(abl_cmdline_path="/run/caihong/abl-cmdline",
     return project_id, board_ext
 
 
+def _extract_fdt_touch_firmware_name(fdt_bytes: bytes | None) -> str | None:
+    if not fdt_bytes:
+        return None
+    with suppress(ValueError):
+        nodes = dict(_iter_fdt_nodes(fdt_bytes))
+        for path, props in nodes.items():
+            if not _enabled(nodes, path):
+                continue
+            compat = props.get("compatible", b"")
+            if b"novatek,nf_nt36532" in compat.split(b"\0"):
+                raw = props.get("firmware_name", b"").split(b"\0", 1)[0].strip()
+                if raw:
+                    return raw.decode("ascii", "ignore").upper() or None
+    return None
+
+
 def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
                                  project_explicit: bool = True,
-                                 source_rank: int = 1) -> tuple[int | float, int, int, str]:
+                                 source_rank: int = 1,
+                                 fdt_firmware_name: str | None = None) -> tuple[int | float, int | float, int, str]:
     """统一为电脑端与平板端的 NT36532 触控固件路径打分：精确项目号 > 原厂同板共享目录(23926) > 通用路径 > 拒绝异项目。"""
     parts = [seg for seg in posix_path.replace("\\", "/").split("/") if seg]
     filename_upper = parts[-1].upper() if parts else ""
+    stem_upper, dot, ext_upper = filename_upper.rpartition(".")
+    if not dot or ext_upper not in ("IMG", "BIN"):
+        return (2, 9, source_rank, posix_path)
     prj = baseline.normalize_project_id(project_id) or ""
     dir_parts = parts[:-1]
     ids = {seg for seg in dir_parts if re.fullmatch(r"\d{5,6}", seg)}
@@ -1026,14 +1046,89 @@ def score_nt36532_candidate_path(posix_path: str, project_id: str | None, *,
             prj_rank = 2
     else:
         prj_rank = 1
-    panel_rank = 0 if ("HUAXING" in filename_upper or "CSOT" in filename_upper) else 1
+
+    clean_stem = re.sub(r"[_-](?:(?:PRJ|PROJECT)[_-]?)?\d{5,6}(?=[_-]|$)", "", stem_upper)
+    is_test_variant = bool(
+        re.search(r"(?:^|[_-])(?:AGING|MP|FACTORY|TEST|DEBUG|SAMPLE|BASELINE|OLD|BAK)(?:[_-]|$)", stem_upper)
+    )
+    if is_test_variant:
+        base_panel = 0.8
+    elif clean_stem == "FW_NT36532_HUAXING":
+        base_panel = 0.0
+    elif clean_stem == "FW_NT36532_CSOT":
+        base_panel = 0.1
+    elif "HUAXING" in stem_upper:
+        base_panel = 0.3
+    elif "CSOT" in stem_upper:
+        base_panel = 0.4
+    elif clean_stem == "FW_NT36532":
+        base_panel = 0.9
+    else:
+        base_panel = 1.0
+
+    fw_hint = (fdt_firmware_name or "").strip().upper()
+    hint_bias = 0.0
+    if fw_hint and base_panel in (0.3, 0.4):
+        short_hint = fw_hint.removeprefix("0X")
+        if fw_hint in stem_upper or (len(short_hint) >= 6 and short_hint in stem_upper):
+            hint_bias = -0.25
+        elif re.search(r"0X[0-9A-Z]{6,}", stem_upper):
+            hint_bias = 0.25
+
+    ext_bias = 0.0 if ext_upper == "IMG" else 0.02
+    tp_idx = next((i for i, seg in enumerate(dir_parts) if seg.lower() == "tp"), -1)
+    extra_subdirs = [
+        seg for seg in (dir_parts[tp_idx + 1:] if tp_idx >= 0 else ())
+        if not re.fullmatch(r"\d{5,6}", seg)
+    ]
+    depth_bias = 0.2 if extra_subdirs else 0.0
+    panel_rank = round(max(0.0, base_panel + hint_bias) + ext_bias + depth_bias, 4)
     return (prj_rank, panel_rank, source_rank, posix_path)
 
 
+def build_nt36532_candidate(posix_path: str, raw_blob: bytes, project_id: str | None, *,
+                            project_explicit: bool = True,
+                            source_rank: int = 1,
+                            live_fdt: bytes | None = None) -> tuple[tuple, bytes, str] | None:
+    """结合路径层级、本板硬件 PID(0x5F91)、生效设备树 firmware_name 与 FwUp 容器元数据构建确定性候选记录。"""
+    fdt_fw_name = _extract_fdt_touch_firmware_name(live_fdt)
+    base_score = score_nt36532_candidate_path(
+        posix_path, project_id,
+        project_explicit=project_explicit,
+        source_rank=source_rank,
+        fdt_firmware_name=fdt_fw_name,
+    )
+    if base_score[0] >= 2:
+        return None
+    payload = extract_nt36532_from_fwup(raw_blob)
+    # XNU PadTouchGpio padTouchValidFirmware 要求本板 CSOT/华星面板 PID 0x5F91（小端 \x91\x5f）
+    pid_rank = 0 if b"\x91\x5f" in payload else 1
+    fwup_exact_header_path = 0
+    fwup_version = 0
+    if len(raw_blob) >= 80 and raw_blob[:4] == b"FwUp":
+        fwup_version = struct.unpack_from("<I", raw_blob, 4)[0]
+        embedded_rel = raw_blob[20:80].split(b"\0", 1)[0].decode("ascii", "ignore").strip().replace("\\", "/")
+        norm_posix = posix_path.replace("\\", "/")
+        if embedded_rel and norm_posix.endswith("/" + embedded_rel.lstrip("/")):
+            fwup_exact_header_path = 1
+    prj_rank, panel_rank, src_rank, path_key = base_score
+    full_score = (prj_rank, pid_rank, panel_rank, src_rank, -fwup_exact_header_path, -fwup_version, path_key)
+    return (full_score, payload, posix_path)
+
+
 def choose_touch_firmware(candidates):
+    def tier_key(score):
+        return score[:-1] if len(score) > 4 else score[:3]
+
     best = min(candidates, key=lambda item: item[0])
-    if any(score[:3] == best[0][:3] and payload != best[1] for score, payload, _ in candidates):
-        raise TouchConflict("同一项目、面板和来源存在多份不同的 NT36532 固件")
+    best_tier = tier_key(best[0])
+    conflicts = [
+        path for score, payload, path in candidates
+        if tier_key(score) == best_tier and payload != best[1]
+    ]
+    if conflicts:
+        conflict_list = ", ".join(sorted({best[2], *conflicts}))
+        raise TouchConflict(f"同一项目、面板和来源存在多份不同的 NT36532 固件: {conflict_list}")
     return best
 
 
@@ -1120,22 +1215,27 @@ def _extract_from_vendor_tree(mnt: Path, dest: Path, copied: list[str], *,
             if not item.is_file():
                 continue
             rel = f"{source_name}/{item.relative_to(mnt).as_posix()}"
-            score = score_nt36532_candidate_path(
-                rel, project_id, project_explicit=project_explicit, source_rank=src_rank
+            pre_score = score_nt36532_candidate_path(
+                rel, project_id, project_explicit=project_explicit, source_rank=src_rank,
+                fdt_firmware_name=_extract_fdt_touch_firmware_name(live_fdt),
             )
-            if score[0] >= 2:
+            if pre_score[0] >= 2:
                 if warnings is not None:
-                    warnings.append(f"跳过异项目触控固件 {rel}，目标项目 {project_id}")
+                    warnings.append(f"跳过异项目或非标准触控固件 {rel}，目标项目 {project_id}")
                 continue
             try:
                 if item.stat().st_size > 1 << 20:
                     raise ValueError("触控固件超出 1 MiB 读取限制")
-                payload = extract_nt36532_from_fwup(item.read_bytes())
+                cand = build_nt36532_candidate(
+                    rel, item.read_bytes(), project_id,
+                    project_explicit=project_explicit, source_rank=src_rank, live_fdt=live_fdt,
+                )
             except (OSError, ValueError) as exc:
                 if warnings is not None:
                     warnings.append(f"跳过无效触控固件 {rel}: {exc}")
                 continue
-            local_candidates.append((score, payload, rel))
+            if cand is not None:
+                local_candidates.append(cand)
         if tp_pool is not None:
             tp_pool.extend(local_candidates)
         elif local_candidates:

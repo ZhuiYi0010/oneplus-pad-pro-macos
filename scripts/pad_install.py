@@ -887,18 +887,27 @@ def _verify_online_required_firmware(slot: str, info: dict, root, read_remote, e
     if prj and prj not in layout.CFG["supported_project_ids"]:
         raise ValueError("设备树项目号不在支持范围内")
     prj_explicit = bool(prj)
+    fdt_fw_hint = device_firmware._extract_fdt_touch_firmware_name(live_fdt)
     for path in tp_listing:
         path = path.strip()
         if not path:
             continue
+        src_rank = 0 if path.startswith("/odm/") else 1
         score = device_firmware.score_nt36532_candidate_path(
-            path, prj, project_explicit=prj_explicit, source_rank=0 if path.startswith("/odm/") else 1)
+            path, prj, project_explicit=prj_explicit, source_rank=src_rank,
+            fdt_firmware_name=fdt_fw_hint,
+        )
         if score[0] >= 2:
             continue
         blob = read_remote(path, max_bytes=1 << 20)
         if blob:
             with suppress(ValueError):
-                pool.append((score, device_firmware.extract_nt36532_from_fwup(blob), path))
+                cand = device_firmware.build_nt36532_candidate(
+                    path, blob, prj, project_explicit=prj_explicit,
+                    source_rank=src_rank, live_fdt=live_fdt,
+                )
+                if cand is not None:
+                    pool.append(cand)
     touch = device_firmware.choose_touch_firmware(pool)[1] if pool else None
     dtbo_blob = read_remote(f"/dev/block/by-name/dtbo_{slot}", max_bytes=32 << 20)
     try:

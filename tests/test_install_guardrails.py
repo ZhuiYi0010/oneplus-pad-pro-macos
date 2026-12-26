@@ -233,6 +233,30 @@ class InstallGuardrails(unittest.TestCase):
             self.assertLess(exact_score[0], shared_score[0])
             self.assertLess(shared_score[0], generic_score[0])
             self.assertLess(shared_score[0], 2)
+
+        # 同目录存在原厂主固件 FW_NT36532_HUAXING.img、CSOT 变体、MP/老化测试固件与备份文件时必须唯一命中生产主固件
+        prod_fw = bytearray(fixtures.make_valid_nt36532_fw(seed=10))
+        prod_fw[-16:-14] = b"\x91\x5f"
+        mp_fw = bytearray(fixtures.make_valid_nt36532_fw(seed=20))
+        mp_fw[-16:-14] = b"\x91\x5f"
+        csot_fw = bytearray(fixtures.make_valid_nt36532_fw(seed=30))
+        csot_fw[-16:-14] = b"\x91\x5f"
+        other_pid_fw = fixtures.make_valid_nt36532_fw(seed=40)
+        cands = []
+        for rel_p, raw_b in (
+            ("/odm/firmware/tp/23926/FW_NT36532_HUAXING.img", bytes(prod_fw)),
+            ("/odm/firmware/tp/23926/FW_NT36532_HUAXING_MP.img", bytes(mp_fw)),
+            ("/odm/firmware/tp/23926/FW_NT36532_HUAXING_NEW.img", bytes(mp_fw)),
+            ("/odm/firmware/tp/23926/FW_NT36532_CSOT.img", bytes(csot_fw)),
+            ("/odm/firmware/tp/23926/FW_NT36532_BOE.img", other_pid_fw),
+            ("/odm/firmware/tp/23926/FW_NT36532_HUAXING.img.bak", other_pid_fw),
+        ):
+            item = device_firmware.build_nt36532_candidate(rel_p, raw_b, "23927", project_explicit=True, source_rank=0)
+            if item is not None:
+                cands.append(item)
+        chosen_score, chosen_payload, chosen_path = device_firmware.choose_touch_firmware(cands)
+        self.assertEqual(chosen_path, "/odm/firmware/tp/23926/FW_NT36532_HUAXING.img")
+        self.assertEqual(chosen_payload, bytes(prod_fw))
         for version in (dict(android_api=34), dict(os_version="14"), dict(android_api=35, os_version="16")):
             with self.assertRaises(ValueError):
                 baseline.check_android_version(version)
