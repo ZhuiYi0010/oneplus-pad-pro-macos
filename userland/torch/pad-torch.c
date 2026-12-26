@@ -4,18 +4,25 @@
  * 通过内核导出的 hw.opd2404_torch sysctl 控制 PM8550 闪光灯亮度，支持定时自动熄灯与中断安全归零。
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
 #include <time.h>
+#include <unistd.h>
 
 #include "TorchArgs.h"
 
 #define PAD_TORCH_SYSCTL "hw.opd2404_torch"
+#ifndef PAD_TORCH_OWNER_PATH
+#define PAD_TORCH_OWNER_PATH "/private/var/run/opd2404-torch.owner"
+#endif
 #ifndef PAD_TORCH_SYSCTLBYNAME
 #define PAD_TORCH_SYSCTLBYNAME sysctlbyname
 #else
@@ -62,6 +69,43 @@ static int write_torch_pct(int pct) {
         return errno ? errno : EIO;
     }
     return 0;
+}
+
+static uint64_t make_owner_token(void) {
+    struct timespec ts;
+    uint64_t ns = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+    uint64_t tok = (ns << 16) ^ ((uint64_t)(unsigned int)getpid() & 0xffffULL);
+    return tok ? tok : 1ULL;
+}
+
+static bool write_owner_token(uint64_t token) {
+    char tmp_path[160];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.%u.tmp", PAD_TORCH_OWNER_PATH, (unsigned int)getpid());
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return false;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)token);
+    bool ok = (n > 0 && write(fd, buf, (size_t)n) == (ssize_t)n);
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(tmp_path, PAD_TORCH_OWNER_PATH) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+static uint64_t read_owner_token(void) {
+    int fd = open(PAD_TORCH_OWNER_PATH, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0ULL;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return 0ULL;
+    buf[n] = '\0';
+    return strtoull(buf, NULL, 10);
 }
 
 static void report_sysctl_error(const char *action, int err) {
@@ -150,6 +194,7 @@ int main(int argc, char **argv) {
             report_sysctl_error("关闭手电筒", err);
             return 1;
         }
+        (void)write_owner_token(make_owner_token());
         printf("已关闭手电筒\n");
         return 0;
     }
@@ -167,6 +212,7 @@ int main(int argc, char **argv) {
             report_sysctl_error(target > 0 ? "开启手电筒" : "关闭手电筒", err);
             return 1;
         }
+        (void)write_owner_token(make_owner_token());
         if (target > 0) {
             printf("已开启手电筒（亮度 %d%%）\n", target);
         } else {
@@ -185,6 +231,8 @@ int main(int argc, char **argv) {
         report_sysctl_error("开启手电筒", err);
         return 1;
     }
+    uint64_t my_token = make_owner_token();
+    bool has_owner_track = write_owner_token(my_token);
 
     if (req.timeout_sec <= 0) {
         printf("已开启手电筒（亮度 %d%%）\n", req.percent);
@@ -195,6 +243,14 @@ int main(int argc, char **argv) {
            req.percent, req.timeout_sec);
     fflush(stdout);
     wait_until_timeout_or_signal(req.timeout_sec);
+
+    if (has_owner_track) {
+        uint64_t cur_token = read_owner_token();
+        if (!opd2404_torch_timer_owns_session(my_token, cur_token)) {
+            printf("检测到新的手电筒控制会话已接管，旧定时任务已自动退出\n");
+            return 0;
+        }
+    }
 
     int off_err = write_torch_pct(0);
     if (off_err != 0) {

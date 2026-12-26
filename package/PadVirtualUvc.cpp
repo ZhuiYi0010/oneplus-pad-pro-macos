@@ -895,26 +895,32 @@ public:
                 lastSeq = 0;
             }
 
+            bool grabOk = true;
             if (frameOff >= kUvcFrameBytes) {
                 // Grab next debayered 1280x720 YUY2 frame from SM8650 CamSS
                 if (openCam < kOpdCamCount) {
-                    (void)opd2404_camera_stream_grab_yuy2(openCam, yuy2Buf, &lastSeq);
+                    const int grabRc = opd2404_camera_stream_grab_yuy2(openCam, yuy2Buf, &lastSeq);
+                    if (grabRc != 0) {
+                        grabOk = false;
+                    }
                 } else {
                     for (size_t i = 0; i < kUvcFrameBytes; i += 2) {
                         yuy2Buf[i] = 0x20u; yuy2Buf[i + 1] = 0x80u;
                     }
                 }
-                frameOff = 0;
-                fid ^= 1u;
-                uint64_t ns = 0;
-                absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-                framePts = uint32_t((ns / 1000ULL) * 48ULL); // 48 MHz UVC clock
+                if (grabOk) {
+                    frameOff = 0;
+                    fid ^= 1u;
+                    uint64_t ns = 0;
+                    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+                    framePts = uint32_t((ns / 1000ULL) * 48ULL); // 48 MHz UVC clock
+                }
             }
 
             IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
             const uint32_t reqLen = uvc_req_get_io_length(qr.req);
             const uint32_t maxChunk = (reqLen > 12u) ? (reqLen - 12u) : 0u;
-            const uint32_t rem = kUvcFrameBytes - frameOff;
+            const uint32_t rem = (frameOff < kUvcFrameBytes) ? (kUvcFrameBytes - frameOff) : 0u;
             const uint32_t payload = rem < maxChunk ? rem : maxChunk;
             const bool isEof = (frameOff + payload >= kUvcFrameBytes);
 
@@ -927,15 +933,21 @@ public:
             memcpy(hdr + 10, &sof, 2);
 
             uint32_t xfer = 0;
-            if (buf && reqLen >= 12u) {
-                buf->writeBytes(0, hdr, 12u);
-                if (payload > 0) buf->writeBytes(12u, yuy2Buf + frameOff, payload);
-                xfer = 12u + payload;
+            IOReturn xferStatus = kIOReturnIOError;
+            if (grabOk && buf && reqLen >= 12u && buf->getLength() >= static_cast<IOByteCount>(12u + payload)) {
+                const IOByteCount wroteHdr = buf->writeBytes(0, hdr, 12u);
+                const IOByteCount wroteBody = (payload > 0)
+                    ? buf->writeBytes(12u, yuy2Buf + frameOff, payload)
+                    : 0u;
+                if (wroteHdr == 12u && wroteBody == payload) {
+                    xfer = 12u + payload;
+                    frameOff += payload;
+                    if (isEof) gUvcStats.bulkFramesSent++;
+                    xferStatus = kIOReturnSuccess;
+                }
             }
-            frameOff += payload;
-            if (isEof) gUvcStats.bulkFramesSent++;
 
-            uvc_req_set_status(qr.req, kIOReturnSuccess);
+            uvc_req_set_status(qr.req, xferStatus);
             uvc_req_set_bytes_transferred(qr.req, xfer);
             uvc_req_set_timestamp(qr.req, mach_absolute_time());
             completeReqOnWorkLoop(qr.req);

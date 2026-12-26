@@ -10,6 +10,9 @@
 #include <stdint.h>
 #include "GeniI2c.h"
 #include "PadQupSerialVote.h"
+#include "PadChargePolicy.h"
+
+extern "C" int opd2404_charge_limit_pct __attribute__((weak_import));
 
 namespace {
 
@@ -51,6 +54,13 @@ struct Sc8547State {
     uint32_t pdqcCalls = 0;
     uint32_t i2cFail = 0;
     int stage = 0;
+    PadChargeLimitState limitState = { false, OPD2404_CHARGE_LIMIT_DEFAULT_PCT };
+    PadChargePolicyDecision lastPolicy = {};
+    uint8_t activeProtocol = PAD_CHG_PROTO_NONE;
+    uint32_t activePowerMw = 0;
+    uint32_t peakPowerMw = 0;
+    int lastSocPct = -1;
+    int lastTempDeciC = 250;
 };
 
 Sc8547State gSc;
@@ -269,6 +279,53 @@ extern "C" bool opd2404_sc8547_set_pdqc_config(void)
     const bool ok = gSc.ready ? applyPdqcLocked() : false;
     IOLockUnlock(gSc.lock);
     return ok;
+}
+
+extern "C" void opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t protocol,
+                                           uint32_t vbusMv, uint32_t ibusMa)
+{
+    const int limitPct = (&opd2404_charge_limit_pct != nullptr)
+        ? __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE)
+        : OPD2404_CHARGE_LIMIT_DEFAULT_PCT;
+    if (gSc.lock) IOLockLock(gSc.lock);
+    const bool dualCpReady = gSc.ready && gSc.present[0] && gSc.present[1];
+    gSc.lastSocPct = socPct;
+    gSc.lastTempDeciC = tempDeciC;
+    gSc.activeProtocol = protocol;
+    gSc.lastPolicy = opd2404_charge_policy_evaluate(
+        &gSc.limitState, socPct, limitPct, tempDeciC, protocol, vbusMv, dualCpReady);
+    const uint32_t curPowerMw = static_cast<uint32_t>((static_cast<uint64_t>(vbusMv) * ibusMa) / 1000ULL);
+    gSc.activePowerMw = curPowerMw;
+    if (curPowerMw > gSc.peakPowerMw) {
+        gSc.peakPowerMw = curPowerMw;
+    }
+    if (gSc.lock) IOLockUnlock(gSc.lock);
+}
+
+extern "C" unsigned opd2404_sc8547_policy_report(char *out, size_t room)
+{
+    if (!out || !room) return 0;
+    const int limitPct = (&opd2404_charge_limit_pct != nullptr)
+        ? __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE)
+        : OPD2404_CHARGE_LIMIT_DEFAULT_PCT;
+    if (gSc.lock) IOLockLock(gSc.lock);
+    const int n = snprintf(out, room,
+        "charge_policy: limit=%d%% suspended=%u allow_chg=%u allow_cp=%u tier=%u "
+        "proto=%s max_ma=%u max_mw=%u cur_mw=%u peak_mw=%u soc=%d temp_dc=%d\n",
+        opd2404_charge_limit_clamp(limitPct),
+        gSc.lastPolicy.suspended_by_limit ? 1u : 0u,
+        gSc.lastPolicy.allow_charging ? 1u : 0u,
+        gSc.lastPolicy.allow_charge_pump ? 1u : 0u,
+        static_cast<unsigned>(gSc.lastPolicy.thermal_tier),
+        opd2404_charge_protocol_name(gSc.activeProtocol),
+        gSc.lastPolicy.max_current_ma,
+        gSc.lastPolicy.max_power_mw,
+        gSc.activePowerMw,
+        gSc.peakPowerMw,
+        gSc.lastSocPct,
+        gSc.lastTempDeciC);
+    if (gSc.lock) IOLockUnlock(gSc.lock);
+    return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0;
 }
 
 extern "C" unsigned opd2404_sc8547_report(char *out, size_t room)

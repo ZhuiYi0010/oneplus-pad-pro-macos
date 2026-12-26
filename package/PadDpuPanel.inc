@@ -15,9 +15,10 @@ uint64_t padPenLastLiftAbs = 0;
 static constexpr uint64_t kPadPenLiftHoldNs = 1500000000ULL; // 抬笔后 1.5s 防掉帧缓冲窗
 
 static unsigned padResolveIdleMinHz() {
-    if (__atomic_load_n(&opd2404_idle_30hz, __ATOMIC_ACQUIRE) == 0) return 60u;
-    const int minCfg = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED);
-    return (minCfg == 60) ? 60u : 30u;
+    const int minCfg = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_ACQUIRE);
+    if (minCfg >= 120) return 120u;
+    if (__atomic_load_n(&opd2404_idle_30hz, __ATOMIC_ACQUIRE) == 0 || minCfg == 60) return 60u;
+    return 30u;
 }
 
 unsigned padResolvePenCapHz(unsigned maxHz, uint64_t nowAbs) const {

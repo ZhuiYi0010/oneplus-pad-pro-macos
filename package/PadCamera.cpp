@@ -337,6 +337,8 @@ struct CameraState {
     bool     streamActive = false;
     bool     streamStopReq = false;
     bool     streamThreadExited = true;
+    bool     streamFaulted = false;
+    uint32_t streamGen = 0;
     uint32_t streamCamIdx = 0;       // 0=Rear, 1=Front
     uint32_t streamW = 0;
     uint32_t streamH = 0;
@@ -2106,9 +2108,24 @@ extern "C" void opd2404_camera_start(void)
         return;
     gCam.lock = IOLockAlloc();
     gCam.snapLock = IOLockAlloc();
+    if (!gCam.lock || !gCam.snapLock) {
+        if (gCam.lock) { IOLockFree(gCam.lock); gCam.lock = nullptr; }
+        if (gCam.snapLock) { IOLockFree(gCam.snapLock); gCam.snapLock = nullptr; }
+        gCam.err = -ENOMEM;
+        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+        return;
+    }
     thread_t thr = nullptr;
-    if (kernel_thread_start(cameraWorker, nullptr, &thr) == KERN_SUCCESS)
+    if (kernel_thread_start(cameraWorker, nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);
+    } else {
+        IOLockFree(gCam.lock);
+        IOLockFree(gCam.snapLock);
+        gCam.lock = nullptr;
+        gCam.snapLock = nullptr;
+        gCam.err = -EAGAIN;
+        __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+    }
 }
 
 extern "C" bool opd2404_camera_is_present(uint32_t camIdx)
@@ -2126,6 +2143,13 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
         IOLockUnlock(gCam.lock);
         return ENODEV;
     }
+    if (gCam.streamFaulted) {
+        if (!__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(gCam.lock);
+            return EBUSY;
+        }
+        gCam.streamFaulted = false;
+    }
     if (gCam.streamActive) {
         if (gCam.streamCamIdx == camIdx) {
             IOLockUnlock(gCam.lock);
@@ -2134,6 +2158,10 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
         IOLockUnlock(gCam.lock);
         opd2404_camera_stream_close(gCam.streamCamIdx);
         IOLockLock(gCam.lock);
+        if (gCam.streamFaulted || !__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(gCam.lock);
+            return EBUSY;
+        }
     }
 
     if (!setupCamSmmu() || !allocDmaBuffer() || !ensureSubsysReady() || !powerSensors(true, true)) {
@@ -2238,12 +2266,16 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
 
     __atomic_store_n(&gCam.streamStopReq, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gCam.streamThreadExited, false, __ATOMIC_RELEASE);
+    gCam.streamGen++;
     gCam.streamActive = true;
     thread_t thr = nullptr;
     if (kernel_thread_start(streamCaptureLoop, nullptr, &thr) == KERN_SUCCESS) {
         thread_deallocate(thr);
     } else {
         __atomic_store_n(&gCam.streamThreadExited, true, __ATOMIC_RELEASE);
+        gCam.streamActive = false;
+        IOLockUnlock(gCam.lock);
+        return EAGAIN;
     }
     IOLockUnlock(gCam.lock);
     return 0;
@@ -2288,9 +2320,20 @@ extern "C" void opd2404_camera_stream_close(uint32_t camIdx)
         return;
     }
     __atomic_store_n(&gCam.streamStopReq, true, __ATOMIC_RELEASE);
+    bool exited = false;
     for (unsigned i = 0; i < 200; ++i) {
-        if (__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) break;
+        if (__atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE)) {
+            exited = true;
+            break;
+        }
         IOSleep(2);
+    }
+    if (!exited) {
+        /* 采集线程超时未退出，进入受控异常态，严禁在旧线程存活时关闭硬件或允许新会话重叠 */
+        gCam.streamFaulted = true;
+        gCam.err = -ETIMEDOUT;
+        IOLockUnlock(gCam.lock);
+        return;
     }
     const bool rear = (gCam.streamCamIdx == kOpdCamRear);
     const unsigned master = rear ? 1u : 0u;
@@ -2350,8 +2393,8 @@ extern "C" int opd2404_camera_capture_test(int sensorSel)
     }
     if (sensorSel < 1 || sensorSel > 4) return EINVAL;
     if (gCam.streamActive) opd2404_camera_stream_close(gCam.streamCamIdx);
-    (void)runCaptureTest(uint32_t(sensorSel));
-    return 0;
+    const int32_t diagRc = runCaptureTest(uint32_t(sensorSel));
+    return diagRc == 0 ? 0 : EIO;
 }
 
 extern "C" const void *opd2404_camera_snapshot_buf(size_t *outLen)
