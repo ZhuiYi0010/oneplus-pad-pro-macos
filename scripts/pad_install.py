@@ -421,6 +421,8 @@ def _bootstrap_options(sub):
     capacity = sub.add_mutually_exclusive_group()
     capacity.add_argument("--data-gib", type=int, help="macOS 数据分区容量")
     capacity.add_argument("--android-gib", type=int, help="Android 用户数据分区容量")
+    sub.add_argument("--prompt-partition-size", action="store_true",
+                     help="在预览模式下也启用交互式分区容量选择")
     mode = sub.add_mutually_exclusive_group()
     mode.add_argument("--keep-android-data", action="store_true", help="保留 Android 数据（安装默认）")
     mode.add_argument("--erase-userdata", action="store_true", help="清空 Android 数据")
@@ -772,6 +774,392 @@ def _cache_inputs(args, plan):
         if large_count > 0:
             _log("  -> 正在生成待传输大镜像的本地 SHA-256 校验清单...")
     return digest, [(path, target, _file_sha256_with_progress(path, f"校验 {target}")) for path, target in uploads]
+
+
+def _format_gpt_breakdown(planned_gpt) -> dict[str, int]:
+    """从规划后的 GPT 提取 Android 数据区、macOS 固定系统区与 macOS Data 数据区的精确字节容量。"""
+    android_bytes = planned_gpt.userdata.size_bytes
+    boot_bytes = planned_gpt.by_name("unixnu-boot").size_bytes
+    nvram_bytes = planned_gpt.by_name("macos_nvram").size_bytes
+    root_bytes = planned_gpt.by_name("unixnu-root").size_bytes
+    macos_sys_bytes = boot_bytes + nvram_bytes + root_bytes
+    macos_data_bytes = planned_gpt.by_name("unixnu-data").size_bytes
+    return {
+        "android_bytes": android_bytes,
+        "boot_bytes": boot_bytes,
+        "nvram_bytes": nvram_bytes,
+        "root_bytes": root_bytes,
+        "macos_sys_bytes": macos_sys_bytes,
+        "macos_data_bytes": macos_data_bytes,
+        "macos_total_bytes": macos_sys_bytes + macos_data_bytes,
+    }
+
+
+def _probe_online_layout_budget(info: dict, *, keep_android_data: bool, adb=subprocess.run) -> dict | None:
+    """在交互规划与确认预览前，以只读方式探测本机原厂分区表、Android 已用空间与合法自定义容量上下界。"""
+    if info.get("mode") not in ("device", "recovery") or adb is not subprocess.run and not callable(adb):
+        return None
+    serial = info.get("serial")
+    if not serial:
+        return None
+
+    def shell(command, **kwargs):
+        return _tool("adb", adb, serial, "shell", command, **kwargs)
+
+    block = f2fs_shrink.F2FS_BLOCK_SIZE
+    head_blocks = f2fs_shrink.RAW_SUPER_HEAD_BYTES // block
+    align = f2fs_shrink.ALIGN_8M
+    gib = layout.GIB
+    marker = b"__PAD_BIN_OK__"
+
+    su = None
+    with suppress(Exception):
+        su = host.detect_android_su(shell)
+
+    def root(command, **kwargs):
+        return shell(host.root_command(su, command), **kwargs)
+
+    def read_blocks(node: str, count: int, skip: int = 0) -> bytes:
+        expected = count * block
+        read_timeout = max(20, expected // (1 << 20) * 2 + 20)
+        cmd = f"dd if={node} bs={block} skip={skip} count={count} 2>/dev/null && printf '__PAD_BIN_OK__'"
+        wrapped = f"({host.root_command(su, cmd)}) 2>/dev/null"
+        res = adb(["adb", "-s", serial, "exec-out", wrapped],
+                  stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=read_timeout)
+        raw_out = res.stdout
+        if not isinstance(raw_out, (bytes, bytearray)) or not raw_out.endswith(marker):
+            raise ValueError("读取分区头不完整")
+        payload = bytes(raw_out[:-len(marker)])
+        if len(payload) != expected:
+            raise ValueError("读取分区头长度不符")
+        return payload
+
+    table = None
+    if su is not None:
+        with suppress(Exception):
+            total_bytes = int(root(f"blockdev --getsize64 {host.DISK}").strip())
+            if total_bytes > 0 and total_bytes % block == 0:
+                total_sectors = total_bytes // block
+                first, last = layout.region_sizes(read_blocks(host.DISK, 1, 1))
+                cand = layout.parse_gpt(
+                    read_blocks(host.DISK, first),
+                    read_blocks(host.DISK, last, total_sectors - last),
+                    total_sectors,
+                )
+                if layout.detect_layout(cand) == "stock":
+                    table = cand
+                else:
+                    return None
+    if table is None and not keep_android_data:
+        with suppress(Exception):
+            sectors_512_raw = shell("cat /sys/class/block/sda/size 2>/dev/null || true").strip()
+            if sectors_512_raw.isdecimal() and int(sectors_512_raw) > 0:
+                total_sectors = (int(sectors_512_raw) * 512) // block
+                if total_sectors >= layout.MIN_SECTORS:
+                    table = layout.parse_gpt(*layout.build_synthetic_gpt(total_sectors), total_sectors)
+    if table is None:
+        return None
+
+    used_bytes = None
+    minimum_bytes = layout.CFG["min_android_gib"] * gib
+    sb = None
+    hard_min = None
+
+    if keep_android_data:
+        if su is None:
+            return None
+        try:
+            raw_node = root("readlink -f /dev/block/by-name/userdata").strip()
+            if not re.fullmatch(r"/dev/block/sd[a-z][1-9][0-9]*", raw_node):
+                return None
+            head = read_blocks(raw_node, head_blocks)
+            plain = any(
+                struct.unpack_from("<I", head, pos)[0] == f2fs_shrink.F2FS_MAGIC
+                for pos in (f2fs_shrink.F2FS_SUPER_OFFSET, f2fs_shrink.F2FS_SUPER_BACKUP_OFFSET)
+            )
+            target_node = raw_node
+            reserved_cnt = 32768
+            if not plain:
+                holders = root(f"ls -1 /sys/class/block/{Path(raw_node).name}/holders").split()
+                if len(holders) != 1 or not re.fullmatch(r"dm-[0-9]+", holders[0]):
+                    return None
+                dm = holders[0]
+                target_node = "/dev/block/" + dm
+                res_txt = root(f"cat /sys/fs/f2fs/{dm}/current_reserved_blocks 2>/dev/null || true").strip()
+                reserved_cnt = int(res_txt or "0") + 32768
+            prefix = read_blocks(target_node, (64 << 10) // block)
+            sb = _online_superblocks(prefix)
+
+            def read_cp(index: int) -> bytes:
+                off = index * block
+                if off + block <= len(prefix):
+                    return prefix[off:off + block]
+                return read_blocks(target_node, 1, index)
+
+            counts = f2fs_shrink.checkpoint_counts(sb, read_cp)
+            if counts is None:
+                return None
+            user_blks, valid_blks = counts
+            used_bytes = valid_blks * block
+            minimum_bytes = f2fs_shrink.compute_online_min_android_bytes(
+                sb, used_bytes, user_block_count=user_blks, reserved_blocks=reserved_cnt
+            )
+            hard_min = max(
+                f2fs_shrink.MIN_ANDROID_BYTES,
+                (sb["block_count"] - user_blks + valid_blks + reserved_cnt) * block
+                + f2fs_shrink.MIN_HEADROOM_BYTES // 2,
+            )
+        except Exception:
+            return None
+
+    def _plan_fits_minimum(planned_gpt) -> bool:
+        limit = planned_gpt.userdata.size_bytes // align * align
+        if limit < minimum_bytes:
+            return False
+        if sb is not None and hard_min is not None:
+            try:
+                f2fs_shrink.compute_online_resize_blocks(sb, limit, min_bytes=hard_min)
+            except f2fs_shrink.F2fsShrinkError:
+                return False
+        return True
+
+    upper_scan = int(table.userdata.size_bytes // gib) + 2
+    valid_android_gibs: list[int] = []
+    for g in range(layout.CFG["min_android_gib"], upper_scan):
+        try:
+            planned = tablet_setup.plan_install_layout(table, android_gib=g)
+        except ValueError:
+            break
+        if _plan_fits_minimum(planned):
+            valid_android_gibs.append(g)
+
+    if not valid_android_gibs:
+        if keep_android_data and used_bytes is not None:
+            raise ValueError(
+                f"当前 Android 已用数据 {_fmt_bytes(used_bytes)} 过多，保留全部数据与安全余量后剩余空间不足以安装 macOS"
+                f"（macOS 系统与最小数据卷至少需要约 {layout.CFG['boot_gib'] + layout.CFG['root_gib'] + layout.CFG['min_data_gib'] + 1} GiB），"
+                "请先在 Android 中清理部分文件，或改选清空数据模式。"
+            )
+        return None
+
+    min_android_gib = valid_android_gibs[0]
+    max_android_gib = valid_android_gibs[-1]
+
+    valid_data_gibs: list[int] = []
+    for g in range(layout.CFG["min_data_gib"], upper_scan):
+        try:
+            planned = tablet_setup.plan_install_layout(table, data_gib=g)
+        except ValueError:
+            break
+        if _plan_fits_minimum(planned):
+            valid_data_gibs.append(g)
+
+    min_data_gib = valid_data_gibs[0] if valid_data_gibs else layout.CFG["min_data_gib"]
+    max_data_gib = valid_data_gibs[-1] if valid_data_gibs else layout.CFG["min_data_gib"]
+
+    default_floor = 128 if table.total_sectors * layout.SECTOR >= 400 * gib else 64
+    if keep_android_data:
+        auto_android_gib = max((minimum_bytes + gib - 1) // gib, min_android_gib, default_floor)
+    else:
+        auto_android_gib = max(min_android_gib, default_floor)
+    auto_android_gib = min(auto_android_gib, max_android_gib)
+    auto_gpt = tablet_setup.plan_install_layout(table, android_gib=auto_android_gib)
+
+    return {
+        "table": table,
+        "stock_userdata_bytes": table.userdata.size_bytes,
+        "used_bytes": used_bytes,
+        "minimum_bytes": minimum_bytes,
+        "min_android_gib": min_android_gib,
+        "max_android_gib": max_android_gib,
+        "min_data_gib": min_data_gib,
+        "max_data_gib": max_data_gib,
+        "auto_android_gib": auto_android_gib,
+        "auto_gpt": auto_gpt,
+    }
+
+
+def _prompt_partition_allocation(args, plan: dict, budget: dict | None, *, prompt_fn=input) -> bool:
+    """在命令行交互安装时展示自动规划的具体容量分配，并允许用户按 Android 或 macOS Data 容量自由输入。返回 False 表示用户取消。"""
+    print("")
+    if budget is not None:
+        auto_bd = _format_gpt_breakdown(budget["auto_gpt"])
+        used_note = (
+            f"，Android 当前已用 {_fmt_bytes(budget['used_bytes'])}"
+            if budget["used_bytes"] is not None else ""
+        )
+        print(f"双系统分区容量规划（本机可分配用户空间 {_fmt_bytes(budget['stock_userdata_bytes'])}{used_note}）：")
+        print(
+            f"  1. 自动规划（默认推荐）：Android 数据区 {_fmt_bytes(auto_bd['android_bytes'])} | "
+            f"macOS 总计 {_fmt_bytes(auto_bd['macos_total_bytes'])}（系统固定 {_fmt_bytes(auto_bd['macos_sys_bytes'])} + "
+            f"Data 数据区 {_fmt_bytes(auto_bd['macos_data_bytes'])}）"
+        )
+        print(
+            f"  2. 自定义输入 Android 数据分区容量"
+            f"（可设整数范围：{budget['min_android_gib']} ~ {budget['max_android_gib']} GiB）"
+        )
+        print(
+            f"  3. 自定义输入 macOS Data 数据分区容量"
+            f"（可设整数范围：{budget['min_data_gib']} ~ {budget['max_data_gib']} GiB）"
+        )
+    else:
+        print("双系统分区容量规划：")
+        print(
+            "  1. 自动规划（默认推荐）：512 GB 机型默认 Android 128 GiB / 256 GB 机型默认 64 GiB"
+            "（保留数据模式下按已用空间自动上浮，另划 18.01 GiB macOS 系统固定分区，其余全部分配给 macOS Data 数据区）"
+        )
+        print(f"  2. 自定义输入 Android 数据分区容量（整数 GiB，最小 {layout.CFG['min_android_gib']} GiB）")
+        print(f"  3. 自定义输入 macOS Data 数据分区容量（整数 GiB，最小 {layout.CFG['min_data_gib']} GiB）")
+
+    while True:
+        choice = prompt_fn("请选择分区容量方案 [1]: ").strip().lower()
+        if choice in ("", "1"):
+            print("")
+            return True
+        if choice in ("q", "quit", "0"):
+            return False
+        if choice in ("2", "3"):
+            break
+        print("请输入 1、2 或 3（输入 q 取消）。")
+
+    if choice == "2":
+        low = budget["min_android_gib"] if budget else layout.CFG["min_android_gib"]
+        high = budget["max_android_gib"] if budget else None
+        default_val = budget["auto_android_gib"] if budget else 128
+        range_tip = f"{low} ~ {high}" if high is not None else f">= {low}"
+        while True:
+            raw = prompt_fn(f"请输入分配给 Android 数据分区的容量（整数 GiB，范围 {range_tip}）[{default_val}]: ").strip().lower()
+            if raw in ("q", "quit"):
+                return False
+            val_str = str(default_val) if raw == "" else raw
+            if not val_str.isdecimal():
+                print("请输入正整数（单位 GiB，输入 q 取消）。")
+                continue
+            val = int(val_str)
+            if val < low:
+                if budget and budget["used_bytes"] is not None and low > layout.CFG["min_android_gib"]:
+                    print(
+                        f"输入过小：保留当前 {_fmt_bytes(budget['used_bytes'])} Android 数据与文件系统安全余量"
+                        f"至少需要 {low} GiB，请重新输入（输入 q 取消）。"
+                    )
+                else:
+                    print(f"输入过小：Android 数据分区至少需要 {low} GiB，请重新输入（输入 q 取消）。")
+                continue
+            if high is not None and val > high:
+                print(
+                    f"输入过大：需为 macOS 保留 18.01 GiB 系统固定分区与至少 {layout.CFG['min_data_gib']} GiB 数据分区，"
+                    f"Android 最大可设 {high} GiB，请重新输入（输入 q 取消）。"
+                )
+                continue
+            args.android_gib = val
+            plan["android_gib"] = val
+            args.data_gib = None
+            plan["data_gib"] = None
+            print("")
+            return True
+
+    low = budget["min_data_gib"] if budget else layout.CFG["min_data_gib"]
+    high = budget["max_data_gib"] if budget else None
+    default_val = (
+        min(high, max(low, int(_format_gpt_breakdown(budget["auto_gpt"])["macos_data_bytes"] // layout.GIB)))
+        if (budget and high is not None) else 128
+    )
+    range_tip = f"{low} ~ {high}" if high is not None else f">= {low}"
+    while True:
+        raw = prompt_fn(f"请输入分配给 macOS Data 数据分区的容量（整数 GiB，范围 {range_tip}）[{default_val}]: ").strip().lower()
+        if raw in ("q", "quit"):
+            return False
+        val_str = str(default_val) if raw == "" else raw
+        if not val_str.isdecimal():
+            print("请输入正整数（单位 GiB，输入 q 取消）。")
+            continue
+        val = int(val_str)
+        if val < low:
+            print(f"输入过小：macOS Data 数据分区至少需要 {low} GiB，请重新输入（输入 q 取消）。")
+            continue
+        if high is not None and val > high:
+            if budget and budget["used_bytes"] is not None:
+                print(
+                    f"输入过大：保留当前 {_fmt_bytes(budget['used_bytes'])} Android 数据至少需要 {budget['min_android_gib']} GiB，"
+                    f"macOS Data 最大可设 {high} GiB，请重新输入（输入 q 取消）。"
+                )
+            else:
+                print(
+                    f"输入过大：需为 Android 数据分区至少保留 {layout.CFG['min_android_gib']} GiB，"
+                    f"macOS Data 最大可设 {high} GiB，请重新输入（输入 q 取消）。"
+                )
+            continue
+        args.data_gib = val
+        plan["data_gib"] = val
+        args.android_gib = None
+        plan["android_gib"] = None
+        print("")
+        return True
+
+
+def _print_install_partition_summary(args, plan: dict, budget: dict | None) -> None:
+    """在执行确认摘要页清晰展示本次自动规划或自定义容量对应的各分区实际分配明细。"""
+    if args.mode == "tablet-wizard" and plan["android_gib"] is None and plan["data_gib"] is None:
+        if plan["keep_android_data"]:
+            print("保留加密数据时将在重启前在线收缩 Android /data 文件系统至安全下界（最终分区容量在平板屏幕上确认；未提交新分区表前取消不会改动原厂分区表与引导）")
+        else:
+            print("分区容量在平板上选择")
+        return
+
+    planned_gpt = None
+    if budget is not None:
+        if plan["android_gib"] is not None or plan["data_gib"] is not None:
+            planned_gpt = tablet_setup.plan_install_layout(
+                budget["table"], data_gib=plan["data_gib"], android_gib=plan["android_gib"]
+            )
+            # 对显式传入的命令行参数同样提前核验是否满足当前 Android 已用数据下限
+            limit = planned_gpt.userdata.size_bytes // f2fs_shrink.ALIGN_8M * f2fs_shrink.ALIGN_8M
+            if limit < budget["minimum_bytes"]:
+                raise ValueError(
+                    f"指定的分区大小不足以保留当前 Android 数据（至少需为 Android 保留 {budget['min_android_gib']} GiB，"
+                    f"或 macOS Data 不超过 {budget['max_data_gib']} GiB）"
+                )
+        else:
+            planned_gpt = budget["auto_gpt"]
+
+    used_suffix = (
+        f"，Android 当前已用 {_fmt_bytes(budget['used_bytes'])}"
+        if (budget is not None and budget["used_bytes"] is not None) else ""
+    )
+    data_policy_note = "保留原有 Android 数据" if plan["keep_android_data"] else "清空原有 Android 数据"
+
+    if planned_gpt is not None:
+        bd = _format_gpt_breakdown(planned_gpt)
+        if plan["android_gib"] is not None:
+            title = f"自定义容量（指定 Android 数据区 {plan['android_gib']} GiB，{data_policy_note}{used_suffix}）"
+        elif plan["data_gib"] is not None:
+            title = f"自定义容量（指定 macOS Data 数据区 {plan['data_gib']} GiB，{data_policy_note}{used_suffix}）"
+        else:
+            title = f"自动规划（{data_policy_note}{used_suffix}）"
+        print(f"分区方案  {title}")
+        print(f"  - Android 数据分区 (userdata)      {_fmt_bytes(bd['android_bytes'])}")
+        print(
+            f"  - macOS 引导与系统分区 (固定)      {_fmt_bytes(bd['macos_sys_bytes'])}"
+            f"（{_fmt_bytes(bd['boot_bytes'])} 引导 + {_fmt_bytes(bd['nvram_bytes'])} 守卫 + {_fmt_bytes(bd['root_bytes'])} 系统根）"
+        )
+        print(f"  - macOS 用户数据分区 (unixnu-data) {_fmt_bytes(bd['macos_data_bytes'])}")
+        return
+
+    if plan["android_gib"] is not None:
+        print(
+            f"Android 容量  至少 {plan['android_gib']} GiB"
+            "（另划 18.01 GiB macOS 引导与系统根分区，其余空间全部分配给 macOS Data 数据区）"
+        )
+    elif plan["data_gib"] is not None:
+        print(
+            f"Data 容量  至少 {plan['data_gib']} GiB"
+            "（另划 18.01 GiB macOS 引导与系统根分区，其余空间全部分配给 Android 数据区）"
+        )
+    else:
+        print(
+            "Data 容量  自动规划（512 GB 机型默认 Android 128 GiB / 256 GB 机型默认 64 GiB，"
+            "保留数据模式下按实际已用空间自动上浮；另划 18.01 GiB macOS 系统固定分区，其余全部分配给 macOS Data 数据区）"
+        )
 
 
 def _online_target_bytes(table, args, minimum):
@@ -1611,22 +1999,30 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
     info = plan["info"]
     serial = info["serial"]
     slot = info["current_slot"]
+    budget = None
+    want_size_prompt = (
+        args.action == "install"
+        and args.mode != "tablet-wizard"
+        and plan["android_gib"] is None
+        and plan["data_gib"] is None
+        and (getattr(args, "prompt_partition_size", False) or (not args.yes and not args.dry_run))
+    )
+    if args.action == "install" and args.mode != "tablet-wizard" and (
+        want_size_prompt or adb is subprocess.run
+    ):
+        if want_size_prompt and info.get("mode") in ("device", "recovery") and plan["keep_android_data"]:
+            _log("正在读取本机分区容量与当前 Android 数据占用（若平板屏幕弹出 Root/Magisk 授权请点击“允许”）...")
+        budget = _probe_online_layout_budget(info, keep_android_data=plan["keep_android_data"], adb=adb)
+    if want_size_prompt:
+        if not _prompt_partition_allocation(args, plan, budget, prompt_fn=confirm):
+            print("已取消")
+            return plan
     print(f"{info['model']}  {serial}  {slot.upper()} 槽  v{plan['version']}")
     print(f"缓存目录  {plan['cache']}")
     state = "已存在" if plan["image"].is_file() else "待下载"
     print(f"安装镜像  {plan['image']}（{state}）")
     if args.action == "install":
-        if plan["android_gib"] is not None:
-            print(f"Android 容量  至少 {plan['android_gib']} GiB")
-        elif plan["data_gib"] is not None:
-            print(f"Data 容量  至少 {plan['data_gib']} GiB")
-        elif args.mode == "tablet-wizard":
-            if plan["keep_android_data"]:
-                print("保留加密数据时将在重启前在线收缩 Android /data 文件系统至安全下界（最终分区容量在平板屏幕上确认；未提交新分区表前取消不会改动原厂分区表与引导）")
-            else:
-                print("分区容量在平板上选择")
-        else:
-            print("Data 容量  按磁盘大小分配")
+        _print_install_partition_summary(args, plan, budget)
     if args.action == "install":
         print("请先独立备份个人文件。原厂 GPT 不变也不能保证数据卷可用。")
         if plan["keep_android_data"] and info["mode"] == "device":

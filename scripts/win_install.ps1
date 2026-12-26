@@ -271,6 +271,8 @@ if ($LaunchWizard -and -not $Action) {
     $Action = "install"
 }
 
+$PromptPartitionSize = $false
+
 if (-not $Action) {
     Write-Host "一加平板 Pro macOS Windows 引导工具"
     Write-Host "----------------------------------------"
@@ -288,7 +290,7 @@ if (-not $Action) {
         "2" { $Action = "install"; $LaunchWizard = $true }
         "3" { $Action = "upgrade" }
         "4" { $Action = "restore" }
-        "5" { $Action = "install"; $DryRun = $true }
+        "5" { $Action = "install"; $DryRun = $true; $PromptPartitionSize = $true }
         "0" { exit 0 }
         default {
             Write-Host "无效选择：$choice" -ForegroundColor Red
@@ -298,7 +300,7 @@ if (-not $Action) {
     if ($Action -eq "install" -and -not $EraseAndroidData) {
         Write-Host ""
         Write-Host "原厂 Android 数据处理方式："
-        Write-Host "  1. 保留原有 Android 数据并自动无损缩容（默认推荐）"
+        Write-Host "  1. 保留原有 Android 数据并无损调整分区（默认推荐）"
         Write-Host "  2. 清空原有 Android 用户数据后重新分盘"
         $dataChoice = Read-Host "请选择数据策略 [1]"
         if ($dataChoice.Trim() -eq "2") {
@@ -371,6 +373,9 @@ if ($TabletProxy)     { $argsList += @("--tablet-proxy", $TabletProxy) }
 if ($AccountUser)     { $argsList += @("--account-user", $AccountUser) }
 if ($AccountPassword) { $argsList += @("--account-password", $AccountPassword) }
 if ($NoAutoLogin)     { $argsList += "--no-auto-login" }
+if ($PromptPartitionSize -and $AndroidGib -le 0 -and $DataGib -le 0 -and -not $LaunchWizard) {
+    $argsList += "--prompt-partition-size"
+}
 if ($DryRun)          { $argsList += "--dry-run" }
 if ($Yes)             { $argsList += "--yes" }
 

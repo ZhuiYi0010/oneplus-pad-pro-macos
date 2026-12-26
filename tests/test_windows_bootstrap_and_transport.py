@@ -648,6 +648,87 @@ class BootstrapTests(TemporaryCase):
         }
         self.assertEqual(run_with_fake_registry(["COM9", "COM10"], tree_multi, "DEMO-PAD-01"), [])
 
+    def test_interactive_partition_allocation_and_explicit_auto_summary(self):
+        # 构造 512 GB 机型原厂 GPT（约 457.83 GiB userdata）与约 171.21 GiB 已用数据预算
+        sectors_512g = 123_786_240
+        stock_table = layout.parse_gpt(
+            *layout.build_synthetic_gpt(sectors_512g, userdata_first_lba=layout.START),
+            sectors_512g,
+        )
+        used_bytes = int(171.21 * layout.GIB)
+        min_bytes = 188 * layout.GIB + 350 * (1 << 20)  # 向上取整要求至少 189 GiB
+        auto_gpt = tablet_setup.plan_install_layout(stock_table, android_gib=189)
+        fake_budget = {
+            "table": stock_table,
+            "stock_userdata_bytes": stock_table.userdata.size_bytes,
+            "used_bytes": used_bytes,
+            "minimum_bytes": min_bytes,
+            "min_android_gib": 189,
+            "max_android_gib": 407,
+            "min_data_gib": 32,
+            "max_data_gib": 250,
+            "auto_android_gib": 189,
+            "auto_gpt": auto_gpt,
+        }
+
+        # 1. 选择自动规划 (1) 并在确认提示选 N 退出预览：验证明确打印出各分区精确分配容量
+        answers_auto = iter(["1", "n"])
+        buf_auto = io.StringIO()
+        with (
+            patch.object(cli, "_probe_online_layout_budget", return_value=fake_budget),
+            redirect_stdout(buf_auto),
+        ):
+            plan_auto = cli.execute_bootstrap(
+                self.args(), adb=self.tool, fastboot=self.tool,
+                transport_factory=self.factory, confirm=lambda _p: next(answers_auto),
+            )
+        out_auto = buf_auto.getvalue()
+        self.assertIsNone(plan_auto["android_gib"])
+        self.assertIsNone(plan_auto["data_gib"])
+        self.assertIn("自动规划（默认推荐）：Android 数据区 189.00 GiB", out_auto)
+        self.assertIn("系统固定 18.01 GiB", out_auto)
+        self.assertIn("Data 数据区 250.82 GiB", out_auto)
+        self.assertIn("Android 数据分区 (userdata)      189.00 GiB", out_auto)
+        self.assertIn("macOS 用户数据分区 (unixnu-data) 250.82 GiB", out_auto)
+
+        # 2. 选择自定义 Android 容量 (2)：先输过小 150、再输过大 420、最后输合法 240 并按 n 结束预览
+        answers_android = iter(["2", "150", "420", "240", "n"])
+        buf_android = io.StringIO()
+        with (
+            patch.object(cli, "_probe_online_layout_budget", return_value=fake_budget),
+            redirect_stdout(buf_android),
+        ):
+            plan_android = cli.execute_bootstrap(
+                self.args(), adb=self.tool, fastboot=self.tool,
+                transport_factory=self.factory, confirm=lambda _p: next(answers_android),
+            )
+        out_android = buf_android.getvalue()
+        self.assertEqual(plan_android["android_gib"], 240)
+        self.assertIsNone(plan_android["data_gib"])
+        self.assertIn("输入过小", out_android)
+        self.assertIn("输入过大", out_android)
+        self.assertIn("自定义容量（指定 Android 数据区 240 GiB", out_android)
+        self.assertIn("Android 数据分区 (userdata)      240.00 GiB", out_android)
+        self.assertIn("macOS 用户数据分区 (unixnu-data) 199.82 GiB", out_android)
+
+        # 3. 选择自定义 macOS Data 容量 (3)：先输过大 280、再输合法 200，在 --dry-run + --prompt-partition-size 下预览
+        answers_data = iter(["3", "280", "200"])
+        buf_data = io.StringIO()
+        with (
+            patch.object(cli, "_probe_online_layout_budget", return_value=fake_budget),
+            redirect_stdout(buf_data),
+        ):
+            plan_data = cli.execute_bootstrap(
+                self.args("--dry-run", "--prompt-partition-size"),
+                adb=self.tool, fastboot=self.tool,
+                transport_factory=self.factory, confirm=lambda _p: next(answers_data),
+            )
+        out_data = buf_data.getvalue()
+        self.assertEqual(plan_data["data_gib"], 200)
+        self.assertIsNone(plan_data["android_gib"])
+        self.assertIn("自定义容量（指定 macOS Data 数据区 200 GiB", out_data)
+        self.assertIn("只读预览完成", out_data)
+
 
 if __name__ == "__main__":
     unittest.main()
