@@ -27,6 +27,7 @@
 #define OPD2404_SYSCTL_CHARGE_POLICY_STATUS "hw.opd2404_charge_policy_status"
 #define OPD2404_SYSCTL_CRASHLOG_STATUS      "hw.opd2404_crashlog_status"
 #define OPD2404_SYSCTL_PEN_STATUS           "hw.opd2404_pen_status"
+#define OPD2404_SYSCTL_NIGHT_SHIFT_K        "hw.opd2404_night_shift_kelvin"
 
 #define OPD2404_COMPANION_PREF_KEEP_AWAKE      "KeepAwake"
 #define OPD2404_COMPANION_PREF_REV_MOUSE       "ReverseMouseScroll"
@@ -607,7 +608,28 @@ static inline bool opd2404_sysctl_key_is_allowed_write(const char *key) {
     if (!key) return false;
     return strcmp(key, OPD2404_SYSCTL_POGO_MAC_KEYS) == 0 ||
            strcmp(key, OPD2404_SYSCTL_PANEL_AUTO_MIN) == 0 ||
-           strcmp(key, OPD2404_SYSCTL_CHARGE_LIMIT_PCT) == 0;
+           strcmp(key, OPD2404_SYSCTL_CHARGE_LIMIT_PCT) == 0 ||
+           strcmp(key, OPD2404_SYSCTL_NIGHT_SHIFT_K) == 0;
+}
+
+/* 硬件级夜览暖色温（0=关闭，2700..6500K；UI 提供 0/4800/3800/3000 四档） */
+static inline int opd2404_night_shift_clamp_kelvin(int kelvin) {
+    if (kelvin <= 0) return 0;
+    if (kelvin < 2700) return 2700;
+    if (kelvin > 6500) return 6500;
+    return kelvin;
+}
+
+static inline int opd2404_night_shift_bucket_kelvin(int kelvin) {
+    int k = opd2404_night_shift_clamp_kelvin(kelvin);
+    if (k == 0) return 0;
+    if (k <= 3400) return 3000;
+    if (k <= 4300) return 3800;
+    return 4800;
+}
+
+static inline bool opd2404_night_shift_is_valid_preset(int kelvin) {
+    return kelvin == 0 || kelvin == 3000 || kelvin == 3800 || kelvin == 4800;
 }
 
 /* 电池养护上限（60..100%，UI 提供 80/90/100 三档）与充电策略摘要解析 */

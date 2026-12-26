@@ -76,8 +76,9 @@ Click the tablet icon in the top-right menu bar:
   - **On-Screen Keyboard**: Manual toggle + Focus Auto-Show mode toggle;
   - **Mac Keyboard Layout & Stylus Anti-Drop / Idle Refresh (30 Hz / 120 Hz)**: Toggle keyboard modifier layout and adaptive refresh floor (gracefully disabled with hint on older kernels);
   - **Battery Charge Limit (80% / 90% / 100%)**: Set charge-cap presets with live charge policy & peak wattage status;
+  - **Night Shift (Hardware Warm Color)**: Switch between Off / 4800K / 3800K / 3000K presets backed by DSPP color matrix;
   - **Independent Reverse Mouse / Trackpad Scroll**: Control mouse and trackpad scroll direction separately (with step-by-step Accessibility permission instructions if not yet granted).
-- **Diagnostics, Maintenance & Updates**: One-click **Export Hardware Diagnostics** (read-only telemetry including charge policy and reboot-persistent crashlog summary `hw.opd2404_crashlog_status`, zero credentials), **Reinstall / Upgrade Maintenance** preflight submenu (installed version, remote version check, Releases link, local upgrade instructions, reboot to boot menu), and **Check for Updates** (automatically falls back from `/releases/latest` 404 to `/releases` when only pre-releases exist).
+- **Diagnostics, Maintenance & Updates**: One-click **Export Hardware Diagnostics** (read-only telemetry including charge policy, Night Shift, and reboot-persistent crashlog summary `hw.opd2404_crashlog_status`, zero credentials; or run the sudo-free `pad-diag.sh --json` CLI), **Reinstall / Upgrade Maintenance** preflight submenu (installed version, remote version check, Releases link, local upgrade instructions, reboot to boot menu), and **Check for Updates** (automatically falls back from `/releases/latest` 404 to `/releases` when only pre-releases exist).
 - **Dual-Boot Switching**: One-click reboot to Android, Boot Menu, or Fastboot.
 
 ### 4. How do auto-rotation (`pad-rotated`), rear torch (`pad-torch`), and Low Power Mode (`pad-powerd`) behave?

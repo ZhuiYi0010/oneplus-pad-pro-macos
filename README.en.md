@@ -48,7 +48,7 @@ The hardware variant fully verified end-to-end on real silicon is the **OnePlus 
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
-| ✅ | Internal Display & GPU | Adreno 750 zero-Vulkan `NativeMetal` (`Metal 3`), `3000×2120` with 30–144 Hz (7 refresh steps), 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop & 120 Hz stylus anti-drop mode, 8-bit SDR output, unscaled hardware layer flips, and `UBWC 4.0` compressed scanout |
+| ✅ | Internal Display & GPU | Adreno 750 zero-Vulkan `NativeMetal` (`Metal 3`), `3000×2120` with 30–144 Hz (7 refresh steps), 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop & 120 Hz stylus anti-drop mode, hardware Night Shift warm color temperature (2700–6500K via menu bar presets), 8-bit SDR output, unscaled hardware layer flips, and `UBWC 4.0` compressed scanout |
 | ✅ | External Display | USB-C DisplayPort AltMode dual-screen output, 8-bit SDR, link-loss retraining, resolution switching, and DP audio output |
 | ✅ | Backlight & Hall Cover | Native Control Center & shortcut 11-bit backlight control; debounced Hall magnetic cover sleep and wake |
 | ✅ | Touch & Active Stylus | Multitouch and active stylus (pressure, tilt, side button) with magnetic wireless charging |
