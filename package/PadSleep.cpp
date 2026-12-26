@@ -54,6 +54,7 @@ extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_im
 extern "C" void opd2404_internal_panel_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" bool opd2404_dp_is_ready(void) __attribute__((weak_import));
+extern "C" bool opd2404_external_power_connected(void) __attribute__((weak_import));
 extern "C" bool opd2404_usb_active(void) __attribute__((weak_import));
 extern "C" int opd2404_usb_get_role(void) __attribute__((weak_import));
 extern "C" int opd2404_camera_set_torch(int pct) __attribute__((weak_import));
@@ -155,6 +156,9 @@ inline uint32_t readHallRaw()
 
 inline bool readChargerOnline()
 {
+    if (&opd2404_external_power_connected) {
+        return opd2404_external_power_connected();
+    }
     PadChargerState chg{};
     if (&opd2404_charger_state && opd2404_charger_state(&chg)) {
         return chg.mode != 0u;
@@ -464,6 +468,16 @@ extern "C" bool opd2404_clamshell_eligible(void)
 {
     const bool extDpReady = (&opd2404_dp_is_ready != nullptr) && opd2404_dp_is_ready();
     return extDpReady && readChargerOnline();
+}
+
+extern "C" void opd2404_clamshell_reevaluate(void)
+{
+    if (__atomic_load_n(&gClamshellActive, __ATOMIC_ACQUIRE) != 0U && !opd2404_clamshell_eligible()) {
+        __atomic_store_n(&gClamshellActive, 0U, __ATOMIC_RELEASE);
+        if (&opd2404_display_sleep_request) {
+            opd2404_display_sleep_request(true);
+        }
+    }
 }
 
 extern "C" void opd2404_handle_lid_state(bool closed)

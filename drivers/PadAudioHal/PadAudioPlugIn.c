@@ -633,27 +633,8 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     return r;
 }
 
-static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
-    (void)d; (void)client;
-    pthread_mutex_lock(&gLock);
-    if (o == kDevice && gIoUsers && --gIoUsers == 0) {
-        call(ShengAudioStopOutput);
-        call(ShengAudioStopInput);
-    } else if (o == kDpDevice && gDpIoUsers && --gDpIoUsers == 0) {
-        call(PadAudioStopDpOutput);
-    } else if (o == kHphDevice && gHphIoUsers && --gHphIoUsers == 0) {
-        call(PadAudioStopHphOutput);
-    }
-    pthread_mutex_unlock(&gLock);
-    return 0;
-}
-
-static inline uint64_t slewTargetHwFrames(uint64_t wrap) {
-    return wrap * (uint64_t)kZeroPeriod;
-}
-
 typedef struct {
-    bool valid;
+    volatile uint32_t valid;
     uint32_t active;
     uint64_t kSeed;
     uint64_t anchor;
@@ -663,6 +644,34 @@ typedef struct {
 } PadAudioClkSnapshot;
 
 static PadAudioClkSnapshot gLastValidClk[PadAudioClkCount];
+
+static inline void invalidateClkSnapshot(unsigned idx) {
+    if (idx < PadAudioClkCount) {
+        __atomic_store_n(&gLastValidClk[idx].valid, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
+    (void)d; (void)client;
+    pthread_mutex_lock(&gLock);
+    if (o == kDevice && gIoUsers && --gIoUsers == 0) {
+        call(ShengAudioStopOutput);
+        call(ShengAudioStopInput);
+        invalidateClkSnapshot(PadAudioClkSpeaker);
+    } else if (o == kDpDevice && gDpIoUsers && --gDpIoUsers == 0) {
+        call(PadAudioStopDpOutput);
+        invalidateClkSnapshot(PadAudioClkDp);
+    } else if (o == kHphDevice && gHphIoUsers && --gHphIoUsers == 0) {
+        call(PadAudioStopHphOutput);
+        invalidateClkSnapshot(PadAudioClkHph);
+    }
+    pthread_mutex_unlock(&gLock);
+    return 0;
+}
+
+static inline uint64_t slewTargetHwFrames(uint64_t wrap) {
+    return wrap * (uint64_t)kZeroPeriod;
+}
 
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
@@ -689,14 +698,16 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
         }
     }
     if (consistent) {
-        gLastValidClk[idx].valid = true;
+        __atomic_store_n(&gLastValidClk[idx].valid, 0u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         gLastValidClk[idx].active = active;
         gLastValidClk[idx].kSeed = kSeed;
         gLastValidClk[idx].anchor = anchor;
         gLastValidClk[idx].st = st;
         gLastValidClk[idx].ht = ht;
         gLastValidClk[idx].wraps = wraps;
-    } else if (gLastValidClk[idx].valid) {
+        __atomic_store_n(&gLastValidClk[idx].valid, 1u, __ATOMIC_RELEASE);
+    } else if (__atomic_load_n(&gLastValidClk[idx].valid, __ATOMIC_ACQUIRE)) {
         active = gLastValidClk[idx].active;
         kSeed = gLastValidClk[idx].kSeed;
         anchor = gLastValidClk[idx].anchor;
@@ -860,12 +871,13 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         if (behind > diag->behind_max) diag->behind_max = behind;
         Float32 *dst = main;
         uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
-        const uint64_t written = gControl->in_written;
-        if (t + frames > written) diag->in_misses += 1;
+        const uint64_t written = __atomic_load_n(&gControl->in_written, __ATOMIC_ACQUIRE);
+        const uint64_t oldest = (written > SHENG_AUDIO_RING_FRAMES) ? (written - SHENG_AUDIO_RING_FRAMES) : 0ULL;
+        if (t < oldest || t + frames > written) diag->in_misses += 1;
         const UInt32 ch = inChannels();
         if (ch == 2u) {
             for (UInt32 i = 0; i < frames; ++i, ++t) {
-                if (t < written) {
+                if (t >= oldest && t < written) {
                     const uint64_t idx = (t % SHENG_AUDIO_RING_FRAMES) * 2u;
                     dst[2u * i] = gIn[idx] / 32768.0f;
                     dst[2u * i + 1u] = gIn[idx + 1u] / 32768.0f;
@@ -875,7 +887,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
                 }
             }
         } else {
-            for (UInt32 i = 0; i < frames; ++i, ++t) dst[i] = t < written ? gIn[t % SHENG_AUDIO_RING_FRAMES] / 32768.0f : 0.0f;
+            for (UInt32 i = 0; i < frames; ++i, ++t) dst[i] = (t >= oldest && t < written) ? gIn[t % SHENG_AUDIO_RING_FRAMES] / 32768.0f : 0.0f;
         }
     }
     return 0;

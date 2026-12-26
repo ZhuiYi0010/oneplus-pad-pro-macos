@@ -68,6 +68,11 @@ static bool opd2404_builtin_display_uuid(char out[37])
     return true;
 }
 
+extern "C" bool opd2404_get_builtin_display_uuid(char out[37])
+{
+    return opd2404_builtin_display_uuid(out);
+}
+
 // Report 3 (84 bytes): 10 Finger logical collections (8 bytes each) + Contact Count (1) + Scan Time (2).
 // Physical dimensions from OPD2404 stock panel DTS: 250.0 x 177.0 mm (Unit=0x11 cm, UnitExponent=-2 => 0.1 mm).
 // Width (0x48) and Height (0x49) share the exact same 0.1 mm physical scale (0..25.5 mm) so

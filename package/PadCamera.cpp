@@ -2148,7 +2148,18 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
             IOLockUnlock(gCam.lock);
             return EBUSY;
         }
+        /* 旧采集线程已迟到退出，先完整关闭残留硬件会话再允许新一代打开 */
         gCam.streamFaulted = false;
+        if (gCam.streamActive) {
+            const uint32_t staleCam = gCam.streamCamIdx;
+            IOLockUnlock(gCam.lock);
+            opd2404_camera_stream_close(staleCam);
+            IOLockLock(gCam.lock);
+            if (gCam.streamFaulted || gCam.streamActive) {
+                IOLockUnlock(gCam.lock);
+                return EBUSY;
+            }
+        }
     }
     if (gCam.streamActive) {
         if (gCam.streamCamIdx == camIdx) {

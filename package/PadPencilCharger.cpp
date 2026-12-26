@@ -359,6 +359,20 @@ extern "C" void opd2404_pencil_start(void) {
         thread_deallocate(thr);
 }
 
+extern "C" bool opd2404_pencil_dock_state(bool *attachedOut, int *socOut) {
+    if (!gPen.lock) {
+        if (attachedOut) *attachedOut = false;
+        if (socOut) *socOut = -1;
+        return false;
+    }
+    IOLockLock(gPen.lock);
+    const bool ok = gPen.present;
+    if (attachedOut) *attachedOut = gPen.penAttached;
+    if (socOut) *socOut = static_cast<int>(gPen.penSoc);
+    IOLockUnlock(gPen.lock);
+    return ok;
+}
+
 extern "C" size_t opd2404_pencil_report(char *dst, size_t cap) {
     if (!dst || !cap) return 0;
     if (!gPen.lock) {

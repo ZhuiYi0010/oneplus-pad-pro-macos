@@ -1232,6 +1232,24 @@ pad_pen_120hz SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_pen_120hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_pen_120hz, "I", "OPD2404 stylus 144Hz->120Hz anti-drop cap (0=off, 1=on)");
 
+extern unsigned opd2404_pen_status_report(char *out, size_t room) __attribute__((weak_import));
+
+static int
+pad_pen_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    if (&opd2404_pen_status_report && opd2404_pen_status_report &&
+        opd2404_pen_status_report(text, sizeof(text)) > 0) {
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    snprintf(text, sizeof(text),
+             "pen: attached=0 soc=-1 in_range=0 last_contact_ms=0 pen_120hz=%d ext_dp=0 bound_internal=1\n",
+             __atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE));
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pen_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_pen_status, "A", "OPD2404 stylus magnetic dock, battery, contact timestamp, and internal-display binding status");
+
 extern int opd2404_panel_set_cabc(unsigned) __attribute__((weak_import));
 extern int opd2404_dpu_capture(unsigned, uint16_t *, unsigned, unsigned) __attribute__((weak_import));
 static int

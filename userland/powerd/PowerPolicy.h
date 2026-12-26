@@ -285,6 +285,13 @@ static inline int opd2404_lpm_cpu_cap_mhz(bool lpm_enabled, int configured_mhz) 
     return cap;
 }
 
+/* 保留用户显式设置 0（关闭限频）语义的扩展版本 */
+static inline int opd2404_lpm_cpu_cap_mhz_ex(bool lpm_enabled, bool have_cfg, int configured_mhz) {
+    if (!lpm_enabled) return 0;
+    if (have_cfg && configured_mhz == 0) return 0;
+    return opd2404_lpm_cpu_cap_mhz(lpm_enabled, configured_mhz);
+}
+
 /* 将内核 mTPL 温控压力等级（0..4）映射为 macOS OSThermalPressureLevel。 */
 static inline uint64_t opd2404_thermal_pressure_from_level(int raw_level) {
     if (raw_level < 0) return OPD2404_THERMAL_PRESSURE_UNKNOWN;
