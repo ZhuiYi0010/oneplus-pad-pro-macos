@@ -135,10 +135,15 @@ class PadBacklightService : public IOService {
     IOTimerEventSource *requestTimer = nullptr;
     IOTimerEventSource *fadeTimer = nullptr;
     uint32_t level = kMaxLevel / 2u;
+    uint32_t appliedLevel = kMaxLevel / 2u;
+    uint32_t targetLevel = kMaxLevel / 2u;
     uint32_t from = kMaxLevel / 2u;
     uint32_t to = kMaxLevel / 2u;
     uint64_t startTime = 0;
     uint64_t period = 0;
+    uint8_t retryCount = 0;
+    static constexpr uint8_t kMaxHwRetries = 3u;
+    static constexpr uint32_t kRetryMs = 50u;
 
     static inline const OSMetaClass *gAppleClass = nullptr;
     static inline bool gImpersonating = false;
@@ -233,11 +238,17 @@ class PadBacklightService : public IOService {
         cal->release();
     }
 
-    void applyHardwareLevel(uint32_t next) {
+    bool applyHardwareLevel(uint32_t next) {
         const int rc = opd2404_backlight_set_level(next);
         opd2404_backlight_service_stats[5] = rc;
         opd2404_backlight_service_stats[6] = opd2404_backlight_service_stats[6] + 1;
-        level = next;
+        if (rc == 0) {
+            appliedLevel = next;
+            level = next;
+            retryCount = 0;
+            return true;
+        }
+        return false;
     }
 
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
@@ -251,13 +262,25 @@ class PadBacklightService : public IOService {
             next = static_cast<uint32_t>(static_cast<int64_t>(self->from) +
                                          (delta * static_cast<int64_t>(elapsed)) / static_cast<int64_t>(self->period));
         }
-        if (next != self->level) self->applyHardwareLevel(next);
+        bool hwOk = true;
+        if (next != self->appliedLevel || self->retryCount > 0u) {
+            hwOk = self->applyHardwareLevel(next);
+        }
+        if (!hwOk) {
+            if (self->retryCount < kMaxHwRetries) {
+                self->retryCount = static_cast<uint8_t>(self->retryCount + 1u);
+                sender->setTimeoutMS(kRetryMs);
+            }
+            return;
+        }
         if (next != self->to) sender->setTimeoutMS(kStepMs);
     }
 
     void beginFade(uint32_t goal, uint32_t ms) {
         fadeTimer->cancelTimeout();
-        from = level;
+        targetLevel = goal;
+        retryCount = 0;
+        from = appliedLevel;
         to = goal;
         startTime = nowAbs();
         nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * NSEC_PER_MSEC, &period);
@@ -285,7 +308,7 @@ public:
 
         int32_t cur = -1;
         if (opd2404_backlight_get_level(&cur) == 0 && cur >= 0 && cur <= static_cast<int32_t>(kMaxLevel)) {
-            level = from = to = static_cast<uint32_t>(cur);
+            level = appliedLevel = targetLevel = from = to = static_cast<uint32_t>(cur);
         }
         opd2404_backlight_service_stats[7] = cur;
 

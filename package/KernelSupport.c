@@ -1169,6 +1169,8 @@ int opd2404_relbuf_notify_mode = 1;
 int opd2404_panel_active_hz = 120;
 int opd2404_panel_auto_hz = 0;
 int opd2404_panel_auto_min_hz = 30;
+int opd2404_idle_30hz = 1;
+int opd2404_pen_120hz = 1;
 uint32_t opd2404_panel_hz_switches = 0;
 /* [0]=up, [1]=dn, [2]=video, [3]=max_hold_us, [4]=confirm_fails, [5]=input_wakes, [6..12]=residency_ms(30,48,50,60,90,120,144) */
 uint64_t opd2404_panel_auto_stats[16];
@@ -1200,6 +1202,35 @@ pad_panel_hz SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_panel_hz, "I", "OPD2404 CSOT refresh (0=auto, 30/48/50/60/90/120/144 Hz)");
+
+static int
+pad_idle_30hz SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&opd2404_idle_30hz, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&opd2404_idle_30hz, value, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2404_panel_auto_min_hz, value ? 30 : 60, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_idle_30hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_idle_30hz, "I", "OPD2404 static-frame idle downclock to 30 Hz (0=off, 1=on)");
+
+static int
+pad_pen_120hz SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&opd2404_pen_120hz, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pen_120hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_pen_120hz, "I", "OPD2404 stylus 144Hz->120Hz anti-drop cap (0=off, 1=on)");
 
 extern int opd2404_panel_set_cabc(unsigned) __attribute__((weak_import));
 extern int opd2404_dpu_capture(unsigned, uint16_t *, unsigned, unsigned) __attribute__((weak_import));
@@ -1387,6 +1418,7 @@ pad_panel_auto_min_hz SYSCTL_HANDLER_ARGS
     if (proc_suser(current_proc()) != 0) return EPERM;
     if (val != 30 && val != 60) return EINVAL;
     __atomic_store_n(&opd2404_panel_auto_min_hz, val, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2404_idle_30hz, (val <= 30) ? 1 : 0, __ATOMIC_RELEASE);
     return 0;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_auto_min_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,

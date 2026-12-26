@@ -18,6 +18,7 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <sys/errno.h>
+#include "PadBattery.h"
 
 // Matches sources/UniXNU/drivers/ArmCpu/ArmCpuSleep.h exactly.
 struct armcpu_sleep_board {
@@ -50,7 +51,11 @@ extern "C" void opd2404_wdt_sleep_resume(void) __attribute__((weak_import));
 extern "C" void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
 extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
+extern "C" void opd2404_internal_panel_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
+extern "C" bool opd2404_dp_is_ready(void) __attribute__((weak_import));
+extern "C" bool opd2404_usb_active(void) __attribute__((weak_import));
+extern "C" int opd2404_usb_get_role(void) __attribute__((weak_import));
 extern "C" int opd2404_camera_set_torch(int pct) __attribute__((weak_import));
 static const char opd2404_sleep_abi[] __attribute__((used)) = "opd2404-wifi-v3-sleep";
 extern "C" int opd2404_wifi_system_will_sleep(void) __attribute__((weak_import));
@@ -96,6 +101,7 @@ enum PadWakeSource : int32_t {
     kWakeNone = 0,
     kWakeHall = 1,
     kWakePower = 2,
+    kWakeCharger = 3,
 };
 
 OSSharedPtr<IOMemoryMap> gTlmmMap;
@@ -107,11 +113,16 @@ volatile uint32_t gStartOnce = 0;
 volatile int32_t  gStage = 0;
 volatile int32_t  gRegRc = -999;
 volatile uint32_t gHallRawAtSleep = 1U;
+volatile uint32_t gChargerOnlineAtSleep = 0U;
 volatile int32_t  gWakeSource = kWakeNone;
 volatile uint32_t gSleepCount = 0;
 volatile uint32_t gHallWakes = 0;
 volatile uint32_t gPowerWakes = 0;
+volatile uint32_t gChargerWakes = 0;
 volatile uint32_t gSpuriousHall = 0;
+volatile uint32_t gSpuriousUsb = 0;
+volatile uint32_t gClamshellActive = 0;
+volatile uint32_t gClamshellEntries = 0;
 volatile uint32_t gWillSleepMsgs = 0;
 // Skip RPMh sleep votes if PCIe teardown could not be confirmed.
 volatile int32_t gWifiSuspendStatus = 0;
@@ -142,9 +153,19 @@ inline uint32_t readHallRaw()
     return gTlmm ? (*tlmmReg(kHallGpio, kRegIo) & 1U) : 1U;
 }
 
+inline bool readChargerOnline()
+{
+    PadChargerState chg{};
+    if (&opd2404_charger_state && opd2404_charger_state(&chg)) {
+        return chg.mode != 0u;
+    }
+    return false;
+}
+
 void sleepPrepare()
 {
     __atomic_store_n(&gWakeSource, kWakeNone, __ATOMIC_RELEASE);
+    __atomic_store_n(&gChargerOnlineAtSleep, readChargerOnline() ? 1U : 0U, __ATOMIC_RELEASE);
     if (&opd2404_wdt_sleep_prepare) {
         opd2404_wdt_sleep_prepare();
     }
@@ -198,6 +219,17 @@ int sleepShouldWake(uint32_t intid)
             __atomic_store_n(&gWakeSource, kWakePower, __ATOMIC_RELEASE);
             return 1;
         }
+        const bool chgNow = readChargerOnline();
+        const uint32_t chgBefore = __atomic_load_n(&gChargerOnlineAtSleep, __ATOMIC_ACQUIRE);
+        if (!chgBefore && chgNow) {
+            __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
+            return 1;
+        }
+        /* 空 USB-C 口双角色（DRP）翻转引起的无负载误唤醒过滤 */
+        const bool usbBusy = (&opd2404_usb_active != nullptr) && opd2404_usb_active();
+        if (!chgNow && !usbBusy) {
+            __atomic_fetch_add(&gSpuriousUsb, 1U, __ATOMIC_RELAXED);
+        }
         return 0;
     }
     if (intid == kBcastVirtIntid) {
@@ -230,6 +262,7 @@ void sleepRestore()
     const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
     if (src == kWakeHall) __atomic_fetch_add(&gHallWakes, 1U, __ATOMIC_RELAXED);
     if (src == kWakePower) __atomic_fetch_add(&gPowerWakes, 1U, __ATOMIC_RELAXED);
+    if (src == kWakeCharger) __atomic_fetch_add(&gChargerWakes, 1U, __ATOMIC_RELAXED);
 }
 
 void sleepTick()
@@ -299,8 +332,10 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
         const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
         if (root && src != kWakeNone) {
-            root->claimSystemWakeEvent(root, kWakeEventSource,
-                                       src == kWakeHall ? "OPD2404 Hall Lid" : "OPD2404 Power Button");
+            const char *reason = (src == kWakeHall) ? "OPD2404 Hall Lid"
+                               : (src == kWakeCharger) ? "OPD2404 Charger Plug"
+                                                       : "OPD2404 Power Button";
+            root->claimSystemWakeEvent(root, kWakeEventSource, reason);
         }
         break;
     }
@@ -322,7 +357,8 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (root) {
             const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
             root->requestUserActive(root, src == kWakeHall ? "OPD2404 Hall Lid" :
-                                         (src == kWakePower ? "OPD2404 Power Button" : "OPD2404 PlatformWake"));
+                                         (src == kWakeCharger ? "OPD2404 Charger Plug" :
+                                         (src == kWakePower ? "OPD2404 Power Button" : "OPD2404 PlatformWake")));
         }
         break;
     }
@@ -424,6 +460,39 @@ void initWorker(void *, wait_result_t)
 
 } // namespace
 
+extern "C" bool opd2404_clamshell_eligible(void)
+{
+    const bool extDpReady = (&opd2404_dp_is_ready != nullptr) && opd2404_dp_is_ready();
+    return extDpReady && readChargerOnline();
+}
+
+extern "C" void opd2404_handle_lid_state(bool closed)
+{
+    if (closed) {
+        if (opd2404_clamshell_eligible()) {
+            __atomic_store_n(&gClamshellActive, 1U, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&gClamshellEntries, 1U, __ATOMIC_RELAXED);
+            if (&opd2404_internal_panel_sleep_request) {
+                opd2404_internal_panel_sleep_request(true);
+            }
+            return;
+        }
+        __atomic_store_n(&gClamshellActive, 0U, __ATOMIC_RELEASE);
+        if (&opd2404_display_sleep_request) {
+            opd2404_display_sleep_request(true);
+        }
+        return;
+    }
+    const uint32_t wasClamshell = __atomic_exchange_n(&gClamshellActive, 0U, __ATOMIC_ACQ_REL);
+    if (wasClamshell && &opd2404_internal_panel_sleep_request) {
+        opd2404_internal_panel_sleep_request(false);
+        return;
+    }
+    if (&opd2404_display_sleep_request) {
+        opd2404_display_sleep_request(false);
+    }
+}
+
 extern "C" bool opd2404_system_sleep_in_progress(void)
 {
     return __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0U;
@@ -492,7 +561,8 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
 
     const int n = snprintf(out, size,
         "OPD2404 sleep: stage=%d reg_rc=%d armcpu_en=%u pmrd_disabled=%u wake_after_s=%u "
-        "will_sleep=%u has_woken=%u prep=%u hall_wakes=%u pwr_wakes=%u spur_hall=%u ticks=%u "
+        "will_sleep=%u has_woken=%u prep=%u hall_wakes=%u pwr_wakes=%u chg_wakes=%u "
+        "spur_hall=%u spur_usb=%u clamshell=%u(%u) ticks=%u "
         "wifi_suspend=%d rpmh_tcs=%d pdc=(ver=0x%x,en0=0x%x)\n"
         "  armcpu: phase=%u entries=%u asleep_ms=%llu last_intid=%u last_reason=%u "
         "spurious=%u masked=%u ticks=%u unarmed=%u cpu_off_fail=%u "
@@ -508,7 +578,11 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
         __atomic_load_n(&gSleepCount, __ATOMIC_RELAXED),
         __atomic_load_n(&gHallWakes, __ATOMIC_RELAXED),
         __atomic_load_n(&gPowerWakes, __ATOMIC_RELAXED),
+        __atomic_load_n(&gChargerWakes, __ATOMIC_RELAXED),
         __atomic_load_n(&gSpuriousHall, __ATOMIC_RELAXED),
+        __atomic_load_n(&gSpuriousUsb, __ATOMIC_RELAXED),
+        __atomic_load_n(&gClamshellActive, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gClamshellEntries, __ATOMIC_RELAXED),
         __atomic_load_n(&gTickCount, __ATOMIC_RELAXED),
         __atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gLastRpmhTcsCmds, __ATOMIC_ACQUIRE),

@@ -652,14 +652,27 @@ static inline uint64_t slewTargetHwFrames(uint64_t wrap) {
     return wrap * (uint64_t)kZeroPeriod;
 }
 
+typedef struct {
+    bool valid;
+    uint32_t active;
+    uint64_t kSeed;
+    uint64_t anchor;
+    uint64_t st;
+    uint64_t ht;
+    uint64_t wraps;
+} PadAudioClkSnapshot;
+
+static PadAudioClkSnapshot gLastValidClk[PadAudioClkCount];
+
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
     if (!sampleTime || !hostTime || !seed) return kAudioHardwareBadObjectError;
     if (!gControl || !gClk) return kAudioHardwareNotRunningError;
     const unsigned idx = (o == kDpDevice) ? PadAudioClkDp : (o == kHphDevice) ? PadAudioClkHph : PadAudioClkSpeaker;
     const PadAudioClockEntry *ce = &gClk[idx];
-    uint32_t seq, active;
-    uint64_t kSeed, anchor, st, ht, wraps;
+    uint32_t seq = 0, active = 0;
+    uint64_t kSeed = 0, anchor = 0, st = 0, ht = 0, wraps = 0;
+    bool consistent = false;
     for (unsigned tries = 0; tries < 64u; ++tries) {
         seq = __atomic_load_n(&ce->seq, __ATOMIC_ACQUIRE);
         if (seq & 1u) continue;
@@ -670,7 +683,33 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
         ht = ce->host_time;
         wraps = ce->wrap_count;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (seq == __atomic_load_n(&ce->seq, __ATOMIC_RELAXED)) break;
+        if (seq == __atomic_load_n(&ce->seq, __ATOMIC_RELAXED)) {
+            consistent = true;
+            break;
+        }
+    }
+    if (consistent) {
+        gLastValidClk[idx].valid = true;
+        gLastValidClk[idx].active = active;
+        gLastValidClk[idx].kSeed = kSeed;
+        gLastValidClk[idx].anchor = anchor;
+        gLastValidClk[idx].st = st;
+        gLastValidClk[idx].ht = ht;
+        gLastValidClk[idx].wraps = wraps;
+    } else if (gLastValidClk[idx].valid) {
+        active = gLastValidClk[idx].active;
+        kSeed = gLastValidClk[idx].kSeed;
+        anchor = gLastValidClk[idx].anchor;
+        st = gLastValidClk[idx].st;
+        ht = gLastValidClk[idx].ht;
+        wraps = gLastValidClk[idx].wraps;
+    } else {
+        active = 0;
+        kSeed = 0;
+        anchor = 0;
+        st = 0;
+        ht = 0;
+        wraps = 0;
     }
     const uint64_t now = mach_absolute_time();
     const uint64_t localSeed = (o == kDpDevice) ? gDpZeroSeed : (o == kHphDevice) ? gHphZeroSeed : gZeroSeed;
