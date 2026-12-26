@@ -471,10 +471,19 @@ def audit_boot_config(text):
         if (not isinstance(args, str) or "\0" in args or
                 args.split().count("opd2404-a750-clock-observe=1") != 1):
             raise ComplianceError("正式引导入口必须启用 opd2404-a750-clock-observe=1")
-        if args.split().count("gpu-addon=1") != 1:
+        tokens = args.split()
+        if tokens.count("gpu-addon=1") != 1:
             raise ComplianceError("每个 XNU 入口必须且只能启用一次 gpu-addon=1")
-        if args.split().count("wifi-fw=1") > 1:
+        if tokens.count("wifi-fw=1") > 1:
             raise ComplianceError("无线固件选择参数重复")
+        if "opd2404-a750-bo=1" in tokens and "opd2404-a750-client-vm=1" in tokens:
+            raise ComplianceError("禁止同时启用互斥的 opd2404-a750-bo=1 与 opd2404-a750-client-vm=1")
+        if "armcpu-spi-ipi=1" in tokens:
+            if "armcpu-self-ipi=1" not in tokens:
+                raise ComplianceError("启用 armcpu-spi-ipi=1 时必须同时启用 armcpu-self-ipi=1")
+            cpu_vals = [t.partition("=")[2] for t in tokens if t.startswith("cpus=")]
+            if cpu_vals and (len(cpu_vals) != 1 or not cpu_vals[0].isdecimal() or int(cpu_vals[0]) < 2):
+                raise ComplianceError("启用 armcpu-spi-ipi=1 的多核引导不能将 cpus 限制在单核")
         if not args.isascii() or len(args) + len(" pad-attempt=1") >= 1024 or any(
                 ord(c) < 32 for c in args):
             raise ComplianceError("Darwin 启动参数无效或没有为固件交接标志预留空间")
@@ -542,6 +551,29 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
     ):
         if mem_prop not in chosen_props or chosen_props[mem_prop][1] != exact_len:
             raise ComplianceError(f"模板 ADT /chosen 缺少 {mem_prop} 或宽度不为 {exact_len} 字节")
+
+    if ("chosen", "asmb") not in nodes:
+        raise ComplianceError("模板 ADT 缺少 /chosen/asmb 启动安全策略节点（需合并 OS profile）")
+    asmb_props = nodes[("chosen", "asmb")][3]
+    if asmb_props.get("lp-sip0", (0, 0))[1] != 8 or asmb_props.get("lp-sip1", (0, 0))[1] != 4:
+        raise ComplianceError("模板 ADT /chosen/asmb 缺少合法宽度的 lp-sip0 或 lp-sip1")
+    for req_str in ("crypto-hash-method", "osenvironment"):
+        s_off, s_len = chosen_props.get(req_str, (0, 0))
+        if s_len <= 1 or not data[s_off:s_off + s_len].rstrip(b"\0"):
+            raise ComplianceError(f"模板 ADT /chosen 缺少必需启动属性 {req_str}")
+    if "amfi-only-platform-code" in chosen_props:
+        a_off, a_len = chosen_props["amfi-only-platform-code"]
+        if a_len != 4 or int.from_bytes(data[a_off:a_off + a_len], "little") != 0:
+            raise ComplianceError("正式 macOS 模板 ADT 必须将 /chosen/amfi-only-platform-code 设为 0")
+    if ("product",) in nodes:
+        prod_props = nodes[("product",)][3]
+        if "fdr-product-type" not in prod_props or "artwork-device-idiom" not in prod_props:
+            raise ComplianceError("模板 ADT /product 缺少 macOS 产品标识属性（需合并 OS profile）")
+        p120_off, p120_len = defaults.get("opd2404-panel-120hz", (0, 0))
+        if p120_len == 4 and int.from_bytes(data[p120_off:p120_off + 4], "little") == 1:
+            sc_off, sc_len = defaults.get("opd2404-dpu-scanout", (0, 0))
+            if sc_len != 4 or int.from_bytes(data[sc_off:sc_off + 4], "little") != 2:
+                raise ComplianceError("启用 120Hz 面板的正式模板 ADT 需要 /defaults/opd2404-dpu-scanout=2")
 
     expected_targets = {
         "board_serial": ([ ((), ("serial-number",)) ], False),

@@ -120,6 +120,9 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
     ]
     chosen_props = [
         ("name", b"chosen\0"),
+        ("osenvironment", b"main\0"),
+        ("crypto-hash-method", b"sha2-384\0"),
+        ("amfi-only-platform-code", struct.pack("<I", 0)),
         ("mac-address-wifi0", bytes(6)),
         ("mac-address-bluetooth0", bytes(6)),
         ("mlb-serial-number", bytes(len(tpl["mlb"])) + b"\0"),
@@ -129,6 +132,11 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
         ("dram-size", struct.pack("<Q", 0xB80000000)),
         ("darwinboot-memory-size", struct.pack("<Q", 0x380000000)),
         ("random-seed", bytes(256)),
+    ]
+    asmb_props = [
+        ("name", b"asmb\0"),
+        ("lp-sip0", struct.pack("<Q", 0)),
+        ("lp-sip1", struct.pack("<I", 1)),
     ]
     armio_props = [("name", b"arm-io\0")]
     bt_props = [
@@ -145,8 +153,8 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
         adt.extend(pack_adt_prop(key, val))
         if key == "serial-number":
             offsets["board_serial"] = [val_off]
-    # /chosen (0 children)
-    adt.extend(struct.pack("<II", len(chosen_props), 0))
+    # /chosen (1 child: asmb)
+    adt.extend(struct.pack("<II", len(chosen_props), 1))
     for key, val in chosen_props:
         val_off = len(adt) + 36
         adt.extend(pack_adt_prop(key, val))
@@ -160,6 +168,10 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
             offsets["system_uuid"] = [val_off]
         elif key == "unique-chip-id":
             offsets["unique_chip_id"] = [val_off]
+    # /chosen/asmb (0 children)
+    adt.extend(struct.pack("<II", len(asmb_props), 0))
+    for key, val in asmb_props:
+        adt.extend(pack_adt_prop(key, val))
     # /arm-io (1 child: bluetooth)
     adt.extend(struct.pack("<II", len(armio_props), 1))
     for key, val in armio_props:

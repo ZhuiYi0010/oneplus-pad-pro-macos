@@ -2051,28 +2051,193 @@ ParseChargerSlot (CONST CHAR8 *Args, UINTN Length, BOOLEAN *SlotB)
   return Selected != 0;
 }
 
+#define PAD_ABL_PRIORITY_MASK   (0x03ULL << 48)
+#define PAD_ABL_ACTIVE_BIT      (0x04ULL << 48)
+#define PAD_ABL_UNBOOTABLE_BIT  (0x80ULL << 48)
+
+STATIC BOOLEAN
+ParseBootConfigSlot (CONST CHAR8 *Config, UINTN Length, BOOLEAN *SlotB)
+{
+  STATIC CONST CHAR8 *CONST Keys[] = {
+    "androidboot.slot_suffix", "oplusboot.slot_suffix", "androidboot.slot", "oplusboot.slot"
+  };
+  CHAR8 Selected = 0;
+  UINTN End = Length;
+
+  while (End > 0 && Config[End - 1] == '\0') {
+    --End;
+  }
+  if (End == 0) {
+    return FALSE;
+  }
+  for (UINTN Pos = 0; Pos < End; ) {
+    while (Pos < End && (Config[Pos] == ' ' || Config[Pos] == '\t' ||
+                         Config[Pos] == '\r' || Config[Pos] == '\n' || Config[Pos] == ';')) {
+      ++Pos;
+    }
+    if (Pos >= End || Config[Pos] == '#') {
+      while (Pos < End && Config[Pos] != '\n') {
+        ++Pos;
+      }
+      continue;
+    }
+    UINTN LineStart = Pos;
+    while (Pos < End && Config[Pos] != '\r' && Config[Pos] != '\n' && Config[Pos] != ';') {
+      if (Config[Pos] == '\0') {
+        return FALSE;
+      }
+      ++Pos;
+    }
+    UINTN LineEnd = Pos;
+    for (UINTN Index = 0; Index < ARRAY_SIZE (Keys); ++Index) {
+      UINTN KeyLen = AsciiStrLen (Keys[Index]);
+      if (LineEnd - LineStart <= KeyLen || CompareMem (Config + LineStart, Keys[Index], KeyLen) != 0) {
+        continue;
+      }
+      UINTN Cur = LineStart + KeyLen;
+      while (Cur < LineEnd && (Config[Cur] == ' ' || Config[Cur] == '\t')) {
+        ++Cur;
+      }
+      if (Cur >= LineEnd || Config[Cur] != '=') {
+        continue;
+      }
+      ++Cur;
+      while (Cur < LineEnd && (Config[Cur] == ' ' || Config[Cur] == '\t')) {
+        ++Cur;
+      }
+      UINTN ValEnd = LineEnd;
+      while (ValEnd > Cur && (Config[ValEnd - 1] == ' ' || Config[ValEnd - 1] == '\t')) {
+        --ValEnd;
+      }
+      if (ValEnd - Cur >= 2 &&
+          ((Config[Cur] == '"' && Config[ValEnd - 1] == '"') ||
+           (Config[Cur] == '\'' && Config[ValEnd - 1] == '\''))) {
+        ++Cur;
+        --ValEnd;
+      }
+      if (Cur < ValEnd && Config[Cur] == '_') {
+        ++Cur;
+      }
+      if (ValEnd - Cur != 1 || (Config[Cur] != 'a' && Config[Cur] != 'b') ||
+          (Selected != 0 && Selected != Config[Cur])) {
+        return FALSE;
+      }
+      Selected = Config[Cur];
+    }
+  }
+  *SlotB = (Selected == 'b');
+  return Selected != 0;
+}
+
+STATIC INTN
+DetectGptBootSlot (BOOLEAN *SlotB)
+{
+  EFI_HANDLE *Handles = NULL;
+  UINTN      Count    = 0;
+  UINTN      SeenA    = 0;
+  UINTN      SeenB    = 0;
+  UINT64     AttrA    = 0;
+  UINT64     AttrB    = 0;
+  BOOLEAN    ActiveA;
+  BOOLEAN    ActiveB;
+
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid, NULL, &Count, &Handles))) {
+    return 0;
+  }
+  for (UINTN Index = 0; Index < Count; ++Index) {
+    EFI_PARTITION_INFO_PROTOCOL *Part = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Part)) ||
+        Part == NULL || Part->Type != PARTITION_TYPE_GPT) {
+      continue;
+    }
+    if (StrCmp (Part->Info.Gpt.PartitionName, L"boot_a") == 0) {
+      ++SeenA;
+      AttrA = Part->Info.Gpt.Attributes;
+    } else if (StrCmp (Part->Info.Gpt.PartitionName, L"boot_b") == 0) {
+      ++SeenB;
+      AttrB = Part->Info.Gpt.Attributes;
+    }
+  }
+  gBS->FreePool (Handles);
+  if (SeenA == 0 && SeenB == 0) {
+    return 0;
+  }
+  if (SeenA != 1 || SeenB != 1) {
+    return -1;
+  }
+  ActiveA = ((AttrA & PAD_ABL_ACTIVE_BIT) != 0) &&
+            ((AttrA & PAD_ABL_PRIORITY_MASK) != 0) &&
+            ((AttrA & PAD_ABL_UNBOOTABLE_BIT) == 0);
+  ActiveB = ((AttrB & PAD_ABL_ACTIVE_BIT) != 0) &&
+            ((AttrB & PAD_ABL_PRIORITY_MASK) != 0) &&
+            ((AttrB & PAD_ABL_UNBOOTABLE_BIT) == 0);
+  if (ActiveA == ActiveB ||
+      (ActiveA && (AttrB & PAD_ABL_ACTIVE_BIT) != 0) ||
+      (ActiveB && (AttrA & PAD_ABL_ACTIVE_BIT) != 0)) {
+    return -1;
+  }
+  *SlotB = ActiveB;
+  return 1;
+}
+
 STATIC BOOLEAN
 DetectEntrySlot (BOOLEAN *SlotB)
 {
+  BOOLEAN HaveSlot = FALSE;
+  BOOLEAN SelectedB = FALSE;
   CONST EFI_HOB_GUID_TYPE *Hob = GetFirstGuidHob (&gSiliciumEntryArgHobGuid);
-  if (Hob == NULL || GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (UINT64)) {
+
+  if (Hob != NULL && GET_GUID_HOB_DATA_SIZE (Hob) >= sizeof (UINT64)) {
+    UINT64 Base = ReadUnaligned64 (GET_GUID_HOB_DATA (Hob));
+    CONST VOID *Fdt = (CONST VOID *)(UINTN)Base;
+    if (Base != 0 && (Base & 3) == 0 && FdtCheckHeader (Fdt) == 0) {
+      INT32 Chosen = FdtPathOffset (Fdt, "/chosen");
+      if (Chosen >= 0) {
+        INT32 PropLen = 0;
+        CONST FDT_PROPERTY *Prop = FdtGetProperty (Fdt, Chosen, "bootargs", &PropLen);
+        if (Prop != NULL && PropLen > 0) {
+          BOOLEAN CmdSlotB = FALSE;
+          if (ParseChargerSlot ((CONST CHAR8 *)Prop->Data, (UINTN)PropLen, &CmdSlotB)) {
+            HaveSlot  = TRUE;
+            SelectedB = CmdSlotB;
+          }
+        }
+        PropLen = 0;
+        Prop = FdtGetProperty (Fdt, Chosen, "bootconfig", &PropLen);
+        if (Prop != NULL && PropLen > 0) {
+          BOOLEAN CfgSlotB = FALSE;
+          if (ParseBootConfigSlot ((CONST CHAR8 *)Prop->Data, (UINTN)PropLen, &CfgSlotB)) {
+            if (HaveSlot && SelectedB != CfgSlotB) {
+              return FALSE;
+            }
+            HaveSlot  = TRUE;
+            SelectedB = CfgSlotB;
+          }
+        }
+      }
+    }
+  }
+
+  {
+    BOOLEAN GptSlotB = FALSE;
+    INTN    GptState = DetectGptBootSlot (&GptSlotB);
+    if (GptState < 0) {
+      return FALSE;
+    }
+    if (GptState > 0) {
+      if (HaveSlot && SelectedB != GptSlotB) {
+        return FALSE;
+      }
+      HaveSlot  = TRUE;
+      SelectedB = GptSlotB;
+    }
+  }
+
+  if (!HaveSlot) {
     return FALSE;
   }
-  UINT64 Base = ReadUnaligned64 (GET_GUID_HOB_DATA (Hob));
-  CONST VOID *Fdt = (CONST VOID *)(UINTN)Base;
-  if (Base == 0 || (Base & 3) != 0 || FdtCheckHeader (Fdt) != 0) {
-    return FALSE;
-  }
-  INT32 Chosen = FdtPathOffset (Fdt, "/chosen");
-  if (Chosen < 0) {
-    return FALSE;
-  }
-  INT32 PropLen = 0;
-  CONST FDT_PROPERTY *Prop = FdtGetProperty (Fdt, Chosen, "bootargs", &PropLen);
-  if (Prop == NULL || PropLen <= 0) {
-    return FALSE;
-  }
-  return ParseChargerSlot ((CONST CHAR8 *)Prop->Data, (UINTN)PropLen, SlotB);
+  *SlotB = SelectedB;
+  return TRUE;
 }
 
 STATIC VOID

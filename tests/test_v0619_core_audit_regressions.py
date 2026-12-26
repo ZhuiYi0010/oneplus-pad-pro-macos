@@ -180,6 +180,62 @@ class CoreAuditRegressionTests(unittest.TestCase):
         )
         self.assertEqual(prebuilt.audit_boot_config(sample_toml), sample_toml)
 
+    def test_v0651_boot_config_adt_profile_and_upgrade_guard_reset_contracts(self):
+        from installer import assemble, boot_guard, prebuilt
+        from tests.synthetic_fixtures import make_valid_adt_template
+
+        # 1) unixnu.toml 必须拒绝 a750-bo 与 a750-client-vm 共存，以及 spi-ipi 缺少 self-ipi
+        valid_smp_toml = (
+            'version = 1\n'
+            '[boot]\n'
+            'timeout = 3\n'
+            'default = "xnu"\n'
+            '[[entry]]\n'
+            'id = "xnu"\n'
+            'title = "OPD2404 macOS"\n'
+            'type = "xnu"\n'
+            'path = "Payloads/kernel.macho"\n'
+            'args = "-v cpus=8 armcpu-self-ipi=1 armcpu-spi-ipi=1 gpu-addon=1 '
+            'opd2404-a750-clock-observe=1 opd2404-a750-client-vm=1"\n'
+        )
+        self.assertEqual(prebuilt.audit_boot_config(valid_smp_toml), valid_smp_toml)
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "互斥"):
+            prebuilt.audit_boot_config(
+                valid_smp_toml.replace(
+                    "opd2404-a750-client-vm=1",
+                    "opd2404-a750-bo=1 opd2404-a750-client-vm=1",
+                )
+            )
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "armcpu-self-ipi=1"):
+            prebuilt.audit_boot_config(valid_smp_toml.replace("armcpu-self-ipi=1 ", ""))
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "单核"):
+            prebuilt.audit_boot_config(valid_smp_toml.replace("cpus=8", "cpus=1"))
+
+        # 2) ADT 模板必须拒绝 amfi-only-platform-code=1（iOS 策略）
+        base_adt, base_slots = make_valid_adt_template()
+        prebuilt.audit_adt_template(base_adt, base_slots)
+        bad_amfi = bytearray(base_adt)
+        assemble._set_adt_property(bad_amfi, ("chosen",), "amfi-only-platform-code", (1).to_bytes(4, "little"))
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "amfi-only-platform-code"):
+            prebuilt.audit_adt_template(bytes(bad_amfi), base_slots)
+
+        # 3) 当 macos_nvram 已触发连续 2 次未确认启动回滚（previous）时，升级清零后必须恢复 primary 且保留后续扇区
+        nvram = bytearray(boot_guard.initial_image(16384))
+        nvram[8192:8200] = b"RTC_KEEP"
+        st = boot_guard.load(nvram)
+        for _ in range(2):
+            st = boot_guard.note(st, "macos", used_prev=False)
+            off = st.slot * boot_guard.SLOT_BYTES
+            nvram[off:off + boot_guard.RECORD_BYTES] = boot_guard.encode(st)
+        self.assertEqual(boot_guard.macos_action(boot_guard.load(nvram), has_previous=True), "previous")
+        cleared = boot_guard.clear(boot_guard.load(nvram))
+        off = cleared.slot * boot_guard.SLOT_BYTES
+        nvram[off:off + boot_guard.RECORD_BYTES] = boot_guard.encode(cleared)
+        reloaded = boot_guard.load(nvram)
+        self.assertEqual((reloaded.macos, reloaded.boot_bin, reloaded.launcher), (0, 0, 0))
+        self.assertEqual(boot_guard.macos_action(reloaded, has_previous=True), "primary")
+        self.assertEqual(bytes(nvram[8192:8200]), b"RTC_KEEP")
+
 
 if __name__ == "__main__":
     unittest.main()
