@@ -653,22 +653,73 @@ static inline bool opd2404_charge_limit_is_valid_preset(int pct) {
 
 typedef struct {
     bool valid;
-    int limit_pct;      /* 60..100，未知为 -1 */
-    int peak_deci_w;    /* 十分之一瓦，未知为 -1 */
-    bool holding;       /* 达到养护上限保持/旁路中 */
+    int limit_pct;          /* 60..100，未知为 -1 */
+    int peak_deci_w;        /* 十分之一瓦，未知为 -1 */
+    bool holding;           /* 达到养护上限保持/旁路中 */
+    char last_proto[32];    /* 拔线后保留的上次充电协议名（"none" 视为空） */
+    int last_peak_deci_w;   /* 上次充电峰值功率（十分之一瓦），未知为 -1 */
 } PadChargePolicySummary;
+
+static inline bool opd2404_find_token_field(const char *report, const char *key,
+                                            char *out_buf, size_t out_cap) {
+    if (!report || !key || !out_buf || out_cap < 2) return false;
+    out_buf[0] = '\0';
+    size_t klen = strlen(key);
+    const char *p = report;
+    while ((p = strstr(p, key)) != NULL) {
+        if ((p == report || p[-1] == ' ' || p[-1] == '\n') && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t n = 0;
+            while (v[n] && v[n] != ' ' && v[n] != '\n' && v[n] != '\r' && v[n] != '\t') {
+                if (n + 1 >= out_cap) break;
+                out_buf[n] = v[n];
+                ++n;
+            }
+            out_buf[n] = '\0';
+            return n > 0;
+        }
+        p += klen;
+    }
+    return false;
+}
+
+static inline bool opd2404_find_int_or_pct_field(const char *report, const char *key, long *out_val) {
+    if (opd2404_find_int_field(report, key, out_val)) return true;
+    if (!report || !key || !out_val) return false;
+    size_t klen = strlen(key);
+    const char *p = report;
+    while ((p = strstr(p, key)) != NULL) {
+        if ((p == report || p[-1] == ' ' || p[-1] == '\n') && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            if (*v < '0' || *v > '9') return false;
+            long val = 0;
+            while (*v >= '0' && *v <= '9') {
+                val = val * 10 + (*v - '0');
+                if (val > 1000000L) return false;
+                ++v;
+            }
+            if (*v == '%' && (v[1] == ' ' || v[1] == '\n' || v[1] == '\0' || v[1] == '\r')) {
+                *out_val = val;
+                return true;
+            }
+            return false;
+        }
+        p += klen;
+    }
+    return false;
+}
 
 static inline bool opd2404_parse_charge_policy_summary(const char *report, PadChargePolicySummary *out) {
     if (!out) return false;
-    out->valid = false;
+    memset(out, 0, sizeof(*out));
     out->limit_pct = -1;
     out->peak_deci_w = -1;
-    out->holding = false;
+    out->last_peak_deci_w = -1;
     if (!report || !*report) return false;
 
     long v = 0;
-    if (opd2404_find_int_field(report, "limit_pct", &v) ||
-        opd2404_find_int_field(report, "limit", &v)) {
+    if (opd2404_find_int_or_pct_field(report, "limit_pct", &v) ||
+        opd2404_find_int_or_pct_field(report, "limit", &v)) {
         if (v >= 60 && v <= 100) {
             out->limit_pct = (int)v;
             out->valid = true;
@@ -686,6 +737,17 @@ static inline bool opd2404_parse_charge_policy_summary(const char *report, PadCh
         (opd2404_find_int_field(report, "bypass", &v) && v != 0) ||
         (opd2404_find_int_field(report, "suspended", &v) && v != 0)) {
         out->holding = true;
+        out->valid = true;
+    }
+
+    char protoBuf[32] = {0};
+    if (opd2404_find_token_field(report, "last_proto", protoBuf, sizeof(protoBuf)) &&
+        strcmp(protoBuf, "none") != 0 && strcmp(protoBuf, "-") != 0) {
+        memcpy(out->last_proto, protoBuf, sizeof(out->last_proto));
+        out->valid = true;
+    }
+    if (opd2404_find_int_field(report, "last_peak_mw", &v) && v > 0 && v <= 200000L) {
+        out->last_peak_deci_w = (int)((v + 50L) / 100L);
         out->valid = true;
     }
     return out->valid;

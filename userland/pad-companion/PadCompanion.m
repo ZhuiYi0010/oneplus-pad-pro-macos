@@ -834,6 +834,23 @@ static NSImage *PadCreateMenuBarIcon(void) {
     NSString *chargerText = PadChargerSummaryText(&bat, &chg);
     if (chargerText) {
         [self.menu addItem:[self disabledInfoItem:chargerText]];
+    } else if (!bat.external_power) {
+        NSString *policyRaw = PadReadSysctlString(OPD2404_SYSCTL_CHARGE_POLICY_STATUS, 1024);
+        PadChargePolicySummary cpHist;
+        if (policyRaw && opd2404_parse_charge_policy_summary(policyRaw.UTF8String, &cpHist) &&
+            (cpHist.last_proto[0] != '\0' || cpHist.last_peak_deci_w > 0)) {
+            NSMutableArray<NSString *> *histParts = [NSMutableArray array];
+            if (cpHist.last_proto[0] != '\0') {
+                [histParts addObject:[NSString stringWithUTF8String:cpHist.last_proto]];
+            }
+            if (cpHist.last_peak_deci_w > 0) {
+                [histParts addObject:[NSString stringWithFormat:PadL(@"峰值 %.1f W", @"Peak %.1f W"),
+                                      cpHist.last_peak_deci_w / 10.0]];
+            }
+            NSString *histText = [NSString stringWithFormat:PadL(@"上次充电：%@", @"Last Charge: %@"),
+                                                            [histParts componentsJoinedByString:@" · "]];
+            [self.menu addItem:[self disabledInfoItem:histText]];
+        }
     }
 
     NSMutableArray<NSString *> *sysParts = [NSMutableArray array];

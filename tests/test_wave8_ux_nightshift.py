@@ -47,6 +47,19 @@ int main(void) {
     assert(opd2404_classify_priv_exec_ex(true, 0, false, true, true, 3800, 3800) == PAD_PRIV_OK);
     assert(opd2404_classify_priv_exec_ex(true, 0, false, true, false, 3800, 0) == PAD_PRIV_VERIFY_READ_FAILED);
     assert(opd2404_classify_priv_exec_ex(true, 0, false, true, true, 3800, 0) == PAD_PRIV_VERIFY_MISMATCH);
+
+    /* Wave 9C：对接 PadSc8547.cpp 拔线充电历史 last_proto / last_peak_mw 与 limit=80% */
+    PadChargePolicySummary cp;
+    assert(opd2404_parse_charge_policy_summary(
+        "charge_policy: limit=80% suspended=1 allow_chg=0 allow_cp=0 tier=1 "
+        "proto=none max_ma=0 max_mw=0 cur_mw=0 peak_mw=0 last_proto=pd_9v last_peak_mw=26400 soc=80 temp_dc=312\n",
+        &cp));
+    assert(cp.valid && cp.limit_pct == 80 && cp.holding == true);
+    assert(strcmp(cp.last_proto, "pd_9v") == 0 && cp.last_peak_deci_w == 264);
+
+    assert(opd2404_parse_charge_policy_summary(
+        "charge_policy: limit=100% suspended=0 last_proto=none last_peak_mw=0\n", &cp));
+    assert(cp.valid && cp.limit_pct == 100 && cp.last_proto[0] == '\0' && cp.last_peak_deci_w == -1);
     return 0;
 }
 '''
@@ -91,6 +104,9 @@ class Wave8UxNightShiftTests(unittest.TestCase):
             "Night Shift:",
             "opd2404_classify_priv_exec_ex",
             "PAD_PRIV_VERIFY_READ_FAILED",
+            "last_proto",
+            "last_peak_deci_w",
+            "上次充电：",
         ):
             self.assertIn(token, src)
 
