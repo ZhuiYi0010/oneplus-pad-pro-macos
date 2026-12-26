@@ -7,7 +7,7 @@
 
 ## v0.6.58
 
-- 全面清零 Round 4 双引擎审查全部 8 项发现（含唯一 P1）：修正 PadDpuColor.inc 夜览硬件矩阵成员访问为 product.m.q[row * 3 + col] 并改用 __int128 保留 Q32.32 64 位定点精度，补齐夜览色温切换主动触发 PCC 硬件矩阵刷新与真实 g++ -std=c++17 编译运行时回归测试；补齐 PadPmicGlink.cpp 电量原始值 <= 10000 上界校验与 PadSc8547.cpp 独立本次/上次充电峰值功率隔离，过滤状态栏冷启 attery 空历史显示。
+- 全面清零 Round 4 双引擎审查全部 8 项发现（含唯一 P1）：修正 PadDpuColor.inc 夜览硬件矩阵成员访问为 product.m.q[row * 3 + col] 并改用 __int128 保留 Q32.32 64 位定点精度，补齐夜览色温切换主动触发 PCC 硬件矩阵刷新与真实 g++ -std=c++17 编译运行时回归测试；补齐 PadPmicGlink.cpp 电量原始值 <= 10000 上界校验与 PadSc8547.cpp 独立本次/上次充电峰值功率隔离，过滤状态栏冷启 `battery` 空历史显示。
 - 完善免电脑自升级与远端 CI 闭环：新增免电脑自升级维护预检与单次交接 CLI 工具 scripts/pad_maint_prepare.py 及 72 KiB 超长行后业务事件恢复行为级单测；打通纯 macOS 已完成布局在向导动作选择与写前预检的升级/重装放行；为 Windows cp1252:strict 与发布构建 CI 补齐 cryptography 依赖，并实现 C11/C++17 全部 17 个 freestanding 头文件完全对称校验及 host-tests.yml 无 BOM 清理。
 ## v0.6.57
 
@@ -15,12 +15,11 @@
 - 深化平板端装机与显示/电源体验：平板 Wi-Fi 装机正式接入 4 路 HTTP Range 并发分块下载与跨会话续传进度透传，打通纯 macOS 首装后 metadata_blank 升级/重装维护入口、install-pending 下只读探测与显式 GPT 修复出口及 USB 末帧 20 秒等待预算；补齐 12.1 英寸 3K 内屏 Display P3 广色域属性发布与拔线后充电协议/峰值功率状态栏历史展示。
 ## v0.6.56
 
-- 落地 Wave 7/8 护眼显示、高速下载与跨平台 CI 防线：新增硬件级夜览（Night Shift）DSPP PCC 暖色温 3x3 增益矩阵（2700K–6500K）与状态栏快捷切换子菜单；新增多路 HTTP Range 并发分块下载器（不支持 Range 自动回退单连接并严格核验 SHA-256）；修复 uild_pad_display.py 120 Hz 空闲刷新率下限解析；闭合关闭快充后电池养护上限仍持续生效（Gemini-R3-01）。
+- 落地 Wave 7/8 护眼显示、高速下载与跨平台 CI 防线：新增硬件级夜览（Night Shift）DSPP PCC 暖色温 3x3 增益矩阵（2700K–6500K）与状态栏快捷切换子菜单；新增多路 HTTP Range 并发分块下载器（不支持 Range 自动回退单连接并严格核验 SHA-256）；修复 `build_pad_display.py` 120 Hz 空闲刷新率下限解析；闭合关闭快充后电池养护上限仍持续生效（Gemini-R3-01）。
 - 强化远端 CI 跨平台门禁：.github/workflows/host-tests.yml 新增 windows-cp1252-smoke 严格窄编码 Job、纳入 pad-diag.sh 语法检查与全部 16 个 freestanding 头文件同翻译单元 -Werror 校验；.github/workflows/build-release.yml 新增发布构建前核心单元测试门禁。
 ## v0.6.55
 
-- 全面闭合 Round 2 双引擎交叉审查全部 P1/P2/P3 项：彻底解耦 
-einstall 与 upgrade 的确认摘要、破坏性确认、根组件上传及账户参数传递；打通纯 macOS 单系统布局的首次安装、原厂备份校验、升级、重装、恢复与混合 GPT 恢复全生命周期；修复 install-pending 与显式恢复/回滚出口耦合；统一主机同设备互斥锁目录；收紧触控长按防误触边界与密码清空/英文时区传递；修正 /Applications/PadCompanion.app 符号链接目标、系统偏好合并列表与按系统版本作用域管理的账户迁移自救守护。
+- 全面闭合 Round 2 双引擎交叉审查全部 P1/P2/P3 项：彻底解耦 `reinstall` 与 upgrade 的确认摘要、破坏性确认、根组件上传及账户参数传递；打通纯 macOS 单系统布局的首次安装、原厂备份校验、升级、重装、恢复与混合 GPT 恢复全生命周期；修复 install-pending 与显式恢复/回滚出口耦合；统一主机同设备互斥锁目录；收紧触控长按防误触边界与密码清空/英文时区传递；修正 /Applications/PadCompanion.app 符号链接目标、系统偏好合并列表与按系统版本作用域管理的账户迁移自救守护。
 - 加固内核与桌面体验闭环：实现手写笔双屏内屏强制绑定与 hw.opd2404_pen_status 状态导出、音频客户端流引用计数与输入环形缓冲上下界及原子快照发布、严格遵守 120 Hz 空闲下限与入笔 120 Hz 升频恢复、区分物理供电与快充协议的 Clamshell 重评估、蓝牙自愈有界等待与防覆盖关闭意图、LPM 跨端完整提交追踪、相机/UVC/手电筒文件锁事务互斥、放大镜组合键断连清理、软键盘焦点查询失败保护、状态栏授权回读校验，以及免 sudo 全链路硬件诊断脚本 pad-diag.sh。
 - 彻底修复 Windows 严格 cp1252 编码输出与 os.sync 平台兼容，隔离宿主 /dev/sda 测试夹具。
 ## v0.6.54
