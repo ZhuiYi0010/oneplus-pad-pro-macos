@@ -104,6 +104,7 @@ kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edg
 chip_id = "6050"
 unique_chip_id = "required"
 owned_memory_size = "0x200000000"
+owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 root_match_volume_uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
 

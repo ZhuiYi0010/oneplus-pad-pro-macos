@@ -225,20 +225,37 @@ def _verify_backup(t, folder, info, current):
 
 
 def _check_versions(*records, require=False):
-    """Boot v4 can omit its OS version. Never invent missing evidence."""
-    majors = set()
+    """Boot v4 can omit its OS version or carry an Android 14+ GKI kernel major under GRF on Android 15/16."""
+    system_majors = set()
+    boot_majors = set()
     for rec in records:
+        is_boot_header = "header_version" in rec
         api = rec.get("android_api") or rec.get("api_level")
         release = rec.get("os_version") or rec.get("android_major")
         if not (api or release):
             continue
-        baseline.check_android_version(dict(android_api=api, os_version=release))
-        if release:
-            majors.add(int(str(release).split(".")[0]))
-        if api and int(api) in (34, 35, 36):
-            majors.add(int(api) - 20)
-    _need(len(majors) <= 1, "Android 系统版本与启动镜像或备份不配套")
-    _need(not require or majors or any(r.get("android_api") for r in records),
+        if is_boot_header:
+            parsed = baseline.android_version_fields({"ro.build.version.sdk": api,
+                                                      "ro.build.version.release": release})
+            major = (int(str(parsed["os_version"]).split(".")[0]) if parsed["os_version"]
+                     else (int(parsed["android_api"]) - 20 if parsed["android_api"] in (34, 35, 36) else None))
+            # SM8650 首发 Shipping API 为 34（Android 14 GKI 6.1 内核），在 ColorOS 15/16 下合法保留 GKI 14+ 启动头
+            _need(major is None or major >= 14, "启动镜像内核代数低于 SM8650 基线（至少需要 Android 14 GKI）")
+            if major is not None:
+                boot_majors.add(major)
+        else:
+            baseline.check_android_version(dict(android_api=api, os_version=release))
+            if release:
+                system_majors.add(int(str(release).split(".")[0]))
+            if api and int(api) in (34, 35, 36):
+                system_majors.add(int(api) - 20)
+    _need(len(system_majors) <= 1, "Android 系统版本与启动镜像或备份不配套")
+    _need(len(boot_majors) <= 1, "Android 系统版本与启动镜像或备份不配套")
+    if system_majors and boot_majors:
+        sys_major = next(iter(system_majors))
+        boot_major = next(iter(boot_majors))
+        _need(14 <= boot_major <= sys_major, "Android 系统版本与启动镜像或备份不配套")
+    _need(not require or system_majors or boot_majors or any(r.get("android_api") for r in records),
           "无法确认 Android 系统版本，请从原厂系统交接版本信息")
 
 

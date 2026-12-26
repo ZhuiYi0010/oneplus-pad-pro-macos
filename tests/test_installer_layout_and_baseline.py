@@ -168,6 +168,19 @@ class BaselineTest(unittest.TestCase):
             package = b.inspect_stock_package(path)
             self.assertEqual(b.evaluate_baseline_and_downgrade(DEVICE, package).status, "READY")
 
+        # 验证一加官方固件常见的重复同值 AVB 属性与 SM8650 GKI 2.0 (Android 14 boot + Android 15 system) 组合
+        from installer import executor as ex
+        dup_boot = boot_hook.seal_boot_image(b"ANDROID!" + bytes(4088), 65536, {
+            "props": {"com.android.build.boot.os_version": "14",
+                      "com.android.build.boot.security_patch": "2026-01-01"}
+        })
+        ex.verify_install_boot(dict(android_api=35, os_version="15"), dup_boot)
+        with self.assertRaisesRegex(ValueError, "不配套|低于"):
+            bad_gki = boot_hook.seal_boot_image(b"ANDROID!" + bytes(4088), 65536, {
+                "props": {"com.android.build.boot.os_version": "16"}
+            })
+            ex.verify_install_boot(dict(android_api=35, os_version="15"), bad_gki)
+
     def test_payload(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "payload.bin"

@@ -455,6 +455,23 @@ class StrictRecheckRegressionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "空洞"):
                 assemble._apply_live_memory_envelope(bytearray(base_adt), nodes[("chosen",)][3], require_hw=True)
 
+        # 4b) 真机 16 GB SM8650 高地址 14.00 GiB 窗口含 170 MiB 原厂固件预留间隙（13.83 GiB 实际物理容量）必须通过
+        real_16g_reg = b"".join(struct.pack(">QQ", b, s) for b, s in (
+            (0x816e0000, 0x320000),
+            (0x84a00000, 0x7b600000),
+            (0x880000000, 0x2f700000),
+            (0x8b0000000, 0x5f00000),
+            (0x8c0000000, 0x140000000),
+            (0xa00000000, 0x200000000),
+        ))
+        real_16g_fdt = self.base / "real_16g_sm8650.dtb"
+        real_16g_fdt.write_bytes(_make_fdt([("memory@80000000", {"device_type": b"memory\0", "reg": real_16g_reg})]))
+        real_adt = bytearray(base_adt)
+        with patch.dict("os.environ", {"CAIHONG_LIVE_FDT_PATH": str(real_16g_fdt)}):
+            assemble._apply_live_memory_envelope(real_adt, nodes[("chosen",)][3], require_hw=True)
+        self.assertEqual(struct.unpack_from("<Q", real_adt, nodes[("chosen",)][3]["darwinboot-memory-size"][0])[0],
+                         14 * GIB)
+
         # 5) 升级时旧 ADT 损坏或全零 unique-chip-id 必须显式报错，禁止静默换身份
         corrupt_adt = self.base / "corrupt_old.adt"
         corrupt_adt.write_bytes(b"NOT_AN_ADT")

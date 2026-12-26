@@ -428,7 +428,7 @@ def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int]:
 
 
 def memory_envelope(banks, *, require_hw=True):
-    """Validate the exact DDR window used by both online shrink and DarwinBoot."""
+    """Validate the DDR window used by online shrink and DarwinBoot (with excluded carveout slots)."""
     upper_segments = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
     if not upper_segments:
         if require_hw:
@@ -442,13 +442,28 @@ def memory_envelope(banks, *, require_hw=True):
     upper_start = min(seg[0] for seg in upper_segments)
     high = max(seg[1] for seg in upper_segments)
     window = high - upper_start
-    # The low bank may be remapped far below the upper bank on SM8650.
-    # Only the high run is allocated contiguously by DarwinBoot.
-    if window != upper_ram:
+    # SM8650 原厂固件在高地址 DDR 窗口内保留约 170 MiB 系统预留区（如 14.00 GiB 跨度中 13.83 GiB 可用），
+    # DarwinBoot 通过 /chosen/darwinboot-memory-excluded（64 槽位）自动排除间隙与固件占用页；
+    # 仍严格校验间隙总大小（<= 1 GiB）、间隙段数（<= 32）及首段连续头部满足内核装载与页表预留要求。
+    holes = [
+        upper_segments[idx][0] - upper_segments[idx - 1][1]
+        for idx in range(1, len(upper_segments))
+        if upper_segments[idx][0] > upper_segments[idx - 1][1]
+    ]
+    hole_bytes = window - upper_ram
+    if hole_bytes < 0 or hole_bytes > (1 << 30) or len(holes) > 32:
         raise ValueError(
             f"本机高地址物理内存窗口跨度 ({window / (1 << 30):.2f} GiB) 与实际物理容量 "
             f"({upper_ram / (1 << 30):.2f} GiB) 存在异常空洞，无法安全生成连续 DarwinBoot 窗口"
         )
+    if holes and require_hw:
+        first_run = upper_segments[0][1] - upper_segments[0][0]
+        min_head_bytes = max(window // 64, 32 << 20) + (256 << 20)
+        if first_run < min_head_bytes:
+            raise ValueError(
+                f"本机高地址首段连续物理内存 ({first_run / (1 << 20):.1f} MiB) 小于 DarwinBoot 头部预留要求 "
+                f"({min_head_bytes / (1 << 20):.1f} MiB)"
+            )
     if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
         raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
     if require_hw and (upper_start & 0x1FFFFF or high - low >= 1 << 64):

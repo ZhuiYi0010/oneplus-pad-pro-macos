@@ -319,7 +319,8 @@ def parse_vbmeta(data):
                 raise ValueError("AVB 属性长度错误")
             key = data[pos+16:mid].decode()
             val = data[mid+1:stop].decode()
-            if key in props or "\0" in key or "\0" in val:
+            # 一加原厂 avbtool 镜像可能写入键值完全一致的重复属性条目，仅在同键不同值或含非法字符时拒绝
+            if (key in props and props[key] != val) or "\0" in key or "\0" in val:
                 raise ValueError("AVB 属性无效或重复")
             props[key] = val
         pos += size
@@ -456,6 +457,11 @@ def inspect_stock_package(path):
         props.update(meta.get("properties", {}))
 
     def get_version(key):
+        order = ("vbmeta_system", "vbmeta", "vbmeta_vendor", "boot", "init_boot", "vendor_boot")
+        for part_name in order:
+            meta = parsed.get(part_name)
+            if meta and meta.get(key):
+                return meta[key]
         return next((m[key] for m in parsed.values() if m.get(key)), None)
 
     return PackageInspection(tuple(sorted(files)), main.get("rollback_index"),
