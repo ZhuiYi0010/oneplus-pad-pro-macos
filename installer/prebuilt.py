@@ -1090,7 +1090,8 @@ def download_file_parallel(
 
 def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BASE,
                      assets=None, proxy=None, timeout=60, progress_cb=None,
-                     parallel_workers=1):
+                     parallel_workers=1, parallel_chunk_bytes=4 << 20,
+                     parallel_min_bytes=8 << 20):
     from .apple_inputs import build_url_opener, record_http_date_header
 
     root = Path(cache_dir)
@@ -1140,6 +1141,8 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                 size=size,
                 opener=opener,
                 workers=parallel_workers,
+                chunk_bytes=parallel_chunk_bytes,
+                min_parallel_bytes=parallel_min_bytes,
                 timeout=timeout,
                 progress_cb=progress_cb,
             )

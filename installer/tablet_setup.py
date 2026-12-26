@@ -5,6 +5,7 @@ import atexit
 import argparse
 from contextlib import ExitStack, closing, contextmanager, suppress
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -466,16 +467,25 @@ def plan_install_layout(table, data_gib=None, android_gib=None, *, pure_macos=Fa
     return layout.plan_layout(table, macos_gib=total, android_gib=android_gib).gpt
 
 
+def is_pure_macos_layout(table) -> bool:
+    """判断已安装的双系统 GPT 是否为纯 macOS 单系统布局（4 GiB Android 占位）。"""
+    try:
+        return (layout.detect_layout(table) == "installed_v2"
+                and table.by_name("unixnu-boot").first_lba == layout.pure_macos_esp_lba(table))
+    except (KeyError, ValueError):
+        return False
+
+
 def checked_layout(info, table, action, data_gib=None, android_gib=None, *, pure_macos=False):
     detected = layout.detect_layout(table)
-    allow_blank_restore = bool(
-        action == "restore"
-        and detected == "installed_v2"
+    allow_blank_metadata = bool(
+        detected == "installed_v2"
         and isinstance(info, dict)
         and info.get("ota_unknown_reason") == "metadata_blank"
         and not info.get("ota_snapshot_pending")
+        and (action == "restore" or (action in ("upgrade", "reinstall") and is_pure_macos_layout(table)))
     )
-    executor._preflight(info, allow_erased_metadata=allow_blank_restore)
+    executor._preflight(info, allow_erased_metadata=allow_blank_metadata)
     if action not in ACTIONS:
         raise ValueError("未知操作")
     if pure_macos:
@@ -606,6 +616,7 @@ def recover_install_gpt(expected):
             raise ValueError("确认期间新装检查点发生变化")
         disk.require_recovery()
         (RUN / boot_slot.RELOCK).touch(exist_ok=False)
+        repaired = False
         try:
             _run("blockdev", "--setrw", DISK)
             live = disk.query()
@@ -613,13 +624,15 @@ def recover_install_gpt(expected):
             if live["serial"] != record["serial"]:
                 raise ValueError("提交前设备发生变化")
             executor._apply(disk, before, target, mixed_only=True)
+            repaired = True
         finally:
             _sync_fs()
             _run("blockdev", "--setro", DISK)
             if _run("blockdev", "--getro", DISK) != "1":
                 raise RuntimeError("修复后磁盘只读锁回读失败")
             (RUN / boot_slot.RELOCK).unlink()
-            boot_slot.clear_install_pending(root=RUN)
+            if repaired:
+                boot_slot.clear_install_pending(root=RUN)
 
 
 def _verify_esp_backup(node, folder, slot):
@@ -2337,6 +2350,11 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
         if action != "restore":
             downloads = {}
             total = None
+            resumed_bytes = sum(
+                p.stat().st_size
+                for p in runtime.release.glob("*.partial")
+                if p.is_file() and not p.is_symlink()
+            )
 
             def release_progress(name, done, size):
                 nonlocal total
@@ -2347,11 +2365,29 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
                     total = sum(entry["size"] for entry in manifest["archives"].values())
                     total += manifest.get("installer", {}).get("size", 0)
                 downloads[name] = done
-                progress(0, sum(downloads.values()), total)
+                done_sum = sum(downloads.values())
+                if resumed_bytes > 0:
+                    try:
+                        progress(0, done_sum, total, resumed=min(resumed_bytes, done_sum))
+                    except TypeError:
+                        progress(0, done_sum, total)
+                else:
+                    progress(0, done_sum, total)
 
-            prebuilt.download_release(runtime.release, version=params["version"],
-                                      release_base=params.get("release_base", prebuilt.DEFAULT_RELEASE_BASE),
-                                      proxy=proxy, progress_cb=release_progress if progress else None)
+            dl_kwargs = dict(
+                version=params["version"],
+                release_base=params.get("release_base", prebuilt.DEFAULT_RELEASE_BASE),
+                proxy=proxy,
+                progress_cb=release_progress if progress else None,
+            )
+            try:
+                sig = inspect.signature(prebuilt.download_release).parameters
+                if ("parallel_workers" in sig
+                        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.values())):
+                    dl_kwargs["parallel_workers"] = int(params.get("parallel_workers", 4))
+            except (TypeError, ValueError):
+                pass
+            prebuilt.download_release(runtime.release, **dl_kwargs)
             runtime.preflight_release_and_environment(check_boot_inputs=False)
             if progress:
                 progress(1)

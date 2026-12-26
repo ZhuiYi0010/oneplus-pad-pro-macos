@@ -316,7 +316,7 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
                     ack(f"OK {expected_seq}")
                 expected_seq += 1
             for _ in range(SERIAL_ARQ_RETRIES + 1):
-                end_hdr = _read_line_with_timeout(reader, max_len=128, timeout=min(15.0, idle_timeout))
+                end_hdr = _read_line_with_timeout(reader, max_len=128, timeout=min(20.0, idle_timeout))
                 if end_hdr == f"UEND {expected_seq}":
                     break
                 parts = end_hdr.split()

@@ -163,24 +163,39 @@ class WizardController:
                 self.show("host_usb", status="connected")
             return self.screen == "host_usb"
 
+    def _is_pure_macos_installed(self, info=None):
+        data = self.info if info is None else info
+        if not isinstance(data, dict) or data.get("layout") != "installed_v2":
+            return False
+        if data.get("pure_macos_layout"):
+            return True
+        agib = data.get("android_gib")
+        return isinstance(agib, int) and 0 < agib <= layout.MIN_PURE_MACOS_ANDROID_GIB
+
     def welcome(self):
-        tablet_setup.boot_slot.check_restart(tablet_setup.RUN)
+        tablet_setup.boot_slot.check_restart(tablet_setup.RUN, allow_install_pending=True)
         self.info = info = self.device_info()
         self.kind = info["layout"]
         installed = self.kind == "installed_v2"
+        pure_blank_ok = bool(
+            self._is_pure_macos_installed(info)
+            and info.get("ota_unknown_reason") == "metadata_blank"
+            and not info.get("ota_snapshot_pending")
+        )
         ota_blocked_welcome = bool(
             info.get("ota_snapshot_pending")
             or (info.get("ota_snapshot_unknown") and not (installed and info.get("ota_unknown_reason") == "metadata_blank"))
         )
+        ota_blocks_maint = bool(info.get("ota_snapshot_unknown") and not pure_blank_ok)
         self.show("welcome", model=info["model"], ram_gb=info["ram_gib"],
                   disk_gb=round(info["total_sectors"] * layout.SECTOR / 10**9),
                   battery=info.get("battery_percent") or 0, charging=int(info["charging"]),
                   unlocked=int(info["unlocked"]), layout=self.kind,
                   slot=info.get("current_slot") or "",
                   ota_snapshot=int(ota_blocked_welcome),
-                  can_upgrade=int(installed and not info.get("ota_snapshot_unknown")
+                  can_upgrade=int(installed and not ota_blocks_maint
                                   and not info.get("restore_gpt_pending") and not info.get("install_unverified")),
-                  can_reinstall=int(installed and not info.get("ota_snapshot_unknown")
+                  can_reinstall=int(installed and not ota_blocks_maint
                                     and not info.get("restore_gpt_pending") and not info.get("install_unverified")),
                   install_unverified=int(bool(info.get("install_unverified"))),
                   can_restore=int(installed),
@@ -385,7 +400,7 @@ class WizardController:
         self.language = settings["language"]
         self.time_zone = settings["time_zone"]
 
-    def progress(self, step, done=0, total=0):
+    def progress(self, step, done=0, total=0, *, resumed=0):
         # 预编译包和 IPSW 各按清单内的字节数加权，保留最后一段给写入和回读。
         now = self.clock()
         if step != self.step:
@@ -397,13 +412,21 @@ class WizardController:
         percent = weights[step]
         if total:
             percent += (min(99, weights[step + 1]) - percent) * min(total, done) // total
-        rate = done / max(0.001, now - self.started)
+        resumed_clamped = max(0, min(done, int(resumed or 0)))
+        effective_done = max(0, done - resumed_clamped) if resumed_clamped > 0 else done
+        rate = effective_done / max(0.001, now - self.started)
         self.show("progress", action=self.action, percent=percent, step_index=min(step, 4),
                   eta_s=math.ceil(max(0, total - done) / rate) if rate else 0,
-                  rate_mbps=round(rate / 10**6))
+                  rate_mbps=round(rate / 10**6),
+                  done_bytes=done, total_bytes=total, resumed_bytes=resumed_clamped)
 
     def apply(self):
-        if self._ota_blocked(allow_blank_restore=(self.action == "restore" and self.kind == "installed_v2")):
+        allow_blank = bool(
+            getattr(self, "kind", None) == "installed_v2"
+            and (self.action == "restore"
+                 or (self.action in ("upgrade", "reinstall") and self._is_pure_macos_installed()))
+        )
+        if self._ota_blocked(allow_blank_restore=allow_blank):
             return
         if self.action == "recover-gpt":
             if self.kind != "install_pending":
