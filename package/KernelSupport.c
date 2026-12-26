@@ -1269,6 +1269,22 @@ pad_panel_cabc SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_cabc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_panel_cabc, "I", "CSOT CABC (0 off, 1 UI, 2 still, 3 video)");
 
+int opd2404_night_shift_kelvin = 0;
+
+static int
+pad_night_shift_kelvin SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (value != 0 && (value < 2700 || value > 6500)) return EINVAL;
+    __atomic_store_n(&opd2404_night_shift_kelvin, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_night_shift_kelvin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_night_shift_kelvin, "I", "OPD2404 hardware Night Shift color temperature (0=off, 2700-6500K)");
+
 static int
 pad_dpu_writeback SYSCTL_HANDLER_ARGS
 {

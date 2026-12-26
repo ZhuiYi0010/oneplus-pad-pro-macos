@@ -241,7 +241,25 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
             s->chg.qcRequestedMv = 5000u;
             s->fastPollNeeded = true;
         }
-        if (s->weSuspendedCharger) {
+        /* Gemini-R3-01: 关闭快充（fastchg_enable=0）时仍需照常评估电池养护上限（charge_limit_pct） */
+        const bool tempOkOff = (valid & (1u << Temperature)) && v[Temperature] >= -4000 && v[Temperature] <= 12000;
+        const int tempDeciOff = tempOkOff ? static_cast<int>(v[Temperature] / 10) : 250;
+        const int socPctOff = (valid & (1u << Capacity)) ? static_cast<int>(v[Capacity]) : -1;
+        const int32_t vbusUvOff = (valid & (1u << UsbVoltage)) ? v[UsbVoltage] : 0;
+        const uint32_t vbusMvOff = vbusUvOff > 0 ? static_cast<uint32_t>(vbusUvOff / 1000) : 5000u;
+        const uint32_t ibusMaOff = ((valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0)
+            ? static_cast<uint32_t>(v[UsbCurrent] / 1000) : 0u;
+        const bool limitAllowOff = (&opd2404_sc8547_eval_policy != nullptr)
+            ? opd2404_sc8547_eval_policy(socPctOff, tempDeciOff, 1u, vbusMvOff, ibusMaOff)
+            : true;
+        if (!limitAllowOff) {
+            if (!(valid & (1u << ChargerEnabled)) || v[ChargerEnabled] != 0) {
+                enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);
+                s->weSuspendedCharger = true;
+            }
+            s->chg.targetIclUa = 500000u;
+            s->chg.targetFccUa = 0u;
+        } else if (s->weSuspendedCharger) {
             enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 1u);
             s->weSuspendedCharger = false;
             s->chg.thermalSuspended = 0;
