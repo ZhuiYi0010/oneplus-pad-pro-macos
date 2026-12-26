@@ -2,6 +2,7 @@
 """可复现的板级预构建包、发布清单与本地合规检查。"""
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -943,8 +945,152 @@ def _build_github_api_opener(proxy=None):
     )
 
 
+def download_file_parallel(
+    url: str,
+    dest: str | Path,
+    *,
+    digest: str,
+    size: int | None = None,
+    opener=None,
+    proxy: str | None = None,
+    workers: int = 4,
+    chunk_bytes: int = 4 << 20,
+    min_parallel_bytes: int = 8 << 20,
+    timeout: int = 60,
+    progress_cb=None,
+    extra_headers: dict[str, str] | None = None,
+) -> Path:
+    """多路 HTTP Range 并发分块下载器，服务端不支持 Range 或文件较小时自动回退单连接流式下载。"""
+    from .apple_inputs import build_url_opener, record_http_date_header
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("下载地址必须使用 HTTP(S)")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest.lower()):
+        raise ValueError("缺少有效的 64 位 SHA-256 期望摘要")
+    digest = digest.lower()
+    if size is not None and (type(size) is not int or size <= 0):
+        raise ValueError("声明文件大小无效")
+    dest_path = Path(dest)
+    partial = dest_path.with_name(dest_path.name + ".partial")
+    if dest_path.is_symlink() or partial.is_symlink() or (partial.exists() and partial.stat().st_nlink > 1):
+        raise ValueError("下载目标禁止链接")
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if dest_path.is_file() and file_sha256(dest_path) == digest and (size is None or dest_path.stat().st_size == size):
+        return dest_path
+
+    active_opener = opener if opener is not None else build_url_opener(proxy)
+    base_headers = {"Accept-Encoding": "identity", "User-Agent": "oneplus-pad-pro-macos"}
+    if extra_headers:
+        base_headers.update(extra_headers)
+
+    def _stream_single() -> Path:
+        req = urllib.request.Request(url, headers=dict(base_headers))
+        done = 0
+        with active_opener.open(req, timeout=timeout) as reply:
+            record_http_date_header(reply.headers.get("Date"))
+            if reply.status != 200:
+                raise ValueError(f"下载响应无效: HTTP {reply.status}")
+            limit = size
+            with partial.open("wb") as stream:
+                while block := reply.read(1 << 20):
+                    done += len(block)
+                    if limit is not None and done > limit:
+                        raise ValueError(f"{dest_path.name} 超过清单大小")
+                    stream.write(block)
+                    if progress_cb:
+                        progress_cb(dest_path.name, done, limit)
+        if size is not None and done != size:
+            raise ValueError(f"{dest_path.name} 下载不完整")
+        if file_sha256(partial) != digest:
+            partial.unlink(missing_ok=True)
+            raise ValueError(f"{dest_path.name} SHA-256 校验失败")
+        partial.replace(dest_path)
+        return dest_path
+
+    effective_workers = max(1, int(workers))
+    if effective_workers <= 1:
+        return _stream_single()
+
+    total_size = size
+    accepts_ranges = False
+    try:
+        head_req = urllib.request.Request(url, headers=dict(base_headers), method="HEAD")
+        with active_opener.open(head_req, timeout=timeout) as head_resp:
+            record_http_date_header(head_resp.headers.get("Date"))
+            accept_hdr = (head_resp.headers.get("Accept-Ranges") or "").lower()
+            cl_hdr = (head_resp.headers.get("Content-Length") or "").strip()
+            if "bytes" in accept_hdr and cl_hdr.isdecimal():
+                probed_size = int(cl_hdr)
+                if size is None or probed_size == size:
+                    total_size = probed_size
+                    accepts_ranges = probed_size >= max(1, int(min_parallel_bytes))
+    except (OSError, ValueError, urllib.error.URLError):
+        accepts_ranges = False
+
+    if not accepts_ranges or total_size is None or total_size <= 0:
+        return _stream_single()
+
+    step = max(64 << 10, int(chunk_bytes))
+    ranges = [(start, min(total_size - 1, start + step - 1)) for start in range(0, total_size, step)]
+    if len(ranges) <= 1:
+        return _stream_single()
+
+    with partial.open("wb") as init_f:
+        init_f.truncate(total_size)
+
+    lock = threading.Lock()
+    done_total = 0
+
+    def _download_range(span: tuple[int, int]) -> None:
+        nonlocal done_total
+        start, end = span
+        expected_len = end - start + 1
+        hdrs = dict(base_headers)
+        hdrs["Range"] = f"bytes={start}-{end}"
+        req = urllib.request.Request(url, headers=hdrs)
+        with active_opener.open(req, timeout=timeout) as reply:
+            record_http_date_header(reply.headers.get("Date"))
+            if reply.status != 206:
+                raise ValueError(f"并发分块下载未返回 206: HTTP {reply.status}")
+            want_cr = f"bytes {start}-{end}/{total_size}"
+            if reply.headers.get("Content-Range") != want_cr:
+                raise ValueError(f"并发分块 Content-Range 不匹配: {reply.headers.get('Content-Range')!r}")
+            buf = bytearray()
+            while block := reply.read(min(256 << 10, expected_len - len(buf) + 1)):
+                buf.extend(block)
+                if len(buf) > expected_len:
+                    raise ValueError(f"{dest_path.name} 分块返回超长")
+            if len(buf) != expected_len:
+                raise ValueError(f"{dest_path.name} 分块长度不完整")
+        with lock:
+            with partial.open("r+b") as out_f:
+                out_f.seek(start)
+                out_f.write(buf)
+            done_total += expected_len
+            if progress_cb:
+                progress_cb(dest_path.name, done_total, total_size)
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(effective_workers, len(ranges))) as pool:
+            list(pool.map(_download_range, ranges))
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+
+    if partial.stat().st_size != total_size:
+        partial.unlink(missing_ok=True)
+        raise ValueError(f"{dest_path.name} 并发下载总长度不符")
+    if file_sha256(partial) != digest:
+        partial.unlink(missing_ok=True)
+        raise ValueError(f"{dest_path.name} SHA-256 校验失败")
+    partial.replace(dest_path)
+    return dest_path
+
+
 def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BASE,
-                     assets=None, proxy=None, timeout=60, progress_cb=None):
+                     assets=None, proxy=None, timeout=60, progress_cb=None,
+                     parallel_workers=1):
     from .apple_inputs import build_url_opener, record_http_date_header
 
     root = Path(cache_dir)
@@ -986,6 +1132,17 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                 partial.replace(dest)
                 return dest
             offset = 0
+        if offset == 0 and parallel_workers > 1 and size is not None and api_assets is None:
+            return download_file_parallel(
+                base + name,
+                dest,
+                digest=digest,
+                size=size,
+                opener=opener,
+                workers=parallel_workers,
+                timeout=timeout,
+                progress_cb=progress_cb,
+            )
         extra = {"Range": f"bytes={offset}-"} if offset else None
         with opener.open(make_request(name, extra), timeout=timeout) as reply:
             record_http_date_header(reply.headers.get("Date"))

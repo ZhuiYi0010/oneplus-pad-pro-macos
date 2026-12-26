@@ -726,7 +726,8 @@ def main():
             'const int autoMode=__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);\n'
             '        if(fixed || locked==1 || !autoMode || __atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE)!=120)'
             '{words[2]=interval;words[3]=machTime;}\n'
-            '        else {const unsigned minHz=__atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED)==60 ? 60u : 30u;\n'
+            '        else {const int rawMinHz=__atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED);\n'
+            '            const unsigned minHz=(rawMinHz>=120) ? 120u : (rawMinHz==60 ? 60u : 30u);\n'
             '            const uint64_t maxInt=(1ull<<32)/minHz; uint64_t maxMach=0;\n'
             '            nanoseconds_to_absolutetime(maxInt*1000000000ull>>32,&maxMach);\n'
             '            words[2]=maxInt; words[3]=maxMach;}')
