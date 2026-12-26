@@ -12,6 +12,7 @@ struct PadColor {
     uint32_t hsicPacked;
     uint32_t igcMode;      // 0=off, 1=identity, 2=gamma2, 3=qdcm_std, 4=qdcm_hdr
     uint32_t gamutMode;    // 0=off, 1=identity, 2=warm, 3=qdcm_std, 4=qdcm_hdr
+    int lastAppliedNightShiftKelvin;
     bool saved, gc, pcc, dirty, autoDitherActive, igcManual, gamutManual;
     IOMemoryMap *regDmaMap;
     volatile uint32_t *regDma;
@@ -473,7 +474,10 @@ bool padRestoreColor(bool handoff=false) {
         if (s.igcMode) ok &= (padSetIgcInternal(s.igcMode, s.igcManual) == kIOReturnSuccess);
         if (s.gamutMode) ok &= (padSetGamutInternal(s.gamutMode, s.gamutManual) == kIOReturnSuccess);
     }
-    if (ok) s.dirty = false;
+    if (ok) {
+        s.dirty = false;
+        s.lastAppliedNightShiftKelvin = -1;
+    }
     return ok;
 }
 enum PadColorOp { PadReadGC, PadWriteGC, PadReadPCC, PadWritePCC, PadSwapPCC };
@@ -534,14 +538,15 @@ IOReturn padColorChange(const PadColorRequest &req) {
             m.offset[0] = m.offset[1] = m.offset[2] = 0;
         }
     }
-    if (!s.dirty && swap && !memcmp(&s.swap,&m,sizeof(m))) return kIOReturnSuccess;
+    const int nsKelvin = (&opd2404_night_shift_kelvin != nullptr)
+        ? __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE) : 0;
+    const bool nsChanged = (s.lastAppliedNightShiftKelvin != nsKelvin);
+    if (!s.dirty && !nsChanged && swap && !memcmp(&s.swap,&m,sizeof(m))) return kIOReturnSuccess;
     pad_dpu::AffineMatrix product{};
     if (!pad_dpu::combineAffine(swap ? m : s.swap, swap ? s.base : m, product)) {
         ++padColorDiag.denied;
         return kIOReturnUnsupported;
     }
-    const int nsKelvin = (&opd2404_night_shift_kelvin != nullptr)
-        ? __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE) : 0;
     if (nsKelvin != 0) {
         const PadNightShiftGain ns = opd2404_night_shift_compute(nsKelvin);
         if (ns.active) {
@@ -560,11 +565,12 @@ IOReturn padColorChange(const PadColorRequest &req) {
         }
     }
     const bool use = !pad_dpu::isUnityAffine(product);
-    if (s.dirty || memcmp(&product,&s.applied,sizeof(product))) {
+    if (s.dirty || nsChanged || memcmp(&product,&s.applied,sizeof(product))) {
         const auto rc=padColorApply(16u,nullptr,&product,false,use);
         if (rc!=kIOReturnSuccess) return rc;
     }
     s.applied=product;
+    s.lastAppliedNightShiftKelvin = nsKelvin;
     s.pcc=use;
     if (swap) s.swap=m;
     else { s.base=m; s.location=req.location; }

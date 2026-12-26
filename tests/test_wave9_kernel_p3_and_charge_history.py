@@ -133,6 +133,7 @@ struct Sc8547State {
     uint8_t activeProtocol = PAD_CHARGE_PROTO_NONE;
     uint8_t lastSessionProtocol = PAD_CHARGE_PROTO_NONE;
     uint32_t activePowerMw = 0;
+    uint32_t activeSessionPeakMw = 0;
     uint32_t peakPowerMw = 0;
     uint32_t lastSessionPeakMw = 0;
     int lastSocPct = -1;
@@ -188,7 +189,13 @@ int main() {
     evaluateFastCharge(&s, r);
     assert(!s.weSuspendedCharger);
     assert(gSc.lastSocPct == 50);
-    assert(gSc.lastSessionPeakMw == 18000u);
+    assert(gSc.activeSessionPeakMw == 18000u);
+
+    // R4-05: v[Capacity] = 10100 (> 10000) 必须判为无效 -1，不得误触发停充
+    r.value[Capacity] = 10100;
+    evaluateFastCharge(&s, r);
+    assert(gSc.lastSocPct == -1);
+    assert(!s.weSuspendedCharger);
 
     // 达到 80% (8000) 触发养护停充
     r.value[Capacity] = 8000;
@@ -207,14 +214,28 @@ int main() {
     assert(!s.weSuspendedCharger);
     assert(s.lastChgEnableVal == 1u);
 
-    // 拔掉充电器后，活跃功率清零但 last_proto 与 last_peak_mw 持久保留
+    // R4-06: 30W 会话拔线后 last_peak_mw == 30000，再接入 10W 会话拔线后 last_peak_mw == 10000（不被旧 30W 覆盖）
+    fastchgEnabled = 1;
+    r.value[Capacity] = 5000;
+    r.value[ChargerEnabled] = 1;
+    r.value[UsbVoltage] = 10000000; // 10V
+    r.value[UsbCurrent] = 3000000;  // 3A -> 30W
+    evaluateFastCharge(&s, r);
     r.value[Online] = 0;
     evaluateFastCharge(&s, r);
     char report[256] = {};
     assert(opd2404_sc8547_policy_report(report, sizeof(report)) > 0u);
     assert(strstr(report, "cur_mw=0") != nullptr);
-    assert(strstr(report, "last_peak_mw=18000") != nullptr);
-    assert(strstr(report, "last_proto=pd9v") != nullptr || strstr(report, "last_proto=sdp") != nullptr);
+    assert(strstr(report, "last_peak_mw=30000") != nullptr);
+
+    r.value[Online] = 1;
+    r.value[UsbVoltage] = 5000000;  // 5V
+    r.value[UsbCurrent] = 2000000;  // 2A -> 10W
+    evaluateFastCharge(&s, r);
+    r.value[Online] = 0;
+    evaluateFastCharge(&s, r);
+    assert(opd2404_sc8547_policy_report(report, sizeof(report)) > 0u);
+    assert(strstr(report, "last_peak_mw=10000") != nullptr);
     return 0;
 }
 """

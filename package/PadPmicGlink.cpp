@@ -220,7 +220,7 @@ bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t value) {
 void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     const uint32_t valid = r.valid;
     const int32_t *v = r.value;
-    const int socPct = ((valid & (1u << Capacity)) && v[Capacity] >= 0)
+    const int socPct = ((valid & (1u << Capacity)) && v[Capacity] >= 0 && v[Capacity] <= 10000)
         ? static_cast<int>((v[Capacity] + 50) / 100) : -1;
     const bool enabled = __atomic_load_n(&fastchgEnabled, __ATOMIC_ACQUIRE) != 0;
     s->chg.fastchgEnabled = enabled ? 1u : 0u;

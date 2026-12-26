@@ -83,10 +83,15 @@ int main(void) {
         self.assertIn("opd2404_night_shift_compute(nsKelvin)", color)
         self.assertIn("product.m.q[idx]", color)
         self.assertIn("OPD2404_NIGHT_SHIFT_Q12_ONE", color)
+        # R4-04: 跟踪上次下发硬件的夜览色温，色温变更时跳过早退并强制刷新 PCC
+        self.assertIn("int lastAppliedNightShiftKelvin;", color)
+        self.assertIn("const bool nsChanged = (s.lastAppliedNightShiftKelvin != nsKelvin);", color)
+        self.assertIn("if (!s.dirty && !nsChanged && swap && !memcmp(&s.swap,&m,sizeof(m))) return kIOReturnSuccess;", color)
+        self.assertIn("s.lastAppliedNightShiftKelvin = nsKelvin;", color)
 
         if CXX:
             ns_block = color[
-                color.index("const int nsKelvin ="):
+                color.index("if (nsKelvin != 0) {"):
                 color.index("const bool use = !pad_dpu::isUnityAffine(product);")
             ]
             harness = (
@@ -98,8 +103,8 @@ int main(void) {
 
 extern "C" { int opd2404_night_shift_kelvin = 0; }
 
-static pad_dpu::AffineMatrix apply_ns(pad_dpu::AffineMatrix product, int kelvin) {
-    opd2404_night_shift_kelvin = kelvin;
+static pad_dpu::AffineMatrix apply_ns(pad_dpu::AffineMatrix product, int nsKelvin) {
+    opd2404_night_shift_kelvin = nsKelvin;
 """
                 + ns_block
                 + r"""

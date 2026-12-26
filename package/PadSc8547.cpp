@@ -59,6 +59,7 @@ struct Sc8547State {
     uint8_t activeProtocol = PAD_CHARGE_PROTO_NONE;
     uint8_t lastSessionProtocol = PAD_CHARGE_PROTO_NONE;
     uint32_t activePowerMw = 0;
+    uint32_t activeSessionPeakMw = 0;
     uint32_t peakPowerMw = 0;
     uint32_t lastSessionPeakMw = 0;
     int lastSocPct = -1;
@@ -299,15 +300,10 @@ extern "C" bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t pr
         &gSc.limitState, socPct, limitPct, tempDeciC, protocol, vbusMv, dualCpReady);
     const uint32_t curPowerMw = static_cast<uint32_t>((static_cast<uint64_t>(vbusMv) * ibusMa) / 1000ULL);
     gSc.activePowerMw = curPowerMw;
-    if (curPowerMw > gSc.peakPowerMw) {
-        gSc.peakPowerMw = curPowerMw;
+    if (curPowerMw > gSc.activeSessionPeakMw) {
+        gSc.activeSessionPeakMw = curPowerMw;
     }
-    if (protocol != PAD_CHARGE_PROTO_NONE) {
-        gSc.lastSessionProtocol = protocol;
-        if (curPowerMw > gSc.lastSessionPeakMw) {
-            gSc.lastSessionPeakMw = curPowerMw;
-        }
-    }
+    gSc.peakPowerMw = gSc.activeSessionPeakMw;
     const bool allowCharging = gSc.lastPolicy.allow_charging;
     if (l) IOLockUnlock(l);
     return allowCharging;
@@ -317,14 +313,13 @@ extern "C" void opd2404_sc8547_on_unplug(int socPct, int tempDeciC)
 {
     IOLock *l = __atomic_load_n(&gSc.lock, __ATOMIC_ACQUIRE);
     if (l) IOLockLock(l);
-    if (gSc.activeProtocol != PAD_CHARGE_PROTO_NONE) {
+    if (gSc.activeProtocol != PAD_CHARGE_PROTO_NONE || gSc.activeSessionPeakMw > 0u) {
         gSc.lastSessionProtocol = gSc.activeProtocol;
-    }
-    if (gSc.peakPowerMw > gSc.lastSessionPeakMw) {
-        gSc.lastSessionPeakMw = gSc.peakPowerMw;
+        gSc.lastSessionPeakMw = gSc.activeSessionPeakMw;
     }
     gSc.activeProtocol = PAD_CHARGE_PROTO_NONE;
     gSc.activePowerMw = 0u;
+    gSc.activeSessionPeakMw = 0u;
     gSc.peakPowerMw = 0u;
     gSc.lastSocPct = socPct;
     gSc.lastTempDeciC = tempDeciC;
