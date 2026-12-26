@@ -486,14 +486,14 @@ def _fastboot_info(serial, runner, model=None):
     if model and product and re.fullmatch(r"OPD[0-9]+", product) and product != model:
         raise ValueError("引导加载程序报告的机型与预检不一致")
     resolved_model = model or (product if product in layout.CFG["supported_models"] else "")
-    if not resolved_model and fb_prj in layout.CFG["supported_project_ids"]:
-        resolved_model = "OPD2404" if fb_prj in ("23926", "23927") else "OPD2403"
     if not resolved_model and runner is subprocess.run:
         cached_model, cached_prj = _lookup_cached_device_identity(serial)
         if cached_model:
             resolved_model = cached_model
             if not fb_prj and cached_prj:
                 fb_prj = cached_prj
+    if not resolved_model and fb_prj in ("23927", "23976", "23978"):
+        resolved_model = "OPD2404" if fb_prj == "23927" else "OPD2403"
     out = dict(serial=serial, mode="fastboot", model=resolved_model or product,
                current_slot=variable("current-slot").lstrip("_").lower(),
                unlocked=variable("unlocked").lower() in ("yes", "true", "1"),

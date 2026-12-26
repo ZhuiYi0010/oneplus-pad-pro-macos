@@ -410,11 +410,6 @@ def device_info(*, allow_erased_metadata: bool = False):
     source = handed_off.get("source_model")
     if source:
         models.add(source)
-    if not models and project in layout.CFG["supported_project_ids"]:
-        inferred = "OPD2404" if project in ("23926", "23927") else "OPD2403"
-        models.add(inferred)
-        if dt_models.issubset(layout.CFG["supported_models"]) and dt_models != {inferred}:
-            dt_models.clear()
     # Only ignore a shared board name if the host measured that same
     # model + compatible pair in the DTB of the exact installer image.
     template = handed_off.get("template_sha256")
