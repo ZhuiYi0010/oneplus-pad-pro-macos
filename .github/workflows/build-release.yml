@@ -37,6 +37,8 @@ jobs:
           python3 tools/build_installer_rootfs.py --build-binaries-only --output out/ci-release/bin --cross-prefix aarch64-linux-gnu-
       - name: Validate rootfs lockfile
         run: python3 tools/build_installer_rootfs.py --check-lock
+      - name: Install Python test dependencies
+        run: python3 -m pip install --no-cache-dir cryptography
       - name: Run release builder and core safety unit tests
         run: |
           python3 -m unittest -v \
