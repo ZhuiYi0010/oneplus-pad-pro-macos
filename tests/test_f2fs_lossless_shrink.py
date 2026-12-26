@@ -733,6 +733,7 @@ class RuntimeTests(TemporaryCase):
         self.enterContext(patch.object(tablet, "ROOT", self.base))
         self.enterContext(patch.object(tablet, "RUN", self.base / "run"))
         self.enterContext(patch.object(tablet, "INPUT", self.base / "input"))
+        self.enterContext(patch.object(tablet, "LABELS", self.base / "labels"))
         self.enterContext(patch.object(tablet.os, "sync", create=True))
         self.sizes = {}
         self.enterContext(patch.object(tablet, "_run", self.command))
@@ -799,6 +800,19 @@ class RuntimeTests(TemporaryCase):
                 run.return_value = status
                 with self.assertRaisesRegex(RuntimeError, "单一加密映射"):
                     disk.require_recovery(mapped_dm=str(dm))
+
+        # 模拟存在 /dev/disk/by-partlabel 的真实 Linux 宿主机（如 GitHub Actions runner），
+        # 通过 uevent 中的 PARTNAME=userdata 识别目标分区且绝不受宿主机磁盘布局影响。
+        tablet.LABELS.mkdir(exist_ok=True)
+        def _fake_read(path):
+            if path.name == "uevent":
+                return "MAJOR=8\nMINOR=14\nDEVNAME=sda14\nPARTNAME=userdata\n"
+            return "2048"
+        with (patch.object(tablet, "DISK", Mock()), patch.object(Path, "glob", return_value=[entry]),
+              patch.object(tablet, "_read", side_effect=_fake_read),
+              patch.object(Path, "read_text", return_value=""), patch.object(tablet, "_run") as run):
+            run.return_value = "0 2048 crypt"
+            disk.require_recovery(mapped_dm=str(dm))
 
     def prepare(self, erase=False, fail=False, encrypted=False, tamper=False):
         if erase:
