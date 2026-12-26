@@ -19,6 +19,20 @@
 #define OPD2404_PWR_SLEEP_COOLDOWN_MS   120000ULL
 
 #define OPD2404_LPM_GPU_MAX_LEVEL       3
+#define OPD2404_LPM_CPU_SWEETSPOT_MHZ   1800
+#define OPD2404_LPM_CPU_MIN_CAP_MHZ     800
+#define OPD2404_LPM_CPU_MAX_CAP_MHZ     3300
+
+#define OPD2404_THERMAL_NOTIFY_NAME     "com.apple.system.thermalpressurelevel"
+#define OPD2404_THERMAL_PRESSURE_UNKNOWN UINT64_MAX
+
+enum PadThermalPressureLevel {
+    PAD_THERMAL_PRESSURE_NOMINAL  = 0,
+    PAD_THERMAL_PRESSURE_MODERATE = 1,
+    PAD_THERMAL_PRESSURE_HEAVY    = 2,
+    PAD_THERMAL_PRESSURE_TRAPPING = 3,
+    PAD_THERMAL_PRESSURE_SLEEPING = 4,
+};
 
 enum PadPowerAction {
     PAD_PWR_ACTION_NONE  = 0,
@@ -224,6 +238,29 @@ static inline void opd2404_lpm_commit(PadLpmState *st, const PadLpmPlan *plan, b
     st->gpu_overridden = plan->next_gpu_overridden;
     st->saved_gpu_max_level = plan->next_saved_gpu_max_level;
     st->applied_gpu_max_level = plan->next_applied_gpu_max_level;
+}
+
+/* 计算低电量模式大核/超大核甜点频率上限（MHz）；关闭 LPM 返回 0（不限制）。 */
+static inline int opd2404_lpm_cpu_cap_mhz(bool lpm_enabled, int configured_mhz) {
+    if (!lpm_enabled) return 0;
+    int cap = (configured_mhz > 0) ? configured_mhz : OPD2404_LPM_CPU_SWEETSPOT_MHZ;
+    if (cap < OPD2404_LPM_CPU_MIN_CAP_MHZ) cap = OPD2404_LPM_CPU_MIN_CAP_MHZ;
+    if (cap > OPD2404_LPM_CPU_MAX_CAP_MHZ) cap = OPD2404_LPM_CPU_MAX_CAP_MHZ;
+    return cap;
+}
+
+/* 将内核 mTPL 温控压力等级（0..4）映射为 macOS OSThermalPressureLevel。 */
+static inline uint64_t opd2404_thermal_pressure_from_level(int raw_level) {
+    if (raw_level < 0) return OPD2404_THERMAL_PRESSURE_UNKNOWN;
+    if (raw_level == 0) return PAD_THERMAL_PRESSURE_NOMINAL;
+    if (raw_level == 1) return PAD_THERMAL_PRESSURE_MODERATE;
+    if (raw_level == 2) return PAD_THERMAL_PRESSURE_HEAVY;
+    if (raw_level == 3) return PAD_THERMAL_PRESSURE_TRAPPING;
+    return PAD_THERMAL_PRESSURE_SLEEPING;
+}
+
+static inline bool opd2404_thermal_pressure_should_post(uint64_t last, uint64_t next) {
+    return next != OPD2404_THERMAL_PRESSURE_UNKNOWN && next != last;
 }
 
 #endif /* OPD2404_POWER_POLICY_H */
