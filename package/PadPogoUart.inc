@@ -372,6 +372,9 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
     bool powered = (readRegister(rail, 4) & 2) != 0;
     bool held = false;
     bool backAsEsc = false;
+    bool searchHeld = false;
+    bool searchCombo = false;
+    uint64_t searchDownTicks = 0;
     bool coverLcdAsleep = false;
     bool needWakeAck = false;
     uint64_t wakeDeadline = 0;
@@ -379,6 +382,25 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
     auto submitMergedKeys = [&](IOService *kb) -> bool {
         uint8_t merged[8];
         memcpy(merged, lastKeys, sizeof(merged));
+        if (searchHeld) {
+            bool anyKey = false;
+            for (unsigned slot = 2; slot < 8; ++slot) {
+                if (merged[slot] > 3) {
+                    uint8_t remapped = merged[slot];
+                    switch (merged[slot]) {
+                    case 0x52: remapped = 0x4b; break; // Up -> Page Up
+                    case 0x51: remapped = 0x4e; break; // Down -> Page Down
+                    case 0x50: remapped = 0x4a; break; // Left -> Home
+                    case 0x4f: remapped = 0x4d; break; // Right -> End
+                    case 0x2a: remapped = 0x4c; break; // Backspace -> Forward Delete
+                    default:   merged[0] |= 0x01u; break; // Left Control combo fallback
+                    }
+                    merged[slot] = remapped;
+                    anyKey = true;
+                }
+            }
+            if (anyKey) searchCombo = true;
+        }
         if (backAsEsc) {
             bool present = false;
             for (unsigned slot = 2; slot < 8; ++slot) {
@@ -591,6 +613,26 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                                 if (!wantEsc && held) POGO_COUNT(releases);
                                 held = wantEsc;
                             } else POGO_COUNT(rejected);
+                        }
+                        // Magnifier / AC Search key (0x0221): short tap (<300 ms, no combo)
+                        // switches macOS input source (Ctrl+Space); hold acts as combo Fn/Ctrl modifier.
+                        if (rawUsage == 0x0221) {
+                            if (!searchHeld) {
+                                searchHeld = true;
+                                searchCombo = false;
+                                searchDownTicks = now;
+                            }
+                        } else if (rawUsage == 0 && searchHeld) {
+                            const bool shortTap = !searchCombo && (now - searchDownTicks) < (timerHz * 3u / 10u);
+                            searchHeld = false;
+                            searchCombo = false;
+                            if (shortTap) {
+                                const uint8_t press[8] = { 0x01u, 0, 0x2cu, 0, 0, 0, 0, 0 }; // Ctrl+Space
+                                const uint8_t release[8] = {};
+                                (void)opd2404_pogo_keys(keyboard, press);
+                                (void)opd2404_pogo_keys(keyboard, release);
+                                POGO_COUNT(reports);
+                            }
                         }
                         uint16_t hidUsage = 0;
                         switch (rawUsage) {

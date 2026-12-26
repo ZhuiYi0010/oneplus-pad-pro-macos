@@ -23,6 +23,8 @@
 #include "PadRpmhVote.h"
 
 extern "C" {
+volatile int opd2404_lpm_mode = 0;
+volatile int opd2404_cpu_lpm_max_mhz = 1800; // Big/Prime cluster sweetspot ceiling in LPM (MHz)
 extern uint64_t opd2404_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern void opd2404_cpu_idle_nudge_wfi_cores(void) __attribute__((weak_import));
 extern bool opd2404_gop_asleep(void) __attribute__((weak_import));
@@ -669,6 +671,11 @@ void governorThread(void *, wait_result_t) {
         //    v415 low-voltage CPU knee (1.21-1.40 GHz) + L3 1152 MHz + DDR lvl 2 so CPU die
         //    heat never pushes Adreno 750 into the 95 C thermal wall.
         const bool warmUiGpu = !activeGaming && framing && (gpuBusyPct >= 25u);
+        const bool lpmActive = __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE) != 0;
+        const int lpmCapMHzRaw = __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_ACQUIRE);
+        const uint32_t lpmBigCapKHz = (lpmActive && lpmCapMHzRaw > 0)
+            ? static_cast<uint32_t>(lpmCapMHzRaw) * 1000u : 0u;
+        const uint32_t lpmLittleCapKHz = (lpmActive && lpmCapMHzRaw > 0) ? 1600000u : 0u;
         const unsigned downHold = activeGaming ? 12u : (fastPoll ? 5u : 3u);
         uint32_t domEffCapKHz[kDomains] = {};
         IOLockLock(gLock);
@@ -926,6 +933,15 @@ void governorThread(void *, wait_result_t) {
                     if (want > maxIdx) want = maxIdx;
                 }
             }
+            if (lpmActive && l.count > 1) {
+                const uint32_t lpmCapKHz = (d == 0) ? lpmLittleCapKHz : lpmBigCapKHz;
+                if (lpmCapKHz > 0u) {
+                    unsigned lpmIdx = 0;
+                    while (lpmIdx + 1 < l.count && l.khz[lpmIdx + 1] <= lpmCapKHz) ++lpmIdx;
+                    if (lpmIdx < effCapIdx) effCapIdx = lpmIdx;
+                    if (want > lpmIdx) want = lpmIdx;
+                }
+            }
             uint32_t effCapKHz = l.khz[effCapIdx];
             // Only incorporate live hardware state droop when the domain is genuinely saturated
             // and LMh-throttled (< 88% of voted clock), never idle frequency dips.
@@ -1017,6 +1033,13 @@ void governorThread(void *, wait_result_t) {
                         ++maxGameL3;
                     }
                     if (wantL3 > maxGameL3) wantL3 = maxGameL3;
+                }
+                if (lpmActive && gL3Levels.count > 1) {
+                    unsigned maxLpmL3 = 0;
+                    while (maxLpmL3 + 1 < gL3Levels.count && gL3Levels.khz[maxLpmL3 + 1] <= 1344000u) {
+                        ++maxLpmL3;
+                    }
+                    if (wantL3 > maxLpmL3) wantL3 = maxLpmL3;
                 }
                 if (wantL3 > curL3) {
                     curL3 = wantL3;
@@ -1204,6 +1227,7 @@ void governorThread(void *, wait_result_t) {
                 }
                 if (maxCpuTempMc >= 99000 && wantDdr > 4u) wantDdr = 4u;
                 else if (maxCpuTempMc >= 95000 && wantDdr > 6u) wantDdr = 6u;
+                if (lpmActive && wantDdr > 4u) wantDdr = 4u;
 
                 if (wantDdr > gDdr.curLevel) {
                     downDdr = 0u;
@@ -1282,8 +1306,11 @@ extern "C" unsigned opd2404_cpufreq_report(char *out, size_t room) {
     if (!gLock || !room) return 0;
     IOLockLock(gLock);
     size_t used = 0;
-    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u frame_win=%u game=%u ui=%u hz=%u rot=pref:%#llx,mig:%#llx(chg=%u)\n",
-                     gMode, gStage, gFrameWindows,
+    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u lpm=%d(cap=%dMHz) frame_win=%u game=%u ui=%u hz=%u rot=pref:%#llx,mig:%#llx(chg=%u)\n",
+                     gMode, gStage,
+                     __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_RELAXED),
+                     __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_RELAXED),
+                     gFrameWindows,
                      __atomic_load_n(&gObsActiveGaming, __ATOMIC_RELAXED),
                      __atomic_load_n(&gObsUiBoost, __ATOMIC_RELAXED),
                      __atomic_load_n(&gObsDisplayHz, __ATOMIC_RELAXED),

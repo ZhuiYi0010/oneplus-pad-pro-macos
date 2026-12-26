@@ -90,6 +90,11 @@ extern int opd2404_sleep_trigger_timed(int) __attribute__((weak_import));
 extern void armcpu_sleep_set_wake_after(uint32_t) __attribute__((weak_import));
 extern uint32_t armcpu_sleep_get_wake_after(void) __attribute__((weak_import));
 extern unsigned opd2404_thermal_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_thermal_get_pressure_level(void) __attribute__((weak_import));
+extern volatile int opd2404_lpm_mode __attribute__((weak_import));
+extern volatile int opd2404_cpu_lpm_max_mhz __attribute__((weak_import));
+extern int opd2404_pogo_get_mac_mods(void) __attribute__((weak_import));
+extern int opd2404_pogo_set_mac_mods(int) __attribute__((weak_import));
 extern unsigned opd2404_power_button_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_keepawake_get(void) __attribute__((weak_import));
 extern void opd2404_keepawake_set(int) __attribute__((weak_import));
@@ -215,6 +220,28 @@ pad_pogo_power SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_pogo_power, "I", "OPD2404 pogo keyboard VCC power enable (1=wired auto, 0=detached/BLE)");
+
+static int
+pad_pogo_mac_mods SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_pogo_get_mac_mods || !opd2404_pogo_set_mac_mods) {
+        return ENODEV;
+    }
+    int value = opd2404_pogo_get_mac_mods();
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (value != 0 && value != 1) {
+        return EINVAL;
+    }
+    return opd2404_pogo_set_mac_mods(value);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_mac_mods, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_pogo_mac_mods, "I", "OPD2404 magnetic keyboard Mac modifier remap (1=Cmd beside Space/Opt outside, 0=raw)");
 
 static int
 pad_wifi_power_explicit SYSCTL_HANDLER_ARGS
@@ -701,6 +728,45 @@ pad_thermal_status SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_thermal_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_thermal_status, "A", "OPD2404 SM8650 TSENS thermal sensors and mTPL pressure level");
+
+static int
+pad_thermal_pressure SYSCTL_HANDLER_ARGS
+{
+    int level = opd2404_thermal_get_pressure_level ? opd2404_thermal_get_pressure_level() : 0;
+    return SYSCTL_OUT(req, &level, sizeof(level));
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_thermal_pressure, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_thermal_pressure, "I", "OPD2404 kernel thermal pressure level (0=nominal..4=sleeping)");
+
+static int
+pad_lpm_mode SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_lpm_mode) return ENODEV;
+    int val = __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&opd2404_lpm_mode, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_lpm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_lpm_mode, "I", "OPD2404 Low Power Mode board policy flag (0=off, 1=on, root only)");
+
+static int
+pad_cpu_lpm_max_mhz SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_cpu_lpm_max_mhz) return ENODEV;
+    int val = __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val != 0 && (val < 800 || val > 3300)) return EINVAL;
+    __atomic_store_n(&opd2404_cpu_lpm_max_mhz, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_cpu_lpm_max_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_cpu_lpm_max_mhz, "I", "OPD2404 LPM Big/Prime CPU frequency ceiling in MHz (0=off, 800..3300, root only)");
 
 static int
 pad_buttons_status SYSCTL_HANDLER_ARGS

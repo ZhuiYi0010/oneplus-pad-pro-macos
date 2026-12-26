@@ -482,10 +482,49 @@ extern "C" bool opd2404_pogo_touchpad_disabled(IOService *service)
     return service ? static_cast<PadPogoKeyboard *>(service)->isTouchpadDisabled() : false;
 }
 
+static volatile int32_t gPogoMacMods = 1; // 1=Mac layout (Cmd beside Space, Opt outside), 0=raw Android
+
+extern "C" int opd2404_pogo_get_mac_mods(void)
+{
+    return __atomic_load_n(&gPogoMacMods, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2404_pogo_set_mac_mods(int enable)
+{
+    __atomic_store_n(&gPogoMacMods, enable ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static inline uint8_t remapPogoModifiers(uint8_t mod)
+{
+    if (!__atomic_load_n(&gPogoMacMods, __ATOMIC_ACQUIRE)) return mod;
+    // Swap Left Alt (bit 2) <-> Left GUI (bit 3) and Right Alt (bit 6) <-> Right GUI (bit 7)
+    // so the keys flanking Space act as Command and outer keys act as Option.
+    const uint8_t keep = mod & ~uint8_t(0x0cu | 0xc0u);
+    const uint8_t lAlt = (mod & (1u << 2)) ? uint8_t(1u << 3) : 0u;
+    const uint8_t lGui = (mod & (1u << 3)) ? uint8_t(1u << 2) : 0u;
+    const uint8_t rAlt = (mod & (1u << 6)) ? uint8_t(1u << 7) : 0u;
+    const uint8_t rGui = (mod & (1u << 7)) ? uint8_t(1u << 6) : 0u;
+    return keep | lAlt | lGui | rAlt | rGui;
+}
+
+static inline uint8_t remapSearchComboKey(uint8_t usage)
+{
+    switch (usage) {
+    case 0x52: return 0x4b; // Up -> Page Up
+    case 0x51: return 0x4e; // Down -> Page Down
+    case 0x50: return 0x4a; // Left -> Home
+    case 0x4f: return 0x4d; // Right -> End
+    case 0x2a: return 0x4c; // Backspace -> Forward Delete
+    default:   return usage;
+    }
+}
+
 extern "C" bool opd2404_pogo_keys(IOService *service, const uint8_t *keys)
 {
     uint8_t report[9] = {1};
     memcpy(report + 1, keys, 8);
+    report[1] = remapPogoModifiers(report[1]);
     return pogoSubmit(service, report, sizeof(report));
 }
 
@@ -571,12 +610,31 @@ extern "C" void opd2404_cover_wireless_set_provider(IOService *provider)
 }
 
 static bool wirelessBackAsEsc = false;
+static bool wirelessSearchHeld = false;
+static bool wirelessSearchCombo = false;
+static uint64_t wirelessSearchDownAbs = 0;
 static uint8_t wirelessLastKeys[8]{};
 
 static bool submitWirelessMergedKeys(IOService *kb)
 {
     uint8_t report[9] = { 1 };
     memcpy(report + 1, wirelessLastKeys, sizeof(wirelessLastKeys));
+    report[1] = remapPogoModifiers(report[1]);
+    if (wirelessSearchHeld) {
+        bool anyKey = false;
+        for (unsigned slot = 3; slot < 9; ++slot) {
+            if (report[slot] > 3) {
+                const uint8_t mapped = remapSearchComboKey(report[slot]);
+                if (mapped != report[slot]) {
+                    report[slot] = mapped;
+                } else {
+                    report[1] |= 0x01u; // Left Control combo fallback
+                }
+                anyKey = true;
+            }
+        }
+        if (anyKey) wirelessSearchCombo = true;
+    }
     if (wirelessBackAsEsc) {
         bool present = false;
         for (unsigned slot = 3; slot < 9; ++slot) {
@@ -591,9 +649,20 @@ static bool submitWirelessMergedKeys(IOService *kb)
     return pogoSubmit(kb, report, sizeof(report));
 }
 
+static void pulseWirelessInputSourceSwitch(IOService *kb)
+{
+    const uint8_t press[9] = { 1, 0x01u, 0, 0x2cu, 0, 0, 0, 0, 0 }; // Ctrl + Space
+    const uint8_t release[9] = { 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    (void)pogoSubmit(kb, press, sizeof(press));
+    (void)pogoSubmit(kb, release, sizeof(release));
+}
+
 static void removeWirelessCover()
 {
     wirelessBackAsEsc = false;
+    wirelessSearchHeld = false;
+    wirelessSearchCombo = false;
+    wirelessSearchDownAbs = 0;
     memset(wirelessLastKeys, 0, sizeof(wirelessLastKeys));
     if (!wirelessCover) return;
     const uint8_t releasedKeys[9] = {1};
@@ -689,6 +758,25 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
                 if (usage == 0x0224 || (usage == 0 && wirelessBackAsEsc)) {
                     wirelessBackAsEsc = (usage == 0x0224);
                     rc = submitWirelessMergedKeys(wirelessCover) ? 0 : EIO;
+                    break;
+                }
+                if (usage == 0x0221) {
+                    if (!wirelessSearchHeld) {
+                        wirelessSearchHeld = true;
+                        wirelessSearchCombo = false;
+                        wirelessSearchDownAbs = mach_absolute_time();
+                    }
+                    rc = 0;
+                    break;
+                }
+                if (usage == 0 && wirelessSearchHeld) {
+                    uint64_t heldNs = 0;
+                    absolutetime_to_nanoseconds(mach_absolute_time() - wirelessSearchDownAbs, &heldNs);
+                    const bool shortTap = !wirelessSearchCombo && heldNs < 300000000ULL;
+                    wirelessSearchHeld = false;
+                    wirelessSearchCombo = false;
+                    if (shortTap) pulseWirelessInputSourceSwitch(wirelessCover);
+                    rc = 0;
                     break;
                 }
                 if (opd2404_backlight_step) {

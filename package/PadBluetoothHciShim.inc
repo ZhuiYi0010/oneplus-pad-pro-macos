@@ -10,14 +10,16 @@
 #pragma once
 
 struct PadBtVscShim {
+    // Sized for large HID/GATT descriptor MTU=512 ATT/L2CAP ACL frames without truncation.
+    static constexpr uint16_t kBtLargeDescMtu = 512u;
     // Outgoing H4 frame reassembly buffer (/dev/cu.BLTH -> WCN7850)
-    uint8_t txBuf[1056];
+    uint8_t txBuf[2048];
     size_t txHave;
     size_t txNeed;
     bool txReady;
 
     // Synthesized incoming H4 event FIFO (shim -> /dev/cu.BLTH)
-    uint8_t rxBuf[1024];
+    uint8_t rxBuf[2048];
     size_t rxHead;
     size_t rxLen;
 
@@ -179,6 +181,19 @@ struct PadBtVscShim {
                           origOat, params[1]);
                 }
             }
+        } else if (opcode == 0x2022u && plen == 6u) {
+            // HCI_LE_Set_Data_Length: clamp TxOctets to legal LE DLE ceiling (27..251)
+            // so MTU=512 large HID descriptor negotiation never fails with Invalid Parameters.
+            uint16_t txOctets = uint16_t(params[2]) | (uint16_t(params[3]) << 8);
+            if (txOctets > 251u) {
+                params[2] = 251u;
+                params[3] = 0u;
+                ++leSanitizedCount;
+            } else if (txOctets < 27u) {
+                params[2] = 27u;
+                params[3] = 0u;
+                ++leSanitizedCount;
+            }
         } else if (opcode == 0x0c1au && plen == 1u) {
             // HCI_Write_Scan_Enable: log Classic Inquiry/Page Scan transitions.
             lastScanEnable = params[0];
@@ -337,6 +352,14 @@ struct PadBtVscShim {
             break;
         case 0xfc01:
             // Broadcom Write_BD_ADDR (no extra response payload).
+            ev[2] = 4;
+            evLen = 7;
+            break;
+        case 0xfc2e: // Broadcom Download_Minidriver
+        case 0xfc4c: // Broadcom Write_RAM
+        case 0xfc4e: // Broadcom Launch_RAM
+            // Strictly block BlueTool Broadcom firmware-flash commands from ever reaching WCN7850.
+            ev[6] = 0x01; // Unknown HCI Command
             ev[2] = 4;
             evLen = 7;
             break;

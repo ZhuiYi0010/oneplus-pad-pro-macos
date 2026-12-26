@@ -14,6 +14,8 @@
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
+#include <libkern/OSThermalNotification.h>
+#include <notify.h>
 #include <os/log.h>
 #include <signal.h>
 #include <stdio.h>
@@ -32,6 +34,8 @@ static PadLpmState gLpm;
 static io_connect_t gRootPowerPort = IO_OBJECT_NULL;
 static IONotificationPortRef gPowerNotifyPort = NULL;
 static io_object_t gPowerNotifier = IO_OBJECT_NULL;
+static int gThermalNotifyToken = NOTIFY_TOKEN_INVALID;
+static uint64_t gLastThermalPressure = OPD2404_THERMAL_PRESSURE_UNKNOWN;
 static volatile sig_atomic_t gStopping = 0;
 
 static uint64_t monotonic_ms(void) {
@@ -58,9 +62,20 @@ static void apply_lpm_state(bool enabled) {
     int curGpu = 0;
     bool haveGpu = read_sysctl_int("hw.opd2404_gpu_max_level", &curGpu);
 
-    /* 若内核导出统一 hw.opd2404_lpm，同步写入 */
+    /* 同步 CPU 大核/超大核低电量甜点频段上限（可由 hw.opd2404_cpu_lpm_max_mhz 配置） */
+    int curCpuCap = 0;
+    (void)read_sysctl_int("hw.opd2404_cpu_lpm_max_mhz", &curCpuCap);
+    int targetCpuCap = opd2404_lpm_cpu_cap_mhz(enabled, curCpuCap);
+    if (enabled && targetCpuCap > 0 && curCpuCap != targetCpuCap) {
+        (void)write_sysctl_int("hw.opd2404_cpu_lpm_max_mhz", targetCpuCap);
+    }
+
+    /* 写入统一低电量标志 hw.opd2404_lpm（驱动层联动 CPU 大核/超大核甜点限频与 L3/DDR 节能） */
     int lpmFlag = enabled ? 1 : 0;
-    (void)write_sysctl_int("hw.opd2404_lpm", lpmFlag);
+    if (write_sysctl_int("hw.opd2404_lpm", lpmFlag)) {
+        os_log(gLog, "低电量联动：hw.opd2404_lpm=%d（CPU 大核甜点上限 %d MHz）",
+               lpmFlag, enabled ? targetCpuCap : 0);
+    }
 
     PadLpmPlan plan = opd2404_lpm_plan(&gLpm, enabled, haveGpu, curGpu);
     bool writeOk = true;
@@ -71,6 +86,32 @@ static void apply_lpm_state(bool enabled) {
         }
     }
     opd2404_lpm_commit(&gLpm, &plan, writeOk);
+}
+
+static void sync_thermal_pressure(void) {
+    if (gThermalNotifyToken == NOTIFY_TOKEN_INVALID) return;
+    int rawLevel = -1;
+    if (!read_sysctl_int("hw.opd2404_thermal_pressure", &rawLevel)) {
+        char buf[1024] = {0};
+        size_t len = sizeof(buf) - 1;
+        if (sysctlbyname("hw.opd2404_thermal_status", buf, &len, NULL, 0) == 0) {
+            const char *p = strstr(buf, "level=");
+            if (p) rawLevel = atoi(p + 6);
+        }
+    }
+    uint64_t next = opd2404_thermal_pressure_from_level(rawLevel);
+    if (!opd2404_thermal_pressure_should_post(gLastThermalPressure, next)) {
+        if (next == OPD2404_THERMAL_PRESSURE_UNKNOWN) gLastThermalPressure = next;
+        return;
+    }
+    const char *key = kOSThermalNotificationPressureLevelName ? kOSThermalNotificationPressureLevelName
+                                                              : OPD2404_THERMAL_NOTIFY_NAME;
+    if (notify_set_state(gThermalNotifyToken, next) == NOTIFY_STATUS_OK &&
+        notify_post(key) == NOTIFY_STATUS_OK) {
+        gLastThermalPressure = next;
+        os_log(gLog, "温控压力桥接：kernel level=%d -> %s=%llu",
+               rawLevel, key, (unsigned long long)next);
+    }
 }
 
 static PadPowerSample read_power_sample(void) {
@@ -191,10 +232,20 @@ int main(int argc, char **argv) {
         opd2404_power_guard_init(&gGuard, monotonic_ms());
         opd2404_lpm_init(&gLpm);
 
+        const char *thermalKey = kOSThermalNotificationPressureLevelName
+                                     ? kOSThermalNotificationPressureLevelName
+                                     : OPD2404_THERMAL_NOTIFY_NAME;
+        (void)notify_register_check(thermalKey, &gThermalNotifyToken);
+
         apply_lpm_state([NSProcessInfo processInfo].lowPowerModeEnabled);
         poll_battery_guard();
+        sync_thermal_pressure();
         if (once) {
             apply_lpm_state(false);
+            if (gThermalNotifyToken != NOTIFY_TOKEN_INVALID) {
+                notify_cancel(gThermalNotifyToken);
+                gThermalNotifyToken = NOTIFY_TOKEN_INVALID;
+            }
             return 0;
         }
 
@@ -228,11 +279,16 @@ int main(int argc, char **argv) {
                                                            block:^(NSTimer * _Nonnull t) {
             (void)t;
             poll_battery_guard();
+            sync_thermal_pressure();
         }];
 
         CFRunLoopRun();
 
         [timer invalidate];
+        if (gThermalNotifyToken != NOTIFY_TOKEN_INVALID) {
+            notify_cancel(gThermalNotifyToken);
+            gThermalNotifyToken = NOTIFY_TOKEN_INVALID;
+        }
         if (sigTermSrc) dispatch_source_cancel(sigTermSrc);
         if (sigIntSrc) dispatch_source_cancel(sigIntSrc);
         if (psSource) {
