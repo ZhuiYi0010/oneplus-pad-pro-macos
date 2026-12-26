@@ -594,7 +594,16 @@ class _Transaction:
         except BaseException:
             # An interrupt can arrive after verified hardware I/O. Only an
             # unchanged original pair permits undo of the earlier partitions.
-            if not pending and (not describe or describe(self.slot)["before"] == intent["before"]):
+            unchanged = False
+            if not pending:
+                if not describe:
+                    unchanged = True
+                else:
+                    try:
+                        unchanged = describe(self.slot)["before"] == intent["before"]
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        unchanged = False
+            if unchanged:
                 details.pop("slot_commit_pending", None)
             details[name] = "failed"
             with suppress(OSError):
@@ -1159,16 +1168,20 @@ def _restore(tx):
             _need(t.digest(name, t.partition_size(name)) == hashes[filename], f"{name} 恢复后发生变化")
         else:
             tx.step("restore_" + name, lambda name=name, filename=filename: _write(t, name, folder / filename, hashes[filename]))
-    # 平板的恢复入口依赖当前 ESP。先清空并核实各数据区及 metadata，
-    # 将原厂 GPT 切换作为最后一步，恢复后无需再定位已消失的双系统标签。
+    # 全部实体恢复通道（平板 LocalDisk 与主机 HostTransport）统一先清零旧缩容文件系统头
+    # 与加密元数据并复核原厂引导备份，最后再原子提交原厂 GPT。
     discard = getattr(t, "discard_installed_volume", None)
-    if discard and tx.layout == "installed_v2":
-        for name in ("userdata", "unixnu-root", "unixnu-data"):
+    if discard and tx.layout in ("installed_v2", "installed_legacy"):
+        targets = ("userdata", "unixnu-root", "unixnu-data") if tx.layout == "installed_v2" else ("userdata",)
+        for name in targets:
             tx.step("erase_" + name, lambda name=name: discard(tx.before, name))
         tx.step("erase_metadata", lambda: t.erase("metadata"))
         prepare = getattr(t, "prepare_restore_commit", None)
-        if prepare:
+        if prepare and tx.layout == "installed_v2":
             tx.step("restore_checkpoint", lambda: prepare(tx.before, table, folder, tx.info, target_slot))
+        for name in triplet:
+            _need(t.digest(name, t.partition_size(name)) == hashes[name + ".img"],
+                  f"提交原厂 GPT 前 {name} 引导校验不符")
         tx.partition(table)
     else:
         tx.partition(table)

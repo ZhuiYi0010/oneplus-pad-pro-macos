@@ -12,11 +12,13 @@
 #include <Protocol/PartitionInfo.h>
 #include <Protocol/SimpleFileSystem.h>
 
-/* 每个固件映像独立定位分区。介质改变或任一槽读失败时禁止回写。 */
+/* 每个固件映像独立定位分区。介质改变或双槽均读取失败时禁止回写；单槽读异常不封死另一冗余槽。 */
 typedef struct {
   EFI_BLOCK_IO_PROTOCOL *Block;
   UINT32 MediaId;
   EFI_STATUS Error;
+  EFI_STATUS FatalError;
+  EFI_STATUS SlotReadErr[BOOT_GUARD_SLOTS];
 } PAD_DISK;
 
 STATIC PAD_DISK mDisk;
@@ -38,6 +40,9 @@ PadBootBridgeInit (VOID)
       return EFI_MEDIA_CHANGED;
     }
     mDisk.Error = EFI_SUCCESS;
+    mDisk.FatalError = EFI_SUCCESS;
+    mDisk.SlotReadErr[0] = EFI_SUCCESS;
+    mDisk.SlotReadErr[1] = EFI_SUCCESS;
     return EFI_SUCCESS;
   }
   Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiPartitionInfoProtocolGuid,
@@ -72,12 +77,27 @@ PadBootBridgeInit (VOID)
     mDisk.Block = Block;
     mDisk.MediaId = Media->MediaId;
     mDisk.Error = EFI_SUCCESS;
+    mDisk.FatalError = EFI_SUCCESS;
+    mDisk.SlotReadErr[0] = EFI_SUCCESS;
+    mDisk.SlotReadErr[1] = EFI_SUCCESS;
   }
   FreePool (Handles);
   if (EFI_ERROR (Status)) {
     mDisk.Block = NULL;
   }
   return Status;
+}
+
+STATIC BOOLEAN
+AllSlotsReadFailed (CONST PAD_DISK *Disk)
+{
+  unsigned i;
+  for (i = 0; i < BOOT_GUARD_SLOTS; ++i) {
+    if (!EFI_ERROR (Disk->SlotReadErr[i])) {
+      return FALSE;
+    }
+  }
+  return TRUE;
 }
 
 STATIC int
@@ -88,17 +108,22 @@ TransferSlot (PAD_DISK *Disk, unsigned Slot, UINT8 *Read, CONST UINT8 *Write)
   UINT8 *Page;
   EFI_STATUS Status;
 
-  if (Slot >= BOOT_GUARD_SLOTS || Block == NULL || (Write && EFI_ERROR (Disk->Error))) {
+  if (Slot >= BOOT_GUARD_SLOTS || Block == NULL) {
+    return -1;
+  }
+  if (Write != NULL && (EFI_ERROR (Disk->FatalError) || AllSlotsReadFailed (Disk))) {
     return -1;
   }
   if (!Block->Media->MediaPresent || Block->Media->MediaId != Disk->MediaId) {
     Disk->Error = EFI_MEDIA_CHANGED;
+    Disk->FatalError = EFI_MEDIA_CHANGED;
     return -1;
   }
   Lba = Slot * (BOOT_GUARD_SLOT_BYTES / Block->Media->BlockSize);
   Page = AllocateAlignedPages (1, MAX (EFI_PAGE_SIZE, Block->Media->IoAlign));
   if (Page == NULL) {
     Disk->Error = EFI_OUT_OF_RESOURCES;
+    Disk->FatalError = EFI_OUT_OF_RESOURCES;
     return -1;
   }
   if (Write != NULL) {
@@ -117,7 +142,15 @@ TransferSlot (PAD_DISK *Disk, unsigned Slot, UINT8 *Read, CONST UINT8 *Write)
   FreeAlignedPages (Page, 1);
   if (EFI_ERROR (Status)) {
     Disk->Error = Status;
+    if (Status == EFI_MEDIA_CHANGED || Status == EFI_NO_MEDIA) {
+      Disk->FatalError = Status;
+    } else if (Read != NULL) {
+      Disk->SlotReadErr[Slot] = Status;
+    }
     return -1;
+  }
+  if (Read != NULL) {
+    Disk->SlotReadErr[Slot] = EFI_SUCCESS;
   }
   return 0;
 }
@@ -143,13 +176,26 @@ PadBootBridgeConsumeHandoff (OUT struct stage0_record *Record)
 EFI_STATUS EFIAPI
 PadBootBridgeReadGuard (OUT struct boot_guard *Guard)
 {
+  struct boot_guard_state State;
   EFI_STATUS Status = PadBootBridgeInit ();
   boot_guard_zero (Guard);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  boot_guard_read (&mGuard, Guard);
-  return mDisk.Error;
+  boot_guard_load (&mGuard, &State);
+  *Guard = State.g;
+  if (EFI_ERROR (mDisk.FatalError)) {
+    return mDisk.FatalError;
+  }
+  if (State.slot >= 0) {
+    // 单槽可读且 CRC 有效时，清除单槽读错误并允许后续写入另一冗余槽。
+    mDisk.Error = EFI_SUCCESS;
+    return EFI_SUCCESS;
+  }
+  if (AllSlotsReadFailed (&mDisk)) {
+    return mDisk.SlotReadErr[0];
+  }
+  return EFI_SUCCESS;
 }
 
 EFI_STATUS EFIAPI
@@ -233,12 +279,18 @@ PadBootBridgeEvaluateMenu (
   )
 {
   struct boot_guard Guard;
+  struct pad_menu_decision Decision;
   EFI_STATUS Status = PadBootBridgeReadGuard (&Guard);
+  Decision = pad_apply_handoff_policy (Ids, (unsigned)Count, (unsigned)DefaultIndex, (int)Timeout,
+                                       Handoff, &Guard, PadBootBridgeHasPrevSlot (MacVolume));
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN, "macos_nvram: %r\n", Status));
+    DEBUG ((DEBUG_WARN, "macos_nvram: %r (pausing auto-boot)\n", Status));
+    Decision.menu_countdown_sec = -1;
+    if (Decision.notice_id == PICKER_NOTICE_NONE) {
+      Decision.notice_id = PICKER_NOTICE_PAUSED_GENERIC;
+    }
   }
-  return pad_apply_handoff_policy (Ids, (unsigned)Count, (unsigned)DefaultIndex, (int)Timeout,
-                                   Handoff, &Guard, PadBootBridgeHasPrevSlot (MacVolume));
+  return Decision;
 }
 
 /* 对应 board.toml 的 SM8650 SPMI v7 窗口：写通道仅允许 EE 0 拥有的 PMK8550 SDAM2，按键走只读 Observer 通道。 */

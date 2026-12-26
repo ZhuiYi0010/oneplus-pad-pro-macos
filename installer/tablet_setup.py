@@ -799,6 +799,28 @@ class LocalDisk:
                 raise ValueError("恢复检查点回读失败")
         _verify_esp_backup(node, folder, slot)
 
+    def _zero_head(self, node: Path, size: int = MIB) -> None:
+        """确定性清零分区头部（默认 1 MiB）并回读校验，消除 blkdiscard 不保证全零的旧文件系统头残留。"""
+        if size <= 0:
+            return
+        with node.open("r+b") as stream:
+            zero = bytes(min(size, MIB))
+            remaining = size
+            while remaining:
+                n = stream.write(zero[:min(remaining, len(zero))])
+                if not n:
+                    raise OSError("分区头清零写入不完整")
+                remaining -= n
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.seek(0)
+            checked = 0
+            while checked < size:
+                chunk = stream.read(min(size - checked, MIB))
+                if not chunk or any(chunk):
+                    raise RuntimeError("分区头清零回读失败")
+                checked += len(chunk)
+
     def discard_installed_volume(self, table, name):
         # 只允许已确认恢复事务清空当前 v2 用户数据区，保留含备份的 ESP。
         if (name not in ("userdata", "unixnu-data", "unixnu-root")
@@ -812,6 +834,7 @@ class LocalDisk:
                 or self.partition_size(name) != part.size_bytes):
             raise ValueError(f"恢复清理分区范围不符 {name}")
         _run("blkdiscard", node)
+        self._zero_head(node, min(part.size_bytes, MIB))
 
     def erase(self, name):
         if name not in ("metadata", "userdata"):
@@ -837,6 +860,7 @@ class LocalDisk:
                 raise RuntimeError("metadata 清空回读失败")
             return
         _run("blkdiscard", node)
+        self._zero_head(node, min(self.partition_size(name), MIB))
 
     def _boot_mapping(self, slot):
         boot_slot.check_hold()
@@ -1475,9 +1499,13 @@ class TabletRuntime:
                 self.writable = False
                 self.read_only = True
                 self.lock_failure = None
+                undo = undo_directory()
+                if undo is None or (undo / "exported").is_file():
+                    boot_slot.clear_reboot_block(root=RUN)
         except Exception as exc:
             self.read_only = False
             self.lock_failure = str(exc)
+            boot_slot.set_reboot_block(f"内置闪存只读回锁失败: {exc}", root=RUN)
             self._persist_session_journal(failed_error=str(exc))
             raise
         finally:
@@ -2079,6 +2107,7 @@ class TabletRuntime:
             except (executor.UpdateRollbackError, boot_slot.BootSlotDamagedError) as exc:
                 # Keep the pre-write log even if tmpfs is too full to refresh it.
                 if retained.is_dir():
+                    boot_slot.set_reboot_block(f"升级回滚未完成，已保留内存备份 {retained}", root=RUN)
                     with suppress(OSError):
                         atomic_write(retained / "install-state.json",
                                      (opts["work"] / "install-state.json").read_bytes())

@@ -406,8 +406,13 @@ class WizardController:
     def handle(self, event):
         if self.check_host():
             return
-        if self.screen == "error" and tablet_setup.undo_directory():
-            return
+        if self.screen == "error":
+            if tablet_setup.undo_directory():
+                return
+            try:
+                tablet_setup.boot_slot.check_restart(tablet_setup.RUN)
+            except (RuntimeError, OSError):
+                return
         self.beat()
         name = event.get("event")
         try:
