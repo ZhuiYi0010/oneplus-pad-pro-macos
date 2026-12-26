@@ -651,7 +651,8 @@ static inline bool opd2404_parse_charge_policy_summary(const char *report, PadCh
     }
     if ((opd2404_find_int_field(report, "holding", &v) && v != 0) ||
         (opd2404_find_int_field(report, "capped", &v) && v != 0) ||
-        (opd2404_find_int_field(report, "bypass", &v) && v != 0)) {
+        (opd2404_find_int_field(report, "bypass", &v) && v != 0) ||
+        (opd2404_find_int_field(report, "suspended", &v) && v != 0)) {
         out->holding = true;
         out->valid = true;
     }
