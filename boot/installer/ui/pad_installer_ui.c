@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__linux__)
@@ -55,8 +56,28 @@ static struct pad_canvas    g_cv;
 static struct pad_ui_state  g_st;
 static unsigned wifi_security;
 static const char *const security_ids[] = {"", "wpa2-psk", "wpa3-sae", "open"};
+static const char *const k_timezones[] = {
+    "Asia/Shanghai", "Asia/Tokyo", "UTC",
+    "America/Los_Angeles", "America/New_York",
+    "Europe/London", "Europe/Berlin"
+};
 static struct pad_ui_button g_btns[PAD_UI_MAX_BUTTONS];
 static int                  g_btn_count;
+
+static const char *L(const char *zh, const char *en);
+
+static const char *friendly_wifi_status(const char *code)
+{
+    if (!code || !code[0] || strcmp(code, "idle") == 0) return "";
+    if (strcmp(code, "scanning") == 0) return L("正在扫描附近 Wi-Fi 热点…", "Scanning nearby Wi-Fi networks…");
+    if (strcmp(code, "connecting") == 0) return L("正在连接 Wi-Fi 并获取 IP 地址…", "Connecting to Wi-Fi and requesting DHCP…");
+    if (strcmp(code, "scan_failed") == 0) return L("无线扫描失败，请点击刷新重试或改用电脑 USB", "Wi-Fi scan failed; tap Refresh or use PC USB");
+    if (strcmp(code, "join_failed") == 0) return L("Wi-Fi 认证或获取地址失败，请核对密码与安全类型", "Wi-Fi join failed; check password and security mode");
+    if (strcmp(code, "ssid_unavailable") == 0) return L("Wi-Fi 名称无效或长度超限（需 1~32 字节）", "Invalid SSID (must be 1-32 bytes)");
+    if (strcmp(code, "proxy_failed") == 0) return L("HTTP 代理不可达或格式无效，请检查地址与端口", "HTTP proxy unreachable or invalid format");
+    if (strcmp(code, "choose_security") == 0) return L("同名热点存在多种加密方式，请手动切换 WPA2 或 WPA3", "Multiple security modes found; select WPA2 or WPA3");
+    return code;
+}
 
 /* ---------- Drawing Primitives ---------- */
 
@@ -289,14 +310,23 @@ static void render_welcome(void)
                     "Restores stock GPT and boot images from backup"),
                   0, g_st.can_restore, COL_AMBER);
 
-    draw_card_btn("act_reboot_fb", 1560, 740, 1280, 340,
+    draw_card_btn("act_reinstall", 1560, 740, 1280, 340,
+                  L("保留 Android 仅干净重装 macOS", "Clean Reinstall macOS (Keep Android)"),
+                  L("保持原厂 Android 分区与数据不动，仅重新写入全新 macOS 系统与数据卷",
+                    "Keeps Android partitions intact; reinstalls fresh macOS volumes only"),
+                  0, g_st.can_reinstall, COL_ACCENT);
+
+    draw_card_btn("act_reboot_fb", 160, 1160, 1280, 260,
                   L("重启并进入 Fastboot", "Reboot to Fastboot"),
                   L("退出内存安装环境并返回原厂引导加载程序",
                     "Exit RAM installer and return to Fastboot"),
                   0, 1, COL_BORDER_HI);
 
-    draw_pill_btn("act_reboot_android", 1160, 1880, 680, 104,
-                  L("退出并重启至原厂系统", "Exit & Reboot"), 0, 1);
+    int installed = (strcmp(g_st.layout, "installed_v2") == 0);
+    draw_pill_btn(installed ? "btn_reboot_macos" : "act_reboot_android", 1120, 1880, 760, 104,
+                  installed ? L("退出并重启回 macOS", "Exit & Reboot to macOS")
+                            : L("退出并重启至原厂系统", "Exit & Reboot to Android"),
+                  0, 1);
 }
 
 static void render_storage(void)
@@ -304,27 +334,33 @@ static void render_storage(void)
     char line[160];
     draw_header(L("步骤 1 / 3 · 存储分配与 Android 数据策略", "Step 1 / 3 · Storage & Android Data"));
 
-    draw_card_btn("mode_keep", 160, 260, 1280, 260,
-                  L("保留 Android 数据并缩容", "Keep Android Data and Shrink"),
+    draw_card_btn("mode_keep", 160, 240, 860, 270,
+                  L("保留 Android 数据并缩容", "Keep Android Data"),
                   g_st.f2fs_locked
-                      ? L("检测到 Android 元数据加密未解锁，为保护数据需先解锁或改选清空",
-                          "Android metadata encryption locked; unlock in Recovery or select wipe")
+                      ? L("检测到 FBE 加密：请回 Android 开机连电脑运行一键在线无损缩容，或改选清空",
+                          "Android FBE encrypted: boot Android & connect PC for online shrink, or wipe")
                       : L("不删除 Android 应用与个人文件，从空闲空间划出 macOS 分区",
                           "Preserves Android apps and files; shrinks free F2FS space"),
-                  g_st.keep_android && !g_st.f2fs_locked, !g_st.f2fs_locked, COL_SUCCESS);
+                  g_st.keep_android && !g_st.f2fs_locked && !g_st.pure_macos, !g_st.f2fs_locked, COL_SUCCESS);
 
-    const int erase_ready = !g_st.keep_android && (!g_st.f2fs_locked || g_st.erase_selected);
-    draw_card_btn("mode_erase", 1560, 260, 1280, 260,
-                  L("清空 Android 数据重新分盘", "Erase Android Data & Repartition"),
+    const int erase_ready = !g_st.keep_android && !g_st.pure_macos && (!g_st.f2fs_locked || g_st.erase_selected);
+    draw_card_btn("mode_erase", 1070, 240, 860, 270,
+                  L("清空 Android 重新分盘", "Erase Android & Repartition"),
                   (g_st.f2fs_locked && !g_st.erase_selected)
                       ? L("请轻触此卡片确认清空 Android 用户数据后再继续",
                           "Tap this card to explicitly confirm wiping Android data")
                       : L("清空 Android 用户数据并自由分配双系统容量（原厂系统仍保留）",
-                          "Wipes Android user data for a clean dual-boot partition layout"),
+                          "Wipes Android user data for a clean dual-boot layout"),
                   erase_ready, 1, COL_AMBER);
 
+    draw_card_btn("mode_pure", 1980, 240, 860, 270,
+                  L("纯 macOS 单系统空间最大化", "Pure macOS Max Space"),
+                  L("清空 Android 数据并仅保留最小占位，将绝大部分内置闪存分配给 macOS",
+                    "Maximizes macOS space (minimal Android placeholder for safe recovery)"),
+                  g_st.pure_macos, 1, COL_ACCENT);
+
     /* Visual capacity bar */
-    int bar_x = sx(160), bar_y = sy(620), bar_w = sx(2680), bar_h = sy(120);
+    int bar_x = sx(160), bar_y = sy(600), bar_w = sx(2680), bar_h = sy(120);
     int total_g = g_st.android_gib + g_st.macos_gib;
     if (total_g <= 0) total_g = 1;
     int and_w = (int)((long long)bar_w * g_st.android_gib / total_g);
@@ -336,22 +372,24 @@ static void render_storage(void)
              L("Android 空间：%d GB（已用约 %d GB）    ·    macOS 数据卷：%d GB",
                "Android: %d GB (used ~%d GB)    ·    macOS Data: %d GB"),
              g_st.android_gib, g_st.used_android_gib, g_st.macos_gib);
-    draw_text_centered_px(bar_x, sy(780), bar_w, sy(70), line, 1, COL_FG, COL_BG);
+    draw_text_centered_px(bar_x, sy(760), bar_w, sy(70), line, 1, COL_FG, COL_BG);
 
     snprintf(line, sizeof(line),
-             L("可调范围：Android %d GB ～ %d GB（每次步进 16 GB）",
-               "Adjustable range: Android %d GB to %d GB (16 GB step)"),
+             L("可调范围：Android %d GB ～ %d GB（支持 16 GB 粗调与 4 GB 细调）",
+               "Adjustable range: Android %d GB to %d GB (16 GB / 4 GB step)"),
              g_st.min_android_gib, g_st.max_android_gib);
-    draw_text_centered_px(bar_x, sy(880), bar_w, sy(60), line, 0, COL_MUTED, COL_BG);
+    draw_text_centered_px(bar_x, sy(860), bar_w, sy(60), line, 0, COL_MUTED, COL_BG);
 
-    draw_pill_btn("cap_minus", 940, 1020, 480, 112,
-                  L("Android -16 GB", "Android -16 GB"), 0, g_st.android_gib > g_st.min_android_gib);
-    draw_pill_btn("cap_plus", 1580, 1020, 480, 112,
-                  L("Android +16 GB", "Android +16 GB"), 0, g_st.android_gib < g_st.max_android_gib);
+    int can_dec = !g_st.pure_macos && g_st.android_gib > g_st.min_android_gib;
+    int can_inc = !g_st.pure_macos && g_st.android_gib < g_st.max_android_gib;
+    draw_pill_btn("cap_minus",  520, 1000, 440, 112, "Android -16 GB", 0, can_dec);
+    draw_pill_btn("cap_minus4", 1000, 1000, 440, 112, "Android -4 GB", 0, can_dec);
+    draw_pill_btn("cap_plus4",  1560, 1000, 440, 112, "Android +4 GB", 0, can_inc);
+    draw_pill_btn("cap_plus",   2040, 1000, 440, 112, "Android +16 GB", 0, can_inc);
 
     draw_pill_btn("btn_back", 160, 1880, 360, 108, L("上一步", "Back"), 0, 1);
     draw_pill_btn("btn_next", 2400, 1880, 440, 108, L("下一步", "Next"), 1,
-                  g_st.keep_android || !g_st.f2fs_locked || g_st.erase_selected);
+                  g_st.keep_android || g_st.pure_macos || !g_st.f2fs_locked || g_st.erase_selected);
 }
 
 static const char *const k_kb_rows[4][3] = {
@@ -404,7 +442,7 @@ static void render_network(void)
     draw_pill_btn("btn_scan", 1120, 224, 300, 84,
                   g_st.wifi_scanning ? L("扫描中…", "Scanning…") : L("刷新", "Refresh"), 0, !g_st.wifi_scanning);
 
-    for (int i = 0; i < g_st.wifi_count && i < PAD_UI_MAX_WIFI; ++i) {
+    for (int i = 0; i < g_st.wifi_count && i < 6; ++i) {
         char id[32];
         snprintf(id, sizeof(id), "wifi_%d", i);
         int selected = (strcmp(g_st.selected_ssid, g_st.wifi_list[i].ssid) == 0 &&
@@ -413,7 +451,14 @@ static void render_network(void)
                  g_st.wifi_list[i].ssid, g_st.wifi_list[i].signal,
                  g_st.wifi_list[i].security == 2 ? " · WPA3" :
                  g_st.wifi_list[i].secure ? " · WPA2" : L(" · 开放", " · Open"));
-        draw_card_btn(id, 160, 340 + i * 136, 1260, 116, label, NULL, selected, 1, COL_ACCENT);
+        draw_card_btn(id, 160, 340 + i * 126, 1260, 110, label, NULL, selected, 1, COL_ACCENT);
+    }
+    if (g_st.wifi_total_pages > 1) {
+        int page = g_st.wifi_page > 0 ? g_st.wifi_page : 1;
+        draw_pill_btn("btn_wifi_prev", 160, 1110, 320, 88, L("上一页", "Prev"), 0, page > 1);
+        snprintf(label, sizeof(label), L("第 %d / %d 页", "Page %d / %d"), page, g_st.wifi_total_pages);
+        draw_text_centered_px(sx(500), sy(1110), sx(580), sy(88), label, 0, COL_MUTED, COL_BG);
+        draw_pill_btn("btn_wifi_next", 1100, 1110, 320, 88, L("下一页", "Next"), 0, page < g_st.wifi_total_pages);
     }
 
     /* Right column: SSID, password & proxy fields + join / USB buttons */
@@ -427,9 +472,12 @@ static void render_network(void)
     draw_pill_btn("btn_security", 2400, 350, 440, 112, security_labels[wifi_security], 0, 1);
 
     snprintf(label, sizeof(label), "%s：%s", L("Wi-Fi 密码", "Password"),
-             g_st.psk_buf[0] ? "********" : L("轻触输入（开放网络留空）", "Tap to enter (blank if open)"));
-    draw_card_btn("field_psk", 1560, 500, 1280, 132, label, NULL,
+             g_st.psk_buf[0] ? (g_st.show_psk ? g_st.psk_buf : "********")
+                             : L("轻触输入（开放网络留空）", "Tap to enter (blank if open)"));
+    draw_card_btn("field_psk", 1560, 500, 960, 132, label, NULL,
                   g_st.active_field == FIELD_PSK, 1, COL_ACCENT);
+    draw_pill_btn("btn_toggle_psk", 2540, 510, 300, 112,
+                  g_st.show_psk ? L("隐藏", "Hide") : L("显示", "Show"), 0, 1);
 
     snprintf(label, sizeof(label), "%s：%s", L("HTTP 代理", "HTTP Proxy"),
              g_st.proxy_buf[0] ? g_st.proxy_buf : L("可选，例如 192.168.1.10:7897", "Optional, e.g. 192.168.1.10:7897"));
@@ -441,11 +489,9 @@ static void render_network(void)
     draw_pill_btn("btn_usb_mode", 2220, 836, 620, 112,
                   L("等待电脑 USB 推送", "Use PC USB Push"), 0, 1);
 
-    if (g_st.wifi_status[0] && strcmp(g_st.wifi_status, "idle") != 0) {
-        const char *status = !strcmp(g_st.wifi_status, "choose_security")
-            ? L("同名网络，请选择 WPA2 或 WPA3", "Select WPA2 or WPA3 for this network")
-            : g_st.wifi_status;
-        draw_text_px(sx(1560), sy(988), sx(2840), status, 0, COL_AMBER, COL_BG);
+    const char *status_msg = friendly_wifi_status(g_st.wifi_status);
+    if (status_msg[0]) {
+        draw_text_px(sx(1560), sy(988), sx(2840), status_msg, 0, COL_AMBER, COL_BG);
     }
 
     if (g_st.active_field != FIELD_NONE) {
@@ -470,65 +516,96 @@ static void render_confirm(void)
         return;
     }
     char line[512];
-    int is_install = (strcmp(g_st.action, "install") == 0);
+    int is_seed = (strcmp(g_st.action, "install") == 0 || strcmp(g_st.action, "reinstall") == 0);
+    int pass_match = (strcmp(g_st.account_pass, g_st.account_pass_confirm) == 0);
+    const char *eta_hint = is_seed
+        ? L("预计耗时约 15~25 分钟（视网络与闪存写入速度）", "Estimated time: 15-25 min")
+        : (strcmp(g_st.action, "upgrade") == 0
+           ? L("预计耗时约 3~5 分钟", "Estimated time: 3-5 min")
+           : L("预计耗时约 2~3 分钟", "Estimated time: 2-3 min"));
     draw_header(L("步骤 3 / 3 · 确认操作摘要", "Step 3 / 3 · Review & Confirm"));
 
-    draw_round_box_px(sx(240), sy(240), sx(2520), sy(is_install ? 540 : 1120), COL_SURFACE, COL_BORDER, COL_BG, 1);
-    snprintf(line, sizeof(line), "%s：%s", L("执行模式", "Action"),
+    draw_round_box_px(sx(240), sy(220), sx(2520), sy(is_seed ? 460 : 960), COL_SURFACE, COL_BORDER, COL_BG, 1);
+    snprintf(line, sizeof(line), "%s：%s  ·  %s", L("执行模式", "Action"),
              strcmp(g_st.action, "upgrade") == 0 ? L("无损升级 macOS", "Upgrade macOS")
+             : (strcmp(g_st.action, "reinstall") == 0 ? L("仅干净重装 macOS（保留 Android）", "Clean Reinstall macOS (Keep Android)")
              : (strcmp(g_st.action, "restore") == 0 ? L("恢复原厂 Android", "Restore Android")
-                                                    : L("安装 macOS 双系统", "Install macOS Dual-Boot")));
-    draw_text_px(sx(320), sy(290), sx(2680), line, 1, COL_FG, COL_SURFACE);
+             : (g_st.pure_macos ? L("纯 macOS 单系统空间最大化", "Pure macOS Max Space")
+                                : L("安装 macOS 双系统", "Install macOS Dual-Boot")))),
+             eta_hint);
+    draw_text_px(sx(320), sy(260), sx(2680), line, 1, COL_FG, COL_SURFACE);
 
     snprintf(line, sizeof(line), "%s：%s", L("Android 数据", "Android Data"),
-             g_st.keep_android ? L("保留数据并缩容", "Keep data and shrink")
+             g_st.keep_android ? L("保留数据", "Keep data")
                                : L("清空用户数据重新分盘", "Erase user data"));
-    draw_text_px(sx(320), sy(410), sx(2680), line, 0, g_st.keep_android ? COL_SUCCESS : COL_AMBER, COL_SURFACE);
+    draw_text_px(sx(320), sy(368), sx(2680), line, 0, g_st.keep_android ? COL_SUCCESS : COL_AMBER, COL_SURFACE);
 
     snprintf(line, sizeof(line), "%s：Android %d GB  ·  macOS %d GB",
              L("容量分配", "Storage"), g_st.android_gib, g_st.macos_gib);
-    draw_text_px(sx(320), sy(520), sx(2680), line, 0, COL_FG, COL_SURFACE);
+    draw_text_px(sx(320), sy(464), sx(2680), line, 0, COL_FG, COL_SURFACE);
 
     snprintf(line, sizeof(line), "%s：%.63s%s%.79s", L("输入来源", "Source"),
              strcmp(g_st.network_mode, "usb") == 0 ? L("电脑 USB 推送", "PC USB Push") : g_st.selected_ssid,
              g_st.proxy_buf[0] ? "  ·  " : "", g_st.proxy_buf);
-    draw_text_px(sx(320), sy(630), sx(2680), line, 0, COL_MUTED, COL_SURFACE);
+    draw_text_px(sx(320), sy(560), sx(2680), line, 0, COL_MUTED, COL_SURFACE);
 
-    if (is_install) {
-        draw_round_box_px(sx(240), sy(816), sx(2520), sy(336), COL_SURFACE, COL_BORDER, COL_BG, 1);
-        draw_text_px(sx(300), sy(848), sx(2700),
-                     L("初始管理员账户（默认开启自动屏幕软键盘与简体中文拼音）",
-                       "Initial Admin Account (Auto On-Screen Keyboard & Pinyin Enabled)"),
+    if (is_seed) {
+        draw_round_box_px(sx(240), sy(710), sx(2520), sy(440), COL_SURFACE, COL_BORDER, COL_BG, 1);
+        draw_text_px(sx(300), sy(736), sx(2700),
+                     L("初始管理员账户与时区设置（默认开启屏幕软键盘与简体中文拼音）",
+                       "Initial Admin Account & Time Zone (Auto OSK Enabled)"),
                      0, COL_FG, COL_SURFACE);
 
         snprintf(line, sizeof(line), "%s：%.35s", L("账户名", "User"),
                  g_st.account_user[0] ? g_st.account_user : "pad");
-        draw_card_btn("field_user", 290, 944, 780, 152, line, L("轻触编辑", "Tap to edit"),
+        draw_card_btn("field_user", 290, 816, 560, 136, line, L("轻触编辑", "Tap to edit"),
                       g_st.active_field == FIELD_USER, 1, COL_ACCENT);
 
-        snprintf(line, sizeof(line), "%s：%.63s", L("密码", "Password"),
-                 g_st.account_pass[0] ? g_st.account_pass : "oneplus");
-        draw_card_btn("field_pass", 1110, 944, 860, 152, line, L("轻触编辑", "Tap to edit"),
+        snprintf(line, sizeof(line), "%s：%s", L("密码", "Password"),
+                 g_st.show_pass ? (g_st.account_pass[0] ? g_st.account_pass : "oneplus") : "********");
+        draw_card_btn("field_pass", 880, 816, 620, 136, line, L("轻触编辑", "Tap to edit"),
                       g_st.active_field == FIELD_PASS, 1, COL_ACCENT);
+
+        snprintf(line, sizeof(line), "%s：%s", L("确认密码", "Confirm"),
+                 g_st.show_pass ? (g_st.account_pass_confirm[0] ? g_st.account_pass_confirm : "oneplus") : "********");
+        draw_card_btn("field_pass_confirm", 1530, 816, 620, 136, line,
+                      pass_match ? L("两次输入一致", "Passwords match") : L("两次密码不一致", "Mismatch!"),
+                      g_st.active_field == FIELD_PASS_CONFIRM, 1, pass_match ? COL_ACCENT : COL_DANGER);
+
+        draw_pill_btn("btn_toggle_pass", 2180, 826, 530, 116,
+                      g_st.show_pass ? L("隐藏密码", "Hide Password") : L("显示密码", "Show Password"), 0, 1);
 
         snprintf(line, sizeof(line), "%s：%s", L("自动登录", "Auto Login"),
                  g_st.auto_login ? L("开启", "On") : L("关闭", "Off"));
-        draw_card_btn("btn_autologin", 2010, 944, 700, 152, line,
+        draw_card_btn("btn_autologin", 290, 984, 900, 132, line,
                       g_st.auto_login ? L("开机直入桌面", "Direct to desktop")
                                       : L("登录界面软键盘输入", "Login with OSK"),
                       g_st.auto_login, 1, COL_SUCCESS);
+
+        snprintf(line, sizeof(line), "%s：%s", L("时区", "Time Zone"),
+                 g_st.time_zone[0] ? g_st.time_zone : "Asia/Shanghai");
+        draw_card_btn("btn_tz", 1230, 984, 1480, 132, line,
+                      L("轻触切换独立时区（不随语言强制变更）", "Tap to switch timezone independently"),
+                      0, 1, COL_ACCENT);
     }
 
-    if (is_install && g_st.active_field != FIELD_NONE) {
+    if (is_seed && g_st.active_field != FIELD_NONE) {
         render_virtual_keyboard();
     } else {
-        draw_text_px(sx(320), sy(is_install ? 1240 : 940), sx(2680),
-                     L("先另存个人数据和原厂备份。向导的临时记录重启后失效，请勿断电。",
-                       "Back up files and stock images separately. Temporary logs expire on reboot. Keep power connected."),
-                     0, COL_AMBER, COL_BG);
+        draw_text_px(sx(320), sy(is_seed ? 1210 : 1220), sx(2680),
+                     !pass_match && is_seed
+                         ? L("两次输入的管理员密码不一致，请核对后再确认开始写入",
+                             "Admin password and confirmation do not match")
+                         : L("先另存个人数据和原厂备份。向导的临时记录重启后失效，请勿断电。",
+                             "Back up files and stock images separately. Temporary logs expire on reboot. Keep power connected."),
+                     0, (!pass_match && is_seed) ? COL_DANGER : COL_AMBER, COL_BG);
 
         draw_pill_btn("btn_back", 240, 1880, 380, 108, L("返回修改", "Back"), 0, 1);
-        draw_pill_btn("btn_confirm", 2240, 1880, 520, 108, L("确认并开始执行", "Start Now"), 1, 1);
+        draw_pill_btn("btn_confirm", 1980, 1880, 780, 108,
+                      g_st.confirm_armed
+                          ? L("再次点击或长按确认写入", "Tap Again / Hold to Start")
+                          : L("预备确认并开始执行", "Arm & Start Now"),
+                      1, !is_seed || pass_match);
     }
 }
 
@@ -876,6 +953,7 @@ static void activate_button(const char *id)
     if (strcmp(id, "act_install") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"install\"}"); return; }
     if (strcmp(id, "act_recover") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"recover-gpt\"}"); return; }
     if (strcmp(id, "act_upgrade") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"upgrade\"}"); return; }
+    if (strcmp(id, "act_reinstall") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"reinstall\"}"); return; }
     if (strcmp(id, "act_restore") == 0) { emit_json("{\"event\":\"select_action\",\"action\":\"restore\"}"); return; }
     if (strcmp(id, "act_reboot_fb") == 0 || strcmp(id, "btn_reboot_fb") == 0) {
         emit_json("{\"event\":\"reboot\",\"target\":\"fastboot\"}"); return;
@@ -893,39 +971,75 @@ static void activate_button(const char *id)
     }
     if (strcmp(id, "mode_keep") == 0) {
         g_st.keep_android = 1;
-        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":1,\"android_gib\":%d}", g_st.android_gib);
+        g_st.pure_macos = 0;
+        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":1,\"pure_macos\":0,\"android_gib\":%d}", g_st.android_gib);
         emit_json(buf);
         render_all();
         return;
     }
     if (strcmp(id, "mode_erase") == 0) {
         g_st.keep_android = 0;
-        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":0,\"android_gib\":%d}", g_st.android_gib);
+        g_st.pure_macos = 0;
+        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":0,\"pure_macos\":0,\"android_gib\":%d}", g_st.android_gib);
         emit_json(buf);
         render_all();
         return;
     }
-    if (strcmp(id, "cap_minus") == 0 || strcmp(id, "cap_plus") == 0) {
-        int delta = (strcmp(id, "cap_plus") == 0) ? 16 : -16;
+    if (strcmp(id, "mode_pure") == 0) {
+        g_st.keep_android = 0;
+        g_st.pure_macos = 1;
+        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":0,\"pure_macos\":1,\"android_gib\":%d}", g_st.android_gib);
+        emit_json(buf);
+        render_all();
+        return;
+    }
+    if (strcmp(id, "cap_minus") == 0 || strcmp(id, "cap_plus") == 0 ||
+        strcmp(id, "cap_minus4") == 0 || strcmp(id, "cap_plus4") == 0) {
+        int delta = (strcmp(id, "cap_plus") == 0) ? 16
+                  : (strcmp(id, "cap_minus") == 0) ? -16
+                  : (strcmp(id, "cap_plus4") == 0) ? 4 : -4;
         int next = g_st.android_gib + delta;
         if (next < g_st.min_android_gib) next = g_st.min_android_gib;
         if (next > g_st.max_android_gib) next = g_st.max_android_gib;
         int total = g_st.android_gib + g_st.macos_gib;
         g_st.android_gib = next;
         if (total > next) g_st.macos_gib = total - next;
-        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":%d,\"android_gib\":%d}",
+        snprintf(buf, sizeof(buf), "{\"event\":\"set_storage\",\"keep_android\":%d,\"pure_macos\":0,\"android_gib\":%d}",
                  g_st.keep_android, g_st.android_gib);
         emit_json(buf);
         render_all();
         return;
     }
     if (strcmp(id, "btn_next") == 0) {
-        snprintf(buf, sizeof(buf), "{\"event\":\"next_storage\",\"keep_android\":%d,\"android_gib\":%d}",
-                 g_st.keep_android, g_st.android_gib);
+        snprintf(buf, sizeof(buf), "{\"event\":\"next_storage\",\"keep_android\":%d,\"pure_macos\":%d,\"android_gib\":%d}",
+                 g_st.keep_android, g_st.pure_macos, g_st.android_gib);
         emit_json(buf);
         return;
     }
     if (strcmp(id, "btn_scan") == 0) { emit_json("{\"event\":\"scan_wifi\"}"); return; }
+    if (strcmp(id, "btn_wifi_prev") == 0) { emit_json("{\"event\":\"wifi_page\",\"delta\":-1}"); return; }
+    if (strcmp(id, "btn_wifi_next") == 0) { emit_json("{\"event\":\"wifi_page\",\"delta\":1}"); return; }
+    if (strcmp(id, "btn_toggle_psk") == 0) { g_st.show_psk = !g_st.show_psk; render_all(); return; }
+    if (strcmp(id, "btn_toggle_pass") == 0) { g_st.show_pass = !g_st.show_pass; render_all(); return; }
+    if (strcmp(id, "btn_tz") == 0) {
+        size_t n_tz = sizeof(k_timezones) / sizeof(k_timezones[0]);
+        size_t cur = 0;
+        for (size_t i = 0; i < n_tz; ++i) {
+            if (strcmp(g_st.time_zone, k_timezones[i]) == 0) { cur = i; break; }
+        }
+        snprintf(g_st.time_zone, sizeof(g_st.time_zone), "%s", k_timezones[(cur + 1) % n_tz]);
+        g_st.tz_edited = 1;
+        g_st.confirm_armed = 0;
+        json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
+        json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
+        json_escape(g_st.time_zone, e3, sizeof(e3));
+        snprintf(buf, sizeof(buf),
+                 "{\"event\":\"set_account\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d,\"time_zone\":\"%.63s\"}",
+                 e1, e2, g_st.auto_login, e3);
+        emit_json(buf);
+        render_all();
+        return;
+    }
     if (strcmp(id, "btn_security") == 0) {
         memset(g_st.psk_buf, 0, sizeof(g_st.psk_buf));
         g_st.wifi_edited = 1;
@@ -949,8 +1063,9 @@ static void activate_button(const char *id)
     if (strcmp(id, "field_ssid") == 0) { g_st.active_field = FIELD_SSID; render_all(); return; }
     if (strcmp(id, "field_psk") == 0) { g_st.active_field = FIELD_PSK; render_all(); return; }
     if (strcmp(id, "field_proxy") == 0) { g_st.active_field = FIELD_PROXY; render_all(); return; }
-    if (strcmp(id, "field_user") == 0) { g_st.active_field = FIELD_USER; render_all(); return; }
-    if (strcmp(id, "field_pass") == 0) { g_st.active_field = FIELD_PASS; render_all(); return; }
+    if (strcmp(id, "field_user") == 0) { g_st.active_field = FIELD_USER; g_st.confirm_armed = 0; render_all(); return; }
+    if (strcmp(id, "field_pass") == 0) { g_st.active_field = FIELD_PASS; g_st.confirm_armed = 0; render_all(); return; }
+    if (strcmp(id, "field_pass_confirm") == 0) { g_st.active_field = FIELD_PASS_CONFIRM; g_st.confirm_armed = 0; render_all(); return; }
     if (strcmp(id, "btn_autologin") == 0) {
         g_st.auto_login = !g_st.auto_login;
         json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
@@ -979,13 +1094,31 @@ static void activate_button(const char *id)
     }
     if (strcmp(id, "btn_confirm") == 0) {
         const char *lang_code = (g_st.lang == UI_LANG_ZH) ? "zh-Hans" : "en";
+        int is_seed = (strcmp(g_st.action, "install") == 0 || strcmp(g_st.action, "reinstall") == 0);
+        if (is_seed && strcmp(g_st.account_pass, g_st.account_pass_confirm) != 0) {
+            render_all();
+            return;
+        }
+        if (g_st.require_arm && !g_st.confirm_armed) {
+            g_st.confirm_armed = 1;
+            render_all();
+            return;
+        }
+        g_st.confirm_armed = 0;
         g_st.active_field = FIELD_NONE;
-        if (strcmp(g_st.action, "install") == 0) {
+        if (is_seed) {
             json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
             json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
-            snprintf(buf, sizeof(buf),
-                     "{\"event\":\"confirm\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d,\"language\":\"%s\"}",
-                     e1, e2, g_st.auto_login, lang_code);
+            if (g_st.tz_edited) {
+                json_escape(g_st.time_zone[0] ? g_st.time_zone : "Asia/Shanghai", e3, sizeof(e3));
+                snprintf(buf, sizeof(buf),
+                         "{\"event\":\"confirm\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d,\"language\":\"%s\",\"time_zone\":\"%.63s\"}",
+                         e1, e2, g_st.auto_login, lang_code, e3);
+            } else {
+                snprintf(buf, sizeof(buf),
+                         "{\"event\":\"confirm\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d,\"language\":\"%s\"}",
+                         e1, e2, g_st.auto_login, lang_code);
+            }
             emit_json(buf);
         } else {
             snprintf(buf, sizeof(buf), "{\"event\":\"confirm\",\"language\":\"%s\"}", lang_code);
@@ -1008,6 +1141,8 @@ static void activate_button(const char *id)
             if (cap > 32U) cap = 32U;
         } else if (g_st.active_field == FIELD_PASS) {
             dst = g_st.account_pass; cap = sizeof(g_st.account_pass);
+        } else if (g_st.active_field == FIELD_PASS_CONFIRM) {
+            dst = g_st.account_pass_confirm; cap = sizeof(g_st.account_pass_confirm);
         }
         size_t len = strlen(dst);
         if (strcmp(id, "kb_shift") == 0) {
@@ -1027,15 +1162,24 @@ static void activate_button(const char *id)
         } else if (strcmp(id, "kb_clear") == 0) {
             dst[0] = '\0';
         } else if (strcmp(id, "kb_done") == 0) {
-            int was_acct = (g_st.active_field == FIELD_USER || g_st.active_field == FIELD_PASS);
+            int was_acct = (g_st.active_field == FIELD_USER || g_st.active_field == FIELD_PASS ||
+                            g_st.active_field == FIELD_PASS_CONFIRM);
             g_st.active_field = FIELD_NONE;
             g_st.focus_idx = 0;
-            if (was_acct && g_st.screen == SCREEN_CONFIRM) {
+            if (was_acct && g_st.screen == SCREEN_CONFIRM &&
+                strcmp(g_st.account_pass, g_st.account_pass_confirm) == 0) {
                 json_escape(g_st.account_user[0] ? g_st.account_user : "pad", e1, sizeof(e1));
                 json_escape(g_st.account_pass[0] ? g_st.account_pass : "oneplus", e2, sizeof(e2));
-                snprintf(buf, sizeof(buf),
-                         "{\"event\":\"set_account\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d}",
-                         e1, e2, g_st.auto_login);
+                if (g_st.tz_edited) {
+                    json_escape(g_st.time_zone[0] ? g_st.time_zone : "Asia/Shanghai", e3, sizeof(e3));
+                    snprintf(buf, sizeof(buf),
+                             "{\"event\":\"set_account\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d,\"time_zone\":\"%.63s\"}",
+                             e1, e2, g_st.auto_login, e3);
+                } else {
+                    snprintf(buf, sizeof(buf),
+                             "{\"event\":\"set_account\",\"account_user\":\"%.63s\",\"account_password\":\"%.127s\",\"auto_login\":%d}",
+                             e1, e2, g_st.auto_login);
+                }
                 emit_json(buf);
             }
         } else if (strncmp(id, "kb_c_", 5) == 0 && len + 1 < cap) {
@@ -1121,6 +1265,7 @@ static int apply_stdin_line(const char *line)
     if (json_get_str(line, "screen", tmp, sizeof(tmp))) {
         g_st.focus_idx = 0;
         g_st.active_field = FIELD_NONE;
+        g_st.confirm_armed = 0;
         if (strcmp(tmp, "welcome") == 0) g_st.screen = SCREEN_WELCOME;
         else if (strcmp(tmp, "storage") == 0) g_st.screen = SCREEN_STORAGE;
         else if (strcmp(tmp, "network") == 0) g_st.screen = SCREEN_NETWORK;
@@ -1155,6 +1300,9 @@ static int apply_stdin_line(const char *line)
     if (json_get_str(line, "account_user", tmp, sizeof(tmp)) && tmp[0]) {
         snprintf(g_st.account_user, sizeof(g_st.account_user), "%.35s", tmp);
     }
+    if (json_get_str(line, "time_zone", tmp, sizeof(tmp)) && tmp[0]) {
+        snprintf(g_st.time_zone, sizeof(g_st.time_zone), "%.47s", tmp);
+    }
 
     if (json_get_int(line, "ram_gb", &v)) g_st.ram_gb = v;
     if (json_get_int(line, "auto_login", &v)) g_st.auto_login = v;
@@ -1165,8 +1313,10 @@ static int apply_stdin_line(const char *line)
     if (json_get_int(line, "ota_snapshot", &v)) g_st.ota_snapshot = v;
     if (json_get_int(line, "install_unverified", &v)) g_st.install_unverified = v;
     if (json_get_int(line, "can_upgrade", &v)) g_st.can_upgrade = v;
+    if (json_get_int(line, "can_reinstall", &v)) g_st.can_reinstall = v;
     if (json_get_int(line, "can_restore", &v)) g_st.can_restore = v;
     if (json_get_int(line, "keep_android", &v)) g_st.keep_android = v;
+    if (json_get_int(line, "pure_macos", &v)) g_st.pure_macos = v;
     if (json_get_int(line, "f2fs_locked", &v)) g_st.f2fs_locked = v;
     if (json_get_int(line, "erase_selected", &v)) g_st.erase_selected = v;
     if (json_get_int(line, "android_gib", &v)) g_st.android_gib = v;
@@ -1175,6 +1325,9 @@ static int apply_stdin_line(const char *line)
     if (json_get_int(line, "max_android_gib", &v)) g_st.max_android_gib = v;
     if (json_get_int(line, "used_android_gib", &v)) g_st.used_android_gib = v;
     if (json_get_int(line, "wifi_scanning", &v)) g_st.wifi_scanning = v;
+    if (json_get_int(line, "wifi_page", &v)) g_st.wifi_page = v;
+    if (json_get_int(line, "wifi_total_pages", &v)) g_st.wifi_total_pages = v;
+    if (json_get_int(line, "require_arm", &v)) g_st.require_arm = v;
     if (json_get_int(line, "percent", &v)) g_st.percent = v;
     if (json_get_int(line, "step_index", &v)) g_st.step_index = v;
     if (json_get_int(line, "eta_s", &v)) g_st.eta_s = v;
@@ -1238,7 +1391,15 @@ struct ev_dev {
     int active_mask;
     int multi_cancel;
     int last_x, last_y, touch_down;
+    long long down_ms;
 };
+
+static long long mono_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
 
 static void scan_input_devices(struct ev_dev *devs, int *ev_cnt)
 {
@@ -1317,6 +1478,11 @@ int main(int argc, char **argv)
     snprintf(g_st.model, sizeof(g_st.model), "OPD2404");
     snprintf(g_st.account_user, sizeof(g_st.account_user), "pad");
     snprintf(g_st.account_pass, sizeof(g_st.account_pass), "oneplus");
+    snprintf(g_st.account_pass_confirm, sizeof(g_st.account_pass_confirm), "oneplus");
+    snprintf(g_st.time_zone, sizeof(g_st.time_zone), "Asia/Shanghai");
+    g_st.require_arm = headless ? 0 : 1;
+    g_st.wifi_page = 1;
+    g_st.wifi_total_pages = 1;
 
     if (init_display(headless, req_w, req_h) != 0) {
         fprintf(stderr, "pad-installer-ui: display init failed\n");
@@ -1433,6 +1599,7 @@ int main(int argc, char **argv)
                                     d->primary_slot = d->cur_slot;
                                     d->multi_cancel = 0;
                                     d->touch_down = 1;
+                                    d->down_ms = mono_ms();
                                 } else if (d->cur_slot != d->primary_slot) {
                                     d->multi_cancel = 1;
                                 }
@@ -1441,8 +1608,14 @@ int main(int argc, char **argv)
                                 d->active_mask &= ~bit;
                                 if (d->active_mask == 0) {
                                     int fire = d->touch_down && !d->multi_cancel && d->last_x >= 0 && d->last_y >= 0;
+                                    long long held = mono_ms() - d->down_ms;
                                     reset_touch_state(d);
-                                    if (fire) handle_tap_px(d->last_x, d->last_y);
+                                    if (fire) {
+                                        if (held >= 1200LL && g_st.screen == SCREEN_CONFIRM) {
+                                            g_st.confirm_armed = 1;
+                                        }
+                                        handle_tap_px(d->last_x, d->last_y);
+                                    }
                                 }
                             }
                         }

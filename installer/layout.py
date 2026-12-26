@@ -27,6 +27,7 @@ EFI = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 APFS = "7C3457EF-0000-11AA-AA11-00306543ECAC"
 ANDROID = "1B81E7E6-F50D-419B-A739-2AEEF8DA3335"
 NVRAM = PART_TYPE.upper()
+MIN_PURE_MACOS_ANDROID_GIB = 4
 TAIL = (
     ("unixnu-boot", EFI, CFG["boot_gib"] * GIB),
     ("macos_nvram", NVRAM, CFG["macos_nvram_mib"] << 20),
@@ -295,19 +296,22 @@ def build_synthetic_gpt(total_sectors=60_817_408, *, userdata_first_lba=START,
     return _rebuild(primary, backup, entries)
 
 
-def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False):
+def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False, pure_macos=False):
     current = detect_layout(gpt)
     u_part = gpt.userdata
     u_start = u_part.first_lba
-    _require(sum(x is not None for x in (macos_gib, android_gib)) + bool(keep_existing) <= 1,
+    _require(sum(x is not None for x in (macos_gib, android_gib)) + bool(keep_existing) + bool(pure_macos) <= 1,
              "分区大小选项互斥")
     if keep_existing:
-        _require(current != "stock" and u_part.size_bytes >= CFG["min_android_gib"] * GIB,
+        _require(current != "stock" and u_part.size_bytes >= MIN_PURE_MACOS_ANDROID_GIB * GIB,
                  "没有可保留的安装布局")
         return LayoutPlan(gpt, gpt)
     for value in (macos_gib, android_gib):
         _require(value is None or type(value) is int and value > 0, "容量必须为正整数")
     end = gpt.last_usable_lba + 1
+    if pure_macos:
+        start = (u_start + MIN_PURE_MACOS_ANDROID_GIB * GIB // SECTOR + ALIGN - 1) // ALIGN * ALIGN
+        return plan_at_esp_lba(gpt, start, min_android_gib=MIN_PURE_MACOS_ANDROID_GIB)
     if macos_gib is not None:
         # macos_gib 是四个分区的总预算，向前对齐以保证至少分到请求的容量。
         start = (end - macos_gib * GIB // SECTOR) // ALIGN * ALIGN
@@ -342,16 +346,17 @@ def interrupted_install_tables(primary, backup, total):
     return stock, target
 
 
-def plan_at_esp_lba(gpt, start):
+def plan_at_esp_lba(gpt, start, *, min_android_gib=None):
     """Recreate the deterministic v2 entries from a verified stock table."""
     _require(not any(p.name in {"boot_a", "boot_b"} for p in gpt.partitions.values()),
              "主盘含引导槽，不支持在同一 LUN 上重分区")
     u_idx = gpt.userdata_index
     u_start = gpt.userdata.first_lba
     end = gpt.last_usable_lba + 1
+    android_floor = CFG["min_android_gib"] if min_android_gib is None else min_android_gib
     _require(type(start) is int and start % ALIGN == 0 and u_idx + len(TAIL) <= gpt.entry_count,
              "ESP 对齐或分区表容量无效")
-    _require((start - u_start) * SECTOR >= CFG["min_android_gib"] * GIB, "Android 至少需要 24 GiB")
+    _require((start - u_start) * SECTOR >= android_floor * GIB, f"Android 至少需要 {android_floor} GiB")
     _require((end - start) * SECTOR >= sum(s[2] for s in TAIL), "数据分区至少需要 32 GiB")
     size = gpt.entry_size
     entries = bytearray(gpt.primary[2*SECTOR:2*SECTOR + size*gpt.entry_count])
