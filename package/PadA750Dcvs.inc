@@ -1048,7 +1048,8 @@ static void padGovernA750()
             const int maxLvl = __atomic_load_n(&opd2404_gpu_max_level, __ATOMIC_RELAXED);
             if (maxLvl >= 1 && unsigned(maxLvl) < activeCap) activeCap = unsigned(maxLvl);
             if (minLvl >= 1 && unsigned(minLvl) <= ceiling && target < unsigned(minLvl)) target = unsigned(minLvl);
-            if (maxLvl >= 1 && unsigned(maxLvl) <= ceiling && target > unsigned(maxLvl)) target = unsigned(maxLvl);
+            // Thermal cap (95 C+ step_wise activeCap) always takes precedence over minLvl floor.
+            if (target > activeCap) target = activeCap;
         }
         if (observed) {
             window += ns;

@@ -17,28 +17,45 @@ remain 100% Launch Constraint enforcing.
  #include <sys/proc.h>
  #include <sys/proc_internal.h>
  #include <sys/kauth.h>
-@@ -964,6 +965,28 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+@@ -964,6 +965,45 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
  	});
  
  policy_fail:
 +#if XNU_TARGET_OS_OSX
-+	if (error != 0 && vp != NULLVP) {
-+		mount_t mp = vnode_mount(vp);
-+		if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
-+		    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
-+			extern int native_verified_block_root_authorized(dev_t);
-+			vnode_t devvp = vfs_devvp(mp);
-+			dev_t dev = devvp ? vnode_specrdev(devvp) : NODEV;
-+			if (devvp != NULLVP) {
-+				vnode_put(devvp);
-+			}
-+			if (dev != NODEV && native_verified_block_root_authorized(dev)) {
-+				if (fatal_failure_desc_len > 0 && fatal_failure_desc != NULL) {
-+					kfree_data(fatal_failure_desc, fatal_failure_desc_len);
-+					fatal_failure_desc = NULL;
++	if (error != 0 && vp != NULLVP &&
++	    fatal_failure_desc != NULL && fatal_failure_desc_len > 0) {
++		/*
++		 * Only exempt self-constraint missing iBoot Cryptex validation category
++		 * (c[1] ... e[2] with vc:/validation-category). Preserve all caller,
++		 * parent (c[2]), responsible (c[3]), and environment (c[4]) constraints.
++		 */
++		const bool is_missing_cryptex_vc =
++		    strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL &&
++		    strnstr(fatal_failure_desc, "e[2]", fatal_failure_desc_len) != NULL &&
++		    strnstr(fatal_failure_desc, "c[2]", fatal_failure_desc_len) == NULL &&
++		    strnstr(fatal_failure_desc, "c[3]", fatal_failure_desc_len) == NULL &&
++		    strnstr(fatal_failure_desc, "c[4]", fatal_failure_desc_len) == NULL &&
++		    (strnstr(fatal_failure_desc, "vc:", fatal_failure_desc_len) != NULL ||
++		     strnstr(fatal_failure_desc, "validation-category", fatal_failure_desc_len) != NULL ||
++		     strnstr(fatal_failure_desc, "validation category", fatal_failure_desc_len) != NULL);
++		if (is_missing_cryptex_vc) {
++			mount_t mp = vnode_mount(vp);
++			if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
++			    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
++				extern int native_verified_block_root_authorized(dev_t);
++				vnode_t devvp = vfs_devvp(mp);
++				dev_t dev = devvp ? vnode_specrdev(devvp) : NODEV;
++				if (devvp != NULLVP) {
++					vnode_put(devvp);
 +				}
-+				fatal_failure_desc_len = 0;
-+				error = 0;
++				if (dev != NODEV && native_verified_block_root_authorized(dev)) {
++					if (fatal_failure_desc_len > 0 && fatal_failure_desc != NULL) {
++						kfree_data(fatal_failure_desc, fatal_failure_desc_len);
++						fatal_failure_desc = NULL;
++					}
++					fatal_failure_desc_len = 0;
++					error = 0;
++				}
 +			}
 +		}
 +	}

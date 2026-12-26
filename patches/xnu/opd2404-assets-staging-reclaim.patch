@@ -20,7 +20,7 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
  #define DIRENT64_LEN(namlen) \
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9563,6 +9563,188 @@
+@@ -9563,6 +9563,202 @@
  	printf("owner Data: GPU shader cache %s shown at %s: step %d, %d\n", cache, point, step, error);
  }
  
@@ -89,16 +89,20 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
 +			if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
 +				break;
 +			}
-+			const size_t used = 4096 - (size_t)uio_resid(uio);
-+			if (!used) {
++			const user_ssize_t resid = uio_resid(uio);
++			if (resid < 0 || (size_t)resid >= 4096) {
 +				break;
 +			}
-+			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < 16;) {
++			const size_t used = 4096 - (size_t)resid;
++			const size_t hdr_len = offsetof(struct dirent, d_name);
++			for (size_t at = 0; at + hdr_len <= used && found < 16;) {
 +				const struct dirent *de = (const struct dirent *)(dirbuf + at);
-+				if (!de->d_reclen) {
++				if (de->d_reclen < hdr_len || de->d_reclen > used - at) {
 +					break;
 +				}
++				const size_t max_namlen = (size_t)de->d_reclen - hdr_len;
 +				if (de->d_namlen > 0 && de->d_namlen < 256 &&
++				    (size_t)de->d_namlen <= max_namlen &&
 +				    !(de->d_namlen == 1 && de->d_name[0] == '.') &&
 +				    !(de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
 +					memcpy(names + found * 256, de->d_name, de->d_namlen);
@@ -114,7 +118,10 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
 +		}
 +		int before_removed = *dirs_removed + *files_removed;
 +		for (unsigned i = 0; i < found; ++i) {
-+			snprintf(child, MAXPATHLEN, "%s/%s", path, names + i * 256);
++			int plen = snprintf(child, MAXPATHLEN, "%s/%s", path, names + i * 256);
++			if (plen <= 0 || plen >= MAXPATHLEN) {
++				continue;
++			}
 +			opd2404_remove_staging_tree(child, depth + 1, ctx, dirs_removed, files_removed, errs);
 +		}
 +		if (*dirs_removed + *files_removed == before_removed) {
@@ -162,16 +169,20 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
 +				if (VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx) != 0) {
 +					break;
 +				}
-+				const size_t used = 4096 - (size_t)uio_resid(uio);
-+				if (!used) {
++				const user_ssize_t resid = uio_resid(uio);
++				if (resid < 0 || (size_t)resid >= 4096) {
 +					break;
 +				}
-+				for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < 32;) {
++				const size_t used = 4096 - (size_t)resid;
++				const size_t hdr_len = offsetof(struct dirent, d_name);
++				for (size_t at = 0; at + hdr_len <= used && found < 32;) {
 +					const struct dirent *de = (const struct dirent *)(dirbuf + at);
-+					if (!de->d_reclen) {
++					if (de->d_reclen < hdr_len || de->d_reclen > used - at) {
 +						break;
 +					}
++					const size_t max_namlen = (size_t)de->d_reclen - hdr_len;
 +					if (de->d_namlen > sizeof(prefix) - 1 && de->d_namlen < 256 &&
++					    (size_t)de->d_namlen <= max_namlen &&
 +					    strncmp(de->d_name, prefix, sizeof(prefix) - 1) == 0 &&
 +					    strnstr(de->d_name, ".auto.", de->d_namlen) != NULL) {
 +						memcpy(names + found * 256, de->d_name, de->d_namlen);
@@ -187,7 +198,10 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
 +			}
 +			int before_removed = dirs_removed + files_removed;
 +			for (unsigned i = 0; i < found; ++i) {
-+				snprintf(child, MAXPATHLEN, "%s/%s", staging, names + i * 256);
++				int plen = snprintf(child, MAXPATHLEN, "%s/%s", staging, names + i * 256);
++				if (plen <= 0 || plen >= MAXPATHLEN) {
++					continue;
++				}
 +				opd2404_remove_staging_tree(child, 0, ctx, &dirs_removed, &files_removed, &errs);
 +			}
 +			if (dirs_removed + files_removed == before_removed) {
@@ -209,7 +223,7 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
  /* gpu-bundle-system=1: 1 both mounts made, 0 not asked, 0x1000 + errno the cover failed, else the errno of the union. */
  volatile int native_gpu_bundle_system_view = 0;
  static void
-@@ -9607,6 +9789,9 @@
+@@ -9607,6 +9803,9 @@
  	if (native_gpu_addon_stage == 5) {
  		native_owner_macos_gpu_shader_cache(p, scratch, native_gpu_bundle_system_view == 1);
  	}

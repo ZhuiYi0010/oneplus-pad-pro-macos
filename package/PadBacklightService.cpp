@@ -17,6 +17,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int opd2404_backlight_get_level(int32_t *outLevel);
 extern "C" int opd2404_backlight_set_level(uint32_t level);
+extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 
 // [0] stage (1=init, 3=published, 4=published as AppleARMBacklight, <0=error)
 // [1] brightness setProperties requests
@@ -34,6 +35,7 @@ namespace {
 constexpr uint32_t kMinNits = 2u;
 constexpr uint32_t kMidNits = 140u;
 constexpr uint32_t kMaxNits = 500u;
+constexpr uint32_t kMinVisibleLevel = 2u; // Android min visible backlight (2.33 nits, ktz=135); avoids 0% black-screen trap
 constexpr uint32_t kMaxLevel = 2047u;
 constexpr uint32_t kAndroidMaxManualLevel = 1798u; // sys.oplus.multibrightness (600.2 nits)
 constexpr uint32_t kStepMs = 16u;
@@ -49,7 +51,7 @@ struct BrightnessKnot {
 };
 
 static constexpr BrightnessKnot kBrightnessCurve[] = {
-    { 0x0000000u,    0u,      0u }, // slider 0.00 -> backlight OFF
+    { 0x0000000u, kMinVisibleLevel, 2330u }, // slider 0.00 -> clamp to min visible backlight (2.33 nits, ktz=135)
     { 0x0020000u,    2u,   2330u }, // slider 0.05..0.0625 -> Android min (2.33 nits, ktz=135)
     { 0x002e0ebu,  182u,  23760u }, // slider 0.10 -> Android 10% (23.76 nits, ktz=850)
     { 0x004ad89u,  271u,  32210u }, // slider 0.15 -> Android 15% (32.21 nits, ktz=949)
@@ -72,13 +74,11 @@ volatile uint64_t gRequest = 0;
 uint64_t nowAbs() { return mach_absolute_time(); }
 
 uint32_t levelForNits(int32_t fixed) {
-    if (fixed <= 0) return 0u;
+    if (fixed <= 0) return kMinVisibleLevel;
     const uint32_t raw = static_cast<uint32_t>(fixed);
     if (raw <= kBrightnessCurve[1].macNits16) {
-        // Gentle sub-minimum dim while keeping backlight on (>0 -> at least 1).
-        const uint64_t v = (static_cast<uint64_t>(raw) * kBrightnessCurve[1].blLevel +
-                            kBrightnessCurve[1].macNits16 / 2u) / kBrightnessCurve[1].macNits16;
-        return v < 1u ? 1u : static_cast<uint32_t>(v);
+        // Clamp sub-minimum slider requests to minimum visible backlight while awake.
+        return kMinVisibleLevel;
     }
     if (raw >= kBrightnessCurve[kCurveCount - 1u].macNits16) {
         return kMaxLevel;
@@ -160,7 +160,7 @@ class PadBacklightService : public IOService {
         OSDictionary *brightness = OSDictionary::withCapacity(3);
         OSDictionary *milliNits = OSDictionary::withCapacity(3);
         OSDictionary *parameters = OSDictionary::withCapacity(2);
-        OSNumber *min = OSNumber::withNumber(0ULL, 32);
+        OSNumber *min = OSNumber::withNumber(static_cast<uint64_t>(kMinVisibleLevel), 32);
         OSNumber *max = OSNumber::withNumber(static_cast<uint64_t>(kMaxLevel), 32);
         OSNumber *cur = OSNumber::withNumber(static_cast<uint64_t>(value), 32);
         OSNumber *minMilli = OSNumber::withNumber(2330ULL, 32);
@@ -327,6 +327,10 @@ public:
             ms = fadeMs > 5000ULL ? 5000u : static_cast<uint32_t>(fadeMs);
         } else {
             return kIOReturnSuccess;
+        }
+        const bool asleep = (&opd2404_gop_asleep != nullptr) && opd2404_gop_asleep();
+        if (!asleep && goal < kMinVisibleLevel) {
+            goal = kMinVisibleLevel;
         }
 
         opd2404_backlight_service_stats[1] = opd2404_backlight_service_stats[1] + 1;

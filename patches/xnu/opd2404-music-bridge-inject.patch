@@ -9,16 +9,19 @@ When music-bridge=1 (default on macOS; music-bridge=0 disables):
   - exec_extract_strings appends
     DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_music_bridge.dylib ONLY when the
     exact executable path is /System/Applications/Music.app/Contents/MacOS/Music,
-    DYLD_INSERT_LIBRARIES is not already set, and the addon dylib exists as a
-    regular file.
+    no caller-supplied DYLD_* environment variables are present, and the addon
+    dylib exists as a regular file; it then records the launching PID for
+    controlled AMFI exemption.
+  - If any external DYLD_* variable (including DYLD_INSERT_LIBRARIES) is already
+    present, injection is skipped and the PID is explicitly denied AMFI exemption.
   - __mac_syscall('AMFI', 90) grants dyld's insertion policy bits (0xbf) ONLY
-    when csblob_get_platform_binary(blob) is true and csblob_get_identity(blob)
-    is exactly "com.apple.Music".
+    when csblob_get_platform_binary(blob) is true, csblob_get_identity(blob)
+    is exactly "com.apple.Music", and the PID was authorized by kern_exec.c.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7043,6 +7043,61 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7043,6 +7043,69 @@ exec_extract_strings(struct image_params *imgp)
  		}
  	}
  
@@ -26,6 +29,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	/*
 +	 * Controlled owner compatibility dylib injection for Music.app
 +	 * (music-bridge=1 default; music-bridge=0 disables).
++	 * External caller-supplied DYLD_* variables suppress injection and
++	 * prevent AMFI insertion policy exemption.
 +	 */
 +	{
 +		static const char kMusicArg[] __attribute__((section("__DATA_CONST,__const"))) = "music-bridge";
@@ -34,8 +39,13 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		static const char kMusicInsert[] __attribute__((section("__DATA_CONST,__const"))) =
 +		    "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_music_bridge.dylib";
 +		static int music_bridge_enabled = -1;
++		extern void opd2404_music_bridge_set_pid(int pid, bool allow);
++		const int cur_pid = imgp->ip_proc ? proc_pid(imgp->ip_proc) : 0;
 +		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
-+		if (strcmp(exec_path, kMusicPath) == 0) {
++		if (cur_pid > 0) {
++			opd2404_music_bridge_set_pid(cur_pid, false);
++		}
++		if (strcmp(exec_path, kMusicPath) == 0 && cur_pid > 0) {
 +			int enabled = __atomic_load_n(&music_bridge_enabled, __ATOMIC_RELAXED);
 +			if (enabled < 0) {
 +				int v = 1;
@@ -45,17 +55,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +			if (enabled != 0) {
 +				const size_t key_len = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
-+				bool has_insert = false;
++				bool has_external_dyld = false;
 +				for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
 +					size_t slen = strlen(cur);
-+					if (strncmp(cur, kMusicInsert, key_len) == 0) {
-+						has_insert = true;
++					if (strncmp(cur, "DYLD_", 5) == 0) {
++						has_external_dyld = true;
 +						break;
 +					}
 +					cur += slen + 1;
 +				}
 +				vnode_t dvp = NULLVP;
-+				if (!has_insert &&
++				if (!has_external_dyld &&
 +				    vnode_lookup(kMusicInsert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
 +					bool is_reg = vnode_isreg(dvp);
 +					vnode_put(dvp);
@@ -70,6 +80,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +						}
 +						imgp->ip_argspace -= new_ptr_size;
 +						imgp->ip_envc++;
++						opd2404_music_bridge_set_pid(cur_pid, true);
 +					}
 +				}
 +			}
@@ -83,18 +94,62 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 diff --git a/security/mac_base.c b/security/mac_base.c
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -106,6 +106,10 @@
+@@ -106,6 +106,54 @@
  #endif
  
  #include <libkern/section_keywords.h>
 +#if XNU_TARGET_OS_OSX
 +#include <sys/codesign.h>
 +#include <pexpert/pexpert.h>
++
++static volatile int opd2404_music_bridge_pids[8];
++
++void opd2404_music_bridge_set_pid(int pid, bool allow);
++void
++opd2404_music_bridge_set_pid(int pid, bool allow)
++{
++	if (pid <= 0) {
++		return;
++	}
++	for (unsigned i = 0; i < 8; ++i) {
++		if (__atomic_load_n(&opd2404_music_bridge_pids[i], __ATOMIC_ACQUIRE) == pid) {
++			if (!allow) {
++				__atomic_store_n(&opd2404_music_bridge_pids[i], 0, __ATOMIC_RELEASE);
++			}
++			return;
++		}
++	}
++	if (!allow) {
++		return;
++	}
++	for (unsigned i = 0; i < 8; ++i) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(&opd2404_music_bridge_pids[i], &expected, pid, false,
++		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			return;
++		}
++	}
++	__atomic_store_n(&opd2404_music_bridge_pids[(unsigned)pid & 7u], pid, __ATOMIC_RELEASE);
++}
++
++static bool
++opd2404_music_bridge_allowed(int pid)
++{
++	if (pid <= 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < 8; ++i) {
++		if (__atomic_load_n(&opd2404_music_bridge_pids[i], __ATOMIC_ACQUIRE) == pid) {
++			return true;
++		}
++	}
++	return false;
++}
 +#endif
  
  /*
   * define MB_DEBUG to display run-time debugging information
-@@ -1614,6 +1618,38 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,6 +1662,39 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
@@ -106,7 +161,8 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +		struct cs_blob *blob = csproc_get_blob(p);
 +		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
 +		if (blob != NULL && csblob_get_platform_binary(blob) &&
-+		    csid != NULL && strcmp(csid, kMusicId) == 0) {
++		    csid != NULL && strcmp(csid, kMusicId) == 0 &&
++		    opd2404_music_bridge_allowed(proc_pid(p))) {
 +			int enabled = __atomic_load_n(&music_amfi_enabled, __ATOMIC_RELAXED);
 +			if (enabled < 0) {
 +				int v = 1;

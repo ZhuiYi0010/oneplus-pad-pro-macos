@@ -256,7 +256,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
                                 const void *q, UInt32 inDataSize, UInt32 *outDataSize, void *outData);
 
 static void trace(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 kind, OSStatus r) {
-    if (!gControl) return;
+    if (!gControl || !a) return;
     ShengAudioTrace *tr = (ShengAudioTrace *)((uint8_t *)gControl + SHENG_AUDIO_TRACE_OFFSET);
     const UInt32 info = (UInt32)o << 24 | (a->mScope >> 24) << 16 | kind | (r ? 2u : 0u);
     const UInt32 n = tr->count < SHENG_AUDIO_TRACE_SLOTS ? tr->count : SHENG_AUDIO_TRACE_SLOTS;
@@ -268,6 +268,7 @@ static const UInt32 kPadPropHogMode = 0x6f696e6bu; /* kAudioDevicePropertyHogMod
 
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out) {
     (void)d; (void)pid;
+    if (!a || !out) return kAudioHardwareBadObjectError;
     *out = ((o == kVolume || o == kDpVolume || o == kHphVolume) && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
            ((o == kOutStream || o == kInStream || o == kDpOutStream || o == kHphOutStream) &&
             (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat || a->mSelector == kAudioStreamPropertyIsActive)) ||
@@ -282,6 +283,7 @@ static Float32 toScalar(Float32 db) { return db <= kMinDb ? 0.0f : db >= 0 ? 1.0
 static Float32 gainFor(Float32 vol) { return vol <= 0.0f ? 0.0f : powf(10.0f, toDb(vol) / 20.0f); }
 
 static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
+    if (!a || (size > 0 && !data)) return kAudioHardwareBadPropertySizeError;
     if ((o == kVolume || o == kDpVolume || o == kHphVolume) && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
@@ -305,7 +307,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
             {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
             {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}
         };
-        gHost->PropertiesChanged(gHost, o, 2, changed);
+        if (gHost) gHost->PropertiesChanged(gHost, o, 2, changed);
         return 0;
     }
     if ((o == kOutStream || o == kInStream || o == kDpOutStream || o == kHphOutStream) &&
@@ -338,6 +340,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
+    if (!a || !size) return kAudioHardwareBadObjectError;
     UInt8 scratch[1024];
     UInt32 written = 0;
     OSStatus r = GetPropertyData(d, o, pid, a, qs, q, sizeof scratch, &written, scratch);
@@ -379,6 +382,7 @@ static CFStringRef dpDeviceName(void) {
 
 static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
                              UInt32 *outDataSize, void *outData) {
+    if (!a || !outDataSize || (inDataSize > 0 && !outData)) return kAudioHardwareBadPropertySizeError;
     const AudioObjectPropertySelector s = a->mSelector;
     if (o <= kMaxObject && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
         s == kAudioPlugInPropertyClockDeviceList) && o == kPlugIn) ||
@@ -404,7 +408,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             return 0;
         }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
-            CFStringRef uid = qs >= sizeof(CFStringRef) ? *(const CFStringRef *)q : NULL;
+            CFStringRef uid = (q && qs >= sizeof(CFStringRef)) ? *(const CFStringRef *)q : NULL;
             AudioObjectID id = kAudioObjectUnknown;
             if (uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo) id = kDevice;
             else if (uid && dpAvailable() && CFStringCompare(uid, CFSTR(kDpDeviceUID), 0) == kCFCompareEqualTo) id = kDpDevice;
@@ -650,6 +654,7 @@ static inline uint64_t slewTargetHwFrames(uint64_t wrap) {
 
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
+    if (!sampleTime || !hostTime || !seed) return kAudioHardwareBadObjectError;
     if (!gControl || !gClk) return kAudioHardwareNotRunningError;
     const unsigned idx = (o == kDpDevice) ? PadAudioClkDp : (o == kHphDevice) ? PadAudioClkHph : PadAudioClkSpeaker;
     const PadAudioClockEntry *ce = &gClk[idx];
@@ -709,6 +714,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
     (void)d; (void)client;
+    if (!will || !inPlace) return kAudioHardwareBadObjectError;
     if (o == kDpDevice || o == kHphDevice) *will = (op == kAudioServerPlugInIOOperationWriteMix);
     else *will = (op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput);
     *inPlace = true;
@@ -753,7 +759,7 @@ static inline void atomicMaxU64(volatile uint64_t *target, uint64_t val) {
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)o; (void)client; (void)secondary;
-    if (!gControl) return 0;
+    if (!gControl || !info || !main) return 0;
     const uint64_t host = mach_absolute_time();
     const uint64_t anchor = (gClk && gClk[PadAudioClkSpeaker].anchor_host)
                                 ? gClk[PadAudioClkSpeaker].anchor_host
@@ -848,6 +854,7 @@ static AudioServerPlugInDriverInterface gInterface = {
 static AudioServerPlugInDriverInterface *gInterfacePtr = &gInterface;
 
 static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out) {
+    if (!out) return E_POINTER;
     CFUUIDRef requested = CFUUIDCreateFromUUIDBytes(NULL, uuid);
     HRESULT r = E_NOINTERFACE;
     if (CFEqual(requested, IUnknownUUID) || CFEqual(requested, kAudioServerPlugInDriverInterfaceUUID)) {
