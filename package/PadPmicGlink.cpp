@@ -31,6 +31,7 @@ bool opd2404_sc8547_init(void) __attribute__((weak_import));
 bool opd2404_sc8547_set_pdqc_config(void) __attribute__((weak_import));
 bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t protocol,
                                 uint32_t vbusMv, uint32_t ibusMa) __attribute__((weak_import));
+void opd2404_sc8547_on_unplug(int socPct, int tempDeciC) __attribute__((weak_import));
 unsigned opd2404_sc8547_report(char *, size_t) __attribute__((weak_import));
 void opd2404_clamshell_reevaluate(void) __attribute__((weak_import));
 extern volatile int32_t opd2404_thermal_now[5] __attribute__((weak_import));
@@ -219,6 +220,8 @@ bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t value) {
 void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     const uint32_t valid = r.valid;
     const int32_t *v = r.value;
+    const int socPct = ((valid & (1u << Capacity)) && v[Capacity] >= 0)
+        ? static_cast<int>((v[Capacity] + 50) / 100) : -1;
     const bool enabled = __atomic_load_n(&fastchgEnabled, __ATOMIC_ACQUIRE) != 0;
     s->chg.fastchgEnabled = enabled ? 1u : 0u;
     s->fastPollNeeded = false;
@@ -227,6 +230,11 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     const bool online = (valid & (1u << Online)) && v[Online] == 1;
     if (!online) {
         resetFastChargeSession(s);
+        if (&opd2404_sc8547_on_unplug) {
+            const bool tempOkUnplug = (valid & (1u << Temperature)) && v[Temperature] >= -4000 && v[Temperature] <= 12000;
+            const int tempDeciUnplug = tempOkUnplug ? static_cast<int>(v[Temperature] / 10) : 250;
+            opd2404_sc8547_on_unplug(socPct, tempDeciUnplug);
+        }
         return;
     }
 
@@ -244,13 +252,12 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
         /* Gemini-R3-01: 关闭快充（fastchg_enable=0）时仍需照常评估电池养护上限（charge_limit_pct） */
         const bool tempOkOff = (valid & (1u << Temperature)) && v[Temperature] >= -4000 && v[Temperature] <= 12000;
         const int tempDeciOff = tempOkOff ? static_cast<int>(v[Temperature] / 10) : 250;
-        const int socPctOff = (valid & (1u << Capacity)) ? static_cast<int>(v[Capacity]) : -1;
         const int32_t vbusUvOff = (valid & (1u << UsbVoltage)) ? v[UsbVoltage] : 0;
         const uint32_t vbusMvOff = vbusUvOff > 0 ? static_cast<uint32_t>(vbusUvOff / 1000) : 5000u;
         const uint32_t ibusMaOff = ((valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0)
             ? static_cast<uint32_t>(v[UsbCurrent] / 1000) : 0u;
         const bool limitAllowOff = (&opd2404_sc8547_eval_policy != nullptr)
-            ? opd2404_sc8547_eval_policy(socPctOff, tempDeciOff, 1u, vbusMvOff, ibusMaOff)
+            ? opd2404_sc8547_eval_policy(socPct, tempDeciOff, 1u, vbusMvOff, ibusMaOff)
             : true;
         if (!limitAllowOff) {
             if (!(valid & (1u << ChargerEnabled)) || v[ChargerEnabled] != 0) {
@@ -326,7 +333,6 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     }
 
     // 接入 SC8547A 电池养护上限（hw.opd2404_charge_limit_pct）与电芯温控阶梯评估
-    const int socPct = (valid & (1u << Capacity)) ? static_cast<int>(v[Capacity]) : -1;
     const int tempDeciC = static_cast<int>(temp / 10);
     const uint32_t vbusMv = vbusUv > 0 ? static_cast<uint32_t>(vbusUv / 1000) : 0u;
     const uint32_t ibusMa = ((valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0)
@@ -527,7 +533,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     // 3b. Full-charge & gaming thermal bypass: keep full USB ICL powering VSYS directly
     // from the wall adapter while dropping battery FCC to 0 uA when already full (100% CV tail)
     // or hot under load (SoC >= 72 C with >= 90% SoC), eliminating 4+ W of charging heat.
-    const int32_t socPct = (valid & (1u << Capacity)) && v[Capacity] >= 0 ? (v[Capacity] + 50) / 100 : 0;
+    const int32_t bypassSoc = (socPct >= 0) ? socPct : 0;
     int32_t maxSocTempMc = 0;
     if (&opd2404_thermal_now) {
         for (unsigned ti = 0; ti < 5; ++ti) {
@@ -535,12 +541,12 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
             if (tmc > maxSocTempMc && tmc < 150000) maxSocTempMc = tmc;
         }
     }
-    const bool fullCutoff = (status == 4) || (socPct >= 100 && vbattUv >= 4420000);
-    const bool hotBypass = (socPct >= 90 && maxSocTempMc >= 72000);
+    const bool fullCutoff = (status == 4) || (bypassSoc >= 100 && vbattUv >= 4420000);
+    const bool hotBypass = (bypassSoc >= 90 && maxSocTempMc >= 72000);
     if (!s->bypassActive) {
         if (fullCutoff || hotBypass) s->bypassActive = true;
     } else {
-        if (socPct < 85 || (socPct <= 95 && maxSocTempMc < 65000)) s->bypassActive = false;
+        if (bypassSoc < 85 || (bypassSoc <= 95 && maxSocTempMc < 65000)) s->bypassActive = false;
     }
     if (s->bypassActive) {
         targetFcc = 0u;
@@ -1148,6 +1154,10 @@ int run(Session *s) {
                 trace.lastNotifyCode = s->lastNotifyCode;
                 ++trace.cycles;
                 IOLockUnlock(traceLock);
+                /* D06: 发布新供电读数并释放锁后，统一对在线/离线变化重新评估 Clamshell 状态 */
+                if (!online && &opd2404_clamshell_reevaluate) {
+                    opd2404_clamshell_reevaluate();
+                }
                 s->reading = {}; s->cursor = 0;
                 clock_interval_to_deadline(pollMs, kMillisecondScale, &nextPoll);
                 clock_interval_to_deadline(250, kMillisecondScale, &earliestChangePoll);

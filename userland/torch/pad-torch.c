@@ -229,6 +229,10 @@ int main(int argc, char **argv) {
 
     if (req.cmd == PAD_TORCH_CMD_OFF) {
         int lk = acquire_torch_lock();
+        if (lk < 0) {
+            fprintf(stderr, "错误: 无法获取手电筒互斥锁，已中止关闭操作。\n");
+            return 1;
+        }
         int err = write_torch_pct(0);
         if (err == 0) (void)write_owner_token(make_owner_token());
         release_torch_lock(lk);
@@ -242,6 +246,10 @@ int main(int argc, char **argv) {
 
     if (req.cmd == PAD_TORCH_CMD_TOGGLE) {
         int lk = acquire_torch_lock();
+        if (lk < 0) {
+            fprintf(stderr, "错误: 无法获取手电筒互斥锁，已中止切换操作。\n");
+            return 1;
+        }
         int cur = 0;
         int err = read_torch_pct(&cur);
         if (err != 0) {
@@ -271,6 +279,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     int lk = acquire_torch_lock();
+    if (lk < 0) {
+        fprintf(stderr, "错误: 无法获取手电筒互斥锁，已中止开启操作。\n");
+        return 1;
+    }
     int err = write_torch_pct(req.percent);
     if (err != 0) {
         release_torch_lock(lk);
@@ -291,12 +303,12 @@ int main(int argc, char **argv) {
     fflush(stdout);
     wait_until_timeout_or_signal(req.timeout_sec);
 
-    /* 在同一文件互斥锁事务内复查会话归属并执行关闭；若归属不可确认则保守退出不误关新会话 */
+    /* 在同一文件互斥锁事务内复查会话归属并执行关闭；若锁获取失败或归属不可确认则保守退出不误关新会话 */
     lk = acquire_torch_lock();
-    if (!has_owner_track) {
+    if (lk < 0 || !has_owner_track) {
         release_torch_lock(lk);
         printf("无法确认手电筒会话归属，旧定时任务已保守退出\n");
-        return 0;
+        return lk < 0 ? 1 : 0;
     }
     uint64_t cur_token = read_owner_token();
     if (!opd2404_torch_timer_owns_session(my_token, cur_token)) {

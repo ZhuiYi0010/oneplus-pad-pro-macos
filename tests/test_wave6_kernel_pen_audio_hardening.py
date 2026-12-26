@@ -112,7 +112,7 @@ int main(void) {
         self.assertIn("bool grabOk = (openCam < kOpdCamCount);", uvc)
         torch_c = (ROOT / "userland/torch/pad-torch.c").read_text(encoding="utf-8")
         self.assertIn("flock(fd, LOCK_EX)", torch_c)
-        self.assertIn("if (!has_owner_track)", torch_c)
+        self.assertIn("if (lk < 0 || !has_owner_track)", torch_c)
         hal = (ROOT / "drivers/PadAudioHal/PadAudioPlugIn.c").read_text(encoding="utf-8")
         self.assertIn("invalidateClkSnapshot(PadAudioClkSpeaker);", hal)
         self.assertIn("__atomic_store_n(&gLastValidClk[idx].valid, 1u, __ATOMIC_RELEASE);", hal)

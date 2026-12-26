@@ -934,6 +934,23 @@ void native_legacy_display_late_probe(void) {
                 }
                 OSSafeReleaseNULL(scaleRes);
                 OSSafeReleaseNULL(modeMeta);
+                // Display P3 (D65) 广色域属性发布，与 PadDpuColor.inc (colorimetry=14) 及硬件夜览矩阵协同
+                nub->setProperty("DisplayColorSpace", "Display P3");
+                nub->setProperty("WideColorGamut", kOSBooleanTrue);
+                if (OSDictionary *prim = OSDictionary::withCapacity(8)) {
+                    auto putPrim = [&](const char *k, uint32_t v) {
+                        if (OSNumber *n = OSNumber::withNumber(v, 32)) {
+                            prim->setObject(k, n);
+                            n->release();
+                        }
+                    };
+                    putPrim("rx", 6800u); putPrim("ry", 3200u);
+                    putPrim("gx", 2650u); putPrim("gy", 6900u);
+                    putPrim("bx", 1500u); putPrim("by", 600u);
+                    putPrim("wx", 3127u); putPrim("wy", 3290u);
+                    nub->setProperty("ColorPrimaries", prim);
+                    prim->release();
+                }
             }
 #endif
             nubAttached=nub->attach(parent);if(nubAttached)nubStarted=nub->start(parent);
