@@ -59,6 +59,11 @@ WALLPAPER = "file:///System/Library/Desktop%20Pictures/Mac%20Blue.heic"
 WALLPAPER_INDEX = "Library/Application Support/com.apple.wallpaper/Store/Index.plist"
 WIFI_PROFILE_DIR = "private/var/db/opd2404-wifi"
 WIFI_PROFILE = WIFI_PROFILE_DIR + "/profile"
+SYSTEM_PREFS = "Library/Preferences/SystemConfiguration/preferences.plist"
+MIGRATION_UNBLOCK_PLIST = "Library/LaunchDaemons/org.opd2404.migration-unblock.plist"
+PAD_COMPANION_APP_LINK = "Applications/PadCompanion.app"
+PAD_COMPANION_APP_TARGET = "/private/var/ngpu/Library/Application Support/PadCompanion/PadCompanion.app"
+IMMUTABLE_PATHS = frozenset({SETUP, "private/var/db/.AppleSetupDone"})
 SYMLINK = 0o120755
 KCPASSWORD_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
 
@@ -112,9 +117,11 @@ def normalize_settings(raw=None):
     settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True,
                     accessibility_keyboard=True, skip_setup=True, language=language,
                     locale="en_US" if language == "en" else DEFAULT_LOCALE, time_zone=DEFAULT_TIMEZONE)
-    allowed = set(settings) | {"wifi_ssid", "wifi_psk", "wifi_security", "wifi_install_id"}
+    allowed = set(settings) | {"wifi_ssid", "wifi_psk", "wifi_security", "wifi_install_id", "device_serial"}
     if raw.keys() - allowed:
         raise ValueError("未知的账户设置")
+    if raw.get("device_serial"):
+        settings["device_serial"] = str(raw["device_serial"]).strip()
     wifi_ssid = raw.get("wifi_ssid") or ""
     wifi_psk = raw.get("wifi_psk") or ""
     wifi_security = raw.get("wifi_security") or ""
@@ -219,7 +226,7 @@ def generate_seed_entries(settings, originals=None, *, now=None):
     guid = str(uuid.uuid4()).upper()
     record = dict(name=[name], realname=[name], uid=["501"], gid=["20"], home=["/" + home],
                   shell=["/bin/zsh"], generateduid=[guid], passwd=["********"],
-                  authentication_authority=[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>", ";DisabledTags;SecureToken"],
+                  authentication_authority=[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
                   ShadowHashData=[shadow], _writers_passwd=[name], _writers_realname=[name], _writers_hint=[name])
     yield f"{USERS}/{name}.plist", _binary(record), 0o600, 0, 0
     for path, group, gid in ((STAFF, "staff", 20), (ADMIN, "admin", 80)):
@@ -243,9 +250,41 @@ def generate_seed_entries(settings, originals=None, *, now=None):
     yield f"{home}/{WALLPAPER_INDEX}", wallpaper, 0o600, 501, 20
 
     if settings["skip_setup"]:
-        yield "private/var/db/.AppleSetupDone", b"", 0o644, 0, 0
-        yield updated(SETUP, {"SkipSetupItems": SKIP_PANES})
+        yield "private/var/db/.AppleSetupDone", b"", 0o444, 0, 0
+        yield updated(SETUP, {
+            "SkipSetupItems": SKIP_PANES,
+            "DidSeeCloudSetup": True,
+            "DidSeeSiriSetup": True,
+            "DidSeePrivacy": True,
+            "DidSeeTouchIDSetup": True,
+            "DidSeeAppearanceSetup": True,
+            "DidSeeTrueTonePrivacy": True,
+            "DidSeeScreenTime": True,
+            "DidSeeActivationLock": True,
+            "DidSeeApplePaySetup": True,
+        }, mode=0o444)
         yield home + "/.skipbuddy", b"", 0o600, 501, 20
+        # 升级后账户迁移守护进程挂起超时自救放行：等待 45 秒若仍阻塞登录则补写完成标记并终止卡死助手。
+        migration_script = (
+            "marker=/private/var/db/.opd2404-migration-unblocked; "
+            "[ -f \"$marker\" ] && exit 0; "
+            "i=0; while [ \"$i\" -lt 45 ]; do "
+            "pgrep -x 'Setup Assistant' >/dev/null 2>&1 || pgrep -x mbusersetupd >/dev/null 2>&1 || break; "
+            "sleep 1; i=$((i+1)); done; "
+            "if [ \"$i\" -ge 45 ]; then "
+            "touch /private/var/db/.AppleSetupDone 2>/dev/null || true; "
+            "pkill -x mbusersetupd 2>/dev/null || true; "
+            "pkill -x 'Setup Assistant' 2>/dev/null || true; "
+            "fi; touch \"$marker\" 2>/dev/null || true"
+        )
+        migration_daemon = {
+            "Label": "org.opd2404.migration-unblock",
+            "ProgramArguments": ["/bin/sh", "-c", migration_script],
+            "RunAtLoad": True,
+            "LaunchOnlyOnce": True,
+            "StandardErrorPath": "/private/var/log/opd2404-migration-unblock.log",
+        }
+        yield MIGRATION_UNBLOCK_PLIST, plistlib.dumps(migration_daemon, fmt=plistlib.FMT_XML), 0o644, 0, 0
         language, locale = settings["language"], settings["locale"]
         region = locale.rsplit("_", 1)[1]
         languages = [f"{language}-{region}"]
@@ -278,6 +317,29 @@ def generate_seed_entries(settings, originals=None, *, now=None):
         yield updated(f"{home}/{ACCESS}", dict(keyboard, virtualKeyboardEnabledByAccessibility=True), 0o600, 501, 20)
     if login or LOGIN in originals:
         yield LOGIN, _binary(login), 0o644, 0, 0
+
+    # 局域网电脑名去重：基于设备序列号或账户 GUID 派生 4 位后缀，防止多台平板在 mDNS/Bonjour 下冲突。
+    suffix_seed = settings.get("device_serial") or guid
+    host_suffix = hashlib.sha256(suffix_seed.encode("utf-8")).hexdigest()[:4].upper()
+    local_host = f"OnePlus-Pad-Pro-{host_suffix}"
+    computer_name = f"OnePlus Pad Pro ({host_suffix})"
+    sys_prefs = original(SYSTEM_PREFS)
+    sys_sec = dict(sys_prefs.get("System") or {})
+    sys_inner = dict(sys_sec.get("System") or {})
+    sys_inner["ComputerName"] = computer_name
+    sys_inner["ComputerNameEncoding"] = 0
+    sys_inner["HostName"] = local_host
+    net_inner = dict(sys_sec.get("Network") or {})
+    hostnames = dict(net_inner.get("HostNames") or {})
+    hostnames["LocalHostName"] = local_host
+    net_inner["HostNames"] = hostnames
+    sys_sec["System"] = sys_inner
+    sys_sec["Network"] = net_inner
+    sys_prefs["System"] = sys_sec
+    yield SYSTEM_PREFS, plistlib.dumps(sys_prefs, fmt=plistlib.FMT_XML), 0o644, 0, 0
+
+    # 在 /Applications 提供状态栏工具 PadCompanion 的可见入口替身。
+    yield PAD_COMPANION_APP_LINK, PAD_COMPANION_APP_TARGET.encode("utf-8"), SYMLINK, 0, 0
 
     wifi_blob = format_wifi_profile(
         settings.get("wifi_ssid", ""),
@@ -482,6 +544,11 @@ def seed_mounted_data(data_mount, os_mount, settings=None, *, apply_ownership=No
             path.chmod(mode)
         if ownership:
             os.chown(path, uid, gid, follow_symlinks=False)
+        if relative in IMMUTABLE_PATHS and ownership and hasattr(os, "chflags") and hasattr(stat, "UF_IMMUTABLE"):
+            try:
+                os.chflags(path, stat.UF_IMMUTABLE)
+            except OSError:
+                pass
     _home_permissions(user_template, home)
 
 

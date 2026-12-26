@@ -38,12 +38,13 @@ enum pad_ui_kb_layer {
 };
 
 enum pad_ui_input_field {
-    FIELD_NONE  = 0,
-    FIELD_PSK   = 1,
-    FIELD_PROXY = 2,
-    FIELD_USER  = 3,
-    FIELD_PASS  = 4,
-    FIELD_SSID  = 5
+    FIELD_NONE         = 0,
+    FIELD_PSK          = 1,
+    FIELD_PROXY        = 2,
+    FIELD_USER         = 3,
+    FIELD_PASS         = 4,
+    FIELD_SSID         = 5,
+    FIELD_PASS_CONFIRM = 6
 };
 
 struct pad_wifi_item {
@@ -77,12 +78,14 @@ struct pad_ui_state {
     int  ota_snapshot;
     char layout[32];
     int  can_upgrade;
+    int  can_reinstall;
     int  install_unverified;
     int  can_restore;
 
     /* Action & storage */
     char action[32];
     int  keep_android;
+    int  pure_macos;
     int  f2fs_locked;
     int  erase_selected;
     int  android_gib;
@@ -98,6 +101,9 @@ struct pad_ui_state {
     char                 selected_ssid[64];
     char                 psk_buf[80];
     char                 proxy_buf[80];
+    int                  show_psk;
+    int                  wifi_page;
+    int                  wifi_total_pages;
     int                  wifi_count;
     struct pad_wifi_item wifi_list[PAD_UI_MAX_WIFI];
 
@@ -105,6 +111,12 @@ struct pad_ui_state {
     char network_mode[16];
     char account_user[36];
     char account_pass[64];
+    char account_pass_confirm[64];
+    int  show_pass;
+    char time_zone[48];
+    int  tz_edited;
+    int  confirm_armed;
+    int  require_arm;
     int  auto_login;
     int  percent;
     int  step_index;

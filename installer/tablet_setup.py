@@ -29,7 +29,7 @@ LABELS = Path("/dev/disk/by-partlabel")
 INPUT = Path("/mnt/caihong-input")
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1 << 20
-ACTIONS = ("install", "upgrade", "restore")
+ACTIONS = ("install", "upgrade", "reinstall", "restore")
 
 
 def _run(*args):
@@ -450,16 +450,18 @@ def device_info(*, allow_erased_metadata: bool = False):
                 ram_gib=baseline.ram_class(int(ram[1]) << 10) if ram else 0)
 
 
-def plan_install_layout(table, data_gib=None, android_gib=None):
+def plan_install_layout(table, data_gib=None, android_gib=None, *, pure_macos=False):
     if layout.detect_layout(table) != "stock":
         raise ValueError("首次安装需要原厂布局")
+    if pure_macos:
+        return layout.plan_layout(table, pure_macos=True).gpt
     # 分区规划器接受整 GiB 总预算，预留启动、计数和根分区。
     extra = sum(item[2] for item in layout.TAIL[:-1])
     total = data_gib + (extra + layout.GIB - 1) // layout.GIB if data_gib else None
     return layout.plan_layout(table, macos_gib=total, android_gib=android_gib).gpt
 
 
-def checked_layout(info, table, action, data_gib=None, android_gib=None):
+def checked_layout(info, table, action, data_gib=None, android_gib=None, *, pure_macos=False):
     detected = layout.detect_layout(table)
     allow_blank_restore = bool(
         action == "restore"
@@ -471,6 +473,8 @@ def checked_layout(info, table, action, data_gib=None, android_gib=None):
     executor._preflight(info, allow_erased_metadata=allow_blank_restore)
     if action not in ACTIONS:
         raise ValueError("未知操作")
+    if pure_macos and action != "install":
+        raise ValueError("纯 macOS 单系统布局仅适用于首次安装")
     if data_gib is not None and (action != "install" or type(data_gib) is not int
                                  or data_gib < layout.CFG["min_data_gib"]):
         raise ValueError("首次安装的 Data 分区至少需要 32 GiB")
@@ -480,7 +484,7 @@ def checked_layout(info, table, action, data_gib=None, android_gib=None):
     if action == "install":
         if detected == "installed_legacy":
             raise ValueError("检测到旧版三分区双系统布局（缺少 macos_nvram 启动守卫分区），请连接电脑备份数据并先恢复原厂布局后再重新安装")
-        return plan_install_layout(table, data_gib, android_gib)
+        return plan_install_layout(table, data_gib, android_gib, pure_macos=pure_macos)
     if detected == "installed_legacy":
         raise ValueError("检测到旧版三分区双系统布局（缺少 macos_nvram 启动守卫分区），请使用电脑端命令行恢复原厂布局后再安装新版双系统")
     if detected != "installed_v2":
@@ -1006,7 +1010,7 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
         fetcher = stack.enter_context(apple_inputs.IpswFetcher(ipsw, cache_dir=target_dir, proxy=proxy))
         # 打开 IPSW 后立即确认本次所需的全部引导与根组件条目均存在于归档清单中
         required_members = list(assemble.BOOT_INPUTS)
-        if action == "install":
+        if action in ("install", "reinstall"):
             required_members.extend(apple_inputs.ROOT_COMPONENTS)
         for key in required_members:
             fetcher.member(key)
@@ -1051,7 +1055,7 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
                          cached=(fetcher.remote and fetched_delta == 0))
             if (progress or event_cb) and fetcher.remote:
                 completed += sizes[component]
-        if action == "install":
+        if action in ("install", "reinstall"):
             keys = {}
             if not host and before_roots is not None:
                 # 与将要复制到暂存卷的 apple 目录分离，密钥仅存于本次内存工作目录。
@@ -1573,13 +1577,15 @@ class TabletRuntime:
         action = params["action"]
         self._set_reference_utc(params.get("host_utc"))
         self.seed_settings = {}
-        if action == "install":
+        if action in ("install", "reinstall"):
             seed_raw = {
                 "user": params.get("account_user", macos_seed.DEFAULT_USER),
                 "password": params.get("account_password", macos_seed.DEFAULT_PASSWORD),
                 "auto_login": params.get("auto_login", True),
                 "language": params.get("language", macos_seed.DEFAULT_LANGUAGE),
             }
+            if params.get("serial"):
+                seed_raw["device_serial"] = params["serial"]
             if "time_zone" in params and params["time_zone"]:
                 seed_raw["time_zone"] = params["time_zone"]
             if params.get("wifi_ssid"):
@@ -1587,14 +1593,18 @@ class TabletRuntime:
                 seed_raw["wifi_psk"] = params.get("wifi_psk") or ""
                 seed_raw["wifi_security"] = params.get("wifi_security") or ""
             self.seed_settings = macos_seed.normalize_settings(seed_raw)
+        pure_macos = bool(params.get("pure_macos", False))
         erase = params.get("erase_userdata", False)
         keep = params.get("keep_android_data", erase is not True)
         if type(erase) is not bool or type(keep) is not bool or keep == erase:
             raise ValueError("请明确选择保留或清空 Android 数据")
+        if pure_macos and (action != "install" or keep):
+            raise ValueError("纯 macOS 单系统布局需要首次安装并清空 Android 数据")
         if action == "restore" and not erase:
             raise ValueError("恢复需要确认清空数据")
         if action == "upgrade" and erase:
             raise ValueError("升级不允许清空 Android 数据")
+        self.pure_macos = pure_macos
         self.keep_android_data = keep
         self.mapped_dm = None
         self.pre_shrunk_volume = None
@@ -1631,7 +1641,10 @@ class TabletRuntime:
         else:
             self.before = executor._parse(self.device, self.initial_gpt)
         data_gib, android_gib = params.get("data_gib"), params.get("android_gib")
-        self.after = checked_layout(self.device, self.before, action, data_gib, android_gib)
+        self.after = checked_layout(self.device, self.before, action, data_gib, android_gib,
+                                    pure_macos=self.pure_macos)
+        if action == "reinstall" and erase:
+            raise ValueError("仅重装 macOS 不允许清空 Android 数据")
         if _run("blockdev", "--getro", DISK) != "1":
             raise ValueError("安装前磁盘必须只读")
         self.read_only = True
@@ -1675,7 +1688,7 @@ class TabletRuntime:
             if isinstance(self.disk, LocalDisk):
                 self.disk.check_esp_mapping(self.before)
             self.disk.dump_esp(esp)
-            if action == "upgrade" and isinstance(self.disk, LocalDisk):
+            if action in ("upgrade", "reinstall") and isinstance(self.disk, LocalDisk):
                 executor.require_install_commit(esp, self.disk, self.before, self.device, require_hook=True)
             prefix = "::/EFI/CAIHONG/backup/"
             _run("mcopy", "-i", esp, prefix + "manifest.json", self.backup)
@@ -1695,7 +1708,7 @@ class TabletRuntime:
             boot_name = executor.slot_boot_partition(self.slot)
             stock = (self.backup / (boot_name + ".img")).read_bytes()
             executor.verify_install_boot(self.device, stock)
-            if action == "upgrade":
+            if action in ("upgrade", "reinstall"):
                 executor.verify_restore_source(self.disk, self.backup, self.device, self.slot, backup_hashes)
             if isinstance(self.disk, LocalDisk):
                 self.disk.preflight_boot_slot(self.slot)
@@ -1791,12 +1804,13 @@ class TabletRuntime:
                 or not {"boot", "kernel", "userland"} <= manifest["archives"].keys()):
             raise ValueError("发布包不完整或版本不符")
         tools = ["losetup", "mount", "umount", "mkfs.fat", "mcopy", "mmd", "mdir", "mdeltree"]
-        if self.action == "install":
+        if self.action in ("install", "reinstall"):
             tools.extend(["mkfs.ext4", "mkapfs", "apfsck"])
-            if not self.keep_android_data:
-                tools.append("blkdiscard")
-            elif self.pre_shrunk_volume is None:
-                tools.extend(["fsck.f2fs", "resize.f2fs"])
+            if self.action == "install":
+                if not self.keep_android_data:
+                    tools.append("blkdiscard")
+                elif self.pre_shrunk_volume is None:
+                    tools.extend(["fsck.f2fs", "resize.f2fs"])
             if self.mapped_dm:
                 tools.append("dmsetup")
         for tool in tools:
@@ -1820,7 +1834,7 @@ class TabletRuntime:
                 nodes_probe[("chosen",)][3],
                 require_hw=require_dev,
             )
-            if self.action == "install":
+            if self.action in ("install", "reinstall"):
                 objects = _policies(stage, self.cache)
                 declared = self.params.get("root_uploads") or {}
                 for name in root_policy.NAMES:
@@ -1840,7 +1854,7 @@ class TabletRuntime:
                     shutil.copytree(self.backup / "addon", stage / "vendor/addon", symlinks=True)
                 assemble._compose(inputs, stage)
                 assemble._prelink(inputs, stage)
-                if self.action == "install":
+                if self.action in ("install", "reinstall"):
                     root_policy.load(self.cache / "root-policies.bin", kernel=stage / "kernel.macho")
                 filename = f"boot_{self.slot}.img"
                 stock = self.backup / filename
@@ -1862,13 +1876,13 @@ class TabletRuntime:
 
     def prepare_storage(self, *, check_boot_inputs: bool = False):
         """收到第一份大镜像前完成全部发布包、签名组件、设备树内存图与引导输入核验，避免因缺少安装依赖提前缩容或改写数据。"""
-        if self.action != "install" or self.cache.parent == INPUT:
+        if self.action not in ("install", "reinstall") or self.cache.parent == INPUT:
             return
         # All entry points (including a USB root window) must satisfy the
         # same check. Resolve IPSW receipts and aliases in preflight.
         self.preflight_release_and_environment(check_boot_inputs=True)
         self._require_recovery()
-        if self.keep_android_data and self.pre_shrunk_volume is not None:
+        if self.action == "install" and self.keep_android_data and self.pre_shrunk_volume is not None:
             volume = self.pre_shrunk_volume
             original = self.before.userdata.size_bytes
             target = self.after.userdata.size_bytes
@@ -1878,7 +1892,7 @@ class TabletRuntime:
             if not volume.total_bytes <= target <= original:
                 raise f2fs_shrink.F2fsShrinkError("预缩容容量与目标分区不符")
         self._unlock()
-        if self.keep_android_data and self.pre_shrunk_volume is None:
+        if self.action == "install" and self.keep_android_data and self.pre_shrunk_volume is None:
             target = self.after.userdata.size_bytes
             self._record_stage("shrink_start")
             volume = f2fs_shrink.shrink_f2fs_volume(self.userdata_node, target)
@@ -1942,7 +1956,7 @@ class TabletRuntime:
             return self.work / name
         if name in ("apple/" + n for n in assemble.BOOT_INPUTS) and offset is None and not self.writable:
             return self.cache / Path(name).name
-        if self.action == "install" and name.startswith("apple/"):
+        if self.action in ("install", "reinstall") and name.startswith("apple/"):
             for component in apple_inputs.ROOT_COMPONENTS:
                 if name in (f"apple/{component}.pem", f"apple/{component}.header"):
                     limit = (1 << 16) if name.endswith(".pem") else (1 << 20) + 12
@@ -1966,7 +1980,7 @@ class TabletRuntime:
     def _assemble(self):
         if self.action == "restore":
             raise ValueError("恢复无需组装")
-        install = self.action == "install"
+        install = self.action in ("install", "reinstall")
         devices = {}
         if install:
             if not self.writable or self.cache.parent != INPUT:
@@ -1975,7 +1989,8 @@ class TabletRuntime:
             devices["root_device"] = self.windows.enter_context(_loop(self.after.by_name("unixnu-root")))
             devices["data_device"] = self.scratch_device
         require_dev = self._needs_hardware()
-        plan = assemble.plan_assembly(self.release, self.cache, self.work, mode=self.action,
+        plan = assemble.plan_assembly(self.release, self.cache, self.work,
+                                      mode="install" if install else "upgrade",
                                       serial=self.device["serial"], firmware_dir=self.backup,
                                       seed_settings=self.seed_settings, slot=self.slot,
                                       require_device_inputs=require_dev,
@@ -2117,6 +2132,26 @@ class TabletRuntime:
                 self._drop_undo()
             self._record_stage("upgrade_committed")
             return
+        if self.action == "reinstall":
+            # 仅干净重装 macOS：不改写 GPT，不触碰 Android userdata/metadata，重新写入 ESP/NVRAM 与当前槽位引导。
+            guard = self.work / "guard.img"
+            nvram_part = self.after.by_name("macos_nvram")
+            boot_esp_part = self.after.by_name("unixnu-boot")
+            atomic_write(guard, boot_guard.initial_image(nvram_part.size_bytes))
+            _stage_partition(boot_esp_part, esp, self.hashes[esp.name])
+            _stage_partition(nvram_part, guard, file_sha256(guard))
+            self._record_stage("esp_and_nvram_staged")
+            _, original = executor._verify_backup(self.disk, self.backup, self.device, self.before)
+            if self.disk.read_gpt() != executor._raw(self.before):
+                raise ValueError("提交启动镜像前 GPT 发生变化")
+            _commit_boot(self.disk, boot, self.hashes[boot.name],
+                         self.backup / boot.name, original[boot.name], slot=self.slot)
+            self._record_stage("boot_committed")
+            if callable(getattr(self.disk, "mark_boot_slot_successful", None)):
+                self.disk.mark_boot_slot_successful(self.slot, backup_dir=self.backup)
+                self._record_stage("boot_slot_verified")
+            self._record_stage("reinstall_committed")
+            return
         tx = executor._Transaction(self.disk, opts, "install", opts["work"])
         if tx.slot != self.slot:
             raise ValueError("事务期间活动槽位已改变")
@@ -2233,7 +2268,7 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
     runtime = runtime or TabletRuntime()
     proxy = params.get("proxy") or kernel_option("pad.http_proxy")
     action = params["action"]
-    if action == "install" and params.get("wifi_ssid"):
+    if action in ("install", "reinstall") and params.get("wifi_ssid"):
         macos_seed.format_wifi_profile(params["wifi_ssid"], params.get("wifi_psk"), params.get("wifi_security"))
     try:
         if action != "restore" and connected and params.get("wifi_ssid"):
@@ -2269,7 +2304,7 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
                 return runtime.cache
 
             fetch_kwargs = {}
-            if action == "install":
+            if action in ("install", "reinstall"):
                 fetch_kwargs["before_roots"] = _prepare_before_roots
             if progress:
                 progress(2)
@@ -2279,7 +2314,7 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
                 progress(3)
             else:
                 fetch_apple(params.get("ipsw"), runtime.cache, action, proxy, **fetch_kwargs)
-            if action == "install" and runtime.cache.parent != INPUT:
+            if action in ("install", "reinstall") and runtime.cache.parent != INPUT:
                 runtime.prepare_storage(check_boot_inputs=True)
             assemble_params = dict(params)
             live_utc = apple_inputs.latest_network_utc() or int(time.time())
