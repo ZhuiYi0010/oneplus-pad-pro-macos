@@ -8,12 +8,15 @@ set -eu
 SYSCTL_BIN="${PAD_DIAG_SYSCTL_BIN:-sysctl}"
 DEFAULTS_BIN="${PAD_DIAG_DEFAULTS_BIN:-defaults}"
 JSON_MODE=0
+CHECK_MODE=0
 
 print_usage() {
     printf '%s\n' \
-        "Usage: pad-diag.sh [--json] [-h|--help]" \
+        "Usage: pad-diag.sh [--json|--check] [-h|--help]" \
         "" \
         "Read-only hardware diagnostics for OnePlus Pad Pro (OPD2404 / OPD2403)." \
+        "  --json    Output full telemetry as a single-line JSON object" \
+        "  --check   Print concise subsystem readiness summary" \
         "Requires no sudo and collects no credentials."
 }
 
@@ -21,6 +24,9 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --json)
             JSON_MODE=1
+            ;;
+        --check)
+            CHECK_MODE=1
             ;;
         -h|--help)
             print_usage
@@ -34,6 +40,11 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$JSON_MODE" -eq 1 ] && [ "$CHECK_MODE" -eq 1 ]; then
+    printf 'pad-diag: --json and --check are mutually exclusive\n' >&2
+    exit 2
+fi
 
 read_sysctl() {
     key="$1"
@@ -91,7 +102,33 @@ CRASHLOG_STATUS=$(read_sysctl "hw.opd2404_crashlog_status")
 [ -n "$NIGHT_SHIFT_K" ] || NIGHT_SHIFT_K="unavailable"
 [ -n "$CRASHLOG_STATUS" ] || CRASHLOG_STATUS="unavailable"
 
-if [ "$JSON_MODE" -eq 1 ]; then
+if [ "$CHECK_MODE" -eq 1 ]; then
+    READY_COUNT=0
+    TOTAL_COUNT=8
+
+    check_item() {
+        label="$1"
+        val="$2"
+        if [ "$val" != "unavailable" ]; then
+            READY_COUNT=$((READY_COUNT + 1))
+            printf '[OK]  %-16s %s\n' "$label" "$val"
+        else
+            printf '[N/A] %-16s unavailable\n' "$label"
+        fi
+    }
+
+    printf 'OnePlus Pad Pro (OPD2404 / OPD2403) Quick Health Check (read-only)\n'
+    check_item "display_hz" "$PANEL_HZ"
+    check_item "charge_policy" "$CHARGE_POLICY"
+    check_item "thermal" "$THERMAL_STATUS"
+    check_item "cpufreq" "$CPUFREQ_STATUS"
+    check_item "touch_rotation" "$TOUCH_ROTATION"
+    check_item "night_shift" "$NIGHT_SHIFT_K"
+    check_item "pen_stylus" "$PEN_STATUS"
+    check_item "crashlog" "$CRASHLOG_STATUS"
+    printf 'Summary: ready=%d/%d osk_mode=%s rotate_locked=%s\n' \
+        "$READY_COUNT" "$TOTAL_COUNT" "$OSK_MODE" "$ROTATE_LOCKED"
+elif [ "$JSON_MODE" -eq 1 ]; then
     printf '{'
     printf '"read_only":true,'
     printf '"pen_status":"%s",' "$(json_escape "$PEN_STATUS")"
