@@ -164,8 +164,8 @@ python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 # Cross-compile native 16 KiB kernel and run offline compliance verification
 UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py \
   --direct-ufs --edge-scheduler --gop-display --dpu-commit-active \
-  --backlight-pm --dpu-fence-gate --a750-graphics --a750-cp-timestamps \
-  --wifi-stack --bluetooth --iris33
+  --backlight-pm --dpu-fence-gate --a750-graphics --a750-scoped-imports \
+  --a750-cp-timestamps --wifi-stack --bluetooth --iris33
 python3 scripts/build_pad_release.py --help
 python3 scripts/pad_prebuilt.py verify <release-dir>
 python3 tools/build_installer_rootfs.py --check-lock

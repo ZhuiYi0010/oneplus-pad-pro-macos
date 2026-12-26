@@ -41,6 +41,12 @@ int main(void) {
     assert(opd2404_night_shift_is_valid_preset(4200) == false);
 
     assert(opd2404_sysctl_key_is_allowed_write(OPD2404_SYSCTL_NIGHT_SHIFT_K) == true);
+
+    /* Codex-R3-D09：明确区分无需验证 / 验证读回成功 / 指定验证键但读取失败 */
+    assert(opd2404_classify_priv_exec_ex(true, 0, false, false, false, 3800, 0) == PAD_PRIV_OK);
+    assert(opd2404_classify_priv_exec_ex(true, 0, false, true, true, 3800, 3800) == PAD_PRIV_OK);
+    assert(opd2404_classify_priv_exec_ex(true, 0, false, true, false, 3800, 0) == PAD_PRIV_VERIFY_READ_FAILED);
+    assert(opd2404_classify_priv_exec_ex(true, 0, false, true, true, 3800, 0) == PAD_PRIV_VERIFY_MISMATCH);
     return 0;
 }
 '''
@@ -83,6 +89,8 @@ class Wave8UxNightShiftTests(unittest.TestCase):
             "夜览护眼",
             "需新版显示驱动",
             "Night Shift:",
+            "opd2404_classify_priv_exec_ex",
+            "PAD_PRIV_VERIFY_READ_FAILED",
         ):
             self.assertIn(token, src)
 
@@ -114,6 +122,12 @@ class Wave8UxNightShiftTests(unittest.TestCase):
             ("docs/FAQ.en.md", "Night Shift"),
         ):
             self.assertIn(token, (ROOT / rel).read_text(encoding="utf-8"))
+
+        # Codex-R3-D10：确认中英文 README 推荐内核构建命令均包含配套 --a750-scoped-imports
+        for rel in ("README.md", "README.en.md"):
+            doc = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("--a750-graphics --a750-scoped-imports", doc)
+            self.assertNotIn("--a750-graphics --a750-cp-timestamps", doc)
 
 
 if __name__ == "__main__":

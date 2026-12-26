@@ -691,26 +691,36 @@ static inline bool opd2404_parse_charge_policy_summary(const char *report, PadCh
     return out->valid;
 }
 
-/* 管理员授权子进程执行结果分类（Codex-R2-34：核验启动、退出码与配置回读） */
+/* 管理员授权子进程执行结果分类（Codex-R2-34 / Codex-R3-D09：核验启动、退出码与配置回读） */
 typedef enum {
     PAD_PRIV_OK = 0,
     PAD_PRIV_CANCELLED = 1,
     PAD_PRIV_LAUNCH_FAILED = 2,
     PAD_PRIV_EXEC_FAILED = 3,
-    PAD_PRIV_VERIFY_MISMATCH = 4
+    PAD_PRIV_VERIFY_MISMATCH = 4,
+    PAD_PRIV_VERIFY_READ_FAILED = 5
 } PadPrivExecOutcome;
 
-static inline PadPrivExecOutcome opd2404_classify_priv_exec(
+static inline PadPrivExecOutcome opd2404_classify_priv_exec_ex(
     bool launched, int exit_status, bool user_cancelled,
-    bool has_readback, int expected_val, int actual_val) {
+    bool verify_requested, bool has_readback, int expected_val, int actual_val) {
     if (!launched) return PAD_PRIV_LAUNCH_FAILED;
     if (exit_status != 0) {
         return user_cancelled ? PAD_PRIV_CANCELLED : PAD_PRIV_EXEC_FAILED;
     }
-    if (has_readback && actual_val != expected_val) {
-        return PAD_PRIV_VERIFY_MISMATCH;
+    if (verify_requested) {
+        if (!has_readback) return PAD_PRIV_VERIFY_READ_FAILED;
+        if (actual_val != expected_val) return PAD_PRIV_VERIFY_MISMATCH;
     }
     return PAD_PRIV_OK;
+}
+
+static inline PadPrivExecOutcome opd2404_classify_priv_exec(
+    bool launched, int exit_status, bool user_cancelled,
+    bool has_readback, int expected_val, int actual_val) {
+    return opd2404_classify_priv_exec_ex(
+        launched, exit_status, user_cancelled,
+        has_readback, has_readback, expected_val, actual_val);
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */

@@ -166,8 +166,8 @@ python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 # 编译原生 16 KiB 内核与离线合规校验
 UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py \
   --direct-ufs --edge-scheduler --gop-display --dpu-commit-active \
-  --backlight-pm --dpu-fence-gate --a750-graphics --a750-cp-timestamps \
-  --wifi-stack --bluetooth --iris33
+  --backlight-pm --dpu-fence-gate --a750-graphics --a750-scoped-imports \
+  --a750-cp-timestamps --wifi-stack --bluetooth --iris33
 python3 scripts/build_pad_release.py --help
 python3 scripts/pad_prebuilt.py verify <release-dir>
 python3 tools/build_installer_rootfs.py --check-lock
