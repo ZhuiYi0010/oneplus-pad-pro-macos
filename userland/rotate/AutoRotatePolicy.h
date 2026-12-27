@@ -23,6 +23,7 @@ extern "C" {
 #define OPD2404_ROTATE_SETTLE_MS     600ULL
 #define OPD2404_ROTATE_INTERVAL_MS   1000ULL
 #define OPD2404_ROTATE_DETACH_MS     1500ULL
+#define OPD2404_ACCEL_STALE_MS       3000ULL
 
 /* 重力方向分类阈值（毫 m/s^2，1g ≈ 9810） */
 #define OPD2404_ACCEL_FLAT_Z_MILLI   7600   /* |z| 超过此值且平面分量不足视为平放，保持现状 */
@@ -62,6 +63,34 @@ typedef struct {
     uint64_t min_interval_ms;
     uint64_t detach_hold_ms;
 } PadRotateConfig;
+
+typedef struct {
+    bool has_sample;
+    unsigned last_events;
+    uint64_t last_update_ms;
+} PadAccelFreshness;
+
+static inline void opd2404_accel_freshness_init(PadAccelFreshness *f) {
+    if (!f) return;
+    memset(f, 0, sizeof(*f));
+}
+
+/*
+ * 加速度计事件新鲜度守卫：仅当事件计数递增或处于短时防抖窗口内（<= stale_ms）视为有效；
+ * 当传感器停止上报超过 stale_ms 时返回 false，调用方维持当前屏幕方向不乱跳。
+ */
+static inline bool opd2404_accel_sample_is_fresh(PadAccelFreshness *f, unsigned events,
+                                                 uint64_t now_ms, uint64_t stale_ms) {
+    if (!f || events == 0u) return false;
+    if (!f->has_sample || events != f->last_events) {
+        f->has_sample = true;
+        f->last_events = events;
+        f->last_update_ms = now_ms;
+        return true;
+    }
+    if (now_ms < f->last_update_ms) return false;
+    return (now_ms - f->last_update_ms) <= stale_ms;
+}
 
 typedef struct {
     int current_degrees;        /* 当前已显示角度（0/90/180/270），未知为 -1 */

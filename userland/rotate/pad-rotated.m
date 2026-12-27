@@ -31,9 +31,10 @@
 #include "AutoRotatePolicy.h"
 #include "../../package/PadTouchRotation.h"
 
-#define PAD_COVER_CLASS      "PadPogoKeyboard"
-#define PAD_COVER_ATTACH_KEY "pad-cover-attached"
-#define PAD_TOUCH_CLASS      "PadTouchDigitizer"
+#define PAD_COVER_CLASS           "PadPogoKeyboard"
+#define PAD_COVER_ATTACH_KEY      "opd2404-keyboard-attached"
+#define PAD_COVER_ATTACH_FALLBACK "pad-cover-attached"
+#define PAD_TOUCH_CLASS           "PadTouchDigitizer"
 
 typedef struct {
     bool ready;
@@ -54,7 +55,7 @@ static PadRotateState gState;
 static bool gAllowUnrotatedTouch = false;
 static bool gTouchSyncReady = false;
 static int gLastSyncedTouchDeg = -1;
-static unsigned gLastAccelEv = 0;
+static PadAccelFreshness gAccelFresh;
 
 static IONotificationPortRef gIoPort = NULL;
 static io_iterator_t gCoverMatchIter = IO_OBJECT_NULL;
@@ -265,6 +266,9 @@ static bool query_cover_attached_from_service(io_service_t svc) {
     bool hasAttach = false;
     bool attachVal = false;
     CFTypeRef v = IORegistryEntryCreateCFProperty(svc, CFSTR(PAD_COVER_ATTACH_KEY), kCFAllocatorDefault, 0);
+    if (!v) {
+        v = IORegistryEntryCreateCFProperty(svc, CFSTR(PAD_COVER_ATTACH_FALLBACK), kCFAllocatorDefault, 0);
+    }
     if (v) {
         if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
             hasAttach = true;
@@ -348,13 +352,10 @@ static void step_rotation_once(bool forceReadSensor) {
         char status[2048];
         if (read_sensors_status_text(status, sizeof(status))) {
             PadAccelReading accel;
-            if (opd2404_parse_accel_status(status, &accel)) {
-                if (forceReadSensor || accel.events != gLastAccelEv) {
-                    gLastAccelEv = accel.events;
-                    edge = opd2404_classify_gravity_edge(accel.x_milli, accel.y_milli, accel.z_milli);
-                } else {
-                    edge = opd2404_classify_gravity_edge(accel.x_milli, accel.y_milli, accel.z_milli);
-                }
+            if (opd2404_parse_accel_status(status, &accel) &&
+                opd2404_accel_sample_is_fresh(&gAccelFresh, accel.events, now, OPD2404_ACCEL_STALE_MS)) {
+                (void)forceReadSensor;
+                edge = opd2404_classify_gravity_edge(accel.x_milli, accel.y_milli, accel.z_milli);
             }
         }
     }
@@ -567,6 +568,7 @@ int main(int argc, char **argv) {
         opd2404_rotate_default_config(&gCfg);
         load_boot_arg_map();
         opd2404_rotate_init(&gState);
+        opd2404_accel_freshness_init(&gAccelFresh);
         init_monitor_panel_backend();
 
         if (probe) return run_probe();

@@ -661,6 +661,33 @@ class HostTransport:
             raise ValueError("metadata 容量不在可验证范围内")
         return size
 
+    def discard_installed_volume(self, table, name):
+        """在提交原厂 GPT 前先清零并丢弃当前双系统数据卷头部，避免切表后残留旧缩容文件系统头。"""
+        from .layout import detect_layout
+        kind = detect_layout(table)
+        allowed = ("userdata", "unixnu-root", "unixnu-data") if kind == "installed_v2" else ("userdata",)
+        if (name not in allowed or kind not in ("installed_v2", "installed_legacy")
+                or self.read_gpt() != (table.primary, table.backup)):
+            raise ValueError("恢复清理前的原始布局不符")
+        self.require_recovery()
+        node = self._check_target(name)
+        part = table.by_name(name)
+        if (node != DISK + str(part.index)
+                or self.partition_size(name) != part.size_bytes
+                or int(self._text(f"cat /sys/class/block/sda{part.index}/start")) != part.first_lba * 8):
+            raise ValueError(f"恢复清理分区范围不符 {name}")
+        mount = "/data" if name == "userdata" else ""
+        umount_cmd = f"if grep -q ' {mount} ' /proc/mounts; then umount {mount}; fi; " if mount else ""
+        head_sectors = min(256, max(1, part.size_bytes // SECTOR))
+        self._text(
+            f"set -e; {umount_cmd}"
+            f"dev=$(readlink -f {BY_NAME}{name}); test \"$dev\" = {node}; test -b \"$dev\"; "
+            'test -z "$(ls /sys/class/block/$(basename "$dev")/holders)"; '
+            f'blkdiscard "$dev"; '
+            f'dd if=/dev/zero of="$dev" bs={SECTOR} count={head_sectors} conv=notrunc,fsync status=none; sync',
+            timeout=900,
+        )
+
     def erase(self, name):
         self.require_recovery()
         if name not in ("userdata", "metadata"):
@@ -673,7 +700,10 @@ class HostTransport:
                          f'dd if=/dev/zero of="$dev" bs={SECTOR} count={size // SECTOR} '
                          'conv=notrunc,fsync status=none')
         else:
-            operation = 'blkdiscard "$dev"'
+            head_sectors = 256  # 1 MiB: 确定性清零旧缩容 F2FS 超级块与加密元数据头
+            operation = (f'blkdiscard "$dev"; '
+                         f'dd if=/dev/zero of="$dev" bs={SECTOR} count={head_sectors} '
+                         'conv=notrunc,fsync status=none')
         self._text(f"set -e; if grep -q ' {mount} ' /proc/mounts; then umount {mount}; fi; "
                    f"dev=$(readlink -f {BY_NAME}{name}); test \"$dev\" = {node}; test -b \"$dev\"; "
                    'test -z "$(ls /sys/class/block/$(basename "$dev")/holders)"; '

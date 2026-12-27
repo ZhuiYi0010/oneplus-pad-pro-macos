@@ -1,9 +1,20 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 安装、降级准备、多系统切换与恢复
 
+**简体中文** | [English](INSTALL.en.md)
+
 本指南说明如何在一加平板 Pro（`OPD2404`，海外同板 `OPD2403` 实验性识别）上完成环境预检、原厂固件基线对齐与安全降级、双系统安装、保留数据无损升级、系统切换以及防变砖恢复。
 
 > **风险提示**：解锁 Bootloader、跨大版本降级、手动选择清空模式安装以及一键恢复原厂 Android 都会清空个人数据；首次双系统安装默认启用**保留原有 Android 数据的 F2FS 无损缩容**，但在调整分区表与底层引导前仍请务必将重要数据备份到电脑或云端。
+
+## 阅读路线分层：普通玩家极简刷机 vs 开发者底层编译
+
+请按自身目标直接跳转，普通玩家无需阅读底层编译与手动 Recovery 事务细节：
+
+| 读者角色 | 推荐阅读章节 | 目标与典型操作 |
+| --- | --- | --- |
+| **普通玩家（极简刷机 / 日常使用）** | [一、设备与环境要求](#一设备与环境要求) → [二、基线解锁与降级](#二原厂系统基线解锁与安全降级路线) → [三、一键安装、升级与恢复](#三一键安装升级与恢复平板触控直刷--电脑端引导) → [五、多系统切换](#五多系统切换与-uefi-双语大卡片启动菜单) → [七、防变砖与一键恢复](#七三层防变砖机制与一键恢复原厂-android) | 直接下载 Release 中的 `installer.img` 跑 `fastboot boot installer.img` 平板触控刷机，或用 `install-windows.bat` 保留数据安装/无损升级/恢复原厂，日常通过状态栏 `PadCompanion` 切系统 |
+| **开发者 / 维护者（底层编译与手动事务）** | [四、高级手动安装](#四高级手动安装本地镜像--recovery-事务模式) → [六、手动无损升级](#六保留数据无损升级) → [八、预编译包与 `installer.img` 构建](#八维护者预编译包与-installerimg-自动化构建) | 在 Linux 主机交叉编译原生 16 KiB 内核、执行本地 Recovery 事务命令、导出中断应急包（`export-undo`）及零 Apple 合规打包 |
 
 ---
 
@@ -139,6 +150,12 @@ pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -WifiSsid "你的
 ### 4. 无损升级与一键恢复原厂 Android
 
 - **平板触控直接升级 / 恢复**：将新版 `installer.img` 通过 `fastboot -s <设备序列号> boot installer.img` 启动，直接在触控欢迎页选择 **无损升级**（自动将旧版启动槽备份至 `EFI/PREV/`，保留 macOS 与 Android 全部用户文件）或 **恢复原厂**。
+- **免电脑维护包预检与单次交接 CLI（[scripts/pad_maint_prepare.py](../scripts/pad_maint_prepare.py)）**：支持对启动分区 `EFI/MAINT` 中的维护镜像与桌面端下载的新版本发布包执行离线完整性及防降级校验，并写入带 CRC32 的单次重启维护交接请求：
+  ```sh
+  python3 scripts/pad_maint_prepare.py --verify-manifest <EFI/MAINT目录>
+  python3 scripts/pad_maint_prepare.py --verify-release <发布包目录> --current-version <当前版本>
+  python3 scripts/pad_maint_prepare.py --arm-handoff <EFI/MAINT目录> --action upgrade
+  ```
 - **Windows / 电脑端一键升级与恢复**：
   ```powershell
   # 保留 macOS 与 Android 个人数据无损升级

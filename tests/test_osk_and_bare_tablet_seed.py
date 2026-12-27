@@ -189,7 +189,7 @@ class TabletTests(unittest.TestCase):
                     return plistlib.loads((data / rel).read_bytes())
                 user = read("private/var/db/dslocal/nodes/Default/users/pad.plist")
                 self.assertEqual(user["uid"], ["501"])
-                self.assertIn(";DisabledTags;SecureToken", user["authentication_authority"])
+                self.assertNotIn(";DisabledTags;SecureToken", user["authentication_authority"])
                 shadow = plistlib.loads(user["ShadowHashData"][0])["SALTED-SHA512-PBKDF2"]
                 self.assertEqual(shadow["iterations"], 100000)
                 self.assertEqual(shadow["entropy"], hashlib.pbkdf2_hmac(

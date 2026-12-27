@@ -293,6 +293,15 @@ extern "C" void opd2404_thermal_level_start(void)
     service->release();
 }
 
+extern "C" int opd2404_thermal_get_pressure_level(void)
+{
+    if (!gLock) return 0;
+    IOLockLock(gLock);
+    const unsigned level = computeLevelLocked();
+    IOLockUnlock(gLock);
+    return static_cast<int>(level);
+}
+
 extern "C" unsigned opd2404_thermal_level_report(char *out, size_t room)
 {
     const int32_t st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);

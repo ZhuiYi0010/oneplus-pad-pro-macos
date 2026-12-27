@@ -24,8 +24,11 @@ GIB = layout.GIB
 HOST = Path("/run/installer-host")
 
 
+WIFI_PAGE_SIZE = 6
+
+
 def parse_scan(text, limit=8):
-    """按信号取每个可显示 SSID 的最强接入点，保留名称中的空格。"""
+    """按信号取每个可显示 SSID 的最强接入点，保留名称中的空格；limit 默认为 8，向导扫描传 64 支持翻页浏览。"""
     found = {}
     for block in re.split(r"(?m)^BSS\s+", text)[1:]:
         name = re.search(r"(?m)^[ \t]*SSID: ?([^\r\n]*)", block)
@@ -114,6 +117,8 @@ class WizardController:
         self.screen = None
         self.host_connected = False
         self.networks = []
+        self.wifi_page = 0
+        self.pure_macos = False
         self.ssid = self.proxy = ""
         self._connected_psk = None
         self._connected_sec = None
@@ -122,6 +127,7 @@ class WizardController:
         self.auto_login = True
         self.language = macos_seed.DEFAULT_LANGUAGE
         self.time_zone = macos_seed.DEFAULT_TIMEZONE
+        self._tz_explicit = False
         self.lock = threading.RLock()
 
     def show(self, screen, **fields):
@@ -157,25 +163,43 @@ class WizardController:
                 self.show("host_usb", status="connected")
             return self.screen == "host_usb"
 
+    def _is_pure_macos_installed(self, info=None):
+        data = self.info if info is None else info
+        if not isinstance(data, dict) or data.get("layout") != "installed_v2":
+            return False
+        if data.get("pure_macos_layout"):
+            return True
+        agib = data.get("android_gib")
+        return isinstance(agib, int) and 0 < agib <= layout.MIN_PURE_MACOS_ANDROID_GIB
+
     def welcome(self):
-        tablet_setup.boot_slot.check_restart(tablet_setup.RUN)
+        tablet_setup.boot_slot.check_restart(tablet_setup.RUN, allow_install_pending=True)
         self.info = info = self.device_info()
         self.kind = info["layout"]
         installed = self.kind == "installed_v2"
+        pure_blank_ok = bool(
+            self._is_pure_macos_installed(info)
+            and info.get("ota_unknown_reason") == "metadata_blank"
+            and not info.get("ota_snapshot_pending")
+        )
         ota_blocked_welcome = bool(
             info.get("ota_snapshot_pending")
             or (info.get("ota_snapshot_unknown") and not (installed and info.get("ota_unknown_reason") == "metadata_blank"))
         )
+        ota_blocks_maint = bool(info.get("ota_snapshot_unknown") and not pure_blank_ok)
         self.show("welcome", model=info["model"], ram_gb=info["ram_gib"],
                   disk_gb=round(info["total_sectors"] * layout.SECTOR / 10**9),
                   battery=info.get("battery_percent") or 0, charging=int(info["charging"]),
                   unlocked=int(info["unlocked"]), layout=self.kind,
                   slot=info.get("current_slot") or "",
                   ota_snapshot=int(ota_blocked_welcome),
-                  can_upgrade=int(installed and not info.get("ota_snapshot_unknown")
+                  can_upgrade=int(installed and not ota_blocks_maint
                                   and not info.get("restore_gpt_pending") and not info.get("install_unverified")),
+                  can_reinstall=int(installed and not ota_blocks_maint
+                                    and not info.get("restore_gpt_pending") and not info.get("install_unverified")),
                   install_unverified=int(bool(info.get("install_unverified"))),
-                  can_restore=int(installed))
+                  can_restore=int(installed),
+                  default_reboot_target="macos" if installed else "android")
 
     def _ota_blocked(self, *, allow_blank_restore: bool = False):
         if self.info.get("ota_snapshot_pending"):
@@ -197,7 +221,7 @@ class WizardController:
         start = u_first + (-u_first % layout.ALIGN)
         self.capacity = ((end - start) * layout.SECTOR - sum(t[2] for t in layout.TAIL[:-1])) // GIB
         self.erase_limits = (layout.CFG["min_android_gib"], self.capacity - layout.CFG["min_data_gib"])
-        self.locked = self.erase_selected = False
+        self.locked = self.erase_selected = self.pure_macos = False
         self.used = 0
         try:
             volume = self.probe(tablet_setup.LABELS / "userdata")
@@ -219,10 +243,31 @@ class WizardController:
         self.update_storage({})
 
     def update_storage(self, event):
+        pure = event.get("pure_macos", int(self.pure_macos))
+        if pure not in (0, 1):
+            raise ValueError("invalid_storage")
         keep = event.get("keep_android", int(self.keep))
         size = event.get("android_gib", self.android)
         if keep not in (0, 1) or type(size) is not int:
             raise ValueError("invalid_storage")
+        if pure:
+            keep = 0
+            self.pure_macos = True
+            self.erase_selected = True
+            self.keep = False
+            self.android = layout.MIN_PURE_MACOS_ANDROID_GIB
+            self.macos = self.capacity - self.android
+            if self.macos < layout.CFG["min_data_gib"]:
+                raise ValueError("insufficient_space")
+            if event.get("event") == "next_storage":
+                self.scan()
+                return
+            self.show("storage", keep_android=0, pure_macos=1, f2fs_locked=int(self.locked),
+                      erase_selected=1, android_gib=self.android, macos_gib=self.macos,
+                      min_android_gib=layout.MIN_PURE_MACOS_ANDROID_GIB,
+                      max_android_gib=self.erase_limits[1], used_android_gib=self.used)
+            return
+        self.pure_macos = False
         if keep and self.locked:
             raise f2fs_shrink.F2fsMetadataLockedError("f2fs_locked")
         # 容量加减也会发送 set_storage。仅模式按钮原样回传当前容量。
@@ -243,22 +288,28 @@ class WizardController:
                 raise ValueError("select_erase")
             self.scan()
             return
-        self.show("storage", keep_android=int(self.keep), f2fs_locked=int(self.locked),
+        self.show("storage", keep_android=int(self.keep), pure_macos=0, f2fs_locked=int(self.locked),
                   erase_selected=int(self.erase_selected),
                   android_gib=self.android, macos_gib=self.macos, min_android_gib=low,
                   max_android_gib=high, used_android_gib=self.used)
 
     def network(self, status="idle"):
+        total_pages = max(1, (len(self.networks) + WIFI_PAGE_SIZE - 1) // WIFI_PAGE_SIZE)
+        self.wifi_page = max(0, min(self.wifi_page, total_pages - 1))
+        start = self.wifi_page * WIFI_PAGE_SIZE
+        page_nets = self.networks[start:start + WIFI_PAGE_SIZE]
         self.show("network", wifi_scanning=int(status == "scanning"), wifi_status=status,
-                  wifi_connected=self.ssid, proxy=self.proxy, networks=self.networks)
+                  wifi_connected=self.ssid, proxy=self.proxy, networks=page_nets,
+                  wifi_page=self.wifi_page + 1, wifi_total_pages=total_pages)
 
     def scan(self):
+        self.wifi_page = 0
         self.network("scanning")
         try:
             self.runner(["ip", "link", "set", "wlan0", "up"], check=True, capture_output=True, timeout=10)
             result = self.runner(["iw", "dev", "wlan0", "scan"], check=True, capture_output=True,
                                  encoding="utf-8", errors="replace", timeout=30)
-            self.networks = parse_scan(result.stdout)
+            self.networks = parse_scan(result.stdout, limit=64)
         except (OSError, subprocess.SubprocessError):
             self.network("scan_failed")
             return
@@ -285,7 +336,7 @@ class WizardController:
         try:
             # wifi_config 启用 scan_ssid=1，原生支持连接隐藏网络或未列在扫描前几名的 SSID。
             tablet_setup.wifi_config(ssid, psk, security=sec)
-            if self.action == "install":
+            if self.action in ("install", "reinstall"):
                 macos_seed.format_wifi_profile(ssid, psk, security=sec)
         except ValueError:
             self.network("join_failed")
@@ -319,15 +370,23 @@ class WizardController:
     def review(self):
         local = self.action in ("restore", "recover-gpt")
         self.show("confirm", action=self.action, keep_android=int(self.keep),
+                  pure_macos=int(self.pure_macos),
                   android_gib=self.android, macos_gib=self.macos, network_mode="local" if local else "wifi",
                   ssid="" if local else self.ssid, selected_ssid="" if local else self.ssid,
                   proxy="" if local else self.proxy,
                   account_user=self.account_user, account_password_set=int(bool(self.account_password)),
-                  auto_login=int(self.auto_login))
+                  auto_login=int(self.auto_login), time_zone=self.time_zone)
 
     def set_account(self, event):
         lang = event.get("language") or event.get("lang") or self.language
-        tz = event.get("time_zone", "UTC" if lang == "en" else macos_seed.DEFAULT_TIMEZONE)
+        # 独立时区选择：用户显式选择时区后切换语言不再覆盖；未显式设置时保持兼容默认。
+        if event.get("time_zone"):
+            self._tz_explicit = True
+            tz = event["time_zone"]
+        elif self._tz_explicit:
+            tz = self.time_zone
+        else:
+            tz = "UTC" if lang == "en" else macos_seed.DEFAULT_TIMEZONE
         settings = macos_seed.normalize_settings({
             "user": event.get("account_user", self.account_user),
             "password": event.get("account_password", self.account_password),
@@ -341,7 +400,7 @@ class WizardController:
         self.language = settings["language"]
         self.time_zone = settings["time_zone"]
 
-    def progress(self, step, done=0, total=0):
+    def progress(self, step, done=0, total=0, *, resumed=0):
         # 预编译包和 IPSW 各按清单内的字节数加权，保留最后一段给写入和回读。
         now = self.clock()
         if step != self.step:
@@ -353,13 +412,21 @@ class WizardController:
         percent = weights[step]
         if total:
             percent += (min(99, weights[step + 1]) - percent) * min(total, done) // total
-        rate = done / max(0.001, now - self.started)
+        resumed_clamped = max(0, min(done, int(resumed or 0)))
+        effective_done = max(0, done - resumed_clamped) if resumed_clamped > 0 else done
+        rate = effective_done / max(0.001, now - self.started)
         self.show("progress", action=self.action, percent=percent, step_index=min(step, 4),
                   eta_s=math.ceil(max(0, total - done) / rate) if rate else 0,
-                  rate_mbps=round(rate / 10**6))
+                  rate_mbps=round(rate / 10**6),
+                  done_bytes=done, total_bytes=total, resumed_bytes=resumed_clamped)
 
     def apply(self):
-        if self._ota_blocked(allow_blank_restore=(self.action == "restore" and self.kind == "installed_v2")):
+        allow_blank = bool(
+            getattr(self, "kind", None) == "installed_v2"
+            and (self.action == "restore"
+                 or (self.action in ("upgrade", "reinstall") and self._is_pure_macos_installed()))
+        )
+        if self._ota_blocked(allow_blank_restore=allow_blank):
             return
         if self.action == "recover-gpt":
             if self.kind != "install_pending":
@@ -377,10 +444,15 @@ class WizardController:
         if self.action != "restore":
             params.update(wifi_ssid=self.ssid, wifi_psk=self._connected_psk or "",
                           wifi_security=self._connected_sec or "")
-        if self.action == "install":
-            params.update(android_gib=self.android, account_user=self.account_user,
+        if self.action in ("install", "reinstall"):
+            params.update(account_user=self.account_user,
                           account_password=self.account_password, auto_login=self.auto_login,
                           language=self.language, time_zone=self.time_zone)
+        if self.action == "install":
+            if self.pure_macos:
+                params["pure_macos"] = True
+            else:
+                params["android_gib"] = self.android
         with self.lock:
             if self.check_host():
                 return
@@ -406,8 +478,13 @@ class WizardController:
     def handle(self, event):
         if self.check_host():
             return
-        if self.screen == "error" and tablet_setup.undo_directory():
-            return
+        if self.screen == "error":
+            if tablet_setup.undo_directory():
+                return
+            try:
+                tablet_setup.boot_slot.check_restart(tablet_setup.RUN)
+            except (RuntimeError, OSError):
+                return
         self.beat()
         name = event.get("event")
         try:
@@ -439,11 +516,16 @@ class WizardController:
                     )
                 if self.action == "install" and self.kind == "stock":
                     self.storage()
-                elif self.kind == "installed_v2" and self.action in ("upgrade", "restore"):
-                    if self._ota_blocked(allow_blank_restore=(self.action == "restore")):
+                elif self.kind == "installed_v2" and self.action in ("upgrade", "reinstall", "restore"):
+                    allow_blank = (
+                        self.action == "restore"
+                        or (self.action in ("upgrade", "reinstall") and self._is_pure_macos_installed())
+                    )
+                    if self._ota_blocked(allow_blank_restore=allow_blank):
                         return
                     self.android, self.macos = self.info["android_gib"], self.info["macos_gib"]
-                    self.keep = self.action == "upgrade"
+                    self.pure_macos = False
+                    self.keep = self.action in ("upgrade", "reinstall")
                     if self.keep:
                         self.scan()
                     else:
@@ -454,10 +536,15 @@ class WizardController:
                 self.update_storage(event)
             elif name == "scan_wifi" and self.screen == "network":
                 self.scan()
+            elif name == "wifi_page" and self.screen == "network":
+                delta = event.get("delta", 0)
+                if type(delta) is int and delta in (-1, 1):
+                    self.wifi_page += delta
+                self.network()
             elif name == "join_wifi" and self.screen == "network":
                 self.join(event)
             elif name in ("set_account", "confirm") and self.screen == "confirm":
-                if self.action == "install":
+                if self.action in ("install", "reinstall"):
                     self.set_account(event)
                 if name == "set_account":
                     self.review()

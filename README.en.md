@@ -1,0 +1,226 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<div align="center">
+
+# Native macOS on OnePlus Pad Pro / OnePlus Pad 2
+
+Bare-metal native macOS 27.3 on **OnePlus Pad Pro (`OPD2404`)** and **OnePlus Pad 2 (`OPD2403`)** (Snapdragon 8 Gen 3 / `SM8650`), running with native 16 KiB CPU pages and zero-Vulkan Adreno 750 `Metal 3` hardware acceleration, featuring a 144 Hz wide-gamut internal display, USB-C dual-screen DisplayPort output, magnetic dual-mode keyboard, and pressure-sensitive active stylus.
+
+Not a virtual machine, remote desktop, or emulator: the macOS XNU kernel runs directly on the tablet hardware.
+
+![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+
+[简体中文](README.md) | **English**
+
+[Highlights](#highlights) · [Hardware Support](#hardware-support) · [Measured Benchmarks](#measured-benchmarks) · [Installation](#installation) · [FAQ](docs/FAQ.en.md) · [Changelog](CHANGELOG.md) · [How It Works](#how-it-works) · [Credits](#credits) · [License](#license)
+
+</div>
+
+> **Preview Release**: Partition resizing and low-level bootloader modifications carry a risk of data loss. Back up all tablet data before proceeding and read the [Disclaimer](#disclaimer) at the bottom of this document.
+
+The hardware variant fully verified end-to-end on real silicon is the **OnePlus Pad Pro China Edition (`OPD2404`, 16 GB + 512 GB, Snapdragon 8 Gen 3 / `SM8650`)**. The 12 GB / 256 GB `OPD2404` SKU and the global **OnePlus Pad 2 (`OPD2403`)** share the same mainboard and are wired into hardware project-ID and RAM capacity preflight checks; for SKUs not yet individually verified by maintainers, run a read-only device inspection (`inspect`) before flashing.
+
+## Highlights
+
+- **Bare-Metal Native 16 KiB Pages**: The XNU kernel drives hardware directly with native 16 KiB CPU pages and no virtualization layer. All 8 CPU cores (6 performance + 2 efficiency) are active, while keeping Apple's stock System / Preboot / Cryptex volumes unmodified in userspace.
+- **Zero-Vulkan Native Metal 3 Acceleration**: Built on upstream `NativeMetal` (parallel shader compilation and Mesa `ir3` optimizations) for a pure native Adreno 750 graphics pipeline (reported by macOS as `Metal 3`), supporting zero-error `UBWC 4.0` compressed hardware scanout, Apple's Metal Performance HUD (`MTL_HUD_ENABLED=1`), and 3D hardware rendering.
+- **144 Hz Internal Panel & USB-C Dual Display**: The 12.1-inch 3K (`3000×2120`) internal panel supports seven native refresh rates (30 / 48 / 50 / 60 / 90 / 120 / 144 Hz), default RGB and sRGB SDR modes, unscaled hardware layer flips, and native backlight control; USB-C DisplayPort AltMode supports external monitors and external DP audio.
+- **Complete Input & Tablet-First Userspace**: Supports multitouch, active stylus with pressure/tilt and magnetic wireless charging, and the official magnetic keyboard with ~1-second automatic switching between wired Pogo pins and Bluetooth plus native 5-finger trackpad gestures. Includes an automatic on-screen keyboard daemon (`pad-osk`), menu bar control center (`PadCompanion`), and 4-way auto-rotation service (`pad-rotated`).
+- **Media, Networking & Apple Ecosystem**: Supports 6-speaker audio output, 4K hardware video decode and H.264/HEVC hardware encode, front and rear cameras (rear autofocus supported), native `en0` Wi-Fi menu-bar switching and sleep reconnect, SMB file sharing, and Apple Account sign-in for App Store, basic iCloud sync, and Apple Music.
+- **Direct UFS 4.0 Dual-Boot & Guided Installer**: Direct UFS 4.0 with Multi-Circular Queue (MCQ) and Inline Crypto Engine (ICE) coexists with stock Android. Supports online lossless F2FS shrinking to preserve stock Android data, automatic A/B active-slot tracking with boot-success persistence, Windows no-Linux guided bootstrap, and one-click restore to stock Android.
+
+## Hardware Support
+
+✅ Supported　🟡 Partial / In Progress　❌ Not Supported
+
+### System & Performance
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
+| ✅ | Operating System | macOS 27.3 (`26C62`), native 16 KiB pages, boots straight to desktop; runs arm64 and ad-hoc signed apps, supports local password changes and SMB file sharing |
+| ✅ | CPU & Memory | All 8 cores online with 4-domain CPU / L3 / DDR / LLCC dynamic frequency scaling and bandwidth voting; ~14.33 GiB usable RAM on 16 GB models |
+| ✅ | Storage | Direct UFS 4.0 (MCQ multi-queue + ICE inline crypto); APFS data persists across reboots |
+| ✅ | Apple Account & Services | Full software keybag support: Apple Account login, App Store, basic iCloud sync, push notifications, and Apple Music (including DRM streaming); Advanced Data Protection (requires Apple Secure Enclave) is not supported |
+| ✅ | Dual-Boot & Brick Protection | Coexists with stock Android; includes `Stage 0` Volume-Down passthrough to Android, 3K bilingual UEFI boot menu (Volume/Power/external keyboard navigation), `EFI/PREV/` automatic rollback guard, active-slot boot-success persistence, and one-click switching from the macOS menu bar (`PadCompanion`) |
+| ✅ | Install, Upgrade & Restore | Supports standalone on-device 3K touch wizard via `fastboot boot installer.img` over Wi-Fi (including dual-boot, pure-macOS single-OS maximized layout, and clean macOS reinstall while preserving Android data), plus host-assisted bootstrap (Windows/macOS/Linux without requiring a Linux host) with lossless online F2FS shrinking, USB cache push, automatic A/B slot tracking, unmerged OTA snapshot safety blocking, data-preserving upgrades, and one-click stock Android restore |
+| ❌ | macOS OTA, FileVault, x86 Apps | Apple online system updates (invalid update badge suppressed by default), FileVault full-disk encryption, and Rosetta x86 translation are not supported |
+
+### Display & Input
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
+| ✅ | Internal Display & GPU | Adreno 750 zero-Vulkan `NativeMetal` (`Metal 3`), `3000×2120` with 30–144 Hz (7 refresh steps), 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop & 120 Hz stylus anti-drop mode, hardware Night Shift warm color temperature (2700–6500K via menu bar presets), 8-bit SDR output, unscaled hardware layer flips, and `UBWC 4.0` compressed scanout |
+| ✅ | External Display | USB-C DisplayPort AltMode dual-screen output, 8-bit SDR, link-loss retraining, resolution switching, and DP audio output |
+| ✅ | Backlight & Hall Cover | Native Control Center & shortcut 11-bit backlight control; debounced Hall magnetic cover sleep and wake |
+| ✅ | Touch & Active Stylus | Multitouch and active stylus (pressure, tilt, side button) with magnetic wireless charging |
+| ✅ | Official Keyboard & Trackpad | Automatic ~1 s switching between wired Pogo pins and Bluetooth, wake re-handshake, native 5-finger trackpad gestures, and accessory battery reporting |
+| ✅ | On-Screen Keyboard & Menu Bar | Event-driven on-screen keyboard (`pad-osk`) covering LoginWindow, Lock Screen, and Aqua desktop (auto-shows without a physical keyboard, hides when a keyboard connects, filters stylus HID interfaces, and supports focus-driven on-demand show/hide); `PadCompanion` menu bar app provides battery/power/charging-protocol/CPU frequency/SoC & GPU temperature/stylus battery/RAM/refresh-rate telemetry, Keep Awake, auto-rotate lock, rear torch brightness control, independent mouse/trackpad scroll reversal, OSK toggles, one-click read-only diagnostics export, update check, and dual-boot switching |
+| 🟡 | Auto-Brightness & Auto-Rotate | Ambient light sensor wired as standard HID for system auto-brightness; 4-way auto-rotation daemon (`pad-rotated`) synchronizes touch/stylus coordinates, forces landscape when the wired magnetic keyboard attaches with detach debounce, and falls back to read-only observation on older kernels lacking touch-rotation sync. Continuous calibration across lighting/device scenarios is ongoing |
+
+### Networking & Peripherals
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
+| ✅ | Wi-Fi | WCN7850 native `en0` supporting 2.4 GHz / 5 GHz (Open / WPA2 / WPA3-SAE), native macOS menu bar & Control Center switching, installer Wi-Fi keychain handoff, clean deep-sleep power-down, and wake reconnect |
+| 🟡 | Bluetooth | Native Bluetooth stack supports Classic/BLE pairing and dual-mode keyboard; Bluetooth audio profiles (A2DP / HFP) are still being finalized on hardware |
+| ✅ | USB-C Peripherals | USB-C host power tree, OTG / DRP host mode, 5 V VBUS sourcing, and standard USB keyboards, mice, audio interfaces, storage, and docks |
+| ✅ | Haptics | Onboard linear resonant actuator (haptics) driver integrated |
+| ❌ | AirDrop | Not yet supported |
+
+### Power
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
+| ✅ | Thermals & Sleep | 44 on-chip thermal sensors exposed to macOS; CPU PSCI C4 deep idle and platform deep sleep (`s2idle`) with reliable wake |
+| 🟡 | Battery & Charging | Battery reporting, standard 9 V PD / QC charging, full-battery / high-load thermal bypass power, and 60%–100% battery charge-limit protection (with 80% / 90% / 100% quick presets in `PadCompanion` and 3% hysteresis); 67 W SUPERVOOC / PPS proprietary fast charging is not yet supported |
+| ✅ | Low Power & Critical Shutdown Guard | `pad-powerd` monitors macOS Low Power Mode to cap Adreno 750 GPU performance tier cleanly (preserving dynamic refresh rate) and restores on exit; at critical battery (`<= 3%`) under sustained discharge, it flushes filesystem caches and triggers protective sleep to prevent APFS corruption |
+
+### Audio & Camera
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
+| 🟡 | Speakers & Audio Input | 6-speaker 48 kHz native output (with 4-way 0°/90°/180°/270° rotation-aware stereo channel remapping and low/mid-volume loudness compensation) + DisplayPort audio + USB audio interfaces work; onboard microphone capture and analog USB-C headsets still need bring-up/verification |
+| ✅ | Hardware Video Decode & Encode | Hardware decode for H.264 and HEVC (including 4K 10-bit) and hardware encode for H.264 / HEVC via VideoToolbox |
+| 🟡 | Cameras & Rear Torch | Front and rear cameras exposed via UVC with rear autofocus; 4-channel rear flash supported via `pad-torch` CLI and `PadCompanion` menu bar controls with automatic sleep shutoff; stock Photo Booth still crashes due to filter plugin differences |
+
+## Measured Benchmarks
+
+Measured on real silicon (**OnePlus Pad Pro `OPD2404`**, 16 GB + 512 GB, macOS 27.3 `26C62`, 144 Hz, upstream `v519` graphics/kernel baseline) with 173k `UBWC` hardware checks at zero errors, zero GPU faults, and zero WindowServer errors (full details in [GPU Acceptance Criteria](docs/gpu-acceptance-criteria.md)):
+
+| Benchmark | Measured Result |
+| --- | --- |
+| Cyberpunk 2077 Built-in Benchmark (`1024×724` FSR2) | Avg `42.08 FPS` (Peak `59.55 FPS`), native Metal HUD supported |
+| 3DMark (Steel Nomad Light / Wild Life Extreme) | Sustained warm `11.61 FPS` / `20.80 FPS` (Cold peak `12.47` / `26.63 FPS`) |
+| Safari / WebKit Benchmarks | Speedometer 3.1 `18.7`; MotionMark 1.3 `1,817.20 @ 60fps` |
+| Geekbench 6.7.1 & 7-Zip 26.06 | Metal GPU `8/8` & CPU `32/32` passed; 7-Zip ~`6,583–6,730 MIPS` (1T), ~`34,926–38,267 MIPS` (8T) |
+| Local LLM (`llama.cpp` Qwen2.5-1.5B Q4_K_M) | Metal (`14.99–15.39 t/s` pp512) and multi-threaded CPU run cleanly with zero errors |
+
+## Installation
+
+If you use an AI coding assistant, you can send it the following prompt (see [AI Agent Install Contract](docs/AGENT-INSTALL.md)):
+
+```text
+Please read https://raw.githubusercontent.com/xin1104/oneplus-pad-pro-macos/main/docs/AGENT-INSTALL.md in full first, then follow its safety rules to help me inspect my device, preview the plan, and run the installation.
+```
+
+### Prerequisites
+
+- **OnePlus Pad Pro (`OPD2404`)** 256 GB or 512 GB (**12 GB or 16 GB RAM**) with an unlocked bootloader; global **OnePlus Pad 2 (`OPD2403`)** has experimental recognition with automatic model and project-ID verification in the installer
+- A host computer (Windows, macOS, or Linux — no Linux host required) with Google Platform-Tools (`fastboot` / `adb`) and a reliable USB-C cable
+- Internet-connected Wi-Fi: the tablet downloads ~13 GiB of macOS system files directly from Apple's official servers plus ~140 MiB of board drivers from this repository's GitHub Releases
+- Charger: flashing is blocked below **30%** battery when unplugged (or below **15%** when plugged in); see [docs/INSTALL.en.md](docs/INSTALL.en.md) for full details
+- `installer.img` from this repository's [**Releases**](https://github.com/xin1104/oneplus-pad-pro-macos/releases)
+
+> **Choosing an Installation Method**:
+> - **Method 1 (On-Device Touch Wizard)** requires neither cloning this repo nor installing Python, but because offline recovery cannot decrypt Android 15/16 hardware-encrypted userdata, **a fresh install erases existing Android user data** — back up first. Choosing "Upgrade (Preserve Data)" in the touch wizard preserves both macOS and Android data.
+> - To **keep your existing Android data on a first-time install (online lossless F2FS shrink)**, or if your tablet's Wi-Fi cannot reliably reach GitHub and you want to cache/push over USB from a computer, use **Method 2 (Host-Assisted Bootstrap)**.
+
+### Method 1: Standalone On-Device Touch Wizard via `fastboot` (Simplest)
+
+Boot the tablet into stock Bootloader `fastboot` mode and connect it via USB (`DEVICE_SERIAL` from `fastboot devices`):
+
+1. **Boot the in-memory installer**: runs purely in RAM without writing to flash.
+   ```sh
+   fastboot -s DEVICE_SERIAL boot installer.img
+   ```
+2. **Complete setup on the tablet screen**: use the 3K touch UI to configure partition sizes, initial macOS admin account, language/timezone, and Wi-Fi (optional LAN proxy supported). Review the summary and confirm. Before modifying partitions, the installer backs up the stock GPT and active-slot boot image to the boot partition.
+3. **First boot & OS switching**: by default the tablet shows the 3K bilingual boot menu and boots into macOS (default account `pad`, password `oneplus`, auto-login enabled; on-screen keyboard appears automatically when no physical keyboard is attached). Use the menu bar icon (`PadCompanion`) to reboot into Android, or hold **Volume Down** during power-on to boot directly into stock Android.
+
+### Method 2: Host-Assisted Bootstrap (Lossless Android F2FS Shrink / USB Push)
+
+Keep the tablet booted into **Android (unlocked screen)** with USB debugging enabled (preserving encrypted Android data via online shrink requires Magisk / KernelSU / APatch root):
+
+```powershell
+# Windows (no Linux needed; requires Python 3.11+ and `python -m pip install cryptography zstandard`)
+.\install-windows.bat
+
+# Read-only dry-run preview (no reboot, no flash writes; automatically reuses system proxy if configured)
+pwsh -File scripts\win_install.ps1 -Action install -DryRun
+```
+
+```sh
+# macOS / Linux unified CLI (also supports --action upgrade and --action restore)
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb
+```
+
+### Further Documentation & Building from Source
+
+- **Installation, Downgrade Prep, Dual-Boot & Restore**: [docs/INSTALL.en.md](docs/INSTALL.en.md) ([简体中文](docs/INSTALL.md))
+- **FAQ & Troubleshooting**: [docs/FAQ.en.md](docs/FAQ.en.md) ([简体中文](docs/FAQ.md))
+- **AI Agent Install / Upgrade / Restore Contract**: [docs/AGENT-INSTALL.md](docs/AGENT-INSTALL.md)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
+- **Cross-Compilation Toolchain & Signing**: [toolchain/README.md](toolchain/README.md)
+- **USB Deployment, Logs & Recovery**: [docs/usb-and-device-debugging.md](docs/usb-and-device-debugging.md)
+- **Wireless Debugging & Remote Switching**: [docs/wireless-debugging.md](docs/wireless-debugging.md)
+- **Internal Display & Graphics Stack Notes**: [docs/caihong-dpu.md](docs/caihong-dpu.md)
+
+Building the native 16 KiB `arm64e` kernel and verifying an offline release directory on a Linux host:
+
+```sh
+# Read-only device inspection and stock OTA anti-rollback (ARB) baseline preflight
+python3 scripts/pad_install.py inspect
+python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
+
+# Cross-compile native 16 KiB kernel and run offline compliance verification
+UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py \
+  --direct-ufs --edge-scheduler --gop-display --dpu-commit-active \
+  --backlight-pm --dpu-fence-gate --a750-graphics --a750-scoped-imports \
+  --a750-cp-timestamps --wifi-stack --bluetooth --iris33
+python3 scripts/build_pad_release.py --help
+python3 scripts/pad_prebuilt.py verify <release-dir>
+python3 tools/build_installer_rootfs.py --check-lock
+```
+
+## How It Works
+
+```text
+OnePlus Pad Pro / Pad 2 (OPD2404 / OPD2403 · Snapdragon 8 Gen 3)
+│  Stock XBL → ABL (unlocked, follows active A/B slot, persists boot-success after verification)
+│
+└─▶ Stage 0 Dual-Boot Pre-Loader (in active boot partition, embeds stock Android boot image)
+     ├─▶ Hold Volume Down / Select Android in Menu Bar ──▶ Lossless boot to stock Android
+     └─▶ Default Boot / Volume Up for Boot Menu ──▶ Board UEFI (caihongPkg + EFI/PREV rollback guard) → DarwinBoot
+          └─▶ Loads UFS unixnu-boot payload (prelinked kernel, per-device DTB, trustcache, NativeMetal bundle)
+               └─▶ XNU (native 16 KiB arm64e) + Apple stock kexts + OPD2404 board drivers
+                    └─▶ Mounts direct UFS APFS (unixnu-root + unixnu-data) → macOS 27.3 Desktop
+```
+
+### Repository Layout
+
+| Layer | Paths | Responsibility |
+| --- | --- | --- |
+| Board Config & Records | `board.toml`, `feeds.toml`, `porting.toml`, `configs/`, `dts/` | Device configuration, upstream feed locks, kernel configs, and board device trees |
+| Boot, Installer & Userspace | `boot/`, `firmware/`, `installer/`, `userland/` | `Stage 0` booter, Project Mu UEFI, dual-boot transaction engine, and macOS companion daemons/apps |
+| Kernel Drivers & Patches | `package/`, `patches/`, `drivers/` | SM8650 / OPD2404 kernel drivers, XNU & Mesa patch series, and native audio/graphics components |
+| Toolchain & Host Scripts | `toolchain/`, `scripts/`, `tools/`, `tests/` | Isolated Linux arm64e toolchain, kernel prelinking, release packaging, and full test suite |
+| Docs & Compliance | `docs/`, `LICENSES/`, `NOTICE`, `CONTRIBUTING.md`, `SECURITY.md` | Guides, acceptance criteria, third-party attributions, contribution rules, and security policy |
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing and [SECURITY.md](SECURITY.md) for security boundaries and vulnerability reporting.
+
+## Credits
+
+This project builds directly upon the work of open-source contributors:
+
+- [**breezeczz/UniXNU-caihong**](https://github.com/breezeczz/UniXNU-caihong): Native 16 KiB macOS 27.3, Adreno 750 `NativeMetal`, DPU 10.0, USB-C DisplayPort, and core hardware drivers for `OPD2404`;
+- [**UniXNU**](https://github.com/UniXNU/UniXNU) & [**NativeMetal**](https://github.com/UniXNU/NativeMetal): Cross-device framework, XNU patches, DarwinBoot, and zero-Vulkan Metal compiler stack;
+- [**yzddmr6/onepluspad-2pro-macos**](https://github.com/yzddmr6/onepluspad-2pro-macos): Engineering documentation conventions, OnePlus tablet peripheral references, and dual-boot installer design inspiration;
+- [**limingerf/UniXNU-tb710fu**](https://github.com/limingerf/UniXNU-tb710fu), [**Axiang-dev/UniXNU-caihong**](https://github.com/Axiang-dev/UniXNU-caihong), and [**Project-Silicium/Mu-Silicium**](https://github.com/Project-Silicium/Mu-Silicium).
+
+Full third-party attributions and license notices are recorded in [NOTICE](NOTICE).
+
+## License
+
+Original code and board integration are licensed under `BSD-2-Clause-Patent`; XNU kernel patches under `APSL-2.0`; Linux-derived Qualcomm video driver portions under `GPL-2.0-only`; selected graphics/platform helpers under `MIT`. Refer to the SPDX header in each file, full license texts in [LICENSES/](LICENSES/), and the attribution list in [NOTICE](NOTICE).
+
+This repository distributes source code and build scripts only and contains no Apple system files. Any final images containing Apple files or linked outputs are strictly for local personal use on your own hardware and must not be redistributed.
+
+## Disclaimer
+
+<details>
+<summary>Please read carefully before downloading, building, installing, or using this project</summary>
+
+- This project is an open-source technical preview provided "AS IS", without warranty of any kind, express or implied, including merchantability, fitness for a particular purpose, and non-infringement.
+- Unlocking the bootloader, modifying partition tables, and flashing third-party bootloaders carry inherent risks including permanent data loss, bricking, or voided warranty. You assume full responsibility and must maintain complete backups beforehand.
+- This project is not affiliated with, endorsed by, or sponsored by Apple Inc., Qualcomm, or OnePlus. macOS is a registered trademark of Apple Inc. System files obtained directly from Apple are subject to Apple's software license agreements.
+
+</details>

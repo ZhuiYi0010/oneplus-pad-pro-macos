@@ -376,12 +376,81 @@ def resolve_sysfs_boot_partition(part_node: Path, *, sys_block_root: Path = Path
 UNDO_DIR = "upgrade-undo"
 UNDO_FILES = ("previous-esp.fat", "previous-guard.img", "previous-boot.img", "install-state.json")
 RELOCK = "disk-writable"
+REBOOT_BLOCK = "reboot-blocked"
+INSTALL_PENDING = "install-pending"
 
 
-def check_restart(root=Path("/run/caihong")):
+def set_install_pending(reason: str, *, root=Path("/run/caihong")) -> None:
+    """首次破坏性写盘前建立独立事务锁，仅在 GPT/引导/槽位全部核实或明确恢复后解除。"""
+    path = Path(root) / INSTALL_PENDING
+    try:
+        atomic_write(path, (str(reason).strip() + "\n").encode("utf-8"))
+    except OSError:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        except OSError:
+            pass
+
+
+def clear_install_pending(*, root=Path("/run/caihong")) -> None:
+    try:
+        (Path(root) / INSTALL_PENDING).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def has_install_pending(*, root=Path("/run/caihong")) -> bool:
+    return (Path(root) / INSTALL_PENDING).exists()
+
+
+def set_reboot_block(reason: str, *, root=Path("/run/caihong")) -> None:
+    """在紧急恢复态（回滚失败保留内存备份或闪存回锁失败）持久化全局重启阻断锁。"""
+    path = Path(root) / REBOOT_BLOCK
+    try:
+        atomic_write(path, (str(reason).strip() + "\n").encode("utf-8"))
+    except OSError:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        except OSError:
+            pass
+
+
+def clear_reboot_block(*, root=Path("/run/caihong")) -> None:
+    try:
+        (Path(root) / REBOOT_BLOCK).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _unexported_undo_dirs(root: Path) -> list[Path]:
+    found = []
+    if not root.exists():
+        return found
+    candidates = []
+    direct = root / UNDO_DIR
+    if direct.exists():
+        candidates.append(direct)
+    for item in sorted(root.glob(f"{UNDO_DIR}-*")):
+        if item.is_dir() and not item.is_symlink():
+            candidates.append(item)
+    for folder in candidates:
+        if not (folder / "exported").is_file():
+            found.append(folder)
+    return found
+
+
+def check_restart(root=Path("/run/caihong"), *, allow_install_pending: bool = False):
+    root = Path(root)
     check_hold()
-    if (root / UNDO_DIR).exists() and not (root / UNDO_DIR / "exported").is_file():
-        raise BootSlotDamagedError(f"请勿重启，先通过 USB 导出 {root / UNDO_DIR}")
+    if (root / REBOOT_BLOCK).exists():
+        raise BootSlotDamagedError(f"紧急恢复态重启阻断锁已生效 {root / REBOOT_BLOCK}，请保持供电，切勿重启")
+    if not allow_install_pending and (root / INSTALL_PENDING).exists():
+        raise BootSlotDamagedError(f"安装写盘事务尚未核实完成 {root / INSTALL_PENDING}，请保持供电，切勿重启")
+    pending_undo = _unexported_undo_dirs(root)
+    if pending_undo:
+        raise BootSlotDamagedError(f"请勿重启，先通过 USB 导出 {pending_undo[0]}")
     if (root / RELOCK).exists():
         raise BootSlotDamagedError("磁盘只读状态尚未核实，请勿重启或继续写入")
 

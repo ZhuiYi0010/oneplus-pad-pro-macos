@@ -90,8 +90,9 @@ static int sync_agent(const char *source, const char *agent)
 {
     int src = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (src < 0) return -1;
-    struct stat st;
+    struct stat st, dir_st;
     char tmp[] = "/Library/LaunchAgents/.opd2404.XXXXXX";
+    int dirfd = -1;
     int result = -1;
     if (fstat(src, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022))
         goto done;
@@ -100,6 +101,13 @@ static int sync_agent(const char *source, const char *agent)
     } else if (chmod("/Library/LaunchAgents", 0755)) {
         goto done;
     }
+    if (lstat("/Library/LaunchAgents", &dir_st) || !S_ISDIR(dir_st.st_mode) ||
+        dir_st.st_uid != 0 || (dir_st.st_mode & 0022))
+        goto done;
+    dirfd = open("/Library/LaunchAgents", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0 || fstat(dirfd, &dir_st) || !S_ISDIR(dir_st.st_mode) ||
+        dir_st.st_uid != 0 || (dir_st.st_mode & 0022))
+        goto done;
     int dest = mkstemp(tmp);
     if (dest < 0) goto done;
     char buf[4096];
@@ -110,6 +118,7 @@ static int sync_agent(const char *source, const char *agent)
     if (!close(dest) && !failed) result = rename(tmp, agent);
     if (result) unlink(tmp);
 done:
+    if (dirfd >= 0) close(dirfd);
     close(src);
     return result;
 }
@@ -159,7 +168,7 @@ static int bootstrap_agent(const char *domain, const char *agent)
     char target[128];
     snprintf(target, sizeof(target), "%s/%.*s", domain, (int)len, base);
     if (run_launchctl("print", target, NULL) == 0) return 0;
-    if (run_launchctl("bootstrap", domain, agent) == 0) return 0;
+    (void)run_launchctl("bootstrap", domain, agent);
     return run_launchctl("print", target, NULL);
 }
 
@@ -317,8 +326,12 @@ static int open_sdam(int flags)
             if (!realpath(link, path)) continue;
             size_t n = strlen(path);
             if (n < sizeof(suffix) - 1 || strcmp(path + n - (sizeof(suffix) - 1), suffix)) continue;
-            strcpy(strrchr(link, '/') + 1, "nvmem");
-            int fd = open(link, flags | O_CLOEXEC);
+            const char *slash = strrchr(link, '/');
+            if (!slash) continue;
+            char nvmem_path[PATH_MAX];
+            int plen = snprintf(nvmem_path, sizeof(nvmem_path), "%.*s/nvmem", (int)(slash - link), link);
+            if (plen <= 0 || (size_t)plen >= sizeof(nvmem_path)) continue;
+            int fd = open(nvmem_path, flags | O_CLOEXEC);
             if (fd < 0) { error = errno; continue; }
             uint8_t header;
             if (pread(fd, &header, 1, 0x44) != 1 || header != 0x04) {

@@ -68,8 +68,10 @@ enum picker_notice_id {
 	PICKER_NOTICE_PAUSED_LINUX      = 3,
 	PICKER_NOTICE_PAUSED_GENERIC    = 4,
 	PICKER_NOTICE_CLEAR_ERR         = 5,
-	PICKER_NOTICE_TARGET_MISSING    = 6,
-	PICKER_NOTICE_FASTBOOT_FAILED   = 7
+	PICKER_NOTICE_TARGET_MISSING      = 6,
+	PICKER_NOTICE_FASTBOOT_FAILED     = 7,
+	PICKER_NOTICE_MAINTENANCE_MISSING = 8,
+	PICKER_NOTICE_MAINTENANCE_ARMED   = 9
 };
 
 struct picker_slot {
@@ -101,11 +103,13 @@ struct picker_strings {
 	const char *os_android;
 	const char *os_linux;
 	const char *util_fastboot;
+	const char *util_reboot;
 	const char *util_poweroff;
 	const char *util_lang;
 	const char *hint_keys;
 	const char *countdown_prefix;
 	const char *countdown_suffix;
+	const char *util_maintenance;
 };
 
 static inline enum picker_lang picker_toggle_lang(enum picker_lang lang)
@@ -124,11 +128,13 @@ static inline const struct picker_strings *picker_get_strings(enum picker_lang l
 			"Android",
 			"Linux",
 			"进入 Fastboot",
+			"重启",
 			"关机",
 			"English",
-			"音量键切换 · 电源键或轻触确认",
+			"音量键切换 · 电源键确认",
 			"将在 ",
-			" 秒后自动启动"
+			" 秒后自动启动",
+			"维护与升级"
 		},
 		{
 			/* PICKER_LANG_EN */
@@ -138,11 +144,13 @@ static inline const struct picker_strings *picker_get_strings(enum picker_lang l
 			"Android",
 			"Linux",
 			"Fastboot",
+			"Reboot",
 			"Power Off",
 			"中文",
-			"Volume to select · Power or tap to boot",
+			"Volume to select · Power to boot",
 			"Booting in ",
-			" s"
+			" s",
+			"Maintenance"
 		}
 	};
 
@@ -159,7 +167,9 @@ static inline const char *picker_notice_text(enum picker_lang lang, enum picker_
 		"连续启动失败，已暂停自动引导",
 		"单次启动请求未能清除，已停留在启动菜单",
 		"请求的目标系统尚未安装",
-		"无法进入 Fastboot 模式"
+		"无法进入 Fastboot 模式",
+		"未检测到维护镜像，已停留在启动菜单",
+		"已收到维护环境启动请求"
 	};
 	static const char *const en[] = {
 		(const char *)0,
@@ -169,7 +179,9 @@ static inline const char *picker_notice_text(enum picker_lang lang, enum picker_
 		"Automatic boot paused after repeated failures",
 		"Could not clear one-shot boot request",
 		"Requested operating system is not installed",
-		"Unable to enter Fastboot mode"
+		"Unable to enter Fastboot mode",
+		"Maintenance image not found",
+		"Entering maintenance environment"
 	};
 
 	if ((unsigned)id >= (sizeof(zh) / sizeof(zh[0]))) {

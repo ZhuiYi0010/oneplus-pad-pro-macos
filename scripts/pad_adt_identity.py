@@ -159,3 +159,129 @@ def add_board_serial_number(data, *, serial=None):
     if _walk_adt(data, 0)[0] != len(data):
         raise ValueError("Corrupted ADT after serial-number insertion")
     return serial
+
+
+def _walk_adt_all(data, start, path=(), nodes=None):
+    """Walk all ADT nodes regardless of depth, recording (start, count, props_end, props)."""
+    count, children = struct.unpack_from("<II", data, start)
+    pos = start + 8
+    properties = {}
+    for _ in range(count):
+        key_raw, length = struct.unpack_from("<32sI", data, pos)
+        length &= 0x7FFFFFFF
+        prop_start = pos
+        pos += 36
+        if pos + length > len(data):
+            raise ValueError("Truncated board ADT")
+        padded = (length + 3) & ~3
+        properties[key_raw.rstrip(b"\0").decode()] = (pos, length, prop_start, 36 + padded)
+        pos += padded
+    props_end = pos
+    name_prop = properties.get("name")
+    name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0").decode() if name_prop else ""
+    cur_path = (*path, name) if path or name != "device-tree" else ()
+    if nodes is not None:
+        nodes[cur_path] = (start, count, props_end, properties)
+    for _ in range(children):
+        pos = _walk_adt_all(data, pos, cur_path, nodes)
+    return pos
+
+
+def strip_occluded_display(data):
+    """移除继承自 MacBook Pro 刘海屏的残留属性 partially-occluded-display，恢复平板全宽状态栏区域。"""
+    if not isinstance(data, bytearray):
+        raise TypeError("Expected mutable bytearray ADT")
+    removed = 0
+    while True:
+        nodes = {}
+        end = _walk_adt_all(data, 0, (), nodes)
+        if end != len(data):
+            raise ValueError("Unexpected ADT length during partially-occluded-display scan")
+        target = None
+        for node_start, count, _props_end, props in nodes.values():
+            if "partially-occluded-display" in props:
+                _, _, prop_start, prop_span = props["partially-occluded-display"]
+                target = (node_start, count, prop_start, prop_span)
+                break
+        if target is None:
+            break
+        node_start, count, prop_start, prop_span = target
+        struct.pack_into("<I", data, node_start, count - 1)
+        del data[prop_start:prop_start + prop_span]
+        removed += 1
+    if _walk_adt(data, 0)[0] != len(data):
+        raise ValueError("Corrupted ADT after removing partially-occluded-display")
+    return removed
+
+
+def _upsert_node_prop(data, node_path, prop_name, blob):
+    nodes = {}
+    end = _walk_adt_all(data, 0, (), nodes)
+    if end != len(data):
+        raise ValueError(f"Unexpected ADT length before {prop_name} insertion")
+    node = nodes.get(node_path)
+    if node is None:
+        raise ValueError(f"Missing {'/' + '/'.join(node_path)} node in board ADT")
+    start, count, props_end, props = node
+    packed = struct.pack("<32sI", prop_name.encode("ascii"), len(blob)) + blob + bytes(-len(blob) % 4)
+    if prop_name in props:
+        off, length, prop_start, prop_span = props[prop_name]
+        if bytes(data[off:off + length]) == blob:
+            return
+        data[prop_start:prop_start + prop_span] = packed
+    else:
+        struct.pack_into("<I", data, start, count + 1)
+        data[props_end:props_end] = packed
+    if _walk_adt(data, 0)[0] != len(data):
+        raise ValueError(f"Corrupted ADT after {prop_name} insertion")
+
+
+def add_board_project_version(data, *, version=None):
+    """向设备树 /chosen 注入当前项目版本号（读取仓库根目录 VERSION）。"""
+    if not isinstance(data, bytearray):
+        raise TypeError("Expected mutable bytearray ADT")
+    ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip() if version is None else str(version).strip()
+    ver = ver.removeprefix("v")
+    if not ver or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,62}", ver):
+        raise ValueError(f"Unexpected project version {ver!r}")
+    blob = ver.encode("ascii") + b"\x00"
+    _upsert_node_prop(data, ("chosen",), "opd2404-project-version", blob)
+    return ver
+
+
+SM8650_CPU_CLUSTERS = (2, 3, 2, 1)  # 2x A520 (E) + 3x A720 + 2x A720 + 1x X4 (P)
+
+
+def add_board_cpu_topology(data, *, clusters=SM8650_CPU_CLUSTERS):
+    """向设备树补齐 SM8650 CPU 簇核心拓扑属性（2 效能核 + 6 性能核，2+3+2+1 四簇布局）。"""
+    if not isinstance(data, bytearray):
+        raise TypeError("Expected mutable bytearray ADT")
+    cluster_tuple = tuple(int(c) for c in clusters)
+    if not cluster_tuple or any(c <= 0 for c in cluster_tuple):
+        raise ValueError("Invalid CPU cluster counts")
+    eff_cores = cluster_tuple[0]
+    perf_cores = sum(cluster_tuple[1:])
+    cluster_blob = struct.pack(f"<{len(cluster_tuple)}I", *cluster_tuple)
+    topo_str = "+".join(str(c) for c in cluster_tuple).encode("ascii") + b"\x00"
+    _upsert_node_prop(data, ("chosen",), "opd2404-cpu-cluster-counts", cluster_blob)
+    _upsert_node_prop(data, ("chosen",), "opd2404-cpu-eff-cores", struct.pack("<I", eff_cores))
+    _upsert_node_prop(data, ("chosen",), "opd2404-cpu-perf-cores", struct.pack("<I", perf_cores))
+    _upsert_node_prop(data, ("chosen",), "opd2404-cpu-cluster-topology", topo_str)
+    nodes = {}
+    _walk_adt_all(data, 0, (), nodes)
+    if ("cpus",) in nodes:
+        _upsert_node_prop(data, ("cpus",), "cluster-core-counts", cluster_blob)
+    return {
+        "clusters": cluster_tuple,
+        "eff_cores": eff_cores,
+        "perf_cores": perf_cores,
+        "total_cores": sum(cluster_tuple),
+    }
+
+
+def apply_board_adt_enhancements(data, *, version=None):
+    """统一执行平板 ADT 增强：清除刘海遮挡残留、注入项目版本、补齐 CPU 簇拓扑。"""
+    removed = strip_occluded_display(data)
+    ver = add_board_project_version(data, version=version)
+    topo = add_board_cpu_topology(data)
+    return {"removed_occluded": removed, "project_version": ver, "cpu_topology": topo}

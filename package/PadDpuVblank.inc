@@ -42,6 +42,7 @@ struct PadWbTarget {
 enum PadPanelOp : unsigned {
     PadSetRefresh=0, PadSetCabc, PadCapture, PadEndCapture, PadColdReset,
     PadSetHsic, PadSetDither, PadSetIgc, PadSetGamut, PadReleaseDma45, PadSetDim,
+    PadPenActivity,
 };
 extern "C" int opd2404_dpu_concurrent_wb __attribute__((weak_import));
 extern "C" volatile int opd2404_dpu_gc_override __attribute__((weak_import));
@@ -80,9 +81,13 @@ extern "C" { uint32_t opd2404_fence_gate[2]; }
 extern "C" { uint64_t opd2404_swap_queue[5]; }
 extern "C" { uint64_t opd2404_swap_history_skipped; }
 extern "C" { uint64_t opd2404_committed_swaps[3]; }
+#include "PadColorPolicy.h"
 extern "C" int opd2404_panel_active_hz;
 extern "C" int opd2404_panel_auto_hz;
 extern "C" int opd2404_panel_auto_min_hz;
+extern "C" int opd2404_idle_30hz;
+extern "C" int opd2404_pen_120hz;
+extern "C" int opd2404_night_shift_kelvin __attribute__((weak_import));
 extern "C" uint32_t opd2404_panel_hz_switches;
 extern "C" uint64_t opd2404_panel_auto_stats[16];
 extern "C" volatile uint32_t opd2404_gpu_busy_pct __attribute__((weak_import));
@@ -660,6 +665,9 @@ extern "C" int opd2404_dpu_set_gamut_run(unsigned mode) {
 }
 extern "C" int opd2404_dpu_set_dim_run(uint32_t argb) {
     return padIssuePanelCommand(PadSetDim, argb);
+}
+extern "C" void opd2404_panel_pen_activity(bool inRange) {
+    (void)padIssuePanelCommand(PadPenActivity, inRange ? 1u : 0u);
 }
 static bool padRmReleaseDpCb(void) {
     return padIssuePanelCommand(PadReleaseDma45, 0u) == 0;

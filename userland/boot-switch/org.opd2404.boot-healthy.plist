@@ -15,13 +15,22 @@
         <string>-c</string>
         <string>i=0
 while [ "$i" -lt 60 ]; do
-    if /usr/bin/pgrep -x WindowServer &gt;/dev/null; then
+    pid1=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -n 1)
+    if [ -n "$pid1" ]; then
         /bin/sleep 5
-        if /usr/bin/pgrep -x WindowServer &gt;/dev/null; then
+        pid2=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -n 1)
+        if [ -n "$pid2" ] &amp;&amp; [ "$pid1" = "$pid2" ]; then
             if [ -x /private/var/ngpu/bin/boot-switch ]; then
-                exec /private/var/ngpu/bin/boot-switch clear-attempts
+                r=0
+                while [ "$r" -lt 3 ]; do
+                    if /private/var/ngpu/bin/boot-switch clear-attempts; then
+                        exit 0
+                    fi
+                    /bin/sleep 2
+                    r=$((r+1))
+                done
             fi
-            exec /usr/local/bin/boot-switch clear-attempts
+            exit 1
         fi
     fi
     /bin/sleep 1

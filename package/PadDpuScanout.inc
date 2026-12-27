@@ -1574,11 +1574,14 @@ static void padAutoWakeFired(OSObject *owner, IOInterruptEventSource *, int) {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
     const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
     if (!mode || self->padBlanked) return;
-    const unsigned maxHz = (mode >= 2) ? 144u : 120u;
+    const unsigned maxHz = self->padResolvePenCapHz((mode >= 2) ? 144u : 120u, mach_absolute_time());
     if (self->padActivePanelHz < maxHz) {
         const IOReturn rc = self->padSwitchPanelHzAsync(maxHz, 1u);
         if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(16);
         else if (self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(500);
+    } else if (self->padActivePanelHz > maxHz) {
+        (void)self->padSwitchPanelHzAsync(maxHz, 1u);
+        if (self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(500);
     } else if (self->padAutoHzTimer) {
         self->padAutoHzTimer->setTimeoutMS(500);
     }
@@ -1586,7 +1589,7 @@ static void padAutoWakeFired(OSObject *owner, IOInterruptEventSource *, int) {
 void padAutoHzObserveSwap(uint64_t nowAbs) {
     const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
     if (!mode || padBlanked) return;
-    const unsigned maxHz = (mode >= 2) ? 144u : 120u;
+    const unsigned maxHz = padResolvePenCapHz((mode >= 2) ? 144u : 120u, nowAbs);
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
     const uint64_t dtNs = (padAutoLastSwapNs && nowNs > padAutoLastSwapNs) ? (nowNs - padAutoLastSwapNs) : 0ULL;
@@ -1644,12 +1647,12 @@ void padAutoHzObserveSwap(uint64_t nowAbs) {
     }
     if (videoTarget && !recentInput) {
         if (curHz != videoTarget) (void)padSwitchPanelHzAsync(videoTarget, 3u);
-    } else if (curHz < maxHz) {
+    } else if (curHz != maxHz) {
         (void)padSwitchPanelHzAsync(maxHz, 1u);
     }
     if (padAutoHzTimer) {
-        const int minHz = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED);
-        if (padActivePanelHz > unsigned(minHz > 30 ? minHz : 30))
+        const unsigned minHz = padResolveIdleMinHz();
+        if (padActivePanelHz > minHz)
             padAutoHzTimer->setTimeoutMS(padActivePanelHz > 60u ? 450 : 1800);
     }
 }
@@ -1660,13 +1663,13 @@ static void padAutoHzIdleFired(OSObject *owner, IOTimerEventSource *) {
     const uint64_t nowAbs = mach_absolute_time();
     self->padAccountHzResidency(nowAbs);
     self->padVerifyAsyncHz();
-    const unsigned maxHz = (mode >= 2) ? 144u : 120u;
+    const unsigned maxHz = self->padResolvePenCapHz((mode >= 2) ? 144u : 120u, nowAbs);
     const uint64_t lastInputAbs = __atomic_load_n(&padVblank.lastInputAbs, __ATOMIC_ACQUIRE);
     uint64_t inputIdleNs = 3000000000ULL;
     if (lastInputAbs && nowAbs >= lastInputAbs)
         absolutetime_to_nanoseconds(nowAbs - lastInputAbs, &inputIdleNs);
     if (inputIdleNs < 400000000ULL) {
-        if (self->padActivePanelHz < maxHz) {
+        if (self->padActivePanelHz != maxHz) {
             const IOReturn rc = self->padSwitchPanelHzAsync(maxHz, 1u);
             if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(16);
             else if (self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(450);
@@ -1679,16 +1682,18 @@ static void padAutoHzIdleFired(OSObject *owner, IOTimerEventSource *) {
         if (self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(100);
         return;
     }
-    const int minCfg = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED);
-    const unsigned minHz = (minCfg == 60) ? 60u : 30u;
+    const unsigned minHz = padResolveIdleMinHz();
     if (self->padActivePanelHz <= minHz) return;
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
     const uint64_t swapIdleNs = self->padAutoLastSwapNs && nowNs >= self->padAutoLastSwapNs
         ? (nowNs - self->padAutoLastSwapNs) : 3000000000ULL;
     const uint64_t idleNs = swapIdleNs < inputIdleNs ? swapIdleNs : inputIdleNs;
-    const unsigned target = (self->padActivePanelHz > 60u) ? (idleNs >= 400000000ULL ? 60u : 0u)
-                                                           : (idleNs >= 2000000000ULL ? minHz : 0u);
+    unsigned target = (self->padActivePanelHz > 60u) ? (idleNs >= 400000000ULL ? 60u : 0u)
+                                                     : (idleNs >= 2000000000ULL ? minHz : 0u);
+    if (target && target < minHz) {
+        target = minHz;
+    }
     if (target && target != self->padActivePanelHz) {
         const IOReturn rc = self->padSwitchPanelHzAsync(target, 2u);
         if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(50);
@@ -1868,6 +1873,10 @@ static IOReturn padHzAction(OSObject *owner, void *arg0, void *operation, void *
     if (uintptr_t(operation)==PadSetGamut) return self->padSetGamut(reqHz);
     if (uintptr_t(operation)==PadReleaseDma45) return self->padReleaseDma45();
     if (uintptr_t(operation)==PadSetDim) return self->padSetDim(reqHz);
+    if (uintptr_t(operation)==PadPenActivity) {
+        self->padObservePenActivity(reqHz != 0u);
+        return kIOReturnSuccess;
+    }
     if (uintptr_t(operation)==PadEndCapture) {
         self->padWbClosing=true;
         self->padWaitForCapture();

@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
 set "SCRIPT_DIR=%~dp0"
@@ -18,10 +18,35 @@ if %errorlevel%==0 (
     set "PS_EXE=powershell"
 )
 
-"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" %*
-set "RC=%errorlevel%"
+set "HAS_ARGS=0"
+set "PS_ARGS="
+:parse_args
+if "%~1"=="" if "%1"=="" goto :run_ps
+set "HAS_ARGS=1"
+set "CUR=%~1"
+setlocal EnableDelayedExpansion
+if defined CUR (
+    set "CUR=!CUR:"=\"!"
+    for /f "delims=" %%A in ("!PS_ARGS! "!CUR!"") do (
+        endlocal
+        set "PS_ARGS=%%A"
+    )
+) else (
+    for /f "delims=" %%A in ("!PS_ARGS! """) do (
+        endlocal
+        set "PS_ARGS=%%A"
+    )
+)
+shift
+goto :parse_args
 
-if "%~1"=="" (
+:run_ps
+setlocal EnableDelayedExpansion
+"!PS_EXE!" -NoProfile -ExecutionPolicy Bypass -File "!PS_SCRIPT!"!PS_ARGS!
+set "RC=!errorlevel!"
+endlocal & set "RC=%RC%"
+
+if "%HAS_ARGS%"=="0" (
     echo.
     pause
 )

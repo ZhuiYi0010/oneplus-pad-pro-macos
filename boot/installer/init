@@ -21,11 +21,21 @@ mount -t configfs configfs /sys/kernel/config
 mkdir -p /run/caihong
 . /etc/installer-board
 DISK=/dev/sda
+reboot_blocked() {
+    [ -e /run/installer-hold ] && return 0
+    [ -e /run/caihong/reboot-blocked ] && return 0
+    [ -e /run/caihong/install-pending ] && return 0
+    [ -e /run/caihong/disk-writable ] && return 0
+    for undo in /run/caihong/upgrade-undo /run/caihong/upgrade-undo-*; do
+        if [ -d "$undo" ]; then
+            [ -f "$undo/exported" ] && [ "$(blockdev --getro "$DISK" 2>/dev/null)" = 1 ] || return 0
+        fi
+    done
+    return 1
+}
 restart() {
     sync
-    while [ -e /run/installer-hold ] ||
-          { [ -d /run/caihong/upgrade-undo ] && [ ! -f /run/caihong/upgrade-undo/exported ]; } ||
-          [ -e /run/caihong/disk-writable ]; do sleep 60; done
+    while reboot_blocked; do sleep 60; done
     if [ -b "$DISK" ]; then
         until blockdev --setro "$DISK" && [ "$(blockdev --getro "$DISK")" = 1 ]; do sleep 60; done
     fi
@@ -46,14 +56,8 @@ echo "${up%.*}" >/run/installer-active
 (
     while sleep 10; do
         read -r up rest </proc/uptime
-        # A failed rollback may have the only remaining copy in tmpfs.
-        pending=0
-        for undo in /run/caihong/upgrade-undo /run/caihong/upgrade-undo-*; do
-            if [ -d "$undo" ]; then
-                [ -f "$undo/exported" ] && [ "$(blockdev --getro "$DISK")" = 1 ] || pending=1
-            fi
-        done
-        [ "$pending" -eq 0 ] || continue
+        # A failed rollback, relock failure, or boot-lun hold must pause idle reboot.
+        reboot_blocked && continue
         read -r last </run/installer-active || continue
         [ "$(( ${up%.*} - last ))" -lt "${SESSION_SECONDS:-1800}" ] || break
     done

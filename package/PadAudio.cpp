@@ -42,6 +42,7 @@ extern "C" void opd2404_adsp_audio_attach(Opd2404AdspRxFn rx, void *ctx) __attri
 extern "C" void opd2404_adsp_audio_set_active(bool active) __attribute__((weak_import));
 extern "C" bool opd2404_adsp_audio_is_ready(void) __attribute__((weak_import));
 extern "C" int opd2404_adsp_audio_send(const void *data, uint32_t length) __attribute__((weak_import));
+extern "C" int opd2404_touch_get_rotation(void) __attribute__((weak_import));
 
 namespace {
 constexpr uint32_t kPort = 0x2001u;
@@ -908,10 +909,84 @@ void noteWriteDonePacing(unsigned idx, uint64_t rxHost)
     st.lastWriteDoneHost = rxHost;
 }
 
-// Expands 480 stereo S16 frames from the shared ring into 8-slot S32 TDM frames:
-//   Left  -> slots 0 (L-Top), 2 (L-Bot), 6 (L-High)
-//   Right -> slots 1 (R-Top), 3 (R-Bot), 5 (R-High)
-//   Slots 4, 7 -> 0
+// Perceptual mid/low-volume loudness compensation (Q12 fixed-point, 4096 = 1.0x).
+// Counteracts steep quadratic attenuation below 50% so 10..50% speaker volume remains audible
+// while keeping >= 55% at unity (1.0x) to prevent clipping at high volume.
+static inline int32_t speakerLoudnessGainQ12(uint32_t volumeMilli)
+{
+    if (volumeMilli == 0u || volumeMilli >= 550u) return 4096;
+    if (volumeMilli <= 150u) {
+        // Ramp smoothly from 1.0x at 0% to 1.85x (+5.3 dB) at 15%
+        return 4096 + static_cast<int32_t>((3481u * volumeMilli) / 150u);
+    }
+    if (volumeMilli <= 350u) {
+        // Hold +5.3 dB..+4.2 dB plateau across 15%..35%
+        return 7577 - static_cast<int32_t>((922u * (volumeMilli - 150u)) / 200u);
+    }
+    // Taper smoothly from 1.625x (+4.2 dB) at 35% back to 1.0x at 55%
+    return 6655 - static_cast<int32_t>((2559u * (volumeMilli - 350u)) / 200u);
+}
+
+static inline int16_t applyLoudnessQ12(int16_t sample, int32_t gainQ12)
+{
+    if (gainQ12 == 4096) return sample;
+    int32_t scaled = (static_cast<int32_t>(sample) * gainQ12 + 2048) >> 12;
+    if (scaled > 32767) scaled = 32767;
+    else if (scaled < -32768) scaled = -32768;
+    return static_cast<int16_t>(scaled);
+}
+
+// Dynamic 4-way screen-rotation remap for the 6 physical speakers in the 8-slot TDM frame:
+//   Physical 0 deg (landscape): Left=(0:L-Top, 2:L-Bot, 6:L-High), Right=(1:R-Top, 3:R-Bot, 5:R-High)
+//   180 deg (inverted landscape): swap Left/Right across all 6 speakers
+//    90 deg (clockwise portrait): Top pair (0,1)->Right, Bot pair (2,3)->Left, High pair (5,6)->Mono
+//   270 deg (counter-clockwise portrait): Top pair (0,1)->Left, Bot pair (2,3)->Right, High pair (5,6)->Mono
+static inline void mapSpeakerTdmSlots(int rotationDeg, int32_t l32, int32_t r32, int32_t out[8])
+{
+    out[4] = 0;
+    out[7] = 0;
+    switch (rotationDeg) {
+    case 180:
+        out[0] = r32;
+        out[1] = l32;
+        out[2] = r32;
+        out[3] = l32;
+        out[5] = l32;
+        out[6] = r32;
+        break;
+    case 90: {
+        const int32_t mono = static_cast<int32_t>((static_cast<int64_t>(l32) + static_cast<int64_t>(r32)) >> 1);
+        out[0] = r32;
+        out[1] = r32;
+        out[2] = l32;
+        out[3] = l32;
+        out[5] = mono;
+        out[6] = mono;
+        break;
+    }
+    case 270: {
+        const int32_t mono = static_cast<int32_t>((static_cast<int64_t>(l32) + static_cast<int64_t>(r32)) >> 1);
+        out[0] = l32;
+        out[1] = l32;
+        out[2] = r32;
+        out[3] = r32;
+        out[5] = mono;
+        out[6] = mono;
+        break;
+    }
+    default:
+        out[0] = l32;
+        out[1] = r32;
+        out[2] = l32;
+        out[3] = r32;
+        out[5] = r32;
+        out[6] = l32;
+        break;
+    }
+}
+
+// Expands 480 stereo S16 frames from the shared ring into 8-slot S32 TDM frames
+// with screen-rotation stereo channel remapping and mid/low-volume loudness compensation.
 bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool fadeIn, bool fadeOut)
 {
     uint8_t b[GPR_MAX_PACKET];
@@ -922,6 +997,14 @@ bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool
     if (silence) {
         memset(dst, 0, kTdmPeriodBytes);
     } else {
+        const int rotationDeg = opd2404_touch_get_rotation ? opd2404_touch_get_rotation() : 0;
+        uint32_t volMilli = 1000u;
+        if (!gAudio.tone && gAudio.ctl) {
+            const ShengAudioDiag *diag = reinterpret_cast<const ShengAudioDiag *>(
+                reinterpret_cast<const uint8_t *>(gAudio.ctl) + SHENG_AUDIO_DIAG_OFFSET);
+            volMilli = __atomic_load_n(&diag->volume_milli, __ATOMIC_RELAXED);
+        }
+        const int32_t loudGainQ12 = gAudio.tone ? 4096 : speakerLoudnessGainQ12(volMilli);
         const uint32_t at = static_cast<uint32_t>(startFrame % kRingFrames);
         for (uint32_t i = 0; i < kPeriodFrames; ++i) {
             const uint32_t idx = (at + i) % kRingFrames;
@@ -932,8 +1015,8 @@ bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool
             } else {
                 const uint32_t pair = __atomic_exchange_n(
                     reinterpret_cast<uint32_t *>(&gAudio.out[2u * idx]), 0u, __ATOMIC_ACQ_REL);
-                l16 = static_cast<int16_t>(pair & 0xFFFFu);
-                r16 = static_cast<int16_t>(pair >> 16);
+                l16 = applyLoudnessQ12(static_cast<int16_t>(pair & 0xFFFFu), loudGainQ12);
+                r16 = applyLoudnessQ12(static_cast<int16_t>(pair >> 16), loudGainQ12);
                 if (fadeIn) {
                     l16 = static_cast<int16_t>((static_cast<int32_t>(l16) * static_cast<int32_t>(i)) / static_cast<int32_t>(kPeriodFrames));
                     r16 = static_cast<int16_t>((static_cast<int32_t>(r16) * static_cast<int32_t>(i)) / static_cast<int32_t>(kPeriodFrames));
@@ -949,15 +1032,7 @@ bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool
             }
             const int32_t l32 = static_cast<int32_t>(l16) << 16;
             const int32_t r32 = static_cast<int32_t>(r16) << 16;
-            int32_t *f = dst + i * kTdmChannels;
-            f[0] = l32;
-            f[1] = r32;
-            f[2] = l32;
-            f[3] = r32;
-            f[4] = 0;
-            f[5] = r32;
-            f[6] = l32;
-            f[7] = 0;
+            mapSpeakerTdmSlots(rotationDeg, l32, r32, dst + i * kTdmChannels);
         }
 
         if (!gAudio.tone) {
@@ -2371,27 +2446,43 @@ extern "C" IOBufferMemoryDescriptor *opd2404_audio_memory(uint32_t type)
     return m;
 }
 
+static volatile uint32_t gAudioStreamRefs[4];
+
+static void audioRefStart(unsigned idx, uint32_t bit, bool startClk, unsigned clkIdx)
+{
+    const uint32_t prev = __atomic_fetch_add(&gAudioStreamRefs[idx], 1u, __ATOMIC_ACQ_REL);
+    if (prev == 0u) {
+        if (startClk) clkStartSession(clkIdx);
+        __atomic_or_fetch(&gAudio.want, bit, __ATOMIC_ACQ_REL);
+    }
+}
+
+static void audioRefStop(unsigned idx, uint32_t bit)
+{
+    uint32_t cur = __atomic_load_n(&gAudioStreamRefs[idx], __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&gAudioStreamRefs[idx], &cur, cur - 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur == 1u) {
+                __atomic_and_fetch(&gAudio.want, ~bit, __ATOMIC_ACQ_REL);
+            }
+            return;
+        }
+    }
+}
+
 extern "C" int opd2404_audio_request(uint32_t selector)
 {
     if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return -1;
     switch (selector) {
-    case ShengAudioStartOutput:
-        clkStartSession(PadAudioClkSpeaker);
-        __atomic_or_fetch(&gAudio.want, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
-        break;
-    case ShengAudioStopOutput:   __atomic_and_fetch(&gAudio.want, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
-    case ShengAudioStartInput:   __atomic_or_fetch(&gAudio.want, ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
-    case ShengAudioStopInput:    __atomic_and_fetch(&gAudio.want, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
-    case PadAudioStartDpOutput:
-        clkStartSession(PadAudioClkDp);
-        __atomic_or_fetch(&gAudio.want, PadAudioDpRunning, __ATOMIC_ACQ_REL);
-        break;
-    case PadAudioStopDpOutput:   __atomic_and_fetch(&gAudio.want, ~PadAudioDpRunning, __ATOMIC_ACQ_REL); break;
-    case PadAudioStartHphOutput:
-        clkStartSession(PadAudioClkHph);
-        __atomic_or_fetch(&gAudio.want, PadAudioHphRunning, __ATOMIC_ACQ_REL);
-        break;
-    case PadAudioStopHphOutput:  __atomic_and_fetch(&gAudio.want, ~PadAudioHphRunning, __ATOMIC_ACQ_REL); break;
+    case ShengAudioStartOutput:  audioRefStart(0u, ShengAudioOutputRunning, true, PadAudioClkSpeaker); break;
+    case ShengAudioStopOutput:   audioRefStop(0u, ShengAudioOutputRunning); break;
+    case ShengAudioStartInput:   audioRefStart(1u, ShengAudioInputRunning, false, 0u); break;
+    case ShengAudioStopInput:    audioRefStop(1u, ShengAudioInputRunning); break;
+    case PadAudioStartDpOutput:  audioRefStart(2u, PadAudioDpRunning, true, PadAudioClkDp); break;
+    case PadAudioStopDpOutput:   audioRefStop(2u, PadAudioDpRunning); break;
+    case PadAudioStartHphOutput: audioRefStart(3u, PadAudioHphRunning, true, PadAudioClkHph); break;
+    case PadAudioStopHphOutput:  audioRefStop(3u, PadAudioHphRunning); break;
     default:                     return -1;
     }
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);

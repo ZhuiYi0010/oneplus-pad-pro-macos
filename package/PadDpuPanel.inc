@@ -10,6 +10,55 @@ unsigned padAsyncConfirmTarget = 0;
 unsigned padAsyncConfirmFrames = 0;
 uint64_t padAutoResLastAbs = 0;
 pad_timed_present::PeriodEstimator padPeriodByHz[7]{};
+bool padPenInRange = false;
+uint64_t padPenLastLiftAbs = 0;
+unsigned padPenSavedHz = 0;
+static constexpr uint64_t kPadPenLiftHoldNs = 1500000000ULL; // 抬笔后 1.5s 防掉帧缓冲窗
+
+static unsigned padResolveIdleMinHz() {
+    const int minCfg = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_ACQUIRE);
+    if (minCfg >= 120) return 120u;
+    if (__atomic_load_n(&opd2404_idle_30hz, __ATOMIC_ACQUIRE) == 0 || minCfg == 60) return 60u;
+    return 30u;
+}
+
+unsigned padResolvePenCapHz(unsigned maxHz, uint64_t nowAbs) const {
+    if (maxHz <= 120u) return maxHz;
+    if (__atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) == 0) return maxHz;
+    if (__atomic_load_n(&padPenInRange, __ATOMIC_ACQUIRE)) return 120u;
+    const uint64_t liftAbs = __atomic_load_n(&padPenLastLiftAbs, __ATOMIC_ACQUIRE);
+    if (liftAbs && nowAbs >= liftAbs) {
+        uint64_t liftAgeNs = 0;
+        absolutetime_to_nanoseconds(nowAbs - liftAbs, &liftAgeNs);
+        if (liftAgeNs < kPadPenLiftHoldNs) return 120u;
+    }
+    return maxHz;
+}
+
+void padObservePenActivity(bool inRange) {
+    const uint64_t nowAbs = mach_absolute_time();
+    const bool wasInRange = __atomic_exchange_n(&padPenInRange, inRange, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) == 0 || padBlanked || padDcsAsleep) {
+        return;
+    }
+    if (inRange) {
+        if (!wasInRange && padPenSavedHz == 0u) {
+            padPenSavedHz = padActivePanelHz ? padActivePanelHz : 120u;
+        }
+        /* 入笔即刻切至 120Hz（兼容从 30/60Hz 升频与从 144Hz 降频防断触） */
+        if (padActivePanelHz != 120u) {
+            (void)padSwitchPanelHzAsync(120u, 1u);
+        }
+    } else if (wasInRange) {
+        __atomic_store_n(&padPenLastLiftAbs, nowAbs, __ATOMIC_RELEASE);
+        /* 非自动模式下抬笔恢复原固定刷新率，自动模式交由 padAutoHzTimer 保持窗后自然恢复 */
+        const int autoMode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+        if (autoMode == 0 && padPenSavedHz != 0u && padPenSavedHz != padActivePanelHz) {
+            (void)padSwitchPanelHzAsync(padPenSavedHz, 1u);
+        }
+        padPenSavedHz = 0u;
+    }
+}
 
 static unsigned padHzIndex(unsigned hz) {
     switch (hz) {

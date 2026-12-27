@@ -22,6 +22,10 @@
 
 #define PAD_DARWIN_PRIMARY_KERNEL "\\EFI\\UniXNU\\Payloads\\kernel.macho"
 #define PAD_DARWIN_PREV_KERNEL    "\\EFI\\PREV\\UniXNU\\Payloads\\kernel.macho"
+#define PAD_MAINTENANCE_DIR       "\\EFI\\MAINT"
+#define PAD_MAINTENANCE_IMAGE     "\\EFI\\MAINT\\installer.img"
+#define PAD_MAINTENANCE_MANIFEST  "\\EFI\\MAINT\\manifest.json"
+#define PAD_MAINTENANCE_REQUEST   "\\EFI\\MAINT\\oneshot.req"
 #define PAD_STAGE0_MAILBOX_BASE   0x81CF2000ULL
 
 static inline int pad_consume_stage0_record(volatile void *mailbox_base, struct stage0_record *out)
@@ -227,5 +231,67 @@ static inline enum pad_failure_action pad_decide_after_failure(
     return !is_action_entry && !was_paused && failed_index == default_index &&
         (os == STAGE0_ID_MACOS || os == STAGE0_ID_LINUX)
         ? PAD_FAIL_COLD_RESET : PAD_FAIL_MENU_FALLBACK;
+}
+
+struct pad_maintenance_decision {
+    int boot_maintenance;
+    int menu_countdown_sec;
+    enum picker_notice_id notice_id;
+};
+
+/*
+ * 单次重启进入免电脑维护环境交接判定：
+ * - 仅当维护镜像存在、单次请求存在、请求成功清除，且无音量键/强制菜单/清除失败标志时自动进入维护环境；
+ * - 若单次请求清除失败，暂停菜单倒计时防止死循环；
+ * - 若单次请求有效但维护镜像缺失，暂停菜单并提示缺失。
+ */
+static inline struct pad_maintenance_decision pad_apply_maintenance_handoff(
+    int has_maintenance_image,
+    int has_oneshot_request,
+    int clear_ok,
+    const struct stage0_record *handoff,
+    int fallback_countdown_sec)
+{
+    struct pad_maintenance_decision d = {0, fallback_countdown_sec, PICKER_NOTICE_NONE};
+
+    if (!has_oneshot_request) {
+        return d;
+    }
+    if (handoff && ((handoff->flags & STAGE0_HF_REQ_CLEAR_ERR) != 0u)) {
+        d.menu_countdown_sec = -1;
+        d.notice_id = PICKER_NOTICE_CLEAR_ERR;
+        return d;
+    }
+    if (!clear_ok) {
+        d.menu_countdown_sec = -1;
+        d.notice_id = PICKER_NOTICE_CLEAR_ERR;
+        return d;
+    }
+    if (handoff && (((handoff->flags & STAGE0_HF_FORCE_MENU) != 0u) ||
+                    ((handoff->keys & STAGE0_KEY_VOL_MASK) != 0u) ||
+                    handoff->target == STAGE0_ID_MENU)) {
+        d.menu_countdown_sec = -1;
+        d.notice_id = PICKER_NOTICE_NONE;
+        return d;
+    }
+    if (!has_maintenance_image) {
+        d.menu_countdown_sec = -1;
+        d.notice_id = PICKER_NOTICE_MAINTENANCE_MISSING;
+        return d;
+    }
+    d.boot_maintenance = 1;
+    d.menu_countdown_sec = 0;
+    d.notice_id = PICKER_NOTICE_MAINTENANCE_ARMED;
+    return d;
+}
+
+static inline int pad_maintenance_should_boot(
+    int has_maintenance_image,
+    int has_oneshot_request,
+    int clear_ok,
+    const struct stage0_record *handoff)
+{
+    return pad_apply_maintenance_handoff(
+        has_maintenance_image, has_oneshot_request, clear_ok, handoff, -1).boot_maintenance;
 }
 #endif

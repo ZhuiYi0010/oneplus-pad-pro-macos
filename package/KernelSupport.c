@@ -67,6 +67,7 @@ extern unsigned opd2404_iris33_report(char *, size_t) __attribute__((weak_import
 extern size_t opd2404_camera_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_camera_capture_test(int) __attribute__((weak_import));
 extern const void *opd2404_camera_snapshot_buf(size_t *) __attribute__((weak_import));
+extern int opd2404_camera_snapshot_copy(void *, size_t, size_t *) __attribute__((weak_import));
 extern unsigned opd2404_usb_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_usb_get_role(void) __attribute__((weak_import));
 extern int opd2404_usb_set_role(int) __attribute__((weak_import));
@@ -89,6 +90,11 @@ extern int opd2404_sleep_trigger_timed(int) __attribute__((weak_import));
 extern void armcpu_sleep_set_wake_after(uint32_t) __attribute__((weak_import));
 extern uint32_t armcpu_sleep_get_wake_after(void) __attribute__((weak_import));
 extern unsigned opd2404_thermal_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_thermal_get_pressure_level(void) __attribute__((weak_import));
+extern volatile int opd2404_lpm_mode __attribute__((weak_import));
+extern volatile int opd2404_cpu_lpm_max_mhz __attribute__((weak_import));
+extern int opd2404_pogo_get_mac_mods(void) __attribute__((weak_import));
+extern int opd2404_pogo_set_mac_mods(int) __attribute__((weak_import));
 extern unsigned opd2404_power_button_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_keepawake_get(void) __attribute__((weak_import));
 extern void opd2404_keepawake_set(int) __attribute__((weak_import));
@@ -214,6 +220,28 @@ pad_pogo_power SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_power, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_pogo_power, "I", "OPD2404 pogo keyboard VCC power enable (1=wired auto, 0=detached/BLE)");
+
+static int
+pad_pogo_mac_mods SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_pogo_get_mac_mods || !opd2404_pogo_set_mac_mods) {
+        return ENODEV;
+    }
+    int value = opd2404_pogo_get_mac_mods();
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (value != 0 && value != 1) {
+        return EINVAL;
+    }
+    return opd2404_pogo_set_mac_mods(value);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_mac_mods, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_pogo_mac_mods, "I", "OPD2404 magnetic keyboard Mac modifier remap (1=Cmd beside Space/Opt outside, 0=raw)");
 
 static int
 pad_wifi_power_explicit SYSCTL_HANDLER_ARGS
@@ -539,6 +567,31 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_display_sleep, CTLTYPE_INT | CTLFLAG_RW | CTL
 static int
 pad_camera_frame SYSCTL_HANDLER_ARGS
 {
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (opd2404_camera_snapshot_copy) {
+        size_t len = 0;
+        int rc = opd2404_camera_snapshot_copy(NULL, 0, &len);
+        if (rc != 0) {
+            return rc;
+        }
+        if (!len || len > (4u * 1024u * 1024u)) {
+            return ENOENT;
+        }
+        if (!req->oldptr) {
+            return SYSCTL_OUT(req, NULL, len);
+        }
+        void *tmp = kalloc_data(len, Z_WAITOK);
+        if (!tmp) {
+            return ENOMEM;
+        }
+        size_t copied = 0;
+        rc = opd2404_camera_snapshot_copy(tmp, len, &copied);
+        int error = (rc == 0 && copied > 0) ? SYSCTL_OUT(req, tmp, copied) : (rc ? rc : ENOENT);
+        kfree_data(tmp, len);
+        return error;
+    }
     if (!opd2404_camera_snapshot_buf) {
         return ENODEV;
     }
@@ -550,7 +603,7 @@ pad_camera_frame SYSCTL_HANDLER_ARGS
     return SYSCTL_OUT(req, buf, len);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_camera_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, pad_camera_frame, "S", "OPD2404 last captured 1280x720 YUY2 camera frame");
+    NULL, 0, pad_camera_frame, "S", "OPD2404 last captured 1280x720 YUY2 camera frame (root only)");
 
 static int
 pad_usb_status SYSCTL_HANDLER_ARGS
@@ -675,6 +728,45 @@ pad_thermal_status SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_thermal_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_thermal_status, "A", "OPD2404 SM8650 TSENS thermal sensors and mTPL pressure level");
+
+static int
+pad_thermal_pressure SYSCTL_HANDLER_ARGS
+{
+    int level = opd2404_thermal_get_pressure_level ? opd2404_thermal_get_pressure_level() : 0;
+    return SYSCTL_OUT(req, &level, sizeof(level));
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_thermal_pressure, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_thermal_pressure, "I", "OPD2404 kernel thermal pressure level (0=nominal..4=sleeping)");
+
+static int
+pad_lpm_mode SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_lpm_mode) return ENODEV;
+    int val = __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&opd2404_lpm_mode, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_lpm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_lpm_mode, "I", "OPD2404 Low Power Mode board policy flag (0=off, 1=on, root only)");
+
+static int
+pad_cpu_lpm_max_mhz SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_cpu_lpm_max_mhz) return ENODEV;
+    int val = __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val != 0 && (val < 800 || val > 3300)) return EINVAL;
+    __atomic_store_n(&opd2404_cpu_lpm_max_mhz, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_cpu_lpm_max_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_cpu_lpm_max_mhz, "I", "OPD2404 LPM Big/Prime CPU frequency ceiling in MHz (0=off, 800..3300, root only)");
 
 static int
 pad_buttons_status SYSCTL_HANDLER_ARGS
@@ -1077,6 +1169,8 @@ int opd2404_relbuf_notify_mode = 1;
 int opd2404_panel_active_hz = 120;
 int opd2404_panel_auto_hz = 0;
 int opd2404_panel_auto_min_hz = 30;
+int opd2404_idle_30hz = 1;
+int opd2404_pen_120hz = 1;
 uint32_t opd2404_panel_hz_switches = 0;
 /* [0]=up, [1]=dn, [2]=video, [3]=max_hold_us, [4]=confirm_fails, [5]=input_wakes, [6..12]=residency_ms(30,48,50,60,90,120,144) */
 uint64_t opd2404_panel_auto_stats[16];
@@ -1109,6 +1203,53 @@ pad_panel_hz SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_panel_hz, "I", "OPD2404 CSOT refresh (0=auto, 30/48/50/60/90/120/144 Hz)");
 
+static int
+pad_idle_30hz SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&opd2404_idle_30hz, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&opd2404_idle_30hz, value, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2404_panel_auto_min_hz, value ? 30 : 60, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_idle_30hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_idle_30hz, "I", "OPD2404 static-frame idle downclock to 30 Hz (0=off, 1=on)");
+
+static int
+pad_pen_120hz SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (value != 0 && value != 1) return EINVAL;
+    __atomic_store_n(&opd2404_pen_120hz, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pen_120hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_pen_120hz, "I", "OPD2404 stylus 144Hz->120Hz anti-drop cap (0=off, 1=on)");
+
+extern unsigned opd2404_pen_status_report(char *out, size_t room) __attribute__((weak_import));
+
+static int
+pad_pen_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    if (&opd2404_pen_status_report && opd2404_pen_status_report &&
+        opd2404_pen_status_report(text, sizeof(text)) > 0) {
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    snprintf(text, sizeof(text),
+             "pen: attached=0 soc=-1 in_range=0 last_contact_ms=0 pen_120hz=%d ext_dp=0 bound_internal=1\n",
+             __atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE));
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pen_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_pen_status, "A", "OPD2404 stylus magnetic dock, battery, contact timestamp, and internal-display binding status");
+
 extern int opd2404_panel_set_cabc(unsigned) __attribute__((weak_import));
 extern int opd2404_dpu_capture(unsigned, uint16_t *, unsigned, unsigned) __attribute__((weak_import));
 static int
@@ -1127,6 +1268,22 @@ pad_panel_cabc SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_cabc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_panel_cabc, "I", "CSOT CABC (0 off, 1 UI, 2 still, 3 video)");
+
+int opd2404_night_shift_kelvin = 0;
+
+static int
+pad_night_shift_kelvin SYSCTL_HANDLER_ARGS
+{
+    int value = __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (value != 0 && (value < 2700 || value > 6500)) return EINVAL;
+    __atomic_store_n(&opd2404_night_shift_kelvin, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_night_shift_kelvin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_night_shift_kelvin, "I", "OPD2404 hardware Night Shift color temperature (0=off, 2700-6500K)");
 
 static int
 pad_dpu_writeback SYSCTL_HANDLER_ARGS
@@ -1293,12 +1450,189 @@ pad_panel_auto_min_hz SYSCTL_HANDLER_ARGS
     int error = sysctl_handle_int(oidp, &val, 0, req);
     if (error || !req->newptr) return error;
     if (proc_suser(current_proc()) != 0) return EPERM;
-    if (val != 30 && val != 60) return EINVAL;
+    if (val != 30 && val != 60 && val != 120) return EINVAL;
     __atomic_store_n(&opd2404_panel_auto_min_hz, val, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2404_idle_30hz, (val <= 30) ? 1 : 0, __ATOMIC_RELEASE);
     return 0;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_auto_min_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, pad_panel_auto_min_hz, "I", "OPD2404 ProMotion auto-Hz minimum idle refresh rate (30 or 60)");
+    NULL, 0, pad_panel_auto_min_hz, "I", "OPD2404 ProMotion auto-Hz minimum idle refresh rate (30, 60, or 120)");
+
+int opd2404_charge_limit_pct = 100;
+extern unsigned opd2404_sc8547_policy_report(char *out, size_t room) __attribute__((weak_import));
+extern unsigned opd2404_sc8547_report(char *out, size_t room) __attribute__((weak_import));
+
+static int
+pad_charge_limit_pct SYSCTL_HANDLER_ARGS
+{
+    int val = __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val < 60 || val > 100) return EINVAL;
+    __atomic_store_n(&opd2404_charge_limit_pct, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_charge_limit_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_charge_limit_pct, "I", "OPD2404 battery charge limit threshold (60-100%, 100=unlimited)");
+
+static int
+pad_charge_policy_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    size_t used = 0;
+    text[0] = '\0';
+    if (&opd2404_sc8547_policy_report && opd2404_sc8547_policy_report) {
+        used += opd2404_sc8547_policy_report(text + used, sizeof(text) - used);
+    } else {
+        int n = snprintf(text, sizeof(text), "charge_policy: limit=%d%% status=pending\n",
+                         __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE));
+        if (n > 0 && (size_t)n < sizeof(text)) used = (size_t)n;
+    }
+    if (&opd2404_sc8547_report && opd2404_sc8547_report && used + 1 < sizeof(text)) {
+        used += opd2404_sc8547_report(text + used, sizeof(text) - used);
+    }
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_charge_policy_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_charge_policy_status, "A", "OPD2404 dual SC8547A charge-pump policy, thermal curve, and limit status");
+
+/* 跨重启保留内存崩溃黑匣子状态记录底座（严格校验长度与校验和防越界） */
+#define OPD2404_BLACKBOX_MAGIC         0x4F504442u /* "OPDB" */
+#define OPD2404_BLACKBOX_MAX_LOG_BYTES 1024u
+
+struct opd2404_blackbox_record {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t reboot_reason;
+    uint32_t panic_code;
+    uint64_t uptime_sec;
+    uint32_t log_len;
+    uint32_t checksum;
+    char log[OPD2404_BLACKBOX_MAX_LOG_BYTES];
+};
+
+static struct opd2404_blackbox_record g_opd2404_blackbox;
+static uint32_t g_opd2404_blackbox_valid = 0;
+static volatile struct opd2404_blackbox_record *g_opd2404_blackbox_persist = NULL;
+static uint64_t g_opd2404_blackbox_pa = 0;
+
+static uint32_t
+pad_blackbox_checksum(const struct opd2404_blackbox_record *rec, uint32_t clamped_len)
+{
+    uint32_t h = rec->magic ^ rec->version ^ rec->reboot_reason ^ rec->panic_code ^
+                 (uint32_t)rec->uptime_sec ^ (uint32_t)(rec->uptime_sec >> 32) ^ clamped_len;
+    for (uint32_t i = 0; i < clamped_len; ++i) {
+        h = (h * 33u) ^ (uint8_t)rec->log[i];
+    }
+    return h;
+}
+
+static void
+pad_blackbox_init_reserved(void)
+{
+    uint64_t pa = 0;
+    if (!PE_parse_boot_argn("opd2404-blackbox-pa", &pa, sizeof(pa)) || pa == 0 || (pa & 0xfffULL) != 0) {
+        return;
+    }
+    vm_offset_t va = ml_io_map((vm_offset_t)pa, 0x1000u);
+    if (!va) {
+        return;
+    }
+    g_opd2404_blackbox_pa = pa;
+    g_opd2404_blackbox_persist = (volatile struct opd2404_blackbox_record *)va;
+
+    struct opd2404_blackbox_record prev;
+    const volatile uint8_t *src = (const volatile uint8_t *)va;
+    uint8_t *dst = (uint8_t *)&prev;
+    for (size_t i = 0; i < sizeof(prev); ++i) {
+        dst[i] = src[i];
+    }
+    if (prev.magic == OPD2404_BLACKBOX_MAGIC &&
+        prev.log_len <= OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u &&
+        pad_blackbox_checksum(&prev, prev.log_len) == prev.checksum) {
+        prev.log[prev.log_len] = '\0';
+        g_opd2404_blackbox = prev;
+        __atomic_store_n(&g_opd2404_blackbox_valid, 1u, __ATOMIC_RELEASE);
+    }
+    /* 清零持久槽位魔数，防止下次正常冷启重复回放旧记录 */
+    g_opd2404_blackbox_persist->magic = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+void opd2404_blackbox_record_summary(uint32_t reboot_reason, uint32_t panic_code,
+                                     uint64_t uptime_sec, const char *summary, size_t len);
+void
+opd2404_blackbox_record_summary(uint32_t reboot_reason, uint32_t panic_code,
+                                uint64_t uptime_sec, const char *summary, size_t len)
+{
+    struct opd2404_blackbox_record tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.magic = OPD2404_BLACKBOX_MAGIC;
+    tmp.version = 1u;
+    tmp.reboot_reason = reboot_reason;
+    tmp.panic_code = panic_code;
+    tmp.uptime_sec = uptime_sec;
+    if (summary && len > 0) {
+        if (len > OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u) {
+            len = OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u;
+        }
+        memcpy(tmp.log, summary, len);
+        tmp.log[len] = '\0';
+        tmp.log_len = (uint32_t)len;
+    }
+    tmp.checksum = pad_blackbox_checksum(&tmp, tmp.log_len);
+    g_opd2404_blackbox = tmp;
+    __atomic_store_n(&g_opd2404_blackbox_valid, 1u, __ATOMIC_RELEASE);
+    if (g_opd2404_blackbox_persist) {
+        volatile uint8_t *dst = (volatile uint8_t *)g_opd2404_blackbox_persist;
+        const uint8_t *src = (const uint8_t *)&tmp;
+        for (size_t i = 0; i < sizeof(tmp); ++i) {
+            dst[i] = src[i];
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+
+static int
+pad_crashlog_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    if (__atomic_load_n(&g_opd2404_blackbox_valid, __ATOMIC_ACQUIRE) == 0u ||
+        g_opd2404_blackbox.magic != OPD2404_BLACKBOX_MAGIC) {
+        snprintf(text, sizeof(text),
+                 "blackbox: state=clean persist_pa=%#llx reboot_reason=0 panic_code=0\n",
+                 (unsigned long long)g_opd2404_blackbox_pa);
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    uint32_t safe_len = g_opd2404_blackbox.log_len;
+    if (safe_len > OPD2404_BLACKBOX_MAX_LOG_BYTES - 1u) {
+        snprintf(text, sizeof(text), "blackbox: state=corrupt_len raw_len=%u\n", safe_len);
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    if (pad_blackbox_checksum(&g_opd2404_blackbox, safe_len) != g_opd2404_blackbox.checksum) {
+        snprintf(text, sizeof(text), "blackbox: state=corrupt_crc\n");
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    char snippet[192];
+    uint32_t copy_len = safe_len < (sizeof(snippet) - 1u) ? safe_len : (uint32_t)(sizeof(snippet) - 1u);
+    for (uint32_t i = 0; i < copy_len; ++i) {
+        unsigned char c = (unsigned char)g_opd2404_blackbox.log[i];
+        snippet[i] = (c >= 0x20u && c <= 0x7eu) ? (char)c : ' ';
+    }
+    snippet[copy_len] = '\0';
+    snprintf(text, sizeof(text),
+             "blackbox: state=valid persist_pa=%#llx reboot_reason=%#x panic_code=%#x uptime_s=%llu len=%u summary=\"%s\"\n",
+             (unsigned long long)g_opd2404_blackbox_pa,
+             g_opd2404_blackbox.reboot_reason,
+             g_opd2404_blackbox.panic_code,
+             (unsigned long long)g_opd2404_blackbox.uptime_sec,
+             safe_len,
+             snippet);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_crashlog_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_crashlog_status, "A", "OPD2404 preserved-memory crash blackbox reboot reason and diagnostic summary");
 
 static int
 pad_dpu_detach_status SYSCTL_HANDLER_ARGS
@@ -1582,6 +1916,7 @@ pad_dpu_ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS
     int active = ready ? __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) : 0;
     const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (requested < 0 || requested > 2) return EINVAL;
     if (requested && !ready) return ENOTSUP;
     __atomic_store_n(&opd2404_dpu_ubwc_scanout, requested, __ATOMIC_RELAXED);
@@ -1597,6 +1932,7 @@ pad_timed_present_sysctl SYSCTL_HANDLER_ARGS
     int active = __atomic_load_n(&opd2404_timed_present_mode, __ATOMIC_RELAXED);
     const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (requested != 0 && requested != 1) return EINVAL;
     __atomic_store_n(&opd2404_timed_present_mode, requested, __ATOMIC_RELAXED);
     return 0;
@@ -1611,6 +1947,7 @@ pad_relbuf_notify_sysctl SYSCTL_HANDLER_ARGS
     int active = __atomic_load_n(&opd2404_relbuf_notify_mode, __ATOMIC_RELAXED);
     const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (requested != 0 && requested != 1) return EINVAL;
     __atomic_store_n(&opd2404_relbuf_notify_mode, requested, __ATOMIC_RELAXED);
     return 0;
@@ -1627,6 +1964,9 @@ pad_set_boolean(int *mode, struct sysctl_req *req)
     int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) {
         return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
     }
     if (requested != 0 && requested != 1) {
         return EINVAL;
@@ -1726,6 +2066,7 @@ pad_gpu_level_bound(int *slot, struct sysctl_req *req)
     int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
     const int error = sysctl_handle_int(NULL, &value, 0, req);
     if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
     if (value < 0 || value > 12) return EINVAL;
     __atomic_store_n(slot, value, __ATOMIC_RELAXED);
     return 0;
@@ -1782,15 +2123,25 @@ extern void opd2404_nvram_halt_trace(unsigned int type) __attribute__((weak_impo
 static int
 pad_halt_restart(unsigned int type)
 {
+    uint64_t freq = 0, cnt = 0, uptime_s = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r" (freq));
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r" (cnt));
+    if (freq > 0) {
+        uptime_s = cnt / freq;
+    }
     switch (type) {
     case kPEHaltCPU:
+        opd2404_blackbox_record_summary(type, 0u, uptime_s, "platform_halt", 13u);
         if (opd2404_pmic_wdt_disable) {
             opd2404_pmic_wdt_disable();
         }
         return (int32_t)pad_psci_system_off();
     case kPERestartCPU:
     case kPEPanicRestartCPU:
-    case kPEPanicRestartCPUNoCallouts:
+    case kPEPanicRestartCPUNoCallouts: {
+        const uint32_t is_panic = (type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) ? 1u : 0u;
+        const char *tag = is_panic ? "panic_restart" : "platform_restart";
+        opd2404_blackbox_record_summary(type, is_panic, uptime_s, tag, strlen(tag));
         if (opd2404_pmic_wdt_arm_emergency) {
             opd2404_pmic_wdt_arm_emergency(8);
         }
@@ -1810,6 +2161,7 @@ pad_halt_restart(unsigned int type)
             }
             return rc;
         }
+    }
     default:
         return -1;
     }
@@ -1821,6 +2173,7 @@ __startup_func
 static void
 pad_register_restart(void)
 {
+    pad_blackbox_init_reserved();
     if (PE_halt_restart == NULL) {
         PE_halt_restart = pad_halt_restart;
     }

@@ -34,6 +34,7 @@ jobs:
           sh -n boot/installer/udhcpc.script
           sh -n scripts/pad_remote_boot.sh
           sh -n userland/boot-switch/android/pad-boot-switch.sh
+          sh -n userland/pad-companion/pad-diag.sh
       - name: Check freestanding C/C++ headers
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c - <<'EOF'
@@ -51,10 +52,17 @@ jobs:
           #include "userland/torch/TorchArgs.h"
           #include "userland/wifi-service/WifiProfile.h"
           #include "userland/wifi-service/DesktopGate.h"
+          #if defined(__has_include)
+          #if __has_include("package/PadChargePolicy.h")
+          #include "package/PadChargePolicy.h"
+          #include "package/PadColorPolicy.h"
+          #endif
+          #endif
           int main(void) { return 0; }
           EOF
           g++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only -x c++ - <<'EOF'
           #include "boot/stage0/handoff.h"
+          #include "boot/stage0/stage0_fdt.h"
           #include "boot/guard/boot_guard.h"
           #include "boot/picker_ui.h"
           #include "boot/handoff_policy.h"
@@ -67,6 +75,12 @@ jobs:
           #include "userland/torch/TorchArgs.h"
           #include "userland/wifi-service/WifiProfile.h"
           #include "userland/wifi-service/DesktopGate.h"
+          #if defined(__has_include)
+          #if __has_include("package/PadChargePolicy.h")
+          #include "package/PadChargePolicy.h"
+          #include "package/PadColorPolicy.h"
+          #endif
+          #endif
           int main() { return 0; }
           EOF
       - name: Cross-compile Stage 0 and static ARM64 installer binaries
@@ -86,8 +100,31 @@ jobs:
           test -s /tmp/welcome.ppm
           test -s /tmp/confirm.ppm
       - name: Check Python script syntax
-        run: python3 -m py_compile scripts/*.py toolchain/*.py tools/*.py installer/*.py tests/*.py
+        run: python3 -m compileall -q scripts toolchain tools installer tests
       - name: Validate ARM64 rootfs lockfile
         run: python3 tools/build_installer_rootfs.py --check-lock
       - name: Run host unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  windows-cp1252-smoke:
+    name: Windows cp1252 strict smoke tests
+    runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: cp1252:strict
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python test dependencies
+        run: python -m pip install --no-cache-dir cryptography
+      - name: Run Windows cp1252 strict core installer tests
+        shell: pwsh
+        run: |
+          python -m unittest `
+            tests.test_windows_bootstrap_and_transport `
+            tests.test_wave1_installer_safety `
+            tests.test_wave3_codex_r1_installer_parity `
+            tests.test_wave5_maintenance_and_nvram `
+            tests.test_wave6_codex_r2_installer_closure `
+            tests.test_wave7_ci_and_parallel_download

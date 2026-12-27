@@ -116,14 +116,30 @@ class FramedTransport:
                 raw_len = int(fields[3])
                 wire_len = int(fields[4])
                 want_crc = int(fields[5], 16)
-                if seq != expected_seq or raw_len <= 0 or not (0 < wire_len <= max(frame_max, 65536)):
+                if not (0 < wire_len <= max(frame_max, 65536)):
+                    raise ValueError("帧长度不匹配")
+                if seq == expected_seq - 1 and expected_seq > 0:
+                    wire = self._read_exact(wire_len)
+                    if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
+                        raise ValueError("重复帧 CRC32 不匹配")
+                    retries = 0
+                    _write(self.writer, f"OK {seq}\n".encode("ascii"))
+                    continue
+                max_raw_frame = max(frame_max, 256 << 10)
+                if seq != expected_seq or raw_len <= 0 or raw_len > max_raw_frame or done_bytes + raw_len > total_bytes:
                     raise ValueError("帧序号或长度不匹配")
                 wire = self._read_exact(wire_len)
                 if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
                     raise ValueError("帧 CRC32 不匹配")
-                raw_chunk = zlib.decompress(wire) if mode == "Z" else wire
-                if len(raw_chunk) != raw_len or done_bytes + raw_len > total_bytes:
-                    raise ValueError("解压长度不匹配")
+                if mode == "Z":
+                    decomp = zlib.decompressobj()
+                    raw_chunk = decomp.decompress(wire, raw_len + 1)
+                    if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw_chunk) != raw_len:
+                        raise ValueError("解压长度不匹配")
+                else:
+                    raw_chunk = wire
+                    if len(raw_chunk) != raw_len:
+                        raise ValueError("帧长度不匹配")
             except (TimeoutError, ValueError, zlib.error) as exc:
                 if prev_to is not None:
                     self._set_io_timeout(prev_to)
@@ -149,10 +165,30 @@ class FramedTransport:
                     self.on_progress(done_bytes, total_bytes)
                 except Exception as exc:
                     progress_error = exc
-        end_line = self._line()
-        if end_line != f"FEND {expected_seq}":
+        for _ in range(SERIAL_ARQ_RETRIES + 1):
+            end_line = self._line()
+            if end_line == f"FEND {expected_seq}":
+                break
+            fields = end_line.split()
+            if (expected_seq > 0 and len(fields) == 6 and fields[0] == "F"
+                    and fields[1].isdecimal() and int(fields[1]) == expected_seq - 1
+                    and fields[2] in ("Z", "R") and fields[3].isdecimal()
+                    and fields[4].isdecimal()):
+                wire_len = int(fields[4])
+                try:
+                    want_crc = int(fields[5], 16)
+                except ValueError:
+                    want_crc = -1
+                if 0 < wire_len <= max(frame_max, 65536) and want_crc >= 0:
+                    wire = self._read_exact(wire_len)
+                    if (zlib.crc32(wire) & 0xFFFFFFFF) == want_crc:
+                        _write(self.writer, f"OK {expected_seq - 1}\n".encode("ascii"))
+                        continue
             self.close()
             raise ConnectionError("备份分块结束标记不匹配")
+        else:
+            self.close()
+            raise ConnectionError("备份分块结束标记重试超限")
         return progress_error
 
     def _send_zready(self, payload, total_bytes: int, frame_max: int):

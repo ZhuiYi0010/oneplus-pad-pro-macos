@@ -1427,7 +1427,11 @@ MapBoardEntryFdtRam (VOID)
   }
 
   ResvCount = FdtGetNumberOfReserveMapEntries (Fdt);
-  if (ResvCount < 0) { ResvCount = 0; }
+  if (ResvCount < 0) {
+    DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: invalid reserve map count %d, aborting dynamic mapping\n", ResvCount));
+    gBS->FreePool (GcdMap);
+    return;
+  }
   ExclCap  = GcdCount + (UINTN)ResvCount + 256U;
   Excludes = AllocatePool (ExclCap * sizeof (*Excludes));
   if (Excludes == NULL) {
@@ -1454,7 +1458,12 @@ MapBoardEntryFdtRam (VOID)
 
   for (INT32 Index = 0; Index < ResvCount; ++Index) {
     UINT64 Addr = 0, Size = 0;
-    if (FdtGetReserveMapEntry (Fdt, Index, &Addr, &Size) == 0 && Size != 0) {
+    if (FdtGetReserveMapEntry (Fdt, Index, &Addr, &Size) != 0) {
+      DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: failed reading reserve map entry %d, aborting dynamic mapping\n", Index));
+      FreePool (Excludes);
+      return;
+    }
+    if (Size != 0) {
       Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, Addr, Size);
     }
   }
@@ -1465,17 +1474,37 @@ MapBoardEntryFdtRam (VOID)
     INT32 RSize = FdtSizeCells (Fdt, ResvNode);
     if (RAddr <= 0) { RAddr = RootAddrCells; }
     if (RSize <= 0) { RSize = RootSizeCells; }
-    if ((RAddr == 1 || RAddr == 2) && (RSize == 1 || RSize == 2)) {
+    if ((RAddr != 1 && RAddr != 2) || (RSize != 1 && RSize != 2)) {
+      DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: unsupported /reserved-memory cell widths %d/%d, aborting\n", RAddr, RSize));
+      FreePool (Excludes);
+      return;
+    }
+    {
       INT32 StrideBytes = (RAddr + RSize) * (INT32)sizeof (UINT32);
-      for (INT32 Sub = FdtFirstSubnode (Fdt, ResvNode); Sub >= 0; Sub = FdtNextSubnode (Fdt, Sub)) {
+      INT32 Sub;
+      for (Sub = FdtFirstSubnode (Fdt, ResvNode); Sub >= 0; Sub = FdtNextSubnode (Fdt, Sub)) {
         INT32        PropLen = 0;
+        CONST CHAR8  *StatusProp;
         CONST UINT32 *Reg;
+
+        StatusProp = FdtGetProp (Fdt, Sub, "status", &PropLen);
+        if (StatusProp != NULL &&
+            ((PropLen >= 9 && StatusProp[8] == '\0' && AsciiStrnCmp (StatusProp, "disabled", 8) == 0) ||
+             (PropLen == 8 && AsciiStrnCmp (StatusProp, "disabled", 8) == 0))) {
+          continue;
+        }
         if (FdtGetProp (Fdt, Sub, "reusable", &PropLen) != NULL) {
           continue;
         }
         Reg = FdtGetProp (Fdt, Sub, "reg", &PropLen);
-        if (Reg == NULL || PropLen < StrideBytes) {
+        if (Reg == NULL) {
           continue;
+        }
+        if (PropLen < StrideBytes || (PropLen % StrideBytes) != 0) {
+          DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: malformed /reserved-memory reg len=%d stride=%d, aborting\n",
+                  PropLen, StrideBytes));
+          FreePool (Excludes);
+          return;
         }
         for (INT32 Off = 0; Off + StrideBytes <= PropLen; Off += StrideBytes) {
           CONST UINT32 *Entry = (CONST UINT32 *)((CONST UINT8 *)Reg + Off);
@@ -1483,6 +1512,11 @@ MapBoardEntryFdtRam (VOID)
           UINT64        Size  = ReadFdtCells (Entry + RAddr, RSize);
           Overflow |= !AppendExcludeSpan (Excludes, &ExclCount, ExclCap, Addr, Size);
         }
+      }
+      if (Sub < 0 && Sub != -FDT_ERR_NOTFOUND) {
+        DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: /reserved-memory traversal error %d, aborting\n", Sub));
+        FreePool (Excludes);
+        return;
       }
     }
   }
@@ -1519,8 +1553,9 @@ MapBoardEntryFdtRam (VOID)
         CONST UINT32 *Entry    = (CONST UINT32 *)((CONST UINT8 *)Reg + Off);
         UINT64        BankBase = ReadFdtCells (Entry, RootAddrCells);
         UINT64        BankSize = ReadFdtCells (Entry + RootAddrCells, RootSizeCells);
-        PAD_MEM_SPAN  Segs[128];
-        UINTN         SegCount = 1;
+        PAD_MEM_SPAN  Segs[256];
+        UINTN         SegCount    = 1;
+        BOOLEAN       SegOverflow = FALSE;
 
         if (BankSize == 0 || BankBase > MAX_UINT64 - BankSize) {
           continue;
@@ -1528,10 +1563,10 @@ MapBoardEntryFdtRam (VOID)
         Segs[0].Start = BankBase;
         Segs[0].End   = BankBase + BankSize;
 
-        for (UINTN ExIdx = 0; ExIdx < ExclCount && SegCount > 0; ++ExIdx) {
+        for (UINTN ExIdx = 0; ExIdx < ExclCount && SegCount > 0 && !SegOverflow; ++ExIdx) {
           UINT64       ExStart = Excludes[ExIdx].Start;
           UINT64       ExEnd   = Excludes[ExIdx].End;
-          PAD_MEM_SPAN Next[128];
+          PAD_MEM_SPAN Next[256];
           UINTN        NextCount = 0;
 
           for (UINTN SIdx = 0; SIdx < SegCount; ++SIdx) {
@@ -1539,27 +1574,48 @@ MapBoardEntryFdtRam (VOID)
             UINT64 SEnd   = Segs[SIdx].End;
 
             if (ExEnd <= SStart || ExStart >= SEnd) {
-              if (NextCount < ARRAY_SIZE (Next)) {
-                Next[NextCount++] = Segs[SIdx];
+              if (NextCount >= ARRAY_SIZE (Next)) {
+                SegOverflow = TRUE;
+                break;
               }
+              Next[NextCount++] = Segs[SIdx];
             } else {
-              if (SStart < ExStart && NextCount < ARRAY_SIZE (Next)) {
+              if (SStart < ExStart) {
+                if (NextCount >= ARRAY_SIZE (Next)) {
+                  SegOverflow = TRUE;
+                  break;
+                }
                 Next[NextCount].Start = SStart;
                 Next[NextCount].End   = ExStart;
                 NextCount++;
               }
-              if (ExEnd < SEnd && NextCount < ARRAY_SIZE (Next)) {
+              if (ExEnd < SEnd) {
+                if (NextCount >= ARRAY_SIZE (Next)) {
+                  SegOverflow = TRUE;
+                  break;
+                }
                 Next[NextCount].Start = ExEnd;
                 Next[NextCount].End   = SEnd;
                 NextCount++;
               }
             }
           }
+          if (SegOverflow) {
+            DEBUG ((DEBUG_ERROR, "OPD2404 FDT RAM: bank 0x%lx+0x%lx segment slice overflow, skipping bank\n",
+                    BankBase, BankSize));
+            break;
+          }
           CopyMem (Segs, Next, NextCount * sizeof (PAD_MEM_SPAN));
           SegCount = NextCount;
         }
+        if (SegOverflow) {
+          continue;
+        }
 
         for (UINTN SIdx = 0; SIdx < SegCount; ++SIdx) {
+          if (Segs[SIdx].Start > MAX_UINT64 - 0x3FFFULL) {
+            continue;
+          }
           UINT64 AlignedStart = (Segs[SIdx].Start + 0x3FFFULL) & ~0x3FFFULL;
           UINT64 AlignedEnd   = Segs[SIdx].End & ~0x3FFFULL;
           if (AlignedEnd > AlignedStart) {

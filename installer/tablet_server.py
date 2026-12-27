@@ -268,15 +268,32 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
                     raw_len = int(parts[3])
                     wire_len = int(parts[4])
                     want_crc = int(parts[5], 16)
-                    if (seq != expected_seq or not (0 < raw_len <= remaining)
-                            or not (0 < wire_len <= max(flow_window, 65536) + 1024)):
+                    if not (0 < wire_len <= max(flow_window, 65536) + 1024):
+                        raise ValueError("上传帧长度异常")
+                    if seq == expected_seq - 1 and expected_seq > 0:
+                        wire = _read_exact_server(reader, wire_len, timeout=min(8.0, idle_timeout))
+                        if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
+                            raise ValueError("重复上传帧 CRC32 不匹配")
+                        retries = 0
+                        heartbeat()
+                        if ack:
+                            ack(f"OK {seq}")
+                        continue
+                    max_raw_frame = max(flow_window, 1 << 20)
+                    if seq != expected_seq or not (0 < raw_len <= min(remaining, max_raw_frame)):
                         raise ValueError("上传帧序号或长度异常")
                     wire = _read_exact_server(reader, wire_len, timeout=min(8.0, idle_timeout))
                     if (zlib.crc32(wire) & 0xFFFFFFFF) != want_crc:
                         raise ValueError("上传帧 CRC32 不匹配")
-                    chunk = zlib.decompress(wire) if mode == "Z" else wire
-                    if len(chunk) != raw_len:
-                        raise ValueError("上传帧解压长度不符")
+                    if mode == "Z":
+                        decomp = zlib.decompressobj()
+                        chunk = decomp.decompress(wire, raw_len + 1)
+                        if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(chunk) != raw_len:
+                            raise ValueError("上传帧解压长度不符")
+                    else:
+                        chunk = wire
+                        if len(chunk) != raw_len:
+                            raise ValueError("上传帧长度不符")
                 except (TimeoutError, ValueError, zlib.error) as exc:
                     retries += 1
                     if retries > SERIAL_ARQ_RETRIES:
@@ -298,9 +315,30 @@ def receive(reader, path, size, digest, *, offset=None, ready=None, ack=None,
                 if ack:
                     ack(f"OK {expected_seq}")
                 expected_seq += 1
-            end_hdr = _read_line_with_timeout(reader, max_len=64, timeout=min(15.0, idle_timeout))
-            if end_hdr != f"UEND {expected_seq}":
+            for _ in range(SERIAL_ARQ_RETRIES + 1):
+                end_hdr = _read_line_with_timeout(reader, max_len=128, timeout=min(20.0, idle_timeout))
+                if end_hdr == f"UEND {expected_seq}":
+                    break
+                parts = end_hdr.split()
+                if (expected_seq > 0 and len(parts) == 6 and parts[0] == "U"
+                        and parts[1].isdecimal() and int(parts[1]) == expected_seq - 1
+                        and parts[2] in ("Z", "R") and parts[3].isdecimal()
+                        and parts[4].isdecimal()):
+                    wire_len = int(parts[4])
+                    try:
+                        want_crc = int(parts[5], 16)
+                    except ValueError:
+                        want_crc = -1
+                    if 0 < wire_len <= max(flow_window, 65536) + 1024 and want_crc >= 0:
+                        wire = _read_exact_server(reader, wire_len, timeout=min(8.0, idle_timeout))
+                        if (zlib.crc32(wire) & 0xFFFFFFFF) == want_crc:
+                            heartbeat()
+                            if ack:
+                                ack(f"OK {expected_seq - 1}")
+                            continue
                 raise EOFError("上传结束标记不匹配")
+            else:
+                raise EOFError("上传结束标记重试超限")
         else:
             if ready:
                 ready()
@@ -466,6 +504,16 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     pending.replace(folder / "exported")
                 else:
                     (folder / "exported").touch()
+                # 若仅因未导出升级备份而设置重启阻断锁且闪存已只读回锁，则在核验导出后解除阻断锁。
+                run_dir = folder.parent
+                if not (run_dir / boot_slot.RELOCK).exists():
+                    try:
+                        boot_slot.check_hold()
+                        from installer import tablet_setup as _ts
+                        if _ts.disk_lock_status() == "readonly":
+                            boot_slot.clear_reboot_block(root=run_dir)
+                    except (RuntimeError, OSError):
+                        pass
                 try:
                     runtime.check_reboot()
                 except (RuntimeError, OSError):

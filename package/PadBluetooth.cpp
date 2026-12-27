@@ -22,6 +22,7 @@ extern "C" int armcpu_spi_mask(uint32_t,bool);
 extern "C" void opd2404_bt_tty_finish_close(void);
 extern "C" uint32_t opd2404_bt_tty_drain_waiters;
 extern "C" bool opd2404_bt_tty_wire_idle(void);
+extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
 
 extern "C" bool opd2404_bluetooth_read_public_address(uint8_t out[6]) {
     auto *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -55,7 +56,7 @@ IOService *radio;
 struct Stats {
     uint32_t stage, fw, mode, status, dfs, baud, div, lines, tx, rx, irqs, product, soc, rom, patch, segments, acks, state;
     uint32_t discovery, replies, reports, rxPauses, rxResumes, txClockSleeps, txClockWakes;
-    uint32_t fifoFaults, lastMasterFault, lastSecondaryFault;
+    uint32_t fifoFaults, lastMasterFault, lastSecondaryFault, sleepRecoveries;
     int error;
 };
 Stats trace;
@@ -421,7 +422,19 @@ void publish() {
     uint32_t speed = GET(baud);
     r->setProperty("transport-speed",&speed,sizeof(speed));
     r->setProperty("local-mac-address",address,6);
-    if (node) { node->setProperty("local-mac-address", address, 6); node->release(); }
+    // Prevent BlueTool from attempting Broadcom serial firmware flashing on WCN7850
+    // (firmware is already loaded in-kernel by qbt_boot) and advertise MTU=512 headroom.
+    r->setProperty("FirmwareLoaded", true);
+    r->setProperty("BluetoothNoFirmwareDownload", true);
+    r->setProperty("BlueToolSkipFirmwareUpdate", true);
+    r->setProperty("BluetoothMaxAttMtu", uint32_t(PadBtVscShim::kBtLargeDescMtu), 32);
+    if (node) {
+        node->setProperty("local-mac-address", address, 6);
+        node->setProperty("FirmwareLoaded", true);
+        node->setProperty("BluetoothNoFirmwareDownload", true);
+        node->setProperty("BlueToolSkipFirmwareUpdate", true);
+        node->release();
+    }
     if(!r->attach(IOService::getPlatform())){r->release();return;}
     auto *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
     if(chosen) {chosen->setProperty("mac-address-bluetooth0",address,6);chosen->release();}
@@ -438,9 +451,22 @@ void worker(void *,wait_result_t) {
     SET(stage,1);
     if(e){SET(error,e);thread_terminate(current_thread());return;}
     bool active=false;
+    bool wasSleeping=false;
+    unsigned autoRecoverCount=0;
     size_t emptyTxCapacity = 0;
     __atomic_store_n(&request,1,__ATOMIC_RELEASE);
     for(;;) {
+        const bool sleepingNow = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+        if (wasSleeping && !sleepingNow) {
+            // Wake from system sleep: if controller dropped or faulted across sleep,
+            // trigger a clean reset and self-healing re-init automatically.
+            autoRecoverCount = 0;
+            if (!ready) {
+                ADD(sleepRecoveries, 1);
+                __atomic_store_n(&request, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        wasSleeping = sleepingNow;
         unsigned action=__atomic_exchange_n(&request,0,__ATOMIC_ACQ_REL);
         if(action==1) {
             if(!ready) {
@@ -457,7 +483,7 @@ void worker(void *,wait_result_t) {
                     IOLockLock(modemLock);
                     modemOnline = true;
                     IOLockUnlock(modemLock);
-                    ready=true;publish();SET(stage,6);
+                    ready=true;autoRecoverCount=0;publish();SET(stage,6);
                 }
             }
             qbt_info current{};
@@ -511,15 +537,25 @@ void worker(void *,wait_result_t) {
             qbt_info info{};
             qbt_get_info(controller,&info);
             if (info.state == 3) {
-                // A partial frame on close or an IBS timeout ends this H4
-                // session. Wake the current client and let the next open boot
-                // the controller again from its ROM baud rate.
+                // A partial frame on close, FIFO overrun, or sleep/IBS timeout ends this
+                // H4 session. Cleanly power-cycle and schedule bounded self-healing recovery.
                 e = info.error < 0 ? info.error : -EIO;
                 SET(state,info.state);SET(error,e);SET(stage,1);
                 qbt_shutdown(controller);
                 stop();
                 ready=false;active=false;
                 qbt_transport_power_result(false,-e,nullptr,0);
+                if (!sleepingNow && autoRecoverCount < 5u) {
+                    ++autoRecoverCount;
+                    ADD(sleepRecoveries, 1);
+                    IOSleep(150);
+                    unsigned expectedZero = 0u;
+                    if (__atomic_compare_exchange_n(&request, &expectedZero, 1u, false,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        /* 有界立即重新进入主循环执行自愈，避免落入 UINT64_MAX 无限等待 */
+                        deadline = 0;
+                    }
+                }
             } else {
                 deadline=qbt_deadline(controller);
                 if (active && __atomic_load_n(&opd2404_bt_tty_drain_waiters, __ATOMIC_ACQUIRE)) {
@@ -577,8 +613,8 @@ extern "C" void opd2404_bluetooth_start() {
 }
 extern "C" unsigned opd2404_bluetooth_report(char *out,size_t room) {
     if(!GET(stage)) return 0;
-    int n=snprintf(out,room,"OPD2404 bluetooth: stage=%u error=%d fw=%x mode=%x status=%x dfs=%x baud=%u div=%u lines=%x tx=%u rx=%u irq=%u state=%u product=%x soc=%x rom=%x patch=%x segments=%u acks=%u cmd=%u replies=%u adverts=%u opens=%u rx_pauses=%u rx_resumes=%u tx_sleeps=%u tx_wakes=%u\n",
-        GET(stage),GET(error),GET(fw),GET(mode),GET(status),GET(dfs),GET(baud),GET(div),GET(lines),GET(tx),GET(rx),GET(irqs),GET(state),GET(product),GET(soc),GET(rom),GET(patch),GET(segments),GET(acks),GET(discovery),GET(replies),GET(reports),qbt_transport_activity[2],GET(rxPauses),GET(rxResumes),GET(txClockSleeps),GET(txClockWakes));
+    int n=snprintf(out,room,"OPD2404 bluetooth: stage=%u error=%d fw=%x mode=%x status=%x dfs=%x baud=%u div=%u lines=%x tx=%u rx=%u irq=%u state=%u product=%x soc=%x rom=%x patch=%x segments=%u acks=%u cmd=%u replies=%u adverts=%u opens=%u rx_pauses=%u rx_resumes=%u tx_sleeps=%u tx_wakes=%u recov=%u\n",
+        GET(stage),GET(error),GET(fw),GET(mode),GET(status),GET(dfs),GET(baud),GET(div),GET(lines),GET(tx),GET(rx),GET(irqs),GET(state),GET(product),GET(soc),GET(rom),GET(patch),GET(segments),GET(acks),GET(discovery),GET(replies),GET(reports),qbt_transport_activity[2],GET(rxPauses),GET(rxResumes),GET(txClockSleeps),GET(txClockWakes),GET(sleepRecoveries));
     if (n <= 0 || size_t(n) >= room) return 0;
     if (GET(fifoFaults)) {
         int extra = snprintf(out+n, room-n, "OPD2404 hci-fifo: faults=%u master=%x secondary=%x\n",

@@ -9,6 +9,8 @@
 
 ![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
+**简体中文** | [English](README.en.md)
+
 [亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [安装](#安装) · [常见问题](docs/FAQ.md) · [更新记录](CHANGELOG.md) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
 
 </div>
@@ -39,14 +41,14 @@
 | ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
 | ✅ | Apple 账户与服务 | 软件密钥袋完整支持，可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music（含加密流播放）；不支持依赖 Apple 安全芯片的高级数据保护 |
 | ✅ | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，提供 `Stage 0` 音量下直通 Android、UEFI 3K 双语大卡片启动菜单（音量键/电源键/外接键盘选卡）、`EFI/PREV/` 自动回退守卫、活动引导槽启动成功持久化标记及 macOS 顶部状态栏一键切换应用（`PadCompanion`） |
-| ✅ | 装机、升级与恢复 | 支持仅用 `fastboot boot installer.img` 启动平板 3K 屏幕触控向导连 Wi-Fi 独立完成下载、组装与安装，同时提供电脑端免 Linux 一键引导（支持保留原厂 Android 数据的 F2FS 在线无损缩容与 USB 缓存推送）、A/B 活动槽自动跟随、未合并 OTA 快照安全拦截、保留数据无损升级及一键恢复原厂 Android |
+| ✅ | 装机、升级与恢复 | 支持仅用 `fastboot boot installer.img` 启动平板 3K 屏幕触控向导连 Wi-Fi 独立完成下载、组装与安装（含双系统与“纯 macOS 单系统空间最大化”布局，以及已装双系统下“保留 Android 数据仅干净重装 macOS”维护模式），同时提供电脑端免 Linux 一键引导（支持保留原厂 Android 数据的 F2FS 在线无损缩容与 USB 缓存推送）、A/B 活动槽自动跟随、未合并 OTA 快照安全拦截、保留数据无损升级及一键恢复原厂 Android |
 | ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新（已默认屏蔽无效的系统更新通知红点）、全盘加密与 Rosetta x86 转译 |
 
 ### 显示与输入
 
 | 状态 | 功能 | 说明 |
 | :---: | --- | --- |
-| ✅ | 内屏与图形 | Adreno 750 零 Vulkan `NativeMetal`（`Metal 3`）硬件加速，3000×2120 支持 30~144 Hz 七档刷新率、8 位 SDR 输出、非缩放硬件图层翻转与 `UBWC 4.0` 压缩扫描 |
+| ✅ | 内屏与图形 | Adreno 750 零 Vulkan `NativeMetal`（`Metal 3`）硬件加速，3000×2120 支持 30~144 Hz 七档刷新率、5 档 Retina HiDPI 缩放（150% / 175% / 200% / 225% / 250%，默认 200%）、静止空闲 30 Hz 自适应降频与提笔自动降 120 Hz 防断触、硬件级夜览暖色温（2700–6500K，支持状态栏快捷切换）、8 位 SDR 输出、非缩放硬件图层翻转与 `UBWC 4.0` 压缩扫描 |
 | ✅ | 外接显示器 | 支持 USB-C DisplayPort AltMode 双屏画面输出、8 位 SDR 模式、断链重训练、分辨率切换与 DP 外接音频 |
 | ✅ | 亮度与合盖 | 原生控制中心与快捷键 11-bit 背光调节；支持霍尔磁吸皮套防抖合盖熄屏与开盖唤醒 |
 | ✅ | 触控屏与手写笔 | 多点触控与主动手写笔（压感、倾斜识别、侧键），支持手写笔磁吸无线充电 |
@@ -69,14 +71,14 @@
 | 状态 | 功能 | 说明 |
 | :---: | --- | --- |
 | ✅ | 温控与休眠 | 44 路片上温控传感器接入系统；支持处理器 PSCI C4 深度空闲节能与平台级深度睡眠（`s2idle`）稳定唤醒 |
-| 🟡 | 电池与充电 | 支持电量上报、普通 9 V PD / QC 充电及满电/高负载高温充电旁路（壁插直供降低发热）；暂不支持 67 W SUPERVOOC / PPS 快充与充电上限保护 |
+| 🟡 | 电池与充电 | 支持电量上报、普通 9 V PD / QC 充电、满电/高负载高温充电旁路（壁插直供降低发热），以及 60%–100% 电池养护上限保护（支持状态栏一键切换 80% / 90% / 100%，带 3% 滞回保护）；暂不支持 67 W SUPERVOOC / PPS 私有快充 |
 | ✅ | 低电量联动与掉电保护 | 提供电源守护进程（`pad-powerd`），自动监听系统“低电量模式”无损联动 Adreno 750 GPU 性能上限档位（保留动态刷新率）并在退出时精准还原；极低电量（`<= 3%`）连续放电确认时提前同步文件系统缓存并触发保护性睡眠，防止 APFS 卷硬掉电损坏 |
 
 ### 影音
 
 | 状态 | 功能 | 说明 |
 | :---: | --- | --- |
-| 🟡 | 扬声器与音频输入 | 6 扬声器 48 kHz 原生外放 + DisplayPort 外接音频输出 + USB 外接声卡可用；板载麦克风硬件采集链路与 USB-C 模拟耳机仍待打通或实测 |
+| 🟡 | 扬声器与音频输入 | 6 扬声器 48 kHz 原生外放（支持 0°/90°/180°/270° 四向旋屏动态声道重映射与中低音量响度曲线补偿）+ DisplayPort 外接音频输出 + USB 外接声卡可用；板载麦克风硬件采集链路与 USB-C 模拟耳机仍待打通或实测 |
 | ✅ | 视频硬解与硬编 | 支持 H.264、HEVC（含 4K 10-bit）等硬件解码及 H.264 / HEVC 硬件编码（接入 VideoToolbox） |
 | 🟡 | 相机与手电筒 | 前后双摄像头已接入系统 UVC 且后摄支持自动对焦；支持 4 通道后置闪光灯，提供 `pad-torch` 命令行手电筒亮度/定时控制工具与系统休眠自动熄灯保护；自带 Photo Booth 因滤镜编译插件差异仍会闪退 |
 
@@ -164,8 +166,8 @@ python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 # 编译原生 16 KiB 内核与离线合规校验
 UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py \
   --direct-ufs --edge-scheduler --gop-display --dpu-commit-active \
-  --backlight-pm --dpu-fence-gate --a750-graphics --a750-cp-timestamps \
-  --wifi-stack --bluetooth --iris33
+  --backlight-pm --dpu-fence-gate --a750-graphics --a750-scoped-imports \
+  --a750-cp-timestamps --wifi-stack --bluetooth --iris33
 python3 scripts/build_pad_release.py --help
 python3 scripts/pad_prebuilt.py verify <release-dir>
 python3 tools/build_installer_rootfs.py --check-lock

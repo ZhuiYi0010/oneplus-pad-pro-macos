@@ -77,6 +77,8 @@ public:
         return loop &&
                setProperty("Built-In", true) &&
                setProperty("SensorLocation", 0ULL, 32u) &&
+               setProperty("ColorSupport", false) &&
+               setProperty("NumberOfColorChannels", 0ULL, 32u) &&
                IOHIDDevice::start(provider);
     }
 
