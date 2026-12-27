@@ -1,6 +1,6 @@
 Export the three Darwin 27.3 (26C62) launch_constraint_data accessors required
-by 26C62 AppleMobileFileIntegrity and populate the matching fields in
-mac_proc_check_launch_constraints():
+by 26C62 AppleMobileFileIntegrity and capture the calling image's platform and
+XPC launcher identity before exec replaces it:
   - launch_constraint_data_get_is_exec (offset +1)
   - launch_constraint_data_get_caller_is_platform_binary (offset +2)
   - launch_constraint_data_get_caller_is_xpc_launcher (offset +3)
@@ -29,6 +29,17 @@ mac_proc_check_launch_constraints():
  
  struct cs_blob * csproc_get_blob(struct proc *);
  struct cs_blob * csvnode_get_blob(struct vnode *, off_t);
+--- a/bsd/sys/imgact.h
++++ b/bsd/sys/imgact.h
+@@ -133,6 +133,8 @@ struct image_params {
+ 	uint64_t ip_dyld_fsobjid;
+ 	uint64_t ip_inherited_jop_pid;
+ 	unsigned int    ip_flags2;              /* extended image flags */
++	uint8_t         ip_caller_is_platform_binary;
++	uint8_t         ip_caller_is_xpc_launcher;
+ };
+ 
+ /*
 --- a/bsd/kern/kern_cs.c
 +++ b/bsd/kern/kern_cs.c
 @@ -1987,3 +1987,21 @@ launch_constraint_data_get_launch_type(launch_constraint_data_t lcd)
@@ -53,6 +64,23 @@ mac_proc_check_launch_constraints():
 +{
 +	return (uint8_t)(lcd->caller_is_xpc_launcher & 1u);
 +}
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3048,6 +3048,14 @@ exec_activate_image(struct image_params *imgp)
+ 		p = current_proc();
+ 	}
+ 
++	/* Capture caller platform & XPC launcher identity before exec replaces the image. */
++	proc_t caller = current_proc();
++	imgp->ip_caller_is_platform_binary = (caller != NULL && csproc_get_platform_binary(caller) != 0) ? 1 : 0;
++	const char *caller_id = imgp->ip_caller_is_platform_binary ? csproc_get_identity(caller) : NULL;
++	imgp->ip_caller_is_xpc_launcher = (caller_id != NULL &&
++	    (strcmp(caller_id, "com.apple.xpc.proxy") == 0 ||
++	    (proc_getpid(caller) == 1 && strcmp(caller_id, "com.apple.xpc.launchd") == 0))) ? 1 : 0;
++
+ 	error = execargs_alloc(imgp);
+ 	if (error) {
+ 		goto bad_notrans;
 --- a/config/Private.exports
 +++ b/config/Private.exports
 @@ -1470,5 +1470,8 @@ __ZN9os_detail19GetOSValueObjectKTVEv
@@ -74,16 +102,15 @@ mac_proc_check_launch_constraints():
  #include <sys/reason.h>
  #include <sys/vnode_internal.h>
  #include <mach/mach_types.h>
-@@ -957,7 +958,11 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+@@ -957,7 +958,10 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
  		size_t spawnattrlen = 0;
  		void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
-+		proc_t caller = current_proc();
  		struct launch_constraint_data lcd;
  		lcd.launch_type = CS_LAUNCH_TYPE_NONE;
-+		lcd.is_exec = ((imgp->ip_flags & IMGPF_SPAWN) == 0);
-+		lcd.caller_is_platform_binary = (caller != NULL && csproc_get_platform_binary(caller) != 0);
-+		lcd.caller_is_xpc_launcher = (caller != NULL && proc_getpid(caller) == 1);
++		lcd.is_exec = ((imgp->ip_flags & IMGPF_EXEC) != 0);
++		lcd.caller_is_platform_binary = imgp->ip_caller_is_platform_binary;
++		lcd.caller_is_xpc_launcher = imgp->ip_caller_is_xpc_launcher;
  
  		/* Check to see if psa_launch_type was initalized */
  		if (psa != (struct _posix_spawnattr*)NULL) {

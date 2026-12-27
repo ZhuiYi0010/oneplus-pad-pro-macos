@@ -21,7 +21,7 @@ When music-bridge=1 (default on macOS; music-bridge=0 disables):
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7043,6 +7043,69 @@ exec_extract_strings(struct image_params *imgp)
+@@ -7043,6 +7043,70 @@ exec_extract_strings(struct image_params *imgp)
  		}
  	}
  
@@ -40,7 +40,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +		    "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_music_bridge.dylib";
 +		static int music_bridge_enabled = -1;
 +		extern void opd2404_music_bridge_set_pid(int pid, bool allow);
-+		const int cur_pid = imgp->ip_proc ? proc_pid(imgp->ip_proc) : 0;
++		const proc_t cur_proc = vfs_context_proc(imgp->ip_vfs_context);
++		const int cur_pid = (cur_proc != PROC_NULL) ? proc_pid(cur_proc) : 0;
 +		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
 +		if (cur_pid > 0) {
 +			opd2404_music_bridge_set_pid(cur_pid, false);

@@ -51,10 +51,15 @@ def station_service(out, owner_trust):
     identifier = "org.unixnu.wifi.supplicant"
     entitlements = out / "supplicant-entitlements.plist"
     entitlements.write_bytes(plistlib.dumps({}))
-    subprocess.run([ROOT / ".cache/runtime-tools/ldid16k", f"-S{entitlements}", "-Hsha256",
-                    f"-I{identifier}", binary], check=True)
+    # 统一使用 ldid-metal（4 KiB 代码签名分页），与其余全部 macOS 用户态二进制及上游保持一致
+    subprocess.run([work / "bin/ldid-metal", f"-S{entitlements}", "-Hsha256",
+                    f"-I{identifier}", binary], env=env, check=True)
     sys.path.insert(0, str(ROOT / "toolchain"))
     from macho_signature import inspect
+    from scripts.build_pad_boot_switch import verify_macho_cdhash
+    verified = verify_macho_cdhash(binary.read_bytes(), identifier)
+    if verified["code_directory_page_bytes"] != 4096:
+        raise ValueError(f"unixnu-wpa_supplicant 签名页大小异常: {verified['code_directory_page_bytes']}")
     signature = inspect(binary, identifier, subtypes=(0x80000002, 0x81000002))
     prior = ROOT / owner_trust["path"]
     if hashlib.sha256(prior.read_bytes()).hexdigest() != owner_trust["sha256"]:

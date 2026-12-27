@@ -143,6 +143,33 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-
 python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 ```
 
+### First Boot in macOS: Default Account, Switching Back to Android & Live Updates
+
+#### 1. Default Admin Account & Lock Screen Password
+
+- **Default admin username**: `pad`
+- **Default password**: `oneplus`
+- **Auto-login & sleep lock screen**: Fresh installs enable **auto-login straight to the desktop** by default (or use the custom account you configured during setup). If the tablet sleeps and shows a lock screen password prompt upon wake, enter `oneplus` (or your custom password); without a physical keyboard, the system on-screen keyboard appears automatically on the lock screen. Change the password in Terminal via `passwd` (or **System Settings → Users & Groups**) and adjust wake-lock timeout under **System Settings → Lock Screen** as needed.
+
+#### 2. How to Reboot from macOS Back to Android
+
+- **Option 1 (Menu bar one-click, recommended)**: Click the **tablet switch icon (`PadCompanion`)** in the top-right macOS menu bar → choose **Restart to Android…** and confirm (uses a one-shot PMIC flag without flashing storage).
+- **Option 2 (System restart / CLI)**: Click ` → Restart…` (or run `sudo /private/var/ngpu/bin/boot-switch next android`), then select **`Android`** in the 3K boot menu with Volume keys and press Power.
+- **Option 3 (When locked without a keyboard or unresponsive)**: **Hold the physical Power button for 8–10 seconds** to force a reboot; once the 3K boot menu appears, select **`Android`** with the Volume keys and confirm with the Power button.
+- **Option 4 (Hardware-priority passthrough)**: **Hold the physical Volume Down button** while powering on or rebooting; `Stage 0` bypasses UEFI and macOS and boots straight into stock Android.
+
+#### 3. Upgrading Without Switching Back to Android
+
+Updating the kernel, drivers, and userspace components **does not require booting back into Android**; every upgrade automatically backs up the previous working boot slot to `EFI/PREV/` and preserves all macOS and Android user data:
+
+- **One-click in-macOS live upgrade (no computer needed)**: While online, click `PadCompanion` in the menu bar → **Check for Updates…** → **Upgrade Now…** (or run `sudo /usr/bin/python3 /private/var/ngpu/bin/pad-update --upgrade` in Terminal), then restart.
+- **Direct push from a computer to running macOS**: Enable **Remote Login** in macOS (**System Settings → General → Sharing**), then run on your computer:
+  ```sh
+  # macOS / Linux (on Windows: pwsh -File scripts\win_install.ps1 -Action upgrade -MacosHost <TABLET_IP>)
+  python3 scripts/pad_install.py push-macos --host <TABLET_LAN_IP> --reboot
+  ```
+- **Fastboot touch wizard upgrade**: Reboot into `bootloader fastboot`, run `fastboot boot installer.img`, and tap **Upgrade (Preserve Data)** on the tablet.
+
 ### Further Documentation & Building from Source
 
 - **Installation, Downgrade Prep, Dual-Boot & Restore**: [docs/INSTALL.en.md](docs/INSTALL.en.md) ([简体中文](docs/INSTALL.md))

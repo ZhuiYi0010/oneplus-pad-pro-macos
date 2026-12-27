@@ -1223,6 +1223,66 @@ IOReturn NativeUfsBlock::dataIo (IOMemoryDescriptor *buffer, UInt64 block, UInt6
   return kIOReturnSuccess;
 }
 
+// 受限可写的 1 GiB unixnu-boot (UNIXNUPAD FAT32) 分区 I/O：严格锁定在 [gPadBootFirst, gPadBootLast] 窗口，
+// 仅供运行中 macOS 在线升级与局域网热推更新挂载引导盘，绝不越界触碰 NVRAM/Root/Data/Android 分区。
+IOReturn NativeUfsBlock::bootIo (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                                 IOStorageAttributes *, IOStorageCompletion *completion)
+{
+  constexpr uint32_t sector = 4096;
+  if (!buffer || !completion || !completion->action || !count || !gPadBootFirst ||
+      gPadBootLast < gPadBootFirst || (gPadBootLast - gPadBootFirst + 1) != kPadBootBlocks ||
+      block >= kPadBootBlocks || count > kPadBootBlocks - block ||
+      block >= bytes / sector || count > bytes / sector - block ||
+      buffer->getLength () < count * sector) {
+    return kIOReturnBadArgument;
+  }
+  if (!online || !gHost.ready || gHost.poisoned || gHostPanic) return kIOReturnNotReady;
+  const IODirection direction = buffer->getDirection ();
+  if (direction != kIODirectionIn && direction != kIODirectionOut) return kIOReturnBadArgument;
+  const bool write = (direction == kIODirectionOut);
+
+  uint64_t done = 0;
+  IOReturn status = kIOReturnSuccess;
+  while (done < count) {
+    const uint64_t remaining = count - done;
+    const uint32_t blocks = static_cast<uint32_t> (remaining < kDataMax / sector ? remaining : kDataMax / sector);
+    const size_t length = blocks * sector;
+    const uint64_t offset = done * sector;
+    const uint64_t lba = gPadBootFirst + block + done;
+    if (lba < gPadBootFirst || lba > gPadBootLast || blocks > (gPadBootLast - lba + 1) || lba > 0xffffffffULL) {
+      status = kIOReturnBadArgument;
+      break;
+    }
+    bool pooled = false;
+    const UfsSlot slot = hostSlotTake (&pooled);
+    gPadSlotCrypto[slot.index].enabled = false;
+    __atomic_store_n (&gPadUfsLastIoTick, mach_absolute_time (), __ATOMIC_RELAXED);
+    uint8_t cdb[10] = { uint8_t (write ? 0x2a : 0x28), uint8_t (write ? 0x08 : 0),
+                        uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                        0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+    uint32_t scsi = 0;
+    IOReturn st = kIOReturnIOError;
+    if (!write || buffer->readBytes (offset, slot.data, length) == length) {
+      for (unsigned attempt = 0;; ++attempt) {
+        st = hostScsiDir (slot, 0, cdb, 10, write ? 1U : 2U, static_cast<uint32_t> (length),
+                          write ? kPadWriteTimeoutUs : kPadReadTimeoutUs, &scsi);
+        if (!hostRetryable (st, scsi, attempt)) break;
+      }
+      if (!write && st == kIOReturnSuccess && buffer->writeBytes (offset, slot.data, length) != length) {
+        st = kIOReturnIOError;
+      }
+    }
+    hostSlotGive (slot, pooled);
+    if (st != kIOReturnSuccess) {
+      status = kIOReturnIOError;
+      break;
+    }
+    done += blocks;
+  }
+  completion->action (completion->target, completion->parameter, status, done * sector);
+  return kIOReturnSuccess;
+}
+
 static bool padNvramLayoutValid ()
 {
   return gPadNvramFirst && gPadNvramFirst == gPadBootLast + 1 &&
@@ -1373,6 +1433,20 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
     return false;
   }
   disk->release ();
+
+  // 额外暴露受限可写的 1 GiB unixnu-boot 分区（bootPartition=true, dataPartition=false），
+  // 供 macOS 内置在线升级与电脑端局域网直推热更新使用；不影响 padResolveDataMedia。
+  NativeUfsBlock *bootDisk = OSTypeAlloc (NativeUfsBlock);
+  if (bootDisk) {
+    if (bootDisk->init (static_cast<OSDictionary *> (nullptr)) &&
+        bootDisk->configure ("OPD2404 Boot", gPadBootFirst * 4096, kPadBootBlocks * 4096, false, true) &&
+        bootDisk->attach (provider)) {
+      if (!bootDisk->start (provider)) {
+        bootDisk->detach (provider);
+      }
+    }
+    bootDisk->release ();
+  }
   return true;
 }
 

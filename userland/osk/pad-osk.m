@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// 登录窗口与 Aqua 各自监听键盘及辅助功能设置，所有状态在主线程上更新。
+// 一加平板 Pro (OPD2404 / OPD2403) 双层屏幕软键盘仲裁代理：
+// - 登录窗口与待机锁屏页（com.apple.screenIsLocked）：无实体键盘时自动启用系统辅助功能屏幕键盘；
+// - 已解锁 Aqua 桌面：无实体键盘时默认自动启用并拉起按需弹出的 PadTouchKeyboard.app，点击任意输入框
+//   从底部滑出、失焦收起；若 PadTouchKeyboard 异常不可用则自动回退系统键盘；
+// - 连接官方磁吸/蓝牙双模键盘（PadPogoKeyboard）或任意可输入字母的外接键盘时自动关闭软键盘。
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -9,40 +16,51 @@
 #include <dlfcn.h>
 #include <notify.h>
 #include <os/log.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include "OskPolicy.h"
 
 _Static_assert(OPD2404_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &&
                OPD2404_OSK_HID_USAGE_GD_KEYBOARD == kHIDUsage_GD_Keyboard &&
-               OPD2404_OSK_HID_PAGE_DIGITIZER == kHIDPage_Digitizer, "HID 键盘/数位板用法不匹配");
+               OPD2404_OSK_HID_PAGE_DIGITIZER == kHIDPage_Digitizer,
+               "HID 键盘/数位板用法不匹配");
 
 #define APP_ID "org.opd2404.osk"
+#ifndef TOUCH_KEYBOARD_ID
+#define TOUCH_KEYBOARD_ID "org.opd2404.inputmethod.touchkeyboard"
+#endif
+#ifndef TOUCH_KEYBOARD_PRODUCT
+#define TOUCH_KEYBOARD_PRODUCT "PadTouchKeyboard"
+#endif
+#ifndef TOUCH_KEYBOARD_APP
+#define TOUCH_KEYBOARD_APP "/Library/Input Methods/PadTouchKeyboard.app"
+#endif
 #ifndef kIOHIDDeviceKey
 #define kIOHIDDeviceKey "IOHIDDevice"
 #endif
 #define COVER_CLASS "PadPogoKeyboard"
 #define COVER_ATTACH_KEY "opd2404-keyboard-attached"
+#define UA_DOMAIN CFSTR("com.apple.universalaccess")
 #define UA_CHANGED CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
+#define SCREEN_LOCKED CFSTR("com.apple.screenIsLocked")
+#define SCREEN_UNLOCKED CFSTR("com.apple.screenIsUnlocked")
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+extern OSStatus TISEnableInputSourceWithOptions(TISInputSourceRef source, uint32_t options);
 
 typedef Boolean (*UaGet)(void);
 typedef void (*UaSet)(Boolean, Boolean, Boolean, Boolean);
-typedef Boolean (*AxTrustedFn)(void);
-typedef CFTypeRef (*AxCreateSystemWideFn)(void);
-typedef int32_t (*AxCopyAttrFn)(CFTypeRef element, CFStringRef attribute, CFTypeRef *value);
 
 static struct {
+    bool ready;
     UaGet isEnabled, switchControl, outsideLoginWindow;
     UaSet setEnabled;
 } gUa;
-
-static struct {
-    AxTrustedFn isTrusted;
-    AxCreateSystemWideFn createSystemWide;
-    AxCopyAttrFn copyAttribute;
-    CFTypeRef systemWide;
-} gAx;
 
 typedef struct {
     uint64_t regId;
@@ -54,19 +72,28 @@ typedef struct {
 static Cover gCovers[8];
 static uint64_t gExternals[32];
 static unsigned gExternalCount;
-static PadOskPolicy gPolicy;
 static IONotificationPortRef gPort;
 static os_log_t gLog;
 static bool gStderr, gRunning;
-static enum PadOskMode gOskMode = PAD_OSK_MODE_ALWAYS;
-static dispatch_source_t gFocusTimer;
-static int gFocusNotifyToken = -1;
-static bool gLastTextFocused;
-static unsigned gBlurConfirmTicks;
+static bool gLocked;
+static bool gAlwaysSystemOsk;
+static enum PadTouchKeyboardState gTouchKeyboard = PAD_TOUCH_ABSENT;
+static uint64_t gTouchDevice;
+static enum PadOskDualState gSystemWanted = PAD_OSK_DUAL_LEAVE;
+static int gPrefsNotifyToken = -1;
+static int gInhibitNotifyToken = -1;
 
-static void note(const char *message) {
-    os_log(gLog, "%{public}s", message);
-    if (gStderr) fprintf(stderr, "pad-osk: %s\n", message);
+#define TOUCH_KEYBOARD_INHIBIT_NOTIFY "org.opd2404.touchkeyboard.inhibit"
+
+static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void note(const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (gLog) os_log(gLog, "%{public}s", line);
+    if (gStderr) fprintf(stderr, "pad-osk: %s\n", line);
 }
 
 static bool loadUa(void) {
@@ -75,6 +102,7 @@ static bool loadUa(void) {
         "/System/Library/PrivateFrameworks/UniversalAccess.framework/UniversalAccess",
         "/usr/lib/libUniversalAccess.dylib",
     };
+    memset(&gUa, 0, sizeof(gUa));
     for (size_t i = 0; i < COUNT(libraries); ++i) {
         void *handle = dlopen(libraries[i], RTLD_LAZY | RTLD_LOCAL);
         if (!handle) continue;
@@ -83,6 +111,7 @@ static bool loadUa(void) {
         if (gUa.isEnabled && gUa.setEnabled) {
             gUa.switchControl = (UaGet)dlsym(handle, "UASwitchControlIsEnabled");
             gUa.outsideLoginWindow = (UaGet)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
+            gUa.ready = true;
             return true;
         }
         dlclose(handle);
@@ -91,24 +120,20 @@ static bool loadUa(void) {
     return false;
 }
 
-static bool loadAx(void) {
-    void *handle = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
-                          RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) return false;
-    gAx.isTrusted = (AxTrustedFn)dlsym(handle, "AXIsProcessTrusted");
-    gAx.createSystemWide = (AxCreateSystemWideFn)dlsym(handle, "AXUIElementCreateSystemWide");
-    gAx.copyAttribute = (AxCopyAttrFn)dlsym(handle, "AXUIElementCopyAttributeValue");
-    if (gAx.createSystemWide && gAx.copyAttribute) {
-        gAx.systemWide = gAx.createSystemWide();
-    }
-    return gAx.isTrusted && gAx.systemWide && gAx.copyAttribute;
+static bool atLoginWindow(void) {
+    if (geteuid() == 0) return true;
+    return gUa.outsideLoginWindow && !gUa.outsideLoginWindow();
 }
 
-static enum PadOskMode readModePref(void) {
+static void readLocked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    gLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
+static bool readAlwaysSystemPref(void) {
     CFPreferencesAppSynchronize(CFSTR(APP_ID));
     id val = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR(OPD2404_OSK_PREF_MODE), CFSTR(APP_ID)));
-    const char *str = [val isKindOfClass:[NSString class]] ? [(NSString *)val UTF8String] : NULL;
-    return opd2404_osk_parse_mode(str);
+    return [val isKindOfClass:[NSString class]] && [(NSString *)val isEqualToString:@"always"];
 }
 
 static void writeModePref(enum PadOskMode mode) {
@@ -119,147 +144,152 @@ static void writeModePref(enum PadOskMode mode) {
     notify_post(OPD2404_OSK_NOTIFY_PREFS);
 }
 
-static bool isInLoginWindow(void) {
-    return gUa.outsideLoginWindow && !gUa.outsideLoginWindow();
-}
-
-static enum PadOskFocusQuery queryTextInputFocusState(bool *outCapable) {
-    if (outCapable) *outCapable = false;
-    if (!gAx.isTrusted || !gAx.systemWide || !gAx.copyAttribute || !gAx.isTrusted()) {
-        return PAD_OSK_FOCUS_QUERY_FAILED;
-    }
-    if (outCapable) *outCapable = true;
-
-    CFTypeRef focused = NULL;
-    int32_t axErr = gAx.copyAttribute(gAx.systemWide, CFSTR("AXFocusedUIElement"), &focused);
-    if (axErr != 0 || !focused) {
-        /* kAXErrorNoValue (-25212) 表示明确无焦点；其余错误视为临时查询失败，保持现状 */
-        return (axErr == -25212) ? PAD_OSK_FOCUS_NOT_TEXT : PAD_OSK_FOCUS_QUERY_FAILED;
-    }
-    CFTypeRef roleRef = NULL, subroleRef = NULL, editableRef = NULL;
-    gAx.copyAttribute(focused, CFSTR("AXRole"), &roleRef);
-    gAx.copyAttribute(focused, CFSTR("AXSubrole"), &subroleRef);
-    gAx.copyAttribute(focused, CFSTR("AXEditable"), &editableRef);
-
-    NSString *roleStr = roleRef ? CFBridgingRelease(roleRef) : nil;
-    NSString *subroleStr = subroleRef ? CFBridgingRelease(subroleRef) : nil;
-    NSNumber *editableNum = editableRef ? CFBridgingRelease(editableRef) : nil;
-    CFRelease(focused);
-
-    const char *role = [roleStr isKindOfClass:[NSString class]] ? roleStr.UTF8String : NULL;
-    const char *subrole = [subroleStr isKindOfClass:[NSString class]] ? subroleStr.UTF8String : NULL;
-    bool editable = [editableNum isKindOfClass:[NSNumber class]] && editableNum.boolValue;
-    return opd2404_osk_is_text_input_role(role, subrole, editable)
-        ? PAD_OSK_FOCUS_TEXT_INPUT : PAD_OSK_FOCUS_NOT_TEXT;
-}
-
 static unsigned coverCount(void) {
     unsigned count = 0;
     for (size_t i = 0; i < COUNT(gCovers); ++i) count += gCovers[i].attached;
     return count;
 }
 
-static bool manualHiddenPref(void) {
-    CFPreferencesAppSynchronize(CFSTR(APP_ID));
-    Boolean valid = false;
-    Boolean hidden = CFPreferencesGetAppBooleanValue(CFSTR("ManualHidden"), CFSTR(APP_ID), &valid);
-    return valid && hidden;
+static PadOskDualFacts currentFacts(void) {
+    return (PadOskDualFacts){
+        .switchControl = gUa.switchControl && gUa.switchControl(),
+        .keyboard = coverCount() > 0 || gExternalCount > 0,
+        .loginOrLocked = gLocked || atLoginWindow(),
+        .alwaysSystemOsk = gAlwaysSystemOsk,
+        .touchKeyboard = gTouchKeyboard,
+    };
 }
 
-static void setManualHiddenPref(bool hidden) {
-    CFPreferencesSetAppValue(CFSTR("ManualHidden"), hidden ? kCFBooleanTrue : NULL, CFSTR(APP_ID));
-    CFPreferencesAppSynchronize(CFSTR(APP_ID));
-}
+static void reconcile(const char *trigger);
 
-static void reconcile(void) {
-    if (!gRunning) return;
-    const bool hadKeyboard = gPolicy.lastHasKeyboard;
-    const bool wasInit = gPolicy.initialized;
-    const bool loginWindow = isInLoginWindow();
-    bool focusCapable = false;
-    enum PadOskFocusQuery focusQuery = PAD_OSK_FOCUS_NOT_TEXT;
-    if (gOskMode == PAD_OSK_MODE_FOCUS && !loginWindow) {
-        focusQuery = queryTextInputFocusState(&focusCapable);
-        if (focusQuery == PAD_OSK_FOCUS_TEXT_INPUT) {
-            gBlurConfirmTicks = 0;
-            gLastTextFocused = true;
-        } else if (focusQuery == PAD_OSK_FOCUS_NOT_TEXT) {
-            if (gLastTextFocused && gBlurConfirmTicks < 1) {
-                /* 失焦单周期防抖，避免切换焦点瞬间误收起 */
-                ++gBlurConfirmTicks;
-                focusQuery = PAD_OSK_FOCUS_TEXT_INPUT;
-            } else {
-                if (gLastTextFocused) {
-                    /* 确认离开输入框后清除上一次在输入框内的手动隐藏状态 */
-                    setManualHiddenPref(false);
-                }
-                gLastTextFocused = false;
-                gBlurConfirmTicks = 0;
-            }
+static void touchKeyboardFailed(const char *trigger) {
+    gTouchKeyboard = PAD_TOUCH_FAILED;
+    reconcile(trigger);
+    /* 保留系统辅助键盘兜底，5 秒后解除粘性失败以允许后续自愈重启 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (gTouchKeyboard == PAD_TOUCH_FAILED && gTouchDevice == 0) {
+            gTouchKeyboard = PAD_TOUCH_ABSENT;
         }
-    }
+    });
+}
 
-    const bool manualHidden = manualHiddenPref();
-    PadOskDecision d = (gOskMode == PAD_OSK_MODE_FOCUS && !loginWindow)
-        ? opd2404_osk_evaluate_focus(
-              &gPolicy, coverCount(), gExternalCount, gUa.isEnabled(),
-              gUa.switchControl && gUa.switchControl(),
-              gOskMode, focusCapable, focusQuery, manualHidden, loginWindow)
-        : opd2404_osk_evaluate_ex(
-              &gPolicy, coverCount(), gExternalCount, gUa.isEnabled(),
-              gUa.switchControl && gUa.switchControl(),
-              gOskMode, focusCapable, false, loginWindow);
-    if (wasInit && hadKeyboard != d.hasKeyboard) {
-        setManualHiddenPref(false);
-    }
-    if (d.action == PAD_OSK_SHOW && strcmp(d.reason, "closed-without-keyboard") == 0 && manualHidden) {
-        note("manual-hidden");
+static void startTouchKeyboard(void) {
+    NSURL *appUrl = [NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:appUrl.path]) {
+        note("未找到触控键盘包 %s，回退系统键盘", TOUCH_KEYBOARD_APP);
+        touchKeyboardFailed("missing-app");
         return;
     }
-    if (d.action != PAD_OSK_NONE) gUa.setEnabled(d.action == PAD_OSK_SHOW, false, true, true);
-    note(d.reason);
-}
-
-static void syncFocusTimer(void) {
-    if (gFocusTimer) {
-        dispatch_source_cancel(gFocusTimer);
-        gFocusTimer = nil;
-    }
-    if (gOskMode != PAD_OSK_MODE_FOCUS || isInLoginWindow()) return;
-    gFocusTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    if (!gFocusTimer) return;
-    dispatch_source_set_timer(gFocusTimer, dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
-                              350 * NSEC_PER_MSEC, 80 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(gFocusTimer, ^{
-        reconcile();
+    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
+    how.activates = NO;
+    how.addsToRecentItems = NO;
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:appUrl
+                                        configuration:how
+                                    completionHandler:^(NSRunningApplication *app, NSError *error) {
+        if (error) note("启动 %s 失败: %s", TOUCH_KEYBOARD_APP, error.localizedDescription.UTF8String);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error || !app) {
+                touchKeyboardFailed("not-started");
+                return;
+            }
+            static dispatch_source_t exits;
+            if (exits) dispatch_source_cancel(exits);
+            exits = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)app.processIdentifier,
+                                           DISPATCH_PROC_EXIT, dispatch_get_main_queue());
+            if (!exits) return;
+            dispatch_source_set_event_handler(exits, ^{
+                dispatch_source_cancel(exits);
+                if (gTouchKeyboard == PAD_TOUCH_STARTING) touchKeyboardFailed("exited");
+            });
+            dispatch_activate(exits);
+        });
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (gTouchKeyboard == PAD_TOUCH_STARTING) {
+            note("等待 %s 启动超时，回退系统屏幕键盘", TOUCH_KEYBOARD_APP);
+            touchKeyboardFailed("start-timeout");
+        }
     });
-    dispatch_resume(gFocusTimer);
 }
 
-static NSNumber *number(io_service_t service, CFStringRef key) {
+static void setTouchKeyboard(bool on) {
+    NSDictionary *ours = @{(__bridge id)kTISPropertyBundleID: @TOUCH_KEYBOARD_ID};
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
+    if (!sources.count && on) {
+        const OSStatus regErr = TISRegisterInputSource((__bridge CFURLRef)[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]);
+        if (regErr) note("注册 %s 返回 %d", TOUCH_KEYBOARD_APP, (int)regErr);
+        sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)ours, true));
+    }
+    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
+    if (!source && on) {
+        gTouchKeyboard = PAD_TOUCH_FAILED;
+        return;
+    }
+    if (!source) return;
+    CFBooleanRef selectedRef = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelected);
+    const bool isSelected = selectedRef && CFBooleanGetValue(selectedRef);
+    if (isSelected == on) return;
+    OSStatus err = on ? TISEnableInputSourceWithOptions(source, 2) : TISDeselectInputSource(source);
+    if (on && !err) err = TISSelectInputSource(source);
+    note("touch keyboard %s: %d", on ? "on" : "off", (int)err);
+    if (on && err) gTouchKeyboard = PAD_TOUCH_FAILED;
+}
+
+static void reconcile(const char *trigger) {
+    if (!gRunning || !gUa.ready) return;
+    const enum PadOskDualState touch = opd2404_osk_dual_target(currentFacts()).touch;
+    if (touch != PAD_OSK_DUAL_LEAVE) setTouchKeyboard(touch == PAD_OSK_DUAL_ON);
+    if (opd2404_osk_starts_touch(&gTouchKeyboard, touch == PAD_OSK_DUAL_ON)) startTouchKeyboard();
+
+    const PadOskDualFacts now = currentFacts();
+    if (gInhibitNotifyToken >= 0) {
+        const uint64_t inhibit = (now.keyboard || now.loginOrLocked || now.alwaysSystemOsk) ? 1ULL : 0ULL;
+        notify_set_state(gInhibitNotifyToken, inhibit);
+        notify_post(TOUCH_KEYBOARD_INHIBIT_NOTIFY);
+    }
+    const PadOskDualTarget target = opd2404_osk_dual_target(now);
+    const bool enabled = gUa.isEnabled();
+    if (!opd2404_osk_dual_switches(&gSystemWanted, target.system, enabled)) return;
+    gUa.setEnabled(!enabled, false, true, true);
+    note("trigger=%s keyboard=%d login-or-locked=%d touch=%d -> system=%d (%d->%d)",
+         trigger, now.keyboard, now.loginOrLocked, (int)now.touchKeyboard,
+         (int)target.system, enabled, gUa.isEnabled());
+}
+
+static NSNumber *numberProp(io_service_t service, CFStringRef key) {
     id value = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, key, NULL, 0));
     return [value isKindOfClass:[NSNumber class]] ? value : nil;
 }
 
+static NSString *stringProp(io_service_t service, CFStringRef key, bool searchParents) {
+    CFTypeRef raw = searchParents
+        ? IORegistryEntrySearchCFProperty(service, kIOServicePlane, key, NULL,
+                                          kIORegistryIterateRecursively | kIORegistryIterateParents)
+        : IORegistryEntryCreateCFProperty(service, key, NULL, 0);
+    id value = CFBridgingRelease(raw);
+    return [value isKindOfClass:[NSString class]] ? value : nil;
+}
+
 static void releaseCover(Cover *cover) {
     if (cover->interest) IOObjectRelease(cover->interest);
-    IOObjectRelease(cover->service);
+    if (cover->service) IOObjectRelease(cover->service);
     *cover = (Cover){0};
 }
 
 static void coverChanged(void *context, io_service_t service, natural_t message, void *argument) {
+    (void)argument;
     @autoreleasepool {
-        Cover *cover = context;
+        Cover *cover = (Cover *)context;
         if (!cover->service || !IOObjectIsEqualTo(service, cover->service)) return;
         if (message == kIOMessageServiceIsTerminated) {
             releaseCover(cover);
         } else if (message == kIOMessageServicePropertyChange) {
-            NSNumber *value = number(service, CFSTR(COVER_ATTACH_KEY));
+            NSNumber *value = numberProp(service, CFSTR(COVER_ATTACH_KEY));
             cover->attached = !value || value.boolValue;
         } else {
             return;
         }
-        reconcile();
+        reconcile("cover-changed");
     }
 }
 
@@ -269,87 +299,119 @@ static void trackCover(io_service_t service, uint64_t regId) {
         if (gCovers[i].regId == regId) return;
         if (!gCovers[i].service) slot = &gCovers[i];
     }
-    if (!slot) {
-        note("键盘保护套服务数量超限");
-        return;
-    }
+    if (!slot) return;
     IOObjectRetain(service);
     slot->regId = regId;
     slot->service = service;
-    // 槽位地址固定，旧连接的终止事件只释放自己的服务。HID 终止通知同时兜底。
-    if (IOServiceAddInterestNotification(gPort, service, kIOGeneralInterest, coverChanged,
-                                         slot, &slot->interest) != KERN_SUCCESS)
-        note("无法监听保护套属性变化");
-    NSNumber *value = number(service, CFSTR(COVER_ATTACH_KEY));
+    IOServiceAddInterestNotification(gPort, service, kIOGeneralInterest, coverChanged, slot, &slot->interest);
+    NSNumber *value = numberProp(service, CFSTR(COVER_ATTACH_KEY));
     slot->attached = opd2404_osk_is_cover_keyboard(COVER_CLASS, 0, 0, value != nil, value.boolValue);
 }
 
-static void matched(io_service_t service, uint64_t regId) {
-    io_name_t cls = {0};
-    IOObjectGetClass(service, cls);
-    uint32_t vendor = number(service, CFSTR(kIOHIDVendorIDKey)).unsignedIntValue;
-    uint32_t product = number(service, CFSTR(kIOHIDProductIDKey)).unsignedIntValue;
-    if (opd2404_osk_is_cover_keyboard(cls, vendor, product, false, false)) {
-        trackCover(service, regId);
-        return;
-    }
-    id transport = CFBridgingRelease(IORegistryEntrySearchCFProperty(
-        service, kIOServicePlane, CFSTR(kIOHIDTransportKey), NULL,
-        kIORegistryIterateRecursively | kIORegistryIterateParents));
-    const char *name = [transport isKindOfClass:[NSString class]] ? [transport UTF8String] : NULL;
-    id productObj = CFBridgingRelease(IORegistryEntrySearchCFProperty(
-        service, kIOServicePlane, CFSTR(kIOHIDProductKey), NULL,
-        kIORegistryIterateRecursively | kIORegistryIterateParents));
-    const char *productName = [productObj isKindOfClass:[NSString class]] ? [productObj UTF8String] : NULL;
-    if (!opd2404_osk_is_external_keyboard_ex(cls, productName,
-                                             number(service, CFSTR(kIOHIDBuiltInKey)).boolValue,
-                                             vendor, product, name,
-                                             number(service, CFSTR(kIOHIDPrimaryUsagePageKey)).unsignedIntValue,
-                                             number(service, CFSTR(kIOHIDPrimaryUsageKey)).unsignedIntValue)) return;
-    for (unsigned i = 0; i < gExternalCount; ++i)
-        if (gExternals[i] == regId) return;
-    if (gExternalCount < COUNT(gExternals)) gExternals[gExternalCount++] = regId;
-    else note("外接键盘数量超限");
+static bool isOwnTouchKeyboardDevice(NSString *productName, NSString *serial) {
+    if (!productName || ![productName isEqualToString:@TOUCH_KEYBOARD_PRODUCT]) return false;
+    NSString *uidStr = [NSString stringWithFormat:@"%u", (unsigned)getuid()];
+    return serial && [serial isEqualToString:uidStr];
 }
 
-static void terminated(uint64_t regId) {
+static bool hidDeviceTypesLetters(io_service_t service) {
+    CFTypeRef desc = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), NULL, 0);
+    if (!desc) return true;
+    bool ok = false;
+    if (CFGetTypeID(desc) == CFDataGetTypeID()) {
+        ok = opd2404_osk_types_letters(CFDataGetBytePtr((CFDataRef)desc), (size_t)CFDataGetLength((CFDataRef)desc));
+    }
+    CFRelease(desc);
+    return ok;
+}
+
+static bool matched(io_service_t service, uint64_t regId) {
+    io_name_t cls = {0};
+    IOObjectGetClass(service, cls);
+    uint32_t vendor = numberProp(service, CFSTR(kIOHIDVendorIDKey)).unsignedIntValue;
+    uint32_t product = numberProp(service, CFSTR(kIOHIDProductIDKey)).unsignedIntValue;
+    NSString *productName = stringProp(service, CFSTR(kIOHIDProductKey), false);
+    NSString *serial = stringProp(service, CFSTR(kIOHIDSerialNumberKey), false);
+
+    if (isOwnTouchKeyboardDevice(productName, serial)) {
+        gTouchDevice = regId;
+        gTouchKeyboard = PAD_TOUCH_THERE;
+        return true;
+    }
+    if (opd2404_osk_is_cover_keyboard(cls, vendor, product, false, false)) {
+        trackCover(service, regId);
+        return true;
+    }
+    NSString *transport = stringProp(service, CFSTR(kIOHIDTransportKey), true);
+    NSString *anyProduct = productName ?: stringProp(service, CFSTR(kIOHIDProductKey), true);
+    if (!opd2404_osk_is_external_keyboard_ex(cls, anyProduct.UTF8String,
+                                             numberProp(service, CFSTR(kIOHIDBuiltInKey)).boolValue,
+                                             vendor, product, transport.UTF8String,
+                                             numberProp(service, CFSTR(kIOHIDPrimaryUsagePageKey)).unsignedIntValue,
+                                             numberProp(service, CFSTR(kIOHIDPrimaryUsageKey)).unsignedIntValue)) {
+        return false;
+    }
+    if (!hidDeviceTypesLetters(service)) return false;
+    for (unsigned i = 0; i < gExternalCount; ++i)
+        if (gExternals[i] == regId) return false;
+    if (gExternalCount < COUNT(gExternals)) {
+        gExternals[gExternalCount++] = regId;
+        return true;
+    }
+    return false;
+}
+
+static bool terminated(uint64_t regId) {
+    if (regId == gTouchDevice && gTouchDevice != 0) {
+        gTouchDevice = 0;
+        touchKeyboardFailed("touch-hid-terminated");
+        return true;
+    }
     for (size_t i = 0; i < COUNT(gCovers); ++i) {
         if (gCovers[i].regId == regId) {
             releaseCover(&gCovers[i]);
-            return;
+            return true;
         }
     }
     for (unsigned i = 0; i < gExternalCount; ++i) {
         if (gExternals[i] == regId) {
             gExternals[i] = gExternals[--gExternalCount];
-            return;
+            return true;
         }
     }
+    return false;
 }
 
 static void drain(void *removing, io_iterator_t iterator) {
     @autoreleasepool {
-        unsigned covers = coverCount(), external = gExternalCount;
+        bool changed = false;
         for (io_service_t s; (s = IOIteratorNext(iterator));) {
             uint64_t regId = 0;
             if (IORegistryEntryGetRegistryEntryID(s, &regId) == KERN_SUCCESS && regId) {
-                if (removing) terminated(regId);
-                else matched(s, regId);
+                changed |= removing ? terminated(regId) : matched(s, regId);
             }
             IOObjectRelease(s);
         }
-        if (covers != coverCount() || external != gExternalCount) reconcile();
+        if (changed) reconcile(removing ? "hid-removed" : "hid-added");
     }
 }
 
 static void uaChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
                       const void *object, CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)object;
     @autoreleasepool {
         id pid = ((__bridge NSDictionary *)userInfo)[@"pid"];
         if ([pid respondsToSelector:@selector(intValue)] && [pid intValue] == getpid()) return;
-        CFPreferencesAppSynchronize(CFSTR("com.apple.universalaccess"));
-        reconcile();
+        CFPreferencesAppSynchronize(UA_DOMAIN);
+        reconcile("ua-changed");
     }
+}
+
+static void lockChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                        const void *object, CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)object; (void)userInfo;
+    gLocked = CFEqual(name, SCREEN_LOCKED);
+    reconcile(gLocked ? "screen-locked" : "screen-unlocked");
 }
 
 static bool watchKeyboards(void) {
@@ -357,7 +419,6 @@ static bool watchKeyboards(void) {
     gPort = IONotificationPortCreate(kIOMainPortDefault);
     if (!gPort) return false;
     IONotificationPortSetDispatchQueue(gPort, dispatch_get_main_queue());
-    // 先订阅终止事件再读取快照，覆盖枚举中途拔出的情况。PadPogoKeyboard 继承 IOHIDDevice。
     if (IOServiceAddMatchingNotification(gPort, kIOTerminatedNotification, IOServiceMatching(kIOHIDDeviceKey),
                                          drain, &removed, &removed) != KERN_SUCCESS) return false;
     drain(&removed, removed);
@@ -381,6 +442,7 @@ int main(int argc, char **argv) {
         }
         if (probe + once + toggle + (setModeArg != NULL) > 1) return 2;
         gLog = os_log_create(APP_ID, "agent");
+
         if (setModeArg) {
             if (strcmp(setModeArg, "always") != 0 && strcmp(setModeArg, "focus") != 0 &&
                 strcmp(setModeArg, "on-demand") != 0) {
@@ -389,54 +451,58 @@ int main(int argc, char **argv) {
             writeModePref(opd2404_osk_parse_mode(setModeArg));
             return 0;
         }
-        bool ready = loadUa();
-        loadAx();
-        gOskMode = readModePref();
-        if (!ready && !probe) return 1;
+
+        const bool ready = loadUa();
+        gAlwaysSystemOsk = readAlwaysSystemPref();
+        readLocked();
+
         if (toggle) {
-            bool cur = gUa.isEnabled();
-            setManualHiddenPref(cur);
+            if (!atLoginWindow() && !gLocked && !gAlwaysSystemOsk &&
+                [[NSFileManager defaultManager] fileExistsAtPath:@TOUCH_KEYBOARD_APP]) {
+                /* 仅通过单一 Darwin notify 通道发送，避免与分布式通知双重投递导致“刚弹出瞬间又关闭” */
+                notify_post(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY);
+                return 0;
+            }
+            if (!ready) return 1;
+            const bool cur = gUa.isEnabled();
             gUa.setEnabled(!cur, false, true, true);
             return 0;
         }
-        opd2404_osk_init(&gPolicy);
-        if (!watchKeyboards()) {
-            note("无法订阅 HID 设备通知");
-            return 1;
-        }
+
+        if (!ready && !probe) return 1;
+        if (!watchKeyboards()) return 1;
+
         if (probe) {
-            const char *session = !gUa.outsideLoginWindow ? "unknown" :
-                                   gUa.outsideLoginWindow() ? "aqua" : "loginwindow";
-            const char *modeStr = (gOskMode == PAD_OSK_MODE_FOCUS) ? "focus" : "always";
-            bool axCapable = false;
-            enum PadOskFocusQuery fq = queryTextInputFocusState(&axCapable);
-            bool textFocused = (fq == PAD_OSK_FOCUS_TEXT_INPUT);
-            printf("{\"session\":\"%s\",\"ua_ready\":%s,\"mode\":\"%s\",\"ax_trusted\":%s,"
-                   "\"text_focused\":%s,\"cover_count\":%u,\"external_count\":%u,"
-                   "\"osk_enabled\":%s,\"has_keyboard\":%s}\n", session, ready ? "true" : "false",
-                   modeStr, axCapable ? "true" : "false", textFocused ? "true" : "false",
-                   coverCount(), gExternalCount, ready && gUa.isEnabled() ? "true" : "false",
-                   coverCount() || gExternalCount ? "true" : "false");
+            const PadOskDualFacts f = currentFacts();
+            const PadOskDualTarget t = opd2404_osk_dual_target(f);
+            printf("session=%s locked=%d covers=%u external=%u touch=%d always_sys=%d target_touch=%d target_sys=%d ua=%d\n",
+                   atLoginWindow() ? "loginwindow" : "aqua", gLocked, coverCount(), gExternalCount,
+                   (int)gTouchKeyboard, gAlwaysSystemOsk, (int)t.touch, (int)t.system,
+                   ready ? (int)gUa.isEnabled() : -1);
             return ready ? 0 : 1;
         }
-        if (!once) {
-            CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &gPolicy,
-                                            uaChanged, UA_CHANGED, NULL,
-                                            CFNotificationSuspensionBehaviorDeliverImmediately);
-            notify_register_dispatch(OPD2404_OSK_NOTIFY_PREFS, &gFocusNotifyToken, dispatch_get_main_queue(), ^(int token) {
-                (void)token;
-                gOskMode = readModePref();
-                gLastTextFocused = false;
-                gBlurConfirmTicks = 0;
-                syncFocusTimer();
-                reconcile();
-            });
-            syncFocusTimer();
-        }
-        setManualHiddenPref(false);
+
         gRunning = true;
-        reconcile();
-        if (!once) CFRunLoopRun();
+        if (once) {
+            reconcile("once");
+            return 0;
+        }
+
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, uaChanged, UA_CHANGED,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockChanged, SCREEN_LOCKED,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockChanged, SCREEN_UNLOCKED,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        notify_register_dispatch(OPD2404_OSK_NOTIFY_PREFS, &gPrefsNotifyToken, dispatch_get_main_queue(), ^(int token) {
+            (void)token;
+            gAlwaysSystemOsk = readAlwaysSystemPref();
+            reconcile("prefs-changed");
+        });
+        notify_register_check(TOUCH_KEYBOARD_INHIBIT_NOTIFY, &gInhibitNotifyToken);
+        readLocked();
+        reconcile("startup");
+        CFRunLoopRun();
     }
     return 0;
 }

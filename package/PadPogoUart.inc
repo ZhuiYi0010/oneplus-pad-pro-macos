@@ -6,6 +6,7 @@ extern "C" void opd2404_pogo_close(IOService *);
 extern "C" IOReturn opd2404_pogo_send(IOService *, const uint8_t *, unsigned);
 extern "C" void opd2404_pogo_sync_status(IOService *, const uint8_t *, unsigned);
 extern "C" bool opd2404_pogo_keys(IOService *, const uint8_t *);
+extern "C" bool opd2404_pogo_peek_led(IOService *, uint64_t *, uint8_t *, bool *, int *);
 extern "C" bool opd2404_pogo_consumer(IOService *, uint16_t);
 extern "C" int opd2404_backlight_step(int32_t) __attribute__((weak_import));
 extern "C" void opd2404_pogo_set_serial(IOService *, const char *);
@@ -337,6 +338,11 @@ extern "C" int opd2404_pogo_pad_inject(const uint8_t *buf, size_t len)
     return rc;
 }
 
+extern "C" void opd2404_pogo_wake_worker(void)
+{
+    thread_wakeup((event_t)&pogoIrqs);
+}
+
 static void pogoReceiverIrq(void *)
 {
     armcpu_spi_mask(pogoIntid, true);
@@ -378,10 +384,26 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
     bool coverLcdAsleep = false;
     bool needWakeAck = false;
     uint64_t wakeDeadline = 0;
+    bool capsPhysDown = false;
+    uint64_t capsPressTicks = 0;
+    uint64_t capsHoldDeadline = 0;
+    uint64_t appliedLedSeq = 0;
+    uint64_t lastLedTx = 0;
     uint8_t lastKeys[8]{};
-    auto submitMergedKeys = [&](IOService *kb) -> bool {
+    auto submitMergedKeys = [&](IOService *kb, uint64_t curTicks) -> bool {
         uint8_t merged[8];
         memcpy(merged, lastKeys, sizeof(merged));
+        if (capsHoldDeadline && curTicks < capsHoldDeadline) {
+            bool present = false;
+            for (unsigned slot = 2; slot < 8; ++slot) {
+                if (merged[slot] == 0x39) { present = true; break; }
+            }
+            if (!present) {
+                for (unsigned slot = 2; slot < 8; ++slot) {
+                    if (merged[slot] == 0) { merged[slot] = 0x39; break; }
+                }
+            }
+        }
         if (searchHeld) {
             bool anyKey = false;
             for (unsigned slot = 2; slot < 8; ++slot) {
@@ -449,6 +471,11 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                         activeConsumer = 0;
                     }
                     backAsEsc = false;
+                    capsPhysDown = false;
+                    capsPressTicks = 0;
+                    capsHoldDeadline = 0;
+                    appliedLedSeq = 0;
+                    lastLedTx = 0;
                     memset(lastKeys, 0, sizeof(lastKeys));
                     if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
                         IOLockLock(l);
@@ -607,7 +634,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                         const bool wantEsc = (rawUsage == 0x0224);
                         if (wantEsc != backAsEsc) {
                             backAsEsc = wantEsc;
-                            if (submitMergedKeys(keyboard)) {
+                            if (submitMergedKeys(keyboard, now)) {
                                 POGO_COUNT(reports);
                                 if (wantEsc && !held) POGO_COUNT(presses);
                                 if (!wantEsc && held) POGO_COUNT(releases);
@@ -633,7 +660,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                                 (void)opd2404_pogo_keys(keyboard, release);
                                 POGO_COUNT(reports);
                             } else {
-                                (void)submitMergedKeys(keyboard);
+                                (void)submitMergedKeys(keyboard, now);
                             }
                         }
                         uint16_t hidUsage = 0;
@@ -674,8 +701,25 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                         const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
                         if (!sysSleeping) {
                             const uint8_t *keys = rx.frame + 5;
+                            bool hasCaps = false;
+                            for (unsigned slot = 2; slot < 8; ++slot) {
+                                if (keys[slot] == 0x39) { hasCaps = true; break; }
+                            }
+                            const uint64_t minCapsTicks = (timerHz * 95u) / 1000u;
+                            if (hasCaps && !capsPhysDown) {
+                                capsPhysDown = true;
+                                capsPressTicks = now;
+                                capsHoldDeadline = 0;
+                            } else if (!hasCaps && capsPhysDown) {
+                                capsPhysDown = false;
+                                if (now - capsPressTicks < minCapsTicks) {
+                                    capsHoldDeadline = capsPressTicks + minCapsTicks;
+                                } else {
+                                    capsHoldDeadline = 0;
+                                }
+                            }
                             memcpy(lastKeys, keys, sizeof(lastKeys));
-                            if (submitMergedKeys(keyboard)) {
+                            if (submitMergedKeys(keyboard, now)) {
                                 POGO_COUNT(reports);
                                 bool down = keys[0] != 0 || backAsEsc;
                                 for (unsigned slot = 2; slot < 8; ++slot) down |= keys[slot] > 3;
@@ -701,6 +745,10 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             armcpu_spi_mask(pogoIntid, false);
         }
         if (keyboard) {
+            if (capsHoldDeadline && now >= capsHoldDeadline) {
+                capsHoldDeadline = 0;
+                (void)submitMergedKeys(keyboard, now);
+            }
             const bool wantCoverSleep = opd2404_gop_asleep && opd2404_gop_asleep();
             if (wantCoverSleep != coverLcdAsleep && now - lastTx >= timerHz / 40) {
                 if (wantCoverSleep) {
@@ -719,6 +767,26 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             } else if (!coverLcdAsleep && needWakeAck && now - lastTx >= timerHz / 4) {
                 pogoWakeCover(keyboard);
                 lastTx = now;
+            } else if (!coverLcdAsleep && !needWakeAck && now - lastTx >= timerHz / 50) {
+                uint64_t reqSeq = 0;
+                uint8_t targetCaps = 0;
+                bool hasReq = false;
+                int obsInd = -1;
+                if (opd2404_pogo_peek_led(keyboard, &reqSeq, &targetCaps, &hasReq, &obsInd)) {
+                    const bool newReq = (reqSeq != appliedLedSeq);
+                    const bool mismatch = hasReq && obsInd >= 0 && ((obsInd & 1) != (targetCaps & 1)) &&
+                                          (now - lastLedTx >= (timerHz * 4u) / 5u);
+                    if (newReq || mismatch) {
+                        const uint8_t muteBit = obsInd >= 0 ? uint8_t((obsInd >> 2) & 1) : 0u;
+                        const uint8_t micBit = obsInd >= 0 ? uint8_t((obsInd >> 3) & 1) : 0u;
+                        const uint8_t cmd[] = {0x20, 6, 0x0d, 4, uint8_t(targetCaps & 1u), 0, muteBit, micBit};
+                        if (opd2404_pogo_send(keyboard, cmd, sizeof(cmd)) == kIOReturnSuccess) {
+                            appliedLedSeq = reqSeq;
+                            lastLedTx = now;
+                            lastTx = now;
+                        }
+                    }
+                }
             }
             // Poll cover battery level (0x08) and charge current (0x09) periodically
             // once awake handshake finishes and no active touch burst is in progress.
@@ -756,6 +824,11 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                 backAsEsc = false;
                 searchHeld = false;
                 searchCombo = false;
+                capsPhysDown = false;
+                capsPressTicks = 0;
+                capsHoldDeadline = 0;
+                appliedLedSeq = 0;
+                lastLedTx = 0;
                 memset(lastKeys, 0, sizeof(lastKeys));
                 if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
                     IOLockLock(l);
@@ -793,6 +866,10 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                 continue;
             }
             unsigned ms = irqWorking ? (pad.count ? 8 : 100) : 2;
+            if (capsHoldDeadline && now < capsHoldDeadline) {
+                const uint64_t remMs = ((capsHoldDeadline - now) * 1000ULL + timerHz - 1ULL) / timerHz;
+                if (remMs < ms) ms = remMs ? static_cast<unsigned>(remMs) : 1u;
+            }
             if (!irqWorking) POGO_COUNT(polls);
             timedOut = pogoWaitForData(serviced, ms);
             if (timedOut) POGO_COUNT(timeouts);

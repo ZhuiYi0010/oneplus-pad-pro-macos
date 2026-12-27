@@ -6,6 +6,8 @@
 
 #define OPD2404_OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
 #define OPD2404_OSK_HID_USAGE_GD_KEYBOARD 0x06u
+#define OPD2404_OSK_HID_PAGE_KEYBOARD 0x07u
+#define OPD2404_OSK_HID_USAGE_A 0x04u
 #define OPD2404_OSK_HID_PAGE_DIGITIZER 0x0Du
 #define OPD2404_OSK_HID_USAGE_DIG_PEN 0x02u
 #define OPD2404_OSK_HID_USAGE_DIG_STYLUS 0x20u
@@ -14,6 +16,7 @@
 
 #define OPD2404_OSK_PREF_MODE "OskMode"
 #define OPD2404_OSK_NOTIFY_PREFS "org.opd2404.osk.prefs"
+#define OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY "org.opd2404.touchkeyboard.toggle"
 
 enum PadOskAction { PAD_OSK_NONE = 0, PAD_OSK_SHOW = 1, PAD_OSK_HIDE = 2 };
 enum PadOskMode { PAD_OSK_MODE_ALWAYS = 0, PAD_OSK_MODE_FOCUS = 1 };
@@ -265,4 +268,96 @@ static inline PadOskDecision opd2404_osk_evaluate_ex(PadOskPolicy *p, unsigned c
         mode, focusCapable,
         textInputFocused ? PAD_OSK_FOCUS_TEXT_INPUT : PAD_OSK_FOCUS_NOT_TEXT,
         false, inLoginWindow);
+}
+
+/* 解析 HID Report Descriptor (HID 1.11, 6.2.2) 判断设备是否具备字母 'a' 输入能力，排除手写笔侧键/遥控器。 */
+static inline bool opd2404_osk_types_letters(const uint8_t *d, size_t length) {
+    if (!d || length == 0) return false;
+    uint32_t page = 0, first = 0;
+    bool letter = false;
+    for (size_t i = 0; i < length;) {
+        const uint8_t item = d[i++];
+        const size_t size = (item & 3u) == 3u ? 4u : item & 3u;
+        if (size > length - i) return false;
+        uint32_t value = 0;
+        for (size_t k = 0; k < size; ++k) value |= (uint32_t)d[i + k] << (8u * k);
+        i += size;
+        switch (item & 0xfcu) {
+            case 0x04: page = value; break;
+            case 0x08: letter |= (value == OPD2404_OSK_HID_USAGE_A); break;
+            case 0x18: first = value; break;
+            case 0x28: letter |= (first <= OPD2404_OSK_HID_USAGE_A && value >= OPD2404_OSK_HID_USAGE_A); break;
+            case 0x80:
+                if (letter && page == OPD2404_OSK_HID_PAGE_KEYBOARD) return true;
+                letter = false;
+                first = 0;
+                break;
+            case 0x90: case 0xa0: case 0xb0: case 0xc0:
+                letter = false;
+                first = 0;
+                break;
+            default: break;
+        }
+    }
+    return false;
+}
+
+/* 双层触控软键盘（PadTouchKeyboard.app + 系统辅助功能键盘）协同状态机。 */
+enum PadTouchKeyboardState {
+    PAD_TOUCH_ABSENT = 0,
+    PAD_TOUCH_STARTING = 1,
+    PAD_TOUCH_THERE = 2,
+    PAD_TOUCH_FAILED = 3,
+};
+
+enum PadOskDualState {
+    PAD_OSK_DUAL_LEAVE = 0,
+    PAD_OSK_DUAL_ON = 1,
+    PAD_OSK_DUAL_OFF = 2,
+};
+
+typedef struct {
+    bool switchControl;
+    bool keyboard;
+    bool loginOrLocked;
+    bool alwaysSystemOsk;
+    enum PadTouchKeyboardState touchKeyboard;
+} PadOskDualFacts;
+
+typedef struct {
+    enum PadOskDualState touch;
+    enum PadOskDualState system;
+} PadOskDualTarget;
+
+static inline bool opd2404_osk_starts_touch(enum PadTouchKeyboardState *touch, bool wanted) {
+    if (!touch || !wanted || *touch != PAD_TOUCH_ABSENT) return false;
+    *touch = PAD_TOUCH_STARTING;
+    return true;
+}
+
+static inline PadOskDualTarget opd2404_osk_dual_target(PadOskDualFacts now) {
+    PadOskDualTarget target = {PAD_OSK_DUAL_LEAVE, PAD_OSK_DUAL_LEAVE};
+    if (now.switchControl) return target;
+    if (now.keyboard) {
+        target.touch = PAD_OSK_DUAL_OFF;
+        target.system = PAD_OSK_DUAL_OFF;
+    } else if (now.loginOrLocked) {
+        target.touch = PAD_OSK_DUAL_LEAVE;
+        target.system = PAD_OSK_DUAL_ON;
+    } else if (now.alwaysSystemOsk) {
+        target.touch = PAD_OSK_DUAL_OFF;
+        target.system = PAD_OSK_DUAL_ON;
+    } else {
+        target.touch = PAD_OSK_DUAL_ON;
+        /* 仅在 PadTouchKeyboard 确认就绪（IMK + 虚拟 HID 均上线）后才关闭系统兜底键盘，避免启动空窗期无键盘 */
+        target.system = (now.touchKeyboard == PAD_TOUCH_THERE) ? PAD_OSK_DUAL_OFF : PAD_OSK_DUAL_ON;
+    }
+    return target;
+}
+
+static inline bool opd2404_osk_dual_switches(enum PadOskDualState *last, enum PadOskDualState wanted, bool enabled) {
+    if (!last) return false;
+    const bool changed = (wanted != *last);
+    *last = wanted;
+    return wanted == PAD_OSK_DUAL_ON ? !enabled : (wanted == PAD_OSK_DUAL_OFF && enabled && changed);
 }

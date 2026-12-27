@@ -143,6 +143,33 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-
 python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 ```
 
+### 首次进入 macOS：默认账户密码、切回 Android 与在线升级
+
+#### 1. 默认管理员账户与待机锁屏说明
+
+- **默认管理员用户名**：`pad`
+- **默认登录与管理员授权密码**：`oneplus`
+- **自动登录与待机锁屏**：首次装机默认开启**开机自动登录直达桌面**（若在装机向导或命令行中自定义了用户名和密码，请以自定义信息为准）。当平板长时间闲置熄屏进入待机锁屏页并出现“输入密码”框时，输入 `oneplus`（或你的自定义密码）即可解锁；未接外接键盘时锁屏页会自动弹出系统屏幕键盘。建议首次进入桌面后在“终端”执行 `passwd`（或在“系统设置 → 用户与群组”）修改个人密码，也可在“系统设置 → 锁定屏幕”按需调整唤醒输入密码的等待时间。
+
+#### 2. 从 macOS 重启切回 Android 的方法
+
+- **方法一（桌面一键切换，推荐）**：点击 macOS 桌面右上角状态栏的 **平板双向箭头图标（`PadCompanion`）** → 选择 **“重启至 Android…”** 确认即可优雅重启回到原厂 Android（通过 PMIC 传递一次性标记，不擦写闪存）。
+- **方法二（重启选单 / 命令行）**：点击左上角 ` → 重新启动…`（或在终端执行 `sudo /private/var/ngpu/bin/boot-switch next android`），开机进入 3K 双系统启动菜单后用音量键选中 **`Android`** 并按电源键确认。
+- **方法三（锁屏无键盘或系统无响应时强制切回）**：**长按物理电源键约 8～10 秒**强制重启；重新亮屏进入 3K 双系统启动菜单后，按 **音量键** 切换至 **`Android`**，再按 **电源键** 确认。
+- **方法四（硬件级最高优先级直通）**：关机或重启黑屏瞬间**持续按住物理“音量下键”**，`Stage 0` 将直接跳过 UEFI 与 macOS，直启原厂 Android。
+
+#### 3. 免退回 Android 的无损升级方式
+
+后续升级新版内核、驱动与用户态组件**无需退回 Android**，全程自动将旧版正常引导备份至 `EFI/PREV/` 并保留全部 macOS / Android 个人数据：
+
+- **平板 macOS 内一键在线升级（免电脑）**：联网状态下点击右上角状态栏 `PadCompanion` → **“检查项目更新…”** → 发现新版后点击 **“立即在线升级…”**（或在终端执行 `sudo /usr/bin/python3 /private/var/ngpu/bin/pad-update --upgrade`），校验完成后重启即生效。
+- **电脑端直接向运行中的 macOS 平板推送更新**：在 macOS“系统设置 → 通用 → 共享”打开“远程登录”后，电脑直接运行：
+  ```sh
+  # macOS / Linux（Windows 可使用 pwsh -File scripts\win_install.ps1 -Action upgrade -MacosHost <平板IP>）
+  python3 scripts/pad_install.py push-macos --host <平板局域网IP> --reboot
+  ```
+- **Fastboot 触控升级**：直接重启进 `bootloader fastboot` 运行 `fastboot boot installer.img`，在平板 3K 触控界面选择 **无损升级**。
+
 ### 进阶指南与从源码构建
 
 多系统切换、高版本 ColorOS 安全降级防回滚预检、保留数据无损升级、一键恢复原厂 Android 与底层构建细节请查阅：

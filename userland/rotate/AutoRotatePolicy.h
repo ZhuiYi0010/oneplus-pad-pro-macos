@@ -27,7 +27,7 @@ extern "C" {
 
 /* 重力方向分类阈值（毫 m/s^2，1g ≈ 9810） */
 #define OPD2404_ACCEL_FLAT_Z_MILLI   7600   /* |z| 超过此值且平面分量不足视为平放，保持现状 */
-#define OPD2404_ACCEL_MIN_AXIS_MILLI 5200   /* 主轴绝对值下限，防止微倾斜误触发 */
+#define OPD2404_ACCEL_MIN_AXIS_MILLI 5600   /* 主轴绝对值下限，防止桌面微倾误触发 */
 #define OPD2404_ACCEL_HYST_RATIO_NUM 14     /* 主轴需大于次轴的 1.4 倍（45° 对角死区防抖） */
 #define OPD2404_ACCEL_HYST_RATIO_DEN 10
 
@@ -111,10 +111,11 @@ static inline bool opd2404_rot_valid_deg(int deg) {
 
 static inline void opd2404_rotate_default_config(PadRotateConfig *cfg) {
     if (!cfg) return;
+    /* OPD2404 实测 CGDisplayRotation：90° 时菜单栏位于物理右边缘（USB-C 侧），270° 位于物理左边缘 */
     cfg->edge_degrees[PAD_EDGE_TOP]    = 0u;
-    cfg->edge_degrees[PAD_EDGE_LEFT]   = 90u;
+    cfg->edge_degrees[PAD_EDGE_RIGHT]  = 90u;
     cfg->edge_degrees[PAD_EDGE_BOTTOM] = 180u;
-    cfg->edge_degrees[PAD_EDGE_RIGHT]  = 270u;
+    cfg->edge_degrees[PAD_EDGE_LEFT]   = 270u;
     cfg->settle_ms = OPD2404_ROTATE_SETTLE_MS;
     cfg->min_interval_ms = OPD2404_ROTATE_INTERVAL_MS;
     cfg->detach_hold_ms = OPD2404_ROTATE_DETACH_MS;
@@ -286,18 +287,23 @@ static inline int opd2404_classify_gravity_edge(int32_t x_milli, int32_t y_milli
         return PAD_EDGE_NONE;
     }
 
-    if (ay >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
-        (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_NUM &&
-        (int64_t)ay * 10 >= (int64_t)az * 8) {
-        /* 重力沿 +Y/-Y 方向：顶部或底部朝上 */
-        return (y_milli >= 0) ? PAD_EDGE_TOP : PAD_EDGE_BOTTOM;
-    }
-
+    /*
+     * OPD2404 原生竖屏传感器坐标系（icm4x607 orient: -x, -y, +z）：
+     * - 正向横屏立放（前摄 Top 边朝上，USB-C 在右，磁吸口在下）：x_milli ≈ -9810, y_milli ≈ 0
+     * - 倒置横屏立放（磁吸 Bottom 边朝上）：x_milli ≈ +9810, y_milli ≈ 0
+     * - 右侧朝上竖屏（USB-C Right 边朝上）：y_milli ≈ +9810, x_milli ≈ 0
+     * - 左侧朝上竖屏（无接口 Left 边朝上）：y_milli ≈ -9810, x_milli ≈ 0
+     */
     if (ax >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
         (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_NUM &&
-        (int64_t)ax * 10 >= (int64_t)az * 8) {
-        /* 重力沿 +X/-X 方向：左侧或右侧朝上 */
-        return (x_milli >= 0) ? PAD_EDGE_RIGHT : PAD_EDGE_LEFT;
+        (int64_t)ax * 10 >= (int64_t)az * 9) {
+        return (x_milli <= 0) ? PAD_EDGE_TOP : PAD_EDGE_BOTTOM;
+    }
+
+    if (ay >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
+        (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_NUM &&
+        (int64_t)ay * 10 >= (int64_t)az * 9) {
+        return (y_milli >= 0) ? PAD_EDGE_RIGHT : PAD_EDGE_LEFT;
     }
 
     return PAD_EDGE_NONE;

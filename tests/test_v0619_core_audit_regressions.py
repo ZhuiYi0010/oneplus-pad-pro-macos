@@ -106,9 +106,10 @@ class CoreAuditRegressionTests(unittest.TestCase):
         self.assertIn("waitpid(pid, &status, 0)", bootd_src)
         self.assertIn('run_launchctl("print", target, NULL)', bootd_src)
 
-        # Gemini-R1-08: pad-osk 尊重用户主动点击隐藏
+        # 双层软键盘：pad-osk 负责锁屏/登录窗口系统键盘与桌面触控输入法互斥调度
         osk_src = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
-        self.assertIn("ManualHidden", osk_src)
+        self.assertIn("opd2404_osk_dual_target", osk_src)
+        self.assertIn("OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY", osk_src)
 
         # Gemini-R1-04 + Codex-R1-13 + Codex-R1-14: UI 含 VolDown/Power 匹配、多点槽隔离与第二符号层
         ui_src = (ROOT / "boot/installer/ui/pad_installer_ui.c").read_text(encoding="utf-8")

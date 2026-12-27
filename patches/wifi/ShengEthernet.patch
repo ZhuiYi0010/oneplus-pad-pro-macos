@@ -155,13 +155,7 @@
 +        IORecursiveLockLock(packetLock);
 +        if (interface) interface->signalOutputThread();
 +        IORecursiveLockUnlock(packetLock);
-     }
--    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
--    // as a controller with no carrier does.
--    UInt32 outputPacket(mbuf_t packet, void *) override {
--        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
--        freePacket(packet);
--        return kIOReturnOutputDropped;
++    }
 +    void notifyWifiAttached() {
 +        IORecursiveLockLock(packetLock);
 +        IOEthernetInterface *net = interface;
@@ -172,6 +166,13 @@
 +            net->release();
 +        }
      }
+-    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
+-    // as a controller with no carrier does.
+-    UInt32 outputPacket(mbuf_t packet, void *) override {
+-        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
+-        freePacket(packet);
+-        return kIOReturnOutputDropped;
+-    }
 -    void link(bool up) {
 -        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
 -        else setLinkStatus(kIONetworkLinkValid, nullptr);
@@ -197,7 +198,7 @@
      OSDictionary *media = OSDictionary::withCapacity(1);
      // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
      IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
-@@ -278,42 +390,92 @@
+@@ -278,42 +390,100 @@
      setProperty("IOBuiltin", true);
      setProperty("IOClassNameOverride", "IO80211Controller");
      if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
@@ -237,7 +238,7 @@
  }
  
  namespace {
-
+ 
 +volatile uint32_t probeStarted;
 +bool classesReady;
 +
@@ -273,14 +274,20 @@
 -    else {controller->registerService(); controller->retain(); gController = controller; sheng_ethernet_state = 1;}
 +    IOService *resources = IOService::getResourceService();
 +    IOService *parent = OSTypeAlloc(IOService);
-+    const uint8_t builtIn = 0;
-+    OSData *builtInData = OSData::withBytes(&builtIn, sizeof(builtIn));
++    const uint32_t unitEnVal = 0;
++    uint8_t macBytes[6] = {};
++    const bool haveMac = radioAddress(macBytes);
++    OSData *builtInData = OSData::withCapacity(0);
++    OSData *unitEnData = OSData::withBytes(&unitEnVal, sizeof(unitEnVal));
++    OSData *macData = haveMac ? OSData::withBytes(macBytes, sizeof(macBytes)) : nullptr;
 +    bool nubAttached = false, attached = false;
-+    if (!controller || !controller->init(nullptr) || !resources || !parent || !parent->init(nullptr) || !builtInData)
++    if (!controller || !controller->init(nullptr) || !resources || !parent || !parent->init(nullptr) || !builtInData || !unitEnData)
 +        sheng_ethernet_state = -4;
 +    else {
 +        parent->setName("wifi");
 +        parent->setProperty("built-in", builtInData);
++        parent->setProperty("network-interface-unit-en", unitEnData);
++        if (macData) parent->setProperty("local-mac-address", macData);
 +        if (!(nubAttached = parent->attach(resources))) sheng_ethernet_state = -4;
 +        else if (!(attached = controller->attach(parent))) sheng_ethernet_state = -5;
 +        else if (!controller->start(parent)) sheng_ethernet_state = -6;
@@ -296,14 +303,16 @@
 +        if (nubAttached) parent->detach(resources);
          IOLog("ShengEthernet: not started (%d)\n", sheng_ethernet_state);
      }
++    OSSafeReleaseNULL(macData);
++    OSSafeReleaseNULL(unitEnData);
 +    OSSafeReleaseNULL(builtInData);
 +    OSSafeReleaseNULL(parent);
      OSSafeReleaseNULL(controller);
 +    if (sheng_ethernet_state != 1) __atomic_store_n(&probeStarted, 0u, __ATOMIC_RELEASE);
      thread_terminate(current_thread());
  }
-
-@@ -324,21 +486,32 @@
+ 
+@@ -324,21 +494,32 @@
  extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
                                             int (*kernelRequest)(unsigned long, void *, void *, uint32_t))
  {
@@ -341,7 +350,7 @@
  }
  // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
  extern "C" ifnet_t sheng_ethernet_ifnet(void)
-@@ -347,11 +520,36 @@
+@@ -347,11 +528,36 @@
      return controller ? controller->bsdIfnet() : nullptr;
  }
  

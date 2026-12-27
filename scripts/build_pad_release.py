@@ -129,6 +129,10 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         report = validate(verified, hashes, package, required=True)
         folder.mkdir()
         summary = {key: report[key] for key in ("built", "files", "sha256", "cdhash")}
+        if report.get("extra_binaries"):
+            summary["extra_binaries"] = report["extra_binaries"]
+        if report.get("extra_cdhashes"):
+            summary["extra_cdhashes"] = report["extra_cdhashes"]
         (folder / "report.json").write_bytes(json.dumps(summary, sort_keys=True).encode())
         for name, (mode, data) in verified.items():
             _audit_name(name)
@@ -254,7 +258,8 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
                 continue
             verified = {}
             report = validate(verified, hashes, folder, required=True)
-            if report["cdhash"].lower() not in hash_set:
+            all_hashes = [report["cdhash"], *(report.get("extra_cdhashes") or ())]
+            if any(h.lower() not in hash_set for h in all_hashes):
                 raise ComplianceError(f"发布用户态组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
         for label, validate in OPTIONAL_USERLAND_PACKAGES:
             folder = dest / label

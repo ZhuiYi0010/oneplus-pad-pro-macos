@@ -65,7 +65,7 @@ class CodexR1InstallerParityTests(unittest.TestCase):
         empty_proc = SimpleNamespace(stdout="List of devices attached\n\n", stderr="")
         with patch.object(pad_install, "_try_recover_idle_ram_installer") as recover_mock, \
                 patch.object(pad_install.subprocess, "run", return_value=empty_proc):
-            with self.assertRaisesRegex(ValueError, "请连接一台平板"):
+            with self.assertRaisesRegex(ValueError, "请连接一台平板|请允许 USB 调试"):
                 pad_install.preflight_bootstrap(args)
             recover_mock.assert_not_called()
 

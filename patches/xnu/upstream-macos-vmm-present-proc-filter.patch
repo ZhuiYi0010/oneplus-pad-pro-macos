@@ -54,7 +54,7 @@ index fb0b67c..aeae540 100644
  static int
  sysctl_vmm_present(__unused struct sysctl_oid *oidp,
      __unused void *arg1, __unused int arg2, struct sysctl_req *req)
-@@ -147,6 +174,38 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+@@ -147,6 +174,42 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
  #endif
  
  	vmm_present = !!vmm_present;
@@ -84,8 +84,12 @@ index fb0b67c..aeae540 100644
 +		if (state == 3) {
 +			active_list = vmm_hide;
 +		}
-+		if (active_list != NULL &&
-+		    native_vmm_present_hidden_in_list(active_list, proc_best_name(req->p))) {
++		const char *pname = proc_best_name(req->p);
++		static const char kAppleAuthVmmHide[] =
++		    "akd,adid,fairplayd,fairplaydeviceidentityd,commerce,storeaccountd,storedownloadd";
++		if (active_list != NULL && strcmp(active_list, "0") != 0 && strcmp(active_list, "none") != 0 &&
++		    (native_vmm_present_hidden_in_list(active_list, pname) ||
++		    native_vmm_present_hidden_in_list(kAppleAuthVmmHide, pname))) {
 +			vmm_present = 0;
 +			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
 +		}

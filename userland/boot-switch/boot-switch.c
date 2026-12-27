@@ -32,6 +32,7 @@ static unsigned target_id(const char *name)
 }
 
 #ifdef __APPLE__
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -45,6 +46,7 @@ static unsigned target_id(const char *name)
 #include <sys/ucred.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 
 static int next_target(unsigned id)
 {
@@ -89,7 +91,14 @@ static int write_all(int fd, const char *bytes, size_t size)
 static int sync_agent(const char *source, const char *agent)
 {
     int src = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (src < 0) return -1;
+    if (src < 0) {
+        struct stat existing;
+        /* macOS 内核 NGPUADD2 已将 Library/LaunchAgents/ 直接写入 /Library/LaunchAgents/ */
+        if (errno == ENOENT && !lstat(agent, &existing) && S_ISREG(existing.st_mode) &&
+            existing.st_uid == 0 && !(existing.st_mode & 0022))
+            return 0;
+        return -1;
+    }
     struct stat st, dir_st;
     char tmp[] = "/Library/LaunchAgents/.opd2404.XXXXXX";
     int dirfd = -1;
@@ -172,10 +181,49 @@ static int bootstrap_agent(const char *domain, const char *agent)
     return run_launchctl("print", target, NULL);
 }
 
+static void clear_quarantine_tree(const char *path, int depth)
+{
+    if (!path || depth > 8) return;
+    (void)removexattr(path, "com.apple.quarantine", XATTR_NOFOLLOW);
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    DIR *dir = opendir(path);
+    if (!dir) return;
+    struct dirent *ent;
+    char child[512];
+    while ((ent = readdir(dir)) != NULL) {
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        if (n > 0 && (size_t)n < sizeof(child))
+            clear_quarantine_tree(child, depth + 1);
+    }
+    closedir(dir);
+}
+
+static void repair_builtin_app_bundles(void)
+{
+    static int repaired = 0;
+    if (repaired) return;
+    repaired = 1;
+    struct stat lst, tst;
+    if (lstat("/Applications/PadCompanion.app", &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        if (stat("/Applications/PadCompanion.app/Contents/MacOS/PadCompanion", &tst) != 0)
+            (void)unlink("/Applications/PadCompanion.app");
+    }
+    clear_quarantine_tree("/Applications/PadCompanion.app", 0);
+    clear_quarantine_tree("/Library/Input Methods/PadTouchKeyboard.app", 0);
+    /* 确保远程登录 SSH 在开机时自动就绪，便于电脑端免回 Android 直接推送更新与查看实时日志 */
+    (void)run_launchctl("enable", "system/com.openssh.sshd", NULL);
+    if (run_launchctl("print", "system/com.openssh.sshd", NULL) != 0) {
+        (void)run_launchctl("bootstrap", "system", "/System/Library/LaunchDaemons/ssh.plist");
+    }
+}
+
 static void refresh_agent(void)
 {
     static uid_t previous = (uid_t)-1;
     static int osk_done, companion_done;
+    repair_builtin_app_bundles();
     uid_t uid = console_owner();
     // 登录窗口可能先后由多个系统账号持有，统一按同一会话处理。
     if (uid == (uid_t)-1 || uid < 500) uid = 0;
@@ -189,7 +237,13 @@ static void refresh_agent(void)
     if (!osk_done && !sync_agent("/private/var/ngpu" OSK_AGENT, OSK_AGENT))
         osk_done = !bootstrap_agent(domain, OSK_AGENT);
     if (!companion_done && !sync_agent("/private/var/ngpu" COMPANION_AGENT, COMPANION_AGENT)) {
-        companion_done = !uid || !bootstrap_agent(domain, COMPANION_AGENT);
+        struct stat bin_st;
+        if (!uid) {
+            companion_done = 1;
+        } else if (stat("/Applications/PadCompanion.app/Contents/MacOS/PadCompanion", &bin_st) == 0 &&
+                   S_ISREG(bin_st.st_mode)) {
+            companion_done = !bootstrap_agent(domain, COMPANION_AGENT);
+        }
     }
 }
 

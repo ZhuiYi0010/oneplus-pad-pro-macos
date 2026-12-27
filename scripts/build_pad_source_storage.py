@@ -615,30 +615,30 @@ if direct_ufs:
             "  if (inherited && (smr != plan.smr || s2cr != plan.s2cr ||\n"
             "      !padUfsIdentityContext (cbar, gRootDiagnostic.cba2r, sctlr)))\n"
             '    failure = "firmware UFS stream changed during handoff";',
-        "  uint64_t absolute = 0;": "  bool dataPartition = false;\n  IOReturn dataIo (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *);\n  uint64_t absolute = 0;",
+        "  uint64_t absolute = 0;": "  bool dataPartition = false;\n  bool bootPartition = false;\n  IOReturn dataIo (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *);\n  IOReturn bootIo (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *);\n  uint64_t absolute = 0;",
         "  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size);":
-            "  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool data = false);\n"
+            "  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool data = false, bool boot = false);\n"
             "  bool isDataPartition () const { return dataPartition; }\n"
             "  IOReturn doUnmap (IOBlockStorageDeviceExtent *, UInt32, IOStorageUnmapOptions = 0) override;",
-        "*value = 512; return kIOReturnSuccess;": "*value = dataPartition ? 4096 : 512; return kIOReturnSuccess;",
-        "*value = bytes / 512 - 1;": "*value = bytes / (dataPartition ? 4096 : 512) - 1;",
+        "*value = 512; return kIOReturnSuccess;": "*value = (dataPartition || bootPartition) ? 4096 : 512; return kIOReturnSuccess;",
+        "*value = bytes / 512 - 1;": "*value = bytes / ((dataPartition || bootPartition) ? 4096 : 512) - 1;",
         'const_cast<char *> ("UFS LUN 0 userdata window, read-only")':
-            'const_cast<char *> (dataPartition ? "UFS LUN 0 unixnu-data partition" : "UFS read-only image")',
-        "reportWriteProtection (bool *value) override { *value = true;": "reportWriteProtection (bool *value) override { *value = !dataPartition;",
+            'const_cast<char *> (dataPartition ? "UFS LUN 0 unixnu-data partition" : bootPartition ? "UFS LUN 0 unixnu-boot partition" : "UFS read-only image")',
+        "reportWriteProtection (bool *value) override { *value = true;": "reportWriteProtection (bool *value) override { *value = !(dataPartition || bootPartition);",
         "doSynchronizeCache () override { return online ? kIOReturnSuccess : kIOReturnNotReady; }":
-            "doSynchronizeCache () override { return !online ? kIOReturnNotReady : dataPartition ? hostSyncCache () : kIOReturnSuccess; }",
+            "doSynchronizeCache () override { return !online ? kIOReturnNotReady : (dataPartition || bootPartition) ? hostSyncCache () : kIOReturnSuccess; }",
         "getWriteCacheState (bool *value) override { *value = false; return kIOReturnSuccess; }":
-            "getWriteCacheState (bool *value) override { *value = dataPartition; return kIOReturnSuccess; }",
+            "getWriteCacheState (bool *value) override { *value = (dataPartition || bootPartition); return kIOReturnSuccess; }",
         "bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size)":
-            "bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool data)",
-        "  strlcpy (label, name, sizeof (label));": "  dataPartition = data;\n  strlcpy (label, name, sizeof (label));",
-        "  return configureVerification ();": "  return dataPartition || configureVerification ();",
+            "bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool data, bool boot)",
+        "  strlcpy (label, name, sizeof (label));": "  dataPartition = data;\n  bootPartition = boot;\n  strlcpy (label, name, sizeof (label));",
+        "  return configureVerification ();": "  return dataPartition || bootPartition || configureVerification ();",
         "IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,\n"
         "                                           IOStorageAttributes *, IOStorageCompletion *completion)":
             "IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,\n"
             "                                           IOStorageAttributes *attributes, IOStorageCompletion *completion)",
         "  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||":
-            "  if (dataPartition) return dataIo (buffer, block, count, attributes, completion);\n  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||",
+            "  if (dataPartition) return dataIo (buffer, block, count, attributes, completion);\n  if (bootPartition) return bootIo (buffer, block, count, attributes, completion);\n  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||",
         "  if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - 4096) {\n"
         '    gRootDiagnostic.stage = "policy size overflow";\n'
         "    return false;\n"

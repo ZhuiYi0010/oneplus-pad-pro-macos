@@ -346,8 +346,8 @@ def generate_seed_entries(settings, originals=None, *, now=None):
     sys_prefs["System"] = sys_sec
     yield SYSTEM_PREFS, plistlib.dumps(sys_prefs, fmt=plistlib.FMT_XML), 0o644, 0, 0
 
-    # 在 /Applications 提供状态栏工具 PadCompanion 的可见入口替身。
-    yield PAD_COMPANION_APP_LINK, PAD_COMPANION_APP_TARGET.encode("utf-8"), SYMLINK, 0, 0
+    # NGPUADD2 内核补丁已将 Applications/PadCompanion.app 直接解包至 /Applications/PadCompanion.app，
+    # 不再在此预置指向 /private/var/ngpu/Applications/PadCompanion.app 的悬空符号链接，避免解包冲突。
 
     wifi_blob = format_wifi_profile(
         settings.get("wifi_ssid", ""),

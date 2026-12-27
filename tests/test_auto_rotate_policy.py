@@ -68,18 +68,19 @@ int main(void) {
     PadAccelReading ar;
     assert(opd2404_parse_accel_status(sample, &ar));
     assert(ar.events == 88u && ar.x_milli == -9600 && ar.y_milli == 120 && ar.z_milli == 450);
-    assert(opd2404_classify_gravity_edge(ar.x_milli, ar.y_milli, ar.z_milli) == PAD_EDGE_LEFT);
+    assert(opd2404_classify_gravity_edge(ar.x_milli, ar.y_milli, ar.z_milli) == PAD_EDGE_TOP);
 
     PadAlsReading als;
     assert(opd2404_parse_als_hid_status(sample, &als));
     assert(als.started == 1u && als.reports == 12u && als.last_mlux == 240000u);
 
-    /* 4. 平放、对角死区、防抖、冷却、磁吸键盘回 0° 与拆下 1.5s 防抖 */
+    /* 4. 平放、对角死区、防抖、冷却、磁吸键盘回 0° 与拆下 1.5s 防抖（OPD2404 实测重力轴向） */
     assert(opd2404_classify_gravity_edge(300, -200, 9800) == PAD_EDGE_NONE);
     assert(opd2404_classify_gravity_edge(6800, 6800, 500) == PAD_EDGE_NONE);
-    assert(opd2404_classify_gravity_edge(100, 9700, 200) == PAD_EDGE_TOP);
-    assert(opd2404_classify_gravity_edge(100, -9700, 200) == PAD_EDGE_BOTTOM);
-    assert(opd2404_classify_gravity_edge(9700, 100, 200) == PAD_EDGE_RIGHT);
+    assert(opd2404_classify_gravity_edge(-9700, 100, 200) == PAD_EDGE_TOP);
+    assert(opd2404_classify_gravity_edge(9700, 100, 200) == PAD_EDGE_BOTTOM);
+    assert(opd2404_classify_gravity_edge(100, 9700, 200) == PAD_EDGE_RIGHT);
+    assert(opd2404_classify_gravity_edge(100, -9700, 200) == PAD_EDGE_LEFT);
 
     PadRotateConfig cfg;
     opd2404_rotate_default_config(&cfg);
@@ -87,17 +88,17 @@ int main(void) {
     opd2404_rotate_init(&st);
     opd2404_rotate_note_shown(&st, 0);
 
-    /* 600ms 驻留防抖 */
+    /* 600ms 驻留防抖（LEFT=270°, RIGHT=90°） */
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1000ULL) == -1);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1500ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1600ULL) == 90);
-    opd2404_rotate_note_shown(&st, 90);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1600ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
 
     /* 1000ms 冷却期内不立刻反转 */
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 1700ULL) == -1);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2400ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2600ULL) == 270);
-    opd2404_rotate_note_shown(&st, 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2600ULL) == 90);
+    opd2404_rotate_note_shown(&st, 90);
 
     /* 吸上键盘强制归 0° */
     opd2404_rotate_set_cover(&st, true, &cfg, 3000ULL);
@@ -108,8 +109,8 @@ int main(void) {
     opd2404_rotate_set_cover(&st, false, &cfg, 4000ULL);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 5400ULL) == -1);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 5600ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6200ULL) == 90);
-    opd2404_rotate_note_shown(&st, 90);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6200ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
 
     /* 旋转锁开启后忽略重力变化 */
     opd2404_rotate_set_locked(&st, true);
@@ -212,7 +213,7 @@ class AutoRotatePolicyTests(unittest.TestCase):
         touch_cpp = (ROOT / "package/PadTouchHid.cpp").read_text(encoding="utf-8")
         self.assertIn("opd2404_touch_set_rotation", touch_cpp)
         pen_inc = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
-        self.assertIn("opd2404_touch_map_scaled", pen_inc)
+        self.assertIn("displayUUID", pen_inc)
         self.assertIn("panelPenTipDown", pen_inc)
         kernel_c = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
         self.assertIn("opd2404_touch_rotation", kernel_c)

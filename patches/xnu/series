@@ -39,3 +39,4 @@ opd2404-necp-signing-id.patch
 opd2404-armv9-pauth-and-cpu-ids.patch
 opd2404-dynamic-vnodes.patch
 opd2404-prune-legacy-vulkan-dylib.patch
+opd2404-macos27-app-compat.patch

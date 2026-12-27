@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 
-def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
+def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=()):
     """校验整个构建结果后再一起写入，避免失败时留下部分文件或信任项。"""
     directory = Path(directory)
     manifest = directory / "report.json"
@@ -29,26 +29,59 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
     report = json.loads(manifest.read_bytes())
     if not isinstance(report, dict) or report.get("built") is not True or not isinstance(report.get("files"), dict):
         raise ValueError(f"{directory.name} 构建报告无效")
-    expected_files = {spec.BINARY, *resources}
-    if set(report["files"].keys()) != expected_files:
-        raise ValueError(f"{directory.name} 文件清单与组件定义不匹配")
+    spec_extra_bins = getattr(spec, "EXTRA_BINARIES", {}) or {}
+    report_extra_bins = report.get("extra_binaries") or {}
+    if not isinstance(report_extra_bins, dict):
+        raise ValueError(f"{directory.name} extra_binaries 字段无效")
+    has_extra_bins = bool(report_extra_bins)
+    expected_base = {spec.BINARY, *resources}
+    actual_files = set(report["files"].keys())
+    if has_extra_bins:
+        expected_full = expected_base | set(spec_extra_bins.keys()) | set(optional_resources)
+        if not expected_base <= actual_files or not actual_files <= expected_full:
+            raise ValueError(f"{directory.name} 文件清单与组件定义不匹配")
+        if set(report_extra_bins.keys()) != set(spec_extra_bins.keys()):
+            raise ValueError(f"{directory.name} 额外签名二进制清单不匹配")
+    else:
+        allowed_files = expected_base | set(optional_resources)
+        if not expected_base <= actual_files or not actual_files <= allowed_files:
+            raise ValueError(f"{directory.name} 文件清单与组件定义不匹配")
     cdhash = report.get("cdhash")
     if not isinstance(cdhash, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", cdhash):
         raise ValueError(f"{directory.name} CDHash 无效")
     staged = {}
+    executable_paths = {spec.BINARY, *report_extra_bins.keys()}
     for name, expected in report["files"].items():
         path = directory / name
-        if (not re.fullmatch(r"[a-zA-Z0-9_.+/-]+", name) or set(name.split("/")) & {"", ".", ".."}
+        parts = name.split("/")
+        if (not re.fullmatch(r"[a-zA-Z0-9_.+/ -]+", name) or set(parts) & {"", ".", ".."}
+                or any(p.startswith(" ") or p.endswith(" ") or "  " in p for p in parts)
                 or path.is_symlink() or not path.resolve().is_relative_to(directory.resolve())):
             raise ValueError(f"无效的插件路径 {name}")
         data = path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         if expected != digest or (name == spec.BINARY and report.get("sha256") != digest):
             raise ValueError(f"{name} SHA-256 不匹配")
-        staged[name] = (0o755 if name == spec.BINARY else 0o644, data)
+        is_exec = name in executable_paths or name.startswith("bin/")
+        staged[name] = (0o755 if is_exec else 0o644, data)
     from build_pad_boot_switch import verify_macho_cdhash
     if verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT)["cdhash"] != cdhash.lower():
         raise ValueError(f"{directory.name} 签名与清单不匹配")
+    collected_cdhashes = [cdhash]
+    for bin_rel, bin_ident in spec_extra_bins.items():
+        if bin_rel not in report_extra_bins:
+            continue
+        meta = report_extra_bins[bin_rel]
+        if not isinstance(meta, dict):
+            raise ValueError(f"{directory.name} 额外签名条目格式无效: {bin_rel}")
+        extra_hash = meta.get("cdhash")
+        if not isinstance(extra_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", extra_hash):
+            raise ValueError(f"{directory.name} 额外二进制 CDHash 无效: {bin_rel}")
+        if meta.get("sha256") != report["files"].get(bin_rel):
+            raise ValueError(f"{bin_rel} SHA-256 与 extra_binaries 不匹配")
+        if verify_macho_cdhash(staged[bin_rel][1], bin_ident)["cdhash"] != extra_hash.lower():
+            raise ValueError(f"{bin_rel} 签名与清单不匹配")
+        collected_cdhashes.append(extra_hash)
     if spec.IDENT == "org.opd2404.wifi-service":
         if (set(staged) != {spec.BINARY, *resources} or
                 b"opd2404-wifi-v3-service-r2\0" not in staged[spec.BINARY][1]):
@@ -65,8 +98,9 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources):
                     or job.get("KeepAlive", False) != ({"SuccessfulExit": False} if autostart else False)):
                 raise ValueError(f"无线启动任务与首连流程不符 {path}")
     files.update(staged)
-    if not any(h.lower() == cdhash.lower() for h in extra_cdhashes):
-        extra_cdhashes.append(cdhash)
+    for h in collected_cdhashes:
+        if not any(existing.lower() == h.lower() for existing in extra_cdhashes):
+            extra_cdhashes.append(h)
     return report
 
 
@@ -77,13 +111,15 @@ def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, require
 
 def stage_companion_into_addon(files, extra_cdhashes, companion_dir, required=False):
     import build_pad_companion as companion
+    opt = tuple(getattr(companion, "OPTIONAL_RESOURCES", ()))
     return _stage_signed(files, extra_cdhashes, companion_dir, required, companion,
-                         (companion.INFO, companion.PLIST))
+                         (companion.INFO, companion.PLIST), optional_resources=opt)
 
 
 def stage_osk_into_addon(files, extra_cdhashes, osk_dir, required=False):
     import build_pad_osk as osk
-    return _stage_signed(files, extra_cdhashes, osk_dir, required, osk, (osk.PLIST,))
+    opt = tuple(getattr(osk, "TOUCH_RESOURCES", ()))
+    return _stage_signed(files, extra_cdhashes, osk_dir, required, osk, (osk.PLIST,), optional_resources=opt)
 
 
 def stage_wifi_service_into_addon(files, extra_cdhashes, wifi_service_dir, required=False):

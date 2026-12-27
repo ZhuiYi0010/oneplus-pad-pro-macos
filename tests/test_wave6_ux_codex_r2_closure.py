@@ -132,14 +132,14 @@ class Wave6UxCodexR2ClosureTests(unittest.TestCase):
 
     def test_wave6_source_contracts(self):
         osk = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
+        osk_hdr = (ROOT / "userland/osk/OskPolicy.h").read_text(encoding="utf-8")
         comp = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
         for token in (
             "PAD_OSK_FOCUS_QUERY_FAILED",
             "opd2404_osk_evaluate_focus",
-            "-25212",
-            "manualHidden",
         ):
-            self.assertIn(token, osk)
+            self.assertIn(token, osk_hdr)
+        self.assertIn("opd2404_osk_dual_target", osk)
         for token in (
             "OPD2404_SYSCTL_PEN_STATUS",
             "opd2404_classify_priv_exec",

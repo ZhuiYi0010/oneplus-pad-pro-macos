@@ -6,13 +6,17 @@
     <key>Label</key><string>org.opd2404.companion</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/private/var/ngpu/Applications/PadCompanion.app/Contents/MacOS/PadCompanion</string>
+        <string>/Applications/PadCompanion.app/Contents/MacOS/PadCompanion</string>
     </array>
-    <key>LimitLoadToSessionType</key><string>Aqua</string>
+    <key>LimitLoadToSessionType</key>
+    <array>
+        <string>Aqua</string>
+    </array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key>
     <dict>
         <key>SuccessfulExit</key><false/>
     </dict>
+    <key>ThrottleInterval</key><integer>10</integer>
 </dict>
 </plist>

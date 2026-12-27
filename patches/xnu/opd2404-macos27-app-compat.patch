@@ -1,0 +1,172 @@
+macOS 27.3 third-party app and addon unpacking compatibility:
+1. Fix native_gpu_addon_parents() to walk from index 1 instead of hardcoding
+   sizeof("/private/var/ngpu") - 1, and unlink legacy symlinks (such as a seeded
+   dangling /Applications/PadCompanion.app symlink) before creating parent dirs.
+2. Implement PERSONA_OP_PIDINFO_AUDIT_TOKEN (op 10) for libsystem_containermanager
+   and secinitd sandbox initialization.
+3. Implement F_DUPFD_CLOFORK (115) and F_SETFD/F_GETFD FD_CLOFORK semantics.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8616,12 +8616,23 @@ static int
+ native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
+ {
+ 	char parent[192];
+ 	strlcpy(parent, path, sizeof(parent));
+-	for (size_t i = sizeof("/private/var/ngpu") - 1; parent[i]; ++i) {
++	vfs_context_t kctx = vfs_context_kernel();
++	for (size_t i = 1; parent[i]; ++i) {
+ 		if (parent[i] != '/') {
+ 			continue;
+ 		}
+ 		parent[i] = 0;
++		vnode_t existing = NULLVP;
++		if (vnode_lookup(parent, VNODE_LOOKUP_NOFOLLOW, &existing, kctx) == 0) {
++			bool is_link = (vnode_vtype(existing) == VLNK);
++			vnode_put(existing);
++			if (is_link && copyout(parent, scratch + 0xc00, i + 1) == 0) {
++				struct unlink_args ureq = {.path = scratch + 0xc00};
++				int32_t ures = 0;
++				(void)unlink(p, &ureq, &ures);
++			}
++		}
+ 		struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
+ 		int32_t result = 0;
+ 		int error = copyout(parent, request.path, i + 1);
+diff --git a/bsd/sys/persona.h b/bsd/sys/persona.h
+--- a/bsd/sys/persona.h
++++ b/bsd/sys/persona.h
+@@ -87,6 +87,7 @@ _Static_assert(sizeof(struct kpersona_info) == 348, "sizeof(kpersona_info) == 34
+ #define PERSONA_OP_FIND     7
+ #define PERSONA_OP_GETPATH  8
+ #define PERSONA_OP_FIND_BY_TYPE  9
++#define PERSONA_OP_PIDINFO_AUDIT_TOKEN 10
+ 
+ #define PERSONA_MGMT_ENTITLEMENT "com.apple.private.persona-mgmt"
+ 
+diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
+--- a/bsd/kern/sys_persona.c
++++ b/bsd/kern/sys_persona.c
+@@ -396,6 +396,45 @@ kpersona_pidinfo_syscall(user_addr_t idp, user_addr_t infop)
+ 	return error;
+ }
+ 
++static int
++kpersona_pidinfo_audit_token_syscall(user_addr_t idp, user_addr_t infop)
++{
++	int error;
++	audit_token_t token;
++	proc_t proc;
++	struct persona *persona;
++	struct kpersona_info kinfo;
++
++	error = copyin(idp, &token, sizeof(token));
++	if (error) {
++		return error;
++	}
++
++	proc = proc_find_audit_token(token);
++	if (proc == PROC_NULL) {
++		return ESRCH;
++	}
++
++	if (!kauth_cred_issuser(kauth_cred_get()) && proc != current_proc()) {
++		proc_rele(proc);
++		return EPERM;
++	}
++
++	persona = proc_persona_get(proc);
++	proc_rele(proc);
++	if (!persona) {
++		return ESRCH;
++	}
++
++	kpersona_populate(&kinfo, persona);
++
++	persona_put(persona);
++
++	error = kpersona_copyout(&kinfo, infop);
++
++	return error;
++}
++
+ static int
+ kpersona_find_syscall(user_addr_t infop, user_addr_t idp, user_addr_t idlenp)
+ {
+@@ -496,6 +535,9 @@ persona(__unused proc_t p, struct persona_args *pargs, __unused int32_t *retval)
+ 	case PERSONA_OP_PIDINFO:
+ 		error = kpersona_pidinfo_syscall(idp, infop);
+ 		break;
++	case PERSONA_OP_PIDINFO_AUDIT_TOKEN:
++		error = kpersona_pidinfo_audit_token_syscall(idp, infop);
++		break;
+ 	case PERSONA_OP_FIND:
+ 	case PERSONA_OP_FIND_BY_TYPE:
+ 		error = kpersona_find_syscall(infop, idp, pargs->idlen);
+diff --git a/bsd/sys/fcntl.h b/bsd/sys/fcntl.h
+--- a/bsd/sys/fcntl.h
++++ b/bsd/sys/fcntl.h
+@@ -400,10 +400,14 @@
+ 
+ #if __DARWIN_C_LEVEL >= 200809L
+ #define F_DUPFD_CLOEXEC         67      /* mark the dup with FD_CLOEXEC */
++#define F_DUPFD_CLOFORK         115     /* mark the dup with FD_CLOFORK */
+ #endif
+ 
+ /* file descriptor flags (F_GETFD, F_SETFD) */
+ #define FD_CLOEXEC      1               /* close-on-exec flag */
++#ifndef FD_CLOFORK
++#define FD_CLOFORK      2               /* close-on-fork flag */
++#endif
+ #if PRIVATE
+ /* See fcntl_private.h for additional flags */
+ #endif
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2936,6 +2936,7 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 	switch (cmd) {
+ 	case F_DUPFD:
+ 	case F_DUPFD_CLOEXEC:
++	case F_DUPFD_CLOFORK:
+ 		if (fp_isguarded(fp, GUARD_DUP)) {
+ 			error = fp_guard_exception(p, fd, fp, kGUARD_EXC_DUP);
+ 			goto out;
+@@ -2951,16 +2952,33 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 		}
+ 		p_cred = current_cached_proc_cred(p);
+ 		error = finishdup(p, p_cred, fd, i,
+-		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC : 0, retval);
++		    cmd == F_DUPFD_CLOEXEC ? FP_CLOEXEC :
++		    (cmd == F_DUPFD_CLOFORK ? FP_CLOFORK : 0), retval);
+ 		goto out;
+ 
+ 	case F_GETFD:
+-		*retval = (fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0;
++		*retval = ((fp->fp_flags & FP_CLOEXEC) ? FD_CLOEXEC : 0) |
++		    ((fp->fp_flags & FP_CLOFORK) ? FD_CLOFORK : 0);
+ 		error = 0;
+ 		goto out;
+ 
+ 	case F_SETFD:
+ 		AUDIT_ARG(value32, (uint32_t)uap->arg);
++		if (uap->arg & FD_CLOFORK) {
++			fp->fp_flags |= FP_CLOFORK;
++		} else if (!fp->fp_guard_attrs) {
++			int dtype = FILEGLOB_DTYPE(fp->fp_glob);
++			switch (dtype) {
++			case DTYPE_KQUEUE:
++			case DTYPE_NETPOLICY:
++			case DTYPE_CHANNEL:
++			case DTYPE_NEXUS:
++				break;
++			default:
++				fp->fp_flags &= ~FP_CLOFORK;
++				break;
++			}
++		}
+ 		if (uap->arg & FD_CLOEXEC) {
+ 			fp->fp_flags |= FP_CLOEXEC;
+ 			error = 0;
+

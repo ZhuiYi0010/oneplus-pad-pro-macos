@@ -113,11 +113,11 @@ boot-uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
 apfs-preboot-uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
 
 [adt.root.string]
-model = "OPD2404"
-target-type = "caihong"
-target-sub-type = "OP5D77L1"
-compatible = "oneplus,opd2404"
-manufacturer = "OnePlus"
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+manufacturer = "Apple Inc."
 
 [adt.product.string]
 product-name = "OnePlus Pad Pro"

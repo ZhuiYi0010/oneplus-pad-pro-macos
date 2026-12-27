@@ -223,9 +223,37 @@ class PadTouchDigitizer : public IOHIDDevice {
         native_touch_hid_reports = native_touch_hid_reports + 1;
     }
 
+    void syncDisplayUuid() {
+        char uuid[37]{};
+        if (!opd2404_builtin_display_uuid(uuid) || !uuid[0]) return;
+        OSString *cur = OSDynamicCast(OSString, getProperty("displayUUID"));
+        if (!cur || strcmp(cur->getCStringNoCopy(), uuid) != 0) {
+            setProperty("displayUUID", uuid);
+        }
+        if (OSIterator *kids = getChildIterator(gIOServicePlane)) {
+            while (auto *child = OSDynamicCast(IOService, kids->getNextObject())) {
+                OSString *c = OSDynamicCast(OSString, child->getProperty("displayUUID"));
+                if (!c || strcmp(c->getCStringNoCopy(), uuid) != 0) {
+                    child->setProperty("displayUUID", uuid);
+                }
+                if (OSIterator *grands = child->getChildIterator(gIOServicePlane)) {
+                    while (auto *g = OSDynamicCast(IOService, grands->getNextObject())) {
+                        OSString *gc = OSDynamicCast(OSString, g->getProperty("displayUUID"));
+                        if (!gc || strcmp(gc->getCStringNoCopy(), uuid) != 0) {
+                            g->setProperty("displayUUID", uuid);
+                        }
+                    }
+                    grands->release();
+                }
+            }
+            kids->release();
+        }
+    }
+
     static void tick(OSObject *owner, IOTimerEventSource *source) {
         auto *self = OSDynamicCast(PadTouchDigitizer, owner);
         if (!self) return;
+        self->syncDisplayUuid();
         native_hid_live_checkpoint(self);
         source->setTimeoutMS(1000);
     }

@@ -31,6 +31,10 @@ param(
     [string]$AccountUser = "",
     [string]$AccountPassword = "",
     [switch]$NoAutoLogin,
+    [string]$MacosHost = "",
+    [string]$MacosUser = "pad",
+    [int]$MacosPort = 22,
+    [switch]$Reboot,
     [switch]$DryRun,
     [switch]$Yes,
     [switch]$Help
@@ -63,6 +67,10 @@ function Show-Usage {
     Write-Host "  -AccountUser <名称>  首次安装预置的 macOS 管理员用户名（默认 pad）"
     Write-Host "  -AccountPassword <密> 首次安装预置的 macOS 管理员密码（默认 oneplus）"
     Write-Host "  -NoAutoLogin         关闭首次开机自动登录，改为在登录界面使用屏幕软键盘输入密码"
+    Write-Host "  -MacosHost <IP>      免退回 Android：搭配 -Action upgrade 通过局域网 SSH 直推升级运行中的 macOS"
+    Write-Host "  -MacosUser <名称>    搭配 -MacosHost 使用的平板 SSH 用户名（默认 pad）"
+    Write-Host "  -MacosPort <端口>    搭配 -MacosHost 使用的平板 SSH 端口（默认 22）"
+    Write-Host "  -Reboot              搭配 -MacosHost 升级完成后自动重启平板"
     Write-Host "  -DryRun              仅检查设备并预览执行步骤，不重启也不写入存储"
     Write-Host "  -Yes                 预览后直接执行，跳过交互确认"
 }
@@ -344,6 +352,20 @@ if ($effectiveProxy) {
 if ($Action -eq "status") {
     $argsList = @($py.Prefix + @($PadInstall, "status"))
     if ($Serial) { $argsList += @("--serial", $Serial) }
+    & $py.Exe @argsList
+    exit $LASTEXITCODE
+}
+
+if ($Action -eq "upgrade" -and $MacosHost) {
+    $argsList = @($py.Prefix + @($PadInstall, "push-macos", "--host", $MacosHost, "--user", $MacosUser, "--port", [string]$MacosPort))
+    if ($effectiveProxy) { $argsList += @("--proxy", $effectiveProxy) }
+    if ($Ipsw)           { $argsList += @("--ipsw", $Ipsw) }
+    if ($ReleaseBase)    { $argsList += @("--release-base", $ReleaseBase) }
+    if ($Version)        { $argsList += @("--version", $Version) }
+    if ($CacheDir)       { $argsList += @("--cache-dir", $CacheDir) }
+    if ($Reboot)         { $argsList += "--reboot" }
+    if ($DryRun)         { $argsList += "--dry-run" }
+    if ($Yes)            { $argsList += "--yes" }
     & $py.Exe @argsList
     exit $LASTEXITCODE
 }

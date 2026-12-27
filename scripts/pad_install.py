@@ -624,7 +624,11 @@ def _try_recover_idle_ram_installer(explicit_serial: str | None) -> str | None:
     return None
 
 
-def preflight_bootstrap(args, *, adb=subprocess.run, fastboot=subprocess.run):
+def preflight_bootstrap(args, *, adb=None, fastboot=None):
+    if adb is None:
+        adb = subprocess.run
+    if fastboot is None:
+        fastboot = subprocess.run
     allow_recover = not bool(getattr(args, "dry_run", False))
     serial = pad_device_identity.resolve_serial(explicit=args.serial, autodetect=False)
     if not serial:
@@ -2151,8 +2155,12 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
         _log("  -> 内存安装镜像已发送，平板正在引导启动。")
 
 
-def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subprocess.run,
+def execute_bootstrap(args, plan=None, *, adb=None, fastboot=None,
                       transport_factory=usb_transport.open_tablet_transport, confirm=input):
+    if adb is None:
+        adb = subprocess.run
+    if fastboot is None:
+        fastboot = subprocess.run
     if plan is None:
         plan = plan_bootstrap(args, preflight_bootstrap(args, adb=adb, fastboot=fastboot))
     info = plan["info"]
@@ -2484,6 +2492,285 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
     return plan
 
 
+def _validate_ssh_target(host: str, user: str, port: int) -> tuple[str, str, int]:
+    host_clean = (host or "").strip()
+    user_clean = (user or "").strip()
+    if not host_clean or len(host_clean) > 253 or not re.fullmatch(r"[A-Za-z0-9._:\-]+", host_clean) or host_clean.startswith("-"):
+        raise ValueError(f"无效的平板主机名或 IP: {host!r}")
+    if not user_clean or len(user_clean) > 64 or not re.fullmatch(r"[A-Za-z0-9._\-]+", user_clean) or user_clean.startswith("-"):
+        raise ValueError(f"无效的 SSH 用户名: {user!r}")
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise ValueError(f"无效的 SSH 端口号: {port!r}")
+    return host_clean, user_clean, port
+
+
+_REMOTE_MOUNT_UNIXNU_SH = r"""
+set -eu
+find_boot_dev() {
+  for dev in $(/usr/sbin/diskutil list | awk '/DOS_FAT_32|UNIXNUPAD|unixnu-boot|EFI/ {print $NF}'); do
+    case "$dev" in
+      disk*)
+        mnt=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point:/ {print $2}')
+        mounted_here=0
+        if [ -z "$mnt" ]; then
+          /usr/sbin/diskutil mount "$dev" >/dev/null 2>&1 || continue
+          mounted_here=1
+          mnt=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point:/ {print $2}')
+        fi
+        if [ -n "$mnt" ] && [ -f "$mnt/EFI/UniXNU/Payloads/kernel.macho.adt" ]; then
+          printf '%s\t%s\t%s\n' "$dev" "$mnt" "$mounted_here"
+          return 0
+        fi
+        if [ "$mounted_here" = "1" ]; then
+          /usr/sbin/diskutil unmount "$dev" >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+  done
+  return 1
+}
+"""
+
+
+def execute_push_macos(args) -> dict:
+    """电脑端直推运行中的平板 macOS 升级（通过 SSH/SCP，零平板 Python 依赖，免退回 Android）。"""
+    import shlex
+    from installer import macos_online_update
+
+    host_clean, user_clean, port = _validate_ssh_target(args.host, args.user, args.port)
+    cache_root = Path(args.cache_dir).expanduser().resolve()
+    payload_dir = Path(args.payload_dir).expanduser().resolve() if getattr(args, "payload_dir", None) else None
+
+    if payload_dir is not None:
+        version = "local-payload"
+        rel_dir = payload_dir
+    else:
+        version = (
+            prebuilt._version(args.version)
+            if args.version
+            else (
+                prebuilt.verify_release_dir(Path(args.release_dir), audit=False)["version"]
+                if args.release_dir
+                else prebuilt._version(None)
+            )
+        )
+        rel_dir = Path(args.release_dir).expanduser().resolve() if args.release_dir else (cache_root / f"v{version}" / "release")
+
+    plan = {
+        "host": host_clean,
+        "user": user_clean,
+        "port": port,
+        "version": version,
+        "release_dir": str(rel_dir),
+        "payload_dir": str(payload_dir) if payload_dir else None,
+        "reboot": bool(args.reboot),
+        "dry_run": bool(args.dry_run),
+    }
+    if args.dry_run:
+        _log(f"[预览] 将向运行中的 macOS（{user_clean}@{host_clean}:{port}）直推升级 {version}")
+        if payload_dir is not None:
+            _log(f"  1. 校验本地已组装载荷目录 ({payload_dir})")
+        else:
+            _log("  1. 在电脑端校验或下载 boot / kernel / userland 发布包与明文 KernelCache")
+            _log("  2. 通过 SSH 从平板拉回本机旧 ADT / 固件 / TrustCache / vroot 并在电脑端完成预链接组装")
+        _log("  3. 通过 SCP 上传新版 EFI/UniXNU 载荷并由平板原生 diskutil/shasum 备份 EFI/PREV 后原子替换")
+        return plan
+
+    ssh_bin = shutil.which("ssh")
+    scp_bin = shutil.which("scp")
+    if not ssh_bin or not scp_bin:
+        raise RuntimeError("未检测到系统 ssh 或 scp 命令，无法执行局域网直推升级")
+
+    remote_dir = f"/var/tmp/opd2404-push-{uuid4().hex[:12]}"
+    remote_target = f"{user_clean}@{host_clean}"
+    ssh_base = [ssh_bin, "-p", str(port)]
+    scp_base = [scp_bin, "-P", str(port)]
+
+    with tempfile.TemporaryDirectory(prefix="opd2404-push-") as tmp_str:
+        stage = Path(tmp_str)
+        push_files: dict[str, Path] = {}
+
+        if payload_dir is not None:
+            _log(f"[1/3] 正在校验本地已组装载荷目录 ({payload_dir})...")
+            required_names = (
+                "unixnu.toml",
+                "kernel.macho",
+                "kernel.macho.gpuaddon",
+                "kernel.macho.trustcache",
+                "kernel.macho.adt",
+            )
+            for name in required_names:
+                cand = payload_dir / name
+                if not cand.is_file():
+                    cand = payload_dir / "Payloads" / name
+                if not cand.is_file():
+                    raise ValueError(f"本地载荷目录缺少必需文件: {name}")
+                push_files[name] = cand
+            vroot_cand = payload_dir / "kernel.macho.vroot"
+            if not vroot_cand.is_file():
+                vroot_cand = payload_dir / "Payloads" / "kernel.macho.vroot"
+            if vroot_cand.is_file():
+                push_files["kernel.macho.vroot"] = vroot_cand
+        else:
+            if args.release_dir:
+                _log(f"[1/4] 正在校验本地发布目录 ({rel_dir})...")
+                prebuilt.verify_release_dir(rel_dir, audit=True)
+            else:
+                _log(f"[1/4] 正在电脑端下载并校验 v{version} 发布包...")
+                prebuilt.download_release(
+                    rel_dir,
+                    version=version,
+                    release_base=args.release_base,
+                    assets=["boot", "kernel", "userland"],
+                    proxy=args.proxy,
+                )
+                prebuilt.verify_release_dir(rel_dir, audit=True)
+
+            _log("[2/4] 正在电脑端准备明文 KernelCache 并从平板拉取旧引导本机资产...")
+            kc_file = macos_online_update.ensure_decompressed_kernelcache(
+                cache_root / "apple",
+                explicit_path=args.kernelcache,
+                ipsw=args.ipsw,
+                proxy=args.proxy,
+            )
+            pull_dir = stage / "prev-esp" / "EFI" / "UniXNU" / "Payloads"
+            pull_dir.mkdir(parents=True)
+            pull_script = (
+                _REMOTE_MOUNT_UNIXNU_SH
+                + f"\nmkdir -p {shlex.quote(remote_dir + '/pull')}\n"
+                + "IFS=$(printf '\\t') read -r DEV MNT DID_MNT <<EOF\n$(find_boot_dev)\nEOF\n"
+                + "for f in kernel.macho.adt kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.vroot; do\n"
+                + f"  cp \"$MNT/EFI/UniXNU/Payloads/$f\" {shlex.quote(remote_dir + '/pull')}/\"$f\"\n"
+                + "done\n"
+                + "if [ \"$DID_MNT\" = \"1\" ]; then /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true; fi\n"
+            )
+            subprocess.run([*ssh_base, remote_target, "sh -s"], input=pull_script, text=True, check=True)
+            try:
+                for fname in ("kernel.macho.adt", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
+                    subprocess.run(
+                        [*scp_base, f"{remote_target}:{remote_dir}/pull/{fname}", str(pull_dir / fname)],
+                        check=True,
+                    )
+            finally:
+                subprocess.run([*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"], check=False)
+
+            _log("[3/4] 正在电脑端预链接新版内核并组装本机专属引导载荷...")
+            macos_online_update.perform_online_update(
+                release_dir=rel_dir,
+                esp_dir=stage / "prev-esp",
+                kernelcache_path=kc_file,
+                cache_dir=cache_root / "online-stage",
+                dry_run=False,
+            )
+            built_root = stage / "prev-esp" / "EFI" / "UniXNU"
+            push_files["unixnu.toml"] = built_root / "unixnu.toml"
+            for name in ("kernel.macho", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.adt", "kernel.macho.vroot"):
+                push_files[name] = built_root / "Payloads" / name
+
+        # 生成校验清单与平板端零 Python 依赖的原子提交脚本
+        upload_dir = stage / "upload"
+        upload_dir.mkdir()
+        sha_lines: list[str] = []
+        for name, src in sorted(push_files.items()):
+            dst = upload_dir / name
+            shutil.copyfile(src, dst)
+            sha_lines.append(f"{file_sha256(dst)}  {name}")
+        (upload_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+
+        apply_sh = (
+            _REMOTE_MOUNT_UNIXNU_SH
+            + f"""
+UP={shlex.quote(remote_dir + '/upload')}
+(cd "$UP" && /usr/bin/shasum -a 256 -c SHA256SUMS)
+INFO=$(find_boot_dev)
+DEV=$(printf '%s' "$INFO" | cut -f1)
+MNT=$(printf '%s' "$INFO" | cut -f2)
+DID_MNT=$(printf '%s' "$INFO" | cut -f3)
+cleanup() {{
+  if [ "$DID_MNT" = "1" ]; then
+    /usr/sbin/diskutil unmount "$DEV" >/dev/null 2>&1 || true
+  fi
+}}
+trap cleanup EXIT
+
+NEW_DIR="$MNT/EFI/.UniXNU.new.$$"
+rm -rf "$NEW_DIR"
+mkdir -p "$NEW_DIR/Payloads"
+cp -p "$MNT/EFI/UniXNU/Payloads/kernel.macho.vroot" "$NEW_DIR/Payloads/kernel.macho.vroot"
+cp "$UP/unixnu.toml" "$NEW_DIR/unixnu.toml"
+for f in kernel.macho kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.adt kernel.macho.vroot; do
+  if [ -f "$UP/$f" ]; then
+    cp "$UP/$f" "$NEW_DIR/Payloads/$f"
+  fi
+done
+if [ -d "$MNT/EFI/UniXNU/Resources" ]; then
+  cp -R "$MNT/EFI/UniXNU/Resources" "$NEW_DIR/Resources"
+fi
+if [ -d "$MNT/EFI/BOOT" ]; then
+  :
+fi
+mkdir -p "$MNT/EFI/PREV"
+rm -rf "$MNT/EFI/PREV/UniXNU"
+mv "$MNT/EFI/UniXNU" "$MNT/EFI/PREV/UniXNU"
+mv "$NEW_DIR" "$MNT/EFI/UniXNU"
+/bin/sync
+if [ -x /private/var/ngpu/bin/boot-switch ]; then
+  /private/var/ngpu/bin/boot-switch clear-attempts >/dev/null 2>&1 || true
+fi
+echo "OPD2404_PUSH_MACOS_OK"
+"""
+        )
+        apply_path = stage / "apply.sh"
+        apply_path.write_text(apply_sh, encoding="utf-8", newline="\n")
+
+        _log(f"正在通过 SCP 上传新版引导载荷至平板 {remote_target}:{remote_dir} ...")
+        subprocess.run([*ssh_base, remote_target, f"mkdir -p {shlex.quote(remote_dir)}"], check=True)
+        try:
+            subprocess.run(
+                [*scp_base, "-r", str(upload_dir), str(apply_path), f"{remote_target}:{remote_dir}/"],
+                check=True,
+            )
+            _log("正在平板端校验 SHA-256、备份 EFI/PREV 并原子替换 EFI/UniXNU（若提示密码请输入平板 macOS 管理员密码）...")
+            remote_cmd = f"sudo /bin/sh {shlex.quote(remote_dir + '/apply.sh')}"
+            if args.reboot:
+                remote_cmd += " && sudo /sbin/shutdown -r now"
+            subprocess.run([*ssh_base, "-t", remote_target, remote_cmd], check=True)
+        finally:
+            subprocess.run(
+                [*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"],
+                check=False,
+            )
+
+    _log("局域网直推 macOS 在线升级已完成！")
+    return plan
+
+
+def execute_logs_macos(args) -> dict:
+    """通过 SSH 一键采集运行中平板 macOS 的系统日志与硬件遥测状态。"""
+    import shlex
+
+    host_clean, user_clean, port = _validate_ssh_target(args.host, args.user, args.port)
+    minutes = max(1, min(int(args.minutes), 180))
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        raise RuntimeError("未检测到系统 ssh 命令，无法读取平板 macOS 日志")
+
+    predicate = args.predicate or (
+        'process == "PadCompanion" OR process == "pad-osk" OR process == "PadTouchKeyboard" '
+        'OR process == "pad-rotated" OR process == "akd" OR process == "storeaccountd" '
+        'OR subsystem == "com.apple.syspolicy" OR eventMessage CONTAINS "opd2404"'
+    )
+    remote_parts = []
+    if args.sysctl:
+        remote_parts.append("sysctl -a 2>/dev/null | grep -E '^(hw\\.opd2404_|kern\\.osversion|hw\\.model)' || true")
+    remote_parts.append(
+        f"/usr/bin/log show --last {minutes}m --style compact --predicate {shlex.quote(predicate)} | tail -n {int(args.lines)}"
+    )
+    remote_cmd = " ; echo '=== MACOS LOGS ===' ; ".join(remote_parts)
+    subprocess.run([ssh_bin, "-p", str(port), f"{user_clean}@{host_clean}", remote_cmd], check=True)
+    return {"host": host_clean, "user": user_clean, "port": port, "minutes": minutes}
+
+
 def parser():
     root = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     root.add_argument("--serial", help="USB 序列号")
@@ -2496,6 +2783,29 @@ def parser():
         return sub
 
     _bootstrap_options(command("bootstrap", "临时启动平板安装器"))
+    push_mac = command("push-macos", "通过局域网 SSH 直推升级运行中的平板 macOS（免退回 Android）")
+    push_mac.add_argument("--host", required=True, help="平板 macOS 的局域网 IP 或主机名")
+    push_mac.add_argument("--user", default="pad", help="平板 macOS SSH 登录用户名（默认 pad）")
+    push_mac.add_argument("--port", type=int, default=22, help="SSH 端口（默认 22）")
+    push_mac.add_argument("--version", help="目标发布版本号")
+    push_mac.add_argument("--release-dir", type=Path, help="使用已校验的本地发布目录")
+    push_mac.add_argument("--payload-dir", type=Path, help="直接推送已组装的本地引导载荷目录（kernel.macho/gpuaddon/trustcache/adt/unixnu.toml）")
+    push_mac.add_argument("--release-base", default=prebuilt.DEFAULT_RELEASE_BASE, help="发布包基址")
+    push_mac.add_argument("--kernelcache", type=Path, help="显式指定本地 KernelCache 文件")
+    push_mac.add_argument("--ipsw", default=layout.BOARD["ipsw"]["url"], help="IPSW URL 或本地文件路径")
+    push_mac.add_argument("--proxy", help="电脑端下载代理")
+    push_mac.add_argument("--cache-dir", type=Path, default=Path(".cache/pad-installer"), help="本地缓存目录")
+    push_mac.add_argument("--reboot", action="store_true", help="升级完成后自动重启平板")
+    push_mac.add_argument("--dry-run", action="store_true", help="仅校验参数并预览，不连接平板")
+    push_mac.add_argument("--yes", action="store_true", help="跳过确认直接执行")
+    logs_mac = command("logs-macos", "通过局域网 SSH 一键采集运行中平板 macOS 的实时日志与硬件状态")
+    logs_mac.add_argument("--host", required=True, help="平板 macOS 的局域网 IP 或主机名")
+    logs_mac.add_argument("--user", default="pad", help="平板 macOS SSH 登录用户名（默认 pad）")
+    logs_mac.add_argument("--port", type=int, default=22, help="SSH 端口（默认 22）")
+    logs_mac.add_argument("--minutes", type=int, default=10, help="回溯最近多少分钟日志（默认 10）")
+    logs_mac.add_argument("--lines", type=int, default=200, help="最多输出日志行数（默认 200）")
+    logs_mac.add_argument("--predicate", help="自定义 log show --predicate 过滤条件")
+    logs_mac.add_argument("--sysctl", action="store_true", default=True, help="同时采集 hw.opd2404_* 硬件遥测状态")
     undo = command("export-undo", "通过 USB 导出挂起事务的升级备份，核实后解除备份保留限制")
     dest = undo.add_mutually_exclusive_group(required=True)
     dest.add_argument("directory", type=Path, nargs="?", help="备份目录，可继续相同事务")
@@ -2558,6 +2868,12 @@ def main(argv=None):
     try:
         if args.command == "bootstrap":
             execute_bootstrap(args)
+            return 0
+        if args.command == "push-macos":
+            execute_push_macos(args)
+            return 0
+        if args.command == "logs-macos":
+            execute_logs_macos(args)
             return 0
         if args.command == "export-undo":
             if not args.serial:

@@ -1021,9 +1021,8 @@ def main():
                 obj = namespace["OUT"] / (stem + ".o")
                 namespace["compile_c"](shared_power / (stem + ".c"), obj)
                 provider_objects.append(obj)
-            # Synced AppleKeyStoreState (PR #5-#9: pure-integer software keybag, passcode policy,
-            # macOS 27.3 sel 3/6/15/31/34/42/43/74/76/78/84/85/88/94/107/139/142 + DER SEQUENCE)
-            # with OPD2404 opd2404_aks_stats telemetry and sel 100/102/103/40 compat hooks.
+            # 完整软件 AppleKeyStore（PadKeyStoreStandIn.cpp）：提供每用户 UID>=500 Data Protection Keychain
+            # keybag、akd/secd Selector 43 (P-256/P-384/Kyber/ML-KEM) 及软件 SecureToken，打通 App Store/iCloud。
             ks_pkg = DEVICE / "package/keystore"
             ks_dir = TREE / "build/apple-key-store-state"
             ks_dir.mkdir(parents=True, exist_ok=True)
@@ -1031,82 +1030,9 @@ def main():
                 (ks_dir / hdr.name).write_bytes(hdr.read_bytes())
             keystore_probe = namespace["OUT"] / "KeyStoreProbe.o"
             namespace["compile_cpp"](ks_pkg / "PadKeyStoreProbe.cpp", keystore_probe, ("-I", str(ks_dir)))
-            ks_src = (ks_pkg / "NativeKeyStoreEvents.cpp").read_text()
-            ks_noop_old = "        case 0: case 4: case 5: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:"
-            ks_gen_old = (
-                "        case kSelGeneration:\n"
-                "            if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) { rc = kIOReturnBadArgument; break; }\n"
-                "            args->scalarOutput[0] = 0;\n"
-                "            rc = kIOReturnSuccess;\n"
-                "            break;"
-            )
-            ks_cfg_end = "            rc = writeOutput(args, der, n);\n            break;\n        }\n        case kSelGeneration:"
-            ks_call_old = "        native_aks_call(selector, (int32_t)rc);"
-            if (ks_src.count(ks_noop_old) != 1 or ks_src.count(ks_gen_old) != 1 or
-                    ks_src.count(ks_cfg_end) != 1 or ks_src.count(ks_call_old) != 1):
-                raise SystemExit("Review the synced AppleKeyStoreState PR #5-#9 patch anchors")
-            ks_src = '#include <stdint.h>\nextern "C" uint64_t opd2404_aks_stats[6];\n' + ks_src
-            ks_src = ks_src.replace(
-                ks_noop_old,
-                "        case 0: case 4: case 5: case 12: case 13: case 26: case 27: case 55: case 101: case kSelCacheFlow:\n"
-                "            args->scalarOutputCount = 0;\n"
-                "            rc = kIOReturnSuccess;\n"
-                "            break;\n"
-                "        case 100:\n"
-                "            args->scalarOutputCount = 0;\n"
-                "            rc = kIOReturnSuccess;\n"
-                "            __atomic_fetch_add(&opd2404_aks_stats[1], 1ULL, __ATOMIC_RELAXED);\n"
-                "            break;\n"
-                "        case 102:\n"
-                "            __atomic_store_n(&opd2404_aks_stats[4], 1ULL, __ATOMIC_RELEASE);\n"
-                "            args->scalarOutputCount = 0;\n"
-                "            rc = kIOReturnSuccess;\n"
-                "            __atomic_fetch_add(&opd2404_aks_stats[1], 1ULL, __ATOMIC_RELAXED);\n"
-                "            break;\n"
-                "        case 103:\n"
-                "            if (args->scalarOutputCount < 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }\n"
-                "            args->scalarOutput[0] = __atomic_load_n(&opd2404_aks_stats[4], __ATOMIC_ACQUIRE);\n"
-                "            args->scalarOutputCount = 1;\n"
-                "            rc = kIOReturnSuccess;\n"
-                "            __atomic_fetch_add(&opd2404_aks_stats[1], 1ULL, __ATOMIC_RELAXED);\n"
-                "            break;\n"
-                "        case 0xffffffffu:",
-                1,
-            )
-            ks_src = ks_src.replace(
-                ks_cfg_end,
-                "            rc = writeOutput(args, der, n);\n"
-                "            if (rc == kIOReturnSuccess) __atomic_fetch_add(&opd2404_aks_stats[5], 1ULL, __ATOMIC_RELAXED);\n"
-                "            break;\n"
-                "        }\n"
-                "        case kSelGeneration:",
-                1,
-            )
-            ks_src = ks_src.replace(
-                ks_gen_old,
-                "        case kSelGeneration:\n"
-                "            if (args->scalarOutputCount >= 1) {\n"
-                "                if (!args->scalarOutput) { rc = kIOReturnBadArgument; break; }\n"
-                "                args->scalarOutput[0] = 0;\n"
-                "                args->scalarOutputCount = 1;\n"
-                "            }\n"
-                "            if (args->scalarInputCount != 2) __atomic_fetch_add(&opd2404_aks_stats[1], 1ULL, __ATOMIC_RELAXED);\n"
-                "            rc = kIOReturnSuccess;\n"
-                "            break;",
-                1,
-            )
-            ks_src = ks_src.replace(
-                ks_call_old,
-                "        __atomic_fetch_add(&opd2404_aks_stats[0], 1ULL, __ATOMIC_RELAXED);\n"
-                "        if (rc == kAksUnsupported) {\n"
-                "            __atomic_fetch_add(&opd2404_aks_stats[2], 1ULL, __ATOMIC_RELAXED);\n"
-                "            __atomic_store_n(&opd2404_aks_stats[3], static_cast<uint64_t>(selector), __ATOMIC_RELAXED);\n"
-                "        }\n"
-                "        native_aks_call(selector, (int32_t)rc);",
-                1,
-            )
+            standin_src = ks_pkg / "PadKeyStoreStandIn.cpp"
             ks_view = ks_dir / "NativeKeyStoreEvents.cpp"
-            ks_view.write_text(ks_src)
+            ks_view.write_bytes(standin_src.read_bytes())
             ks_compile = TREE / "scripts/build-pad-keystore-component.py"
             ks_compile.write_text(compile_source.replace(source_line, f"source = Path({str(ks_view)!r})"))
             subprocess.run([sys.executable, ks_compile, "NativeKeyStoreEvents"], check=True)
@@ -1114,7 +1040,48 @@ def main():
             subprocess.run(["llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
                             "--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
                             ks_dir / "NativeKeyStoreEvents.o", ks_late], check=True)
-            provider_objects.extend([keystore_probe, ks_late])
+            # 绑定 Apple 预链接 com.apple.kec.corecrypto 中的后量子 cckem_*（Kyber / ML-KEM）API
+            cc_image = Image(cache, root.entries["com.apple.kec.corecrypto"][1])
+            cc_symbols = {n: addr for addr, names in cc_image.symbols().items() for n in names}
+            cckem_needed = (
+                "_cckem_decapsulate",
+                "_cckem_encapsulate",
+                "_cckem_encapsulated_key_nbytes_info",
+                "_cckem_export_privkey",
+                "_cckem_export_pubkey",
+                "_cckem_full_ctx_init",
+                "_cckem_generate_key",
+                "_cckem_import_privkey",
+                "_cckem_import_pubkey",
+                "_cckem_kyber1024",
+                "_cckem_kyber768",
+                "_cckem_mlkem1024",
+                "_cckem_mlkem768",
+                "_cckem_privkey_nbytes_info",
+                "_cckem_pub_ctx_init",
+                "_cckem_pubkey_nbytes_info",
+                "_cckem_public_ctx",
+                "_cckem_shared_key_nbytes_info",
+                "_cckem_sizeof_full_ctx",
+                "_cckem_sizeof_pub_ctx",
+            )
+            missing_cckem = [n for n in cckem_needed if n not in cc_symbols]
+            if missing_cckem:
+                raise SystemExit("Unbound corecrypto KEM imports: " + ", ".join(missing_cckem))
+            cckem_text, cckem_addrs = ".text\n.p2align 2\n", ""
+            for sym_name in cckem_needed:
+                va = cc_symbols[sym_name] + namespace["slide"]
+                cckem_addrs += f".globl {sym_name}.original\n.set {sym_name}.original, {va:#x}\n"
+                cckem_text += f".globl {sym_name}\n{sym_name}:\n bti c\n b {sym_name}.original\n"
+            (ks_dir / "cckem-bindings.S").write_text(cckem_text)
+            (ks_dir / "cckem-addresses.S").write_text(cckem_addrs)
+            for stem in ("cckem-bindings", "cckem-addresses"):
+                subprocess.run(
+                    ["xcrun", "clang", "-target", namespace["TRIPLE"], "-isysroot", namespace["sdk"],
+                     "-c", ks_dir / (stem + ".S"), "-o", ks_dir / (stem + ".o")],
+                    check=True,
+                )
+            provider_objects.extend([keystore_probe, ks_late, ks_dir / "cckem-bindings.o", ks_dir / "cckem-addresses.o"])
             # Reuse the matching macOS SoftwareAES ABI with board-specific NativeAES.cpp (FairPlay UID0 + AES-ECB).
             object_readers = reference_source.index("def object_symbols(")
             object_end = reference_source.index("# The keyboard cover's HID device", object_readers)

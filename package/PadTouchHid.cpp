@@ -302,20 +302,30 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&lastValidFrame, now, __ATOMIC_RELAXED);
     const uint32_t rot = opd2404_touch_rot_latch(&touchRot, (!pointerId && !native_touch_count) ? 1 : 0);
+    int pxs[10], pys[10];
+    for (unsigned i = 0; i < count; ++i) {
+        pxs[i] = xs[i];
+        pys[i] = ys[i];
+    }
+    /*
+     * PadTouchDigitizer 已声明 Built-In + DisplayIntegrated + displayUUID，macOS 27 WindowServer/BackBoard
+     * 会根据当前屏幕旋转角自动旋转 Direct Touch 坐标；因此原生触控数组 xs/ys 必须保持 0° 横屏面板基准，
+     * 严禁二次软件旋转。仅对未绑定 displayUUID 的可选传统鼠标指针模式（pxs/pys）执行软件旋转。
+     */
     if (rot != 0u) {
         for (unsigned i = 0; i < count; ++i) {
             uint32_t rx = 0u, ry = 0u;
-            opd2404_touch_map_scaled(rot, xs[i], ys[i], OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H,
+            opd2404_touch_map_scaled(rot, pxs[i], pys[i], OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H,
                                      29999u, 21199u, &rx, &ry);
-            xs[i] = static_cast<int>(rx);
-            ys[i] = static_cast<int>(ry);
+            pxs[i] = static_cast<int>(rx);
+            pys[i] = static_cast<int>(ry);
         }
     }
     if (count) {
         __atomic_store_n(&lastContact, now, __ATOMIC_RELAXED);
         if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 0);
     }
-    trackPointer(count, ids, xs, ys, now);
+    trackPointer(count, ids, pxs, pys, now);
     if (!count && !native_touch_count) return;
     // Some panel modes repeat an unchanged multitouch report at scan rate.
     // Preserve every ID/position transition and continue reporting a held

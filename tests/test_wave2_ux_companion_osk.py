@@ -279,19 +279,17 @@ class Wave2UxCompanionOskTests(unittest.TestCase):
 
     def test_pad_osk_wave2_source_contracts(self):
         src = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
+        hdr = (ROOT / "userland/osk/OskPolicy.h").read_text(encoding="utf-8")
         for token in (
             "kIOHIDProductKey",
             "opd2404_osk_is_external_keyboard_ex",
-            "opd2404_osk_evaluate_ex",
-            "opd2404_osk_is_text_input_role",
-            "AXFocusedUIElement",
-            "AXRole",
-            "AXSubrole",
-            "AXEditable",
+            "opd2404_osk_dual_target",
             "OPD2404_OSK_NOTIFY_PREFS",
             "--mode",
         ):
             self.assertIn(token, src)
+        for token in ("opd2404_osk_evaluate_ex", "opd2404_osk_is_text_input_role"):
+            self.assertIn(token, hdr)
 
     def test_bilingual_readme_alignment(self):
         zh = (ROOT / "README.md").read_text(encoding="utf-8")

@@ -1403,6 +1403,17 @@ def _visible_source_labels(labels: Path, slot: str) -> list[str]:
 
 
 WIFI_FIRMWARE = ("amss.bin", "m3.bin", "board.bin", "regdb.bin")
+OPTIONAL_WIFI_FIRMWARE = ("board-2.bin",)
+ATH12K_BOARD_MAGIC = b"QCA-ATH12K-BOARD\x00"
+ATH12K_BOARD_HEADER_LEN = 20
+ATH12K_BD_IE_BOARD = 0
+ATH12K_BD_IE_REGDB = 1
+ATH12K_BD_SUB_NAME = 0
+ATH12K_BD_SUB_DATA = 1
+WCN7850_FALLBACK_BDF_NAME = (
+    "bus=pci,vendor=17cb,device=1107,subsystem-vendor=17cb,"
+    "subsystem-device=1107,qmi-chip-id=2,qmi-board-id=255"
+)
 
 
 WIFI_SOURCES = {
@@ -1412,6 +1423,75 @@ WIFI_SOURCES = {
     "regdb.bin": (None, ("regdb.bin",)),
 }
 WIFI_MAX_BYTES = 32 << 20
+
+
+def parse_ath12k_board2(data: bytes) -> tuple[dict[str, bytes], dict[str, bytes]]:
+    """解析上游 QCA-ATH12K-BOARD (board-2.bin) 容器，返回 (boards, regdbs) 映射。"""
+    if not (64 <= len(data) <= WIFI_MAX_BYTES) or not data.startswith(ATH12K_BOARD_MAGIC):
+        raise ValueError("WCN7850 board-2.bin 魔数或长度无效")
+    boards: dict[str, bytes] = {}
+    regdbs: dict[str, bytes] = {}
+    pos = ATH12K_BOARD_HEADER_LEN
+    total = len(data)
+    while pos + 8 <= total:
+        ie_id, ie_len = struct.unpack_from("<II", data, pos)
+        pos += 8
+        if ie_len > total - pos:
+            raise ValueError("WCN7850 board-2.bin 顶层 IE 截断")
+        ie_end = pos + ie_len
+        if ie_id in (ATH12K_BD_IE_BOARD, ATH12K_BD_IE_REGDB):
+            sub_pos = pos
+            cur_name: str | None = None
+            target = boards if ie_id == ATH12K_BD_IE_BOARD else regdbs
+            while sub_pos + 8 <= ie_end:
+                sub_id, sub_len = struct.unpack_from("<II", data, sub_pos)
+                sub_pos += 8
+                if sub_len > ie_end - sub_pos:
+                    raise ValueError("WCN7850 board-2.bin 子 IE 截断")
+                payload = data[sub_pos:sub_pos + sub_len]
+                sub_pos += (sub_len + 3) & ~3
+                if sub_id == ATH12K_BD_SUB_NAME:
+                    cur_name = payload.rstrip(b"\0").decode("ascii", errors="strict")
+                elif sub_id == ATH12K_BD_SUB_DATA:
+                    if cur_name:
+                        target[cur_name] = payload
+                    cur_name = None
+        pos += (ie_len + 3) & ~3
+    if not boards:
+        raise ValueError("WCN7850 board-2.bin 缺少有效 BDF 条目")
+    return boards, regdbs
+
+
+def validate_ath12k_board2(data: bytes) -> None:
+    """校验 board-2.bin 容器完整性。"""
+    parse_ath12k_board2(data)
+
+
+def _extract_upstream_wifi_fallbacks(board2_bytes: bytes) -> tuple[bytes | None, bytes | None]:
+    """从上游 board-2.bin 中提取与上游 amss.bin 同源配套的 WCN7850 PCIe 通用 BDF 与 regdb。"""
+    boards, regdbs = parse_ath12k_board2(board2_bytes)
+    bdf = boards.get(WCN7850_FALLBACK_BDF_NAME)
+    if bdf is None:
+        matches = [
+            blob for name, blob in boards.items()
+            if "vendor=17cb,device=1107" in name and "qmi-board-id=255" in name
+        ]
+        if len(matches) == 1:
+            bdf = matches[0]
+    if bdf is not None:
+        try:
+            validate_wifi_blob("board.bin", bdf)
+        except ValueError:
+            bdf = None
+    regdb = regdbs.get("bus=pci")
+    if regdb is None and len(regdbs) == 1:
+        regdb = next(iter(regdbs.values()))
+    if regdb is not None:
+        try:
+            validate_wifi_blob("regdb.bin", regdb)
+        except ValueError:
+            regdb = None
+    return bdf, regdb
 
 
 def validate_wifi_blob(name: str, data: bytes) -> None:
@@ -1460,6 +1540,9 @@ def firmware_digest(blobs, wifi, vpu=None):
     if probe in blobs:
         entries[probe] = blobs[probe]
     entries.update({f"{RADIO_DIR}/{key}": wifi[key] for key in WIFI_FIRMWARE})
+    for opt in OPTIONAL_WIFI_FIRMWARE:
+        if opt in wifi and wifi[opt]:
+            entries[f"{RADIO_DIR}/{opt}"] = wifi[opt]
     if vpu:
         entries[VPU_ADDON] = vpu
     digest = hashlib.sha256()
@@ -1475,13 +1558,18 @@ def stage_verified_addon(addon, wifi, vpu=None):
         _write_bytes(addon / VPU_ADDON, vpu, copied, addon)
     for name in WIFI_FIRMWARE:
         _write_bytes(addon / RADIO_DIR / name, wifi[name], copied, addon)
+    for opt in OPTIONAL_WIFI_FIRMWARE:
+        if opt in wifi and wifi[opt]:
+            validate_ath12k_board2(wifi[opt])
+            _write_bytes(addon / RADIO_DIR / opt, wifi[opt], copied, addon)
     _write_bytes(addon / RADIO_DIR / "join.txt", b"\n\n", copied, addon)
     require_wifi_firmware(addon)
     return sorted(copied)
 
 
 def wifi_digest(files):
-    hashes = [hashlib.sha256(files[name]).digest() for name in WIFI_FIRMWARE]
+    names = list(WIFI_FIRMWARE) + [opt for opt in OPTIONAL_WIFI_FIRMWARE if opt in files and files[opt]]
+    hashes = [hashlib.sha256(files[name]).digest() for name in names]
     if len(set(hashes)) != len(hashes):
         raise ValueError("WCN7850 不同用途的固件内容重复")
     return hashlib.sha256(b"".join(hashes)).hexdigest()
@@ -1490,7 +1578,22 @@ def wifi_digest(files):
 def select_wifi_firmware(read_stock, read_upstream, *, sources=None):
     """Android 预缩容与平板安装共享候选顺序和格式校验。"""
     selected = {}
-    for name, (upstream, stock) in WIFI_SOURCES.items():
+    upstream_b2 = None
+    upstream_bdf = None
+    upstream_regdb = None
+    raw_b2 = read_upstream("fw_b2")
+    if raw_b2:
+        try:
+            upstream_bdf, upstream_regdb = _extract_upstream_wifi_fallbacks(raw_b2)
+            upstream_b2 = raw_b2
+        except ValueError:
+            upstream_b2 = None
+            upstream_bdf = None
+            upstream_regdb = None
+
+    amss_from_upstream = False
+    for name in ("amss.bin", "m3.bin"):
+        upstream, stock = WIFI_SOURCES[name]
         for key in ([upstream] if upstream else []) + list(stock):
             blob = read_upstream(key) if key == upstream else read_stock(key)
             if not blob:
@@ -1500,10 +1603,43 @@ def select_wifi_firmware(read_stock, read_upstream, *, sources=None):
             except ValueError:
                 continue
             selected[name] = blob
+            if name == "amss.bin" and key == upstream:
+                amss_from_upstream = True
             if sources is not None:
                 sources[name] = ("upstream/" if key == upstream else "modem/kiwi/") + key
             break
-    if set(selected) == set(WIFI_FIRMWARE):
+
+    if upstream_b2 is not None:
+        selected["board-2.bin"] = upstream_b2
+        if sources is not None:
+            sources["board-2.bin"] = "upstream/fw_b2"
+
+    upstream_override = {
+        "board.bin": (upstream_bdf, "upstream/fw_b2#board"),
+        "regdb.bin": (upstream_regdb, "upstream/fw_b2#regdb"),
+    }
+    for name in ("board.bin", "regdb.bin"):
+        cand_blob, cand_src = upstream_override[name]
+        if amss_from_upstream and cand_blob is not None:
+            selected[name] = cand_blob
+            if sources is not None:
+                sources[name] = cand_src
+            continue
+        _, stock = WIFI_SOURCES[name]
+        for key in stock:
+            blob = read_stock(key)
+            if not blob:
+                continue
+            try:
+                validate_wifi_blob(name, blob)
+            except ValueError:
+                continue
+            selected[name] = blob
+            if sources is not None:
+                sources[name] = "modem/kiwi/" + key
+            break
+
+    if set(WIFI_FIRMWARE) <= set(selected):
         wifi_digest(selected)
     return selected
 
@@ -1780,9 +1916,10 @@ def stage_linux_firmware(dest_dir="/run/fw", *, slot=None, labels_dir="/dev/disk
         wifi = select_wifi_firmware(stock_wifi.get, lambda name: load(upstream / name), sources=wifi_sources)
         for name, data in wifi.items():
             _write_bytes(ath_root / name, data, copied, dest)
-            if name != "board.bin":
+            if name not in ("board.bin", "board-2.bin"):
                 _write_bytes(ath_board / name, data, copied, dest)
-        _copy_if_exists(upstream / "fw_b2", ath_root / "board-2.bin", copied, dest)
+        if "board-2.bin" not in wifi:
+            _copy_if_exists(upstream / "fw_b2", ath_root / "board-2.bin", copied, dest)
 
         report = {
             "slot": slot,
@@ -2033,7 +2170,15 @@ def copy_verified_addon(addon: Path, fw: Path, slot: str) -> dict:
     invalid = _missing_wifi_files(fw)
     if invalid:
         raise ValueError("WCN7850 固件缺失或无效 " + ", ".join(invalid))
-    wifi = {name: (fw / "ath12k/WCN7850/hw2.0" / name).read_bytes() for name in WIFI_FIRMWARE}
+    ath_dir = fw / "ath12k/WCN7850/hw2.0"
+    wifi = {name: (ath_dir / name).read_bytes() for name in WIFI_FIRMWARE}
+    for opt in OPTIONAL_WIFI_FIRMWARE:
+        opt_path = ath_dir / opt
+        if opt_path.is_file():
+            raw_opt = opt_path.read_bytes()
+            with suppress(ValueError):
+                validate_ath12k_board2(raw_opt)
+                wifi[opt] = raw_opt
     vpu = (fw / VPU_FILE).read_bytes() if (fw / VPU_FILE).is_file() else None
     return {"slot": slot, "files": stage_verified_addon(addon, wifi, vpu)}
 

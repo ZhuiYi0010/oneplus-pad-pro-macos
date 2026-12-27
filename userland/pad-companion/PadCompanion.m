@@ -11,9 +11,12 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <mach/mach.h>
+#include <net/if.h>
 #include <notify.h>
 #include <stdio.h>
 #include <string.h>
@@ -27,6 +30,8 @@
 
 #define PAD_BOOTD_SOCK_PATH "/private/var/run/opd2404-boot.sock"
 #define PAD_OSK_BIN_PATH    "/private/var/ngpu/bin/pad-osk"
+#define PAD_TOUCH_IME_PATH  "/Library/Input Methods/PadTouchKeyboard.app"
+#define PAD_UPDATE_BIN_PATH "/private/var/ngpu/bin/pad-update"
 #define PAD_COMPANION_ID    "org.opd2404.companion"
 
 /* 私有 CoreGraphics/IOKit 符号通过 dlsym 动态解析，保证仅依赖标准 AppKit/Foundation/IOKit */
@@ -80,6 +85,47 @@ static BOOL PadReadSysctlInt(const char *name, int *outVal) {
         return YES;
     }
     return NO;
+}
+
+static NSString *PadLocalIpv4Address(void) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return nil;
+    NSString *preferred = nil;
+    NSString *fallback = nil;
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        char buf[INET_ADDRSTRLEN] = {0};
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+        NSString *ip = [NSString stringWithUTF8String:buf];
+        if (!ip || [ip hasPrefix:@"169.254."] || [ip hasPrefix:@"127."]) continue;
+        if (ifa->ifa_name && strcmp(ifa->ifa_name, "en0") == 0) {
+            preferred = ip;
+            break;
+        }
+        if (!fallback) fallback = ip;
+    }
+    freeifaddrs(ifaddr);
+    return preferred ?: fallback;
+}
+
+static NSString *PadFindRealPython3(void) {
+    static const char *kCandidates[] = {
+        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+    };
+    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
+        if (access(kCandidates[i], X_OK) == 0) {
+            return [NSString stringWithUTF8String:kCandidates[i]];
+        }
+    }
+    /* 干净 macOS 未安装 CLT 时 /usr/bin/python3 是会弹窗报错的 stub，仅在 CLT 实际存在时使用 */
+    if (access("/Library/Developer/CommandLineTools/usr/bin/python3", X_OK) == 0) {
+        return @"/Library/Developer/CommandLineTools/usr/bin/python3";
+    }
+    return nil;
 }
 
 static NSString *PadReadSysctlString(const char *name, size_t maxBytes) {
@@ -400,8 +446,11 @@ static BOOL PadOskFocusModeEnabled(void) {
     CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
     id val = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR(OPD2404_OSK_PREFS_MODE_KEY),
                                                          CFSTR(OPD2404_OSK_PREFS_DOMAIN)));
-    return [val isKindOfClass:[NSString class]] &&
-           ([(NSString *)val isEqualToString:@"focus"] || [(NSString *)val isEqualToString:@"on-demand"]);
+    if ([val isKindOfClass:[NSString class]]) {
+        return [(NSString *)val isEqualToString:@"focus"] || [(NSString *)val isEqualToString:@"on-demand"];
+    }
+    /* 已安装原生触控输入法时默认按需随输入框焦点自动升降 */
+    return (access(PAD_TOUCH_IME_PATH, F_OK) == 0);
 }
 
 static void PadSetOskFocusModeEnabled(BOOL focusMode) {
@@ -579,6 +628,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) int lastCpuPercent;
 @property (nonatomic, assign) CFRunLoopSourceRef scrollRunLoopSource;
 @property (nonatomic, assign) BOOL checkingUpdate;
+@property (nonatomic, assign) BOOL updatingOnline;
 @property (nonatomic, assign) PadUpdateState lastUpdateState;
 @property (nonatomic, copy) NSString *lastCheckedTag;
 @property (nonatomic, copy) NSString *lastCheckedUrl;
@@ -910,6 +960,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
                            [self displayNameForTarget:self.currentNextTarget]];
     [self.menu addItem:[self disabledInfoItem:nextLabel]];
 
+    NSString *lanIp = PadLocalIpv4Address();
+    if (lanIp.length > 0) {
+        NSString *ipLabel = [NSString stringWithFormat:
+            PadL(@"局域网 IP：%@（支持电脑直推更新）", @"LAN IP: %@ (Host Push Ready)"), lanIp];
+        [self.menu addItem:[self disabledInfoItem:ipLabel]];
+    }
+
     /* 二、常用平板快捷开关 */
     [self.menu addItem:[NSMenuItem separatorItem]];
 
@@ -1166,6 +1223,15 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
     [maintSub addItem:[self disabledInfoItem:remoteStatusLabel]];
     [maintSub addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *maintOnline = [[NSMenuItem alloc] initWithTitle:self.updatingOnline
+                                                                    ? PadL(@"正在执行 macOS 在线升级…", @"Running Online Upgrade…")
+                                                                    : PadL(@"在当前 macOS 内直接在线升级…", @"Online Upgrade Directly in macOS…")
+                                                         action:self.updatingOnline ? nil : @selector(actionOnlineUpgradeNow:)
+                                                  keyEquivalent:@""];
+    maintOnline.target = self;
+    maintOnline.enabled = !self.updatingOnline && (access(PAD_UPDATE_BIN_PATH, X_OK) == 0);
+    [maintSub addItem:maintOnline];
 
     NSMenuItem *maintCheck = [[NSMenuItem alloc] initWithTitle:self.checkingUpdate
                                                                    ? PadL(@"正在检查远端新版本…", @"Checking Remote Releases…")
@@ -1567,7 +1633,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)actionToggleOskFocusMode:(id)sender {
     (void)sender;
     BOOL next = !PadOskFocusModeEnabled();
-    if (next && gAxTrusted && !gAxTrusted()) {
+    BOOL hasTouchIme = (access(PAD_TOUCH_IME_PATH, F_OK) == 0);
+    if (!hasTouchIme && next && gAxTrusted && !gAxTrusted()) {
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleInformational;
@@ -1659,6 +1726,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
     BOOL hasChargeLimit = PadReadSysctlInt(OPD2404_SYSCTL_CHARGE_LIMIT_PCT, &chargeLimitPct);
     int nightShiftK = 0;
     BOOL hasNightShift = PadReadSysctlInt(OPD2404_SYSCTL_NIGHT_SHIFT_K, &nightShiftK);
+    int wifiReady = 0;
+    BOOL hasWifiReady = PadReadSysctlInt("machdep.opd2404_wifi_ready", &wifiReady);
+    int airportdPid = 0;
+    BOOL hasAirportdPid = PadReadSysctlInt("machdep.opd2404_wifi_airportd_pid", &airportdPid);
 
     const char *updStateStr = "unknown";
     if (self.lastUpdateState == PAD_UPDATE_STATE_UP_TO_DATE) updStateStr = "up_to_date";
@@ -1679,10 +1750,15 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [out appendFormat:@"Night Shift: %@\n",
                       hasNightShift ? (nightShiftK > 0 ? [NSString stringWithFormat:@"%dK", nightShiftK] : @"off") : @"unavailable"];
     [out appendFormat:@"Rear Torch: %@\n", hasTorch ? [NSString stringWithFormat:@"%d%%", torchPct] : @"unavailable"];
+    [out appendFormat:@"Wi-Fi Ready: %@ (airportd_pid=%@)\n",
+                      hasWifiReady ? (wifiReady ? @"yes" : @"no") : @"unavailable",
+                      hasAirportdPid ? [NSString stringWithFormat:@"%d", airportdPid] : @"unavailable"];
     [out appendFormat:@"Update Preflight: state=%s remote=%@ prerelease=%@\n\n",
                       updStateStr, self.lastCheckedTag ?: @"none", self.lastCheckedPrerelease ? @"yes" : @"no"];
 
     static const char *const kDiagKeys[] = {
+        "hw.opd2404_wifi_status",
+        "hw.opd2404_bluetooth_status",
         "hw.opd2404_cpufreq_status",
         "hw.opd2404_thermal_status",
         "hw.opd2404_sensors_status",
@@ -1697,7 +1773,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         "hw.opd2404_dp_status",
     };
     for (size_t i = 0; i < sizeof(kDiagKeys) / sizeof(kDiagKeys[0]); ++i) {
-        NSString *val = PadReadSysctlString(kDiagKeys[i], 4096);
+        NSString *val = PadReadSysctlString(kDiagKeys[i], 8192);
         [out appendFormat:@"[%s]\n%@\n\n", kDiagKeys[i], val ?: @"(unavailable)"];
     }
 
@@ -1747,6 +1823,158 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (void)runOnlineUpdateWithTag:(NSString *)tag {
+    if (self.updatingOnline) return;
+    if (access(PAD_UPDATE_BIN_PATH, X_OK) != 0) {
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = PadL(@"未检测到在线升级组件", @"Online Updater Not Installed");
+        alert.informativeText = PadL(@"当前系统未预装 macOS 内置在线升级工具，请前往项目 Releases 页面下载新版升级。",
+                                     @"The built-in macOS online updater is not installed yet. Open the Releases page to upgrade.");
+        [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
+        [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            [self actionOpenReleasesPage:nil];
+        }
+        return;
+    }
+
+    NSString *cleanTag = nil;
+    if (tag.length > 0 && tag.length <= 48) {
+        NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-"];
+        if ([[tag stringByTrimmingCharactersInSet:allowed] length] == 0) {
+            cleanTag = tag;
+        }
+    }
+
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *confirm = [[NSAlert alloc] init];
+    confirm.alertStyle = NSAlertStyleInformational;
+    confirm.messageText = cleanTag
+        ? [NSString stringWithFormat:PadL(@"立即在 macOS 内在线升级至 %@？", @"Upgrade Directly in macOS to %@?"), cleanTag]
+        : PadL(@"立即在当前 macOS 内在线升级？", @"Upgrade Directly in macOS?");
+    confirm.informativeText = PadL(
+        @"无需退回 Android。系统将自动下载并校验最新驱动与内核，完整保留 macOS 与 Android 个人数据，"
+        @"并将当前引导备份至 EFI/PREV 回退槽。\n\n整个过程通常耗时 1~3 分钟，完成后提示重启生效。",
+        @"No reboot to Android required. The updater will download and verify the latest drivers and kernel, "
+        @"preserve all macOS and Android data, and back up your current boot slot to EFI/PREV.\n\n"
+        @"This usually takes 1-3 minutes. Restart when finished to apply.");
+    [confirm addButtonWithTitle:PadL(@"开始升级", @"Start Upgrade")];
+    [confirm addButtonWithTitle:PadL(@"取消", @"Cancel")];
+    if ([confirm runModal] != NSAlertFirstButtonReturn) {
+        return;
+    }
+
+    NSString *pythonPath = PadFindRealPython3();
+    if (!pythonPath) {
+        NSString *lanIp = PadLocalIpv4Address() ?: @"<平板IP>";
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleInformational;
+        alert.messageText = PadL(@"推荐使用电脑端局域网直推升级", @"Use Host LAN Push Upgrade");
+        alert.informativeText = [NSString stringWithFormat:PadL(
+            @"当前平板未安装本机 Python 3（无需退回 Android，也无需安装命令行工具）。\n\n"
+            @"直接在同一局域网的电脑上执行以下命令即可无损推送升级并自动重启：\n"
+            @"python3 scripts/pad_install.py push-macos --host %@ --reboot",
+            @"Python 3 is not installed on this tablet (no Android reboot or Xcode CLT needed).\n\n"
+            @"Run the following command from your PC/Mac on the same Wi-Fi to push an upgrade directly:\n"
+            @"python3 scripts/pad_install.py push-macos --host %@ --reboot"),
+            lanIp];
+        [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
+        [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            [self actionOpenReleasesPage:nil];
+        }
+        return;
+    }
+
+    self.updatingOnline = YES;
+    [self rebuildMenu];
+
+    NSString *shellCmd = cleanTag
+        ? [NSString stringWithFormat:@"%@ %s --yes --version %@", pythonPath, PAD_UPDATE_BIN_PATH, cleanTag]
+        : [NSString stringWithFormat:@"%@ %s --yes", pythonPath, PAD_UPDATE_BIN_PATH];
+    NSString *appleScript = [NSString stringWithFormat:
+        @"do shell script \"%@\" with administrator privileges", shellCmd];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        task.arguments = @[@"-e", appleScript];
+        NSPipe *outPipe = [NSPipe pipe];
+        NSPipe *errPipe = [NSPipe pipe];
+        task.standardOutput = outPipe;
+        task.standardError = errPipe;
+
+        NSError *launchErr = nil;
+        BOOL launched = [task launchAndReturnError:&launchErr];
+        int status = -1;
+        NSString *outText = @"";
+        NSString *errText = @"";
+        if (launched) {
+            [task waitUntilExit];
+            status = task.terminationStatus;
+            NSData *oData = [[outPipe fileHandleForReading] readDataToEndOfFile];
+            NSData *eData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+            if (oData.length > 0) outText = [[NSString alloc] initWithData:oData encoding:NSUTF8StringEncoding] ?: @"";
+            if (eData.length > 0) errText = [[NSString alloc] initWithData:eData encoding:NSUTF8StringEncoding] ?: @"";
+        } else {
+            errText = launchErr.localizedDescription ?: @"";
+        }
+
+        BOOL cancelled = ([errText rangeOfString:@"User canceled" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                          [errText rangeOfString:@"(-128)"].location != NSNotFound);
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.updatingOnline = NO;
+            [strongSelf rebuildMenu];
+            if (cancelled) return;
+
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert *done = [[NSAlert alloc] init];
+            if (launched && status == 0) {
+                done.alertStyle = NSAlertStyleInformational;
+                done.messageText = PadL(@"macOS 在线升级已完成", @"macOS Online Upgrade Complete");
+                done.informativeText = PadL(
+                    @"新版驱动与内核已写入启动分区，旧版引导已备份至回退槽。重启平板后新版本即可生效。",
+                    @"The new kernel and drivers are installed and the previous boot slot is backed up. Restart to apply.");
+                [done addButtonWithTitle:PadL(@"立即重启", @"Restart Now")];
+                [done addButtonWithTitle:PadL(@"稍后重启", @"Restart Later")];
+                if ([done runModal] == NSAlertFirstButtonReturn) {
+                    NSString *err = nil;
+                    PadBootdRequest(@"restart macos", &err);
+                }
+            } else {
+                done.alertStyle = NSAlertStyleWarning;
+                done.messageText = PadL(@"在线升级未能完成", @"Online Upgrade Failed");
+                NSString *detail = errText.length > 0 ? errText : outText;
+                if (detail.length > 500) {
+                    detail = [detail substringFromIndex:detail.length - 500];
+                }
+                done.informativeText = detail.length > 0
+                    ? detail
+                    : PadL(@"请检查网络连接，或在终端运行 sudo /private/var/ngpu/bin/pad-update 查看详细日志。",
+                           @"Check your network connection or run sudo /private/var/ngpu/bin/pad-update in Terminal.");
+                [done addButtonWithTitle:PadL(@"好", @"OK")];
+                [done runModal];
+            }
+        });
+    });
+}
+
+- (void)actionOnlineUpgradeNow:(id)sender {
+    (void)sender;
+    NSString *targetTag = (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE && self.lastCheckedTag.length > 0)
+        ? self.lastCheckedTag
+        : nil;
+    [self runOnlineUpdateWithTag:targetTag];
+}
+
 - (void)actionShowMaintenanceGuide:(id)sender {
     (void)sender;
     NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown";
@@ -1756,22 +1984,22 @@ static NSImage *PadCreateMenuBarIcon(void) {
     alert.messageText = [NSString stringWithFormat:
         PadL(@"无损升级与重装维护指引（当前 v%@）", @"Upgrade & Maintenance Guide (Current v%@)"), ver];
     alert.informativeText = PadL(
-        @"两种官方维护方式均支持保留 macOS 与 Android 个人数据无损升级：\n\n"
-        @"1. 平板触控直刷（最简）：从项目 Releases 下载新版 installer.img，进入 Fastboot 后在电脑运行：\n"
-        @"   fastboot boot installer.img\n"
-        @"   在平板 3K 屏幕上直接选择“无损升级”或“恢复原厂”。\n\n"
-        @"2. 电脑端一键引导：在项目目录运行\n"
-        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade\n"
-        @"   macOS/Linux: python3 scripts/pad_install.py bootstrap --action upgrade\n\n"
+        @"三种官方维护方式均支持保留 macOS 与 Android 个人数据无损升级：\n\n"
+        @"1. macOS 内直接在线升级（免退回 Android）：在状态栏选择“在当前 macOS 内直接在线升级…”，或在终端执行：\n"
+        @"   sudo /private/var/ngpu/bin/pad-update\n\n"
+        @"2. 电脑端局域网直推升级（免退回 Android）：开启“系统设置 > 通用 > 共享 > 远程登录”后在电脑执行：\n"
+        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade -MacosHost <平板IP>\n"
+        @"   macOS/Linux: python3 scripts/pad_install.py push-macos --host <平板IP>\n\n"
+        @"3. Fastboot 触控 / USB 引导维护：进入 Fastboot 后通过 installer.img 或电脑端一键脚本无损升级或恢复原厂。\n\n"
         @"提示：升级前请确保电量充足，并保留重要文件备份。",
-        @"Both official maintenance paths support data-preserving upgrades for macOS and Android:\n\n"
-        @"1. On-Device Touch Wizard (Simplest): Download the latest installer.img from Releases, boot into Fastboot, and run:\n"
-        @"   fastboot boot installer.img\n"
-        @"   Then pick Upgrade (Preserve Data) or Restore Stock on the 3K touch UI.\n\n"
-        @"2. Host-Assisted CLI:\n"
-        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade\n"
-        @"   macOS/Linux: python3 scripts/pad_install.py bootstrap --action upgrade\n\n"
-        @"Tip: Keep sufficient battery charge and maintain backups before flashing.");
+        @"All three official maintenance paths preserve macOS and Android personal data:\n\n"
+        @"1. Direct Online Upgrade in macOS (No Android reboot): Click Online Upgrade in the menu bar or run:\n"
+        @"   sudo /private/var/ngpu/bin/pad-update\n\n"
+        @"2. Host LAN Push Upgrade (No Android reboot): Enable Remote Login in macOS Settings, then run on host:\n"
+        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade -MacosHost <TabletIP>\n"
+        @"   macOS/Linux: python3 scripts/pad_install.py push-macos --host <TabletIP>\n\n"
+        @"3. Fastboot Touch Wizard / USB CLI: Boot installer.img in Fastboot to upgrade or restore stock.\n\n"
+        @"Tip: Keep sufficient battery charge and maintain backups before upgrading.");
     [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
     [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
     if ([alert runModal] == NSAlertFirstButtonReturn) {
@@ -1806,20 +2034,28 @@ static NSImage *PadCreateMenuBarIcon(void) {
         : (tag ?: @"");
 
     if (cmp == -1) {
+        BOOL canOnlineUpdate = (access(PAD_UPDATE_BIN_PATH, X_OK) == 0);
         alert.alertStyle = NSAlertStyleInformational;
         alert.messageText = [NSString stringWithFormat:PadL(@"发现新版本 %@", @"Update Available: %@"), tagLabel];
         alert.informativeText = [NSString stringWithFormat:
-            PadL(@"当前已安装 v%@，最新版本为 %@。可通过保留数据升级方式更新。",
-                 @"Installed: v%@, Latest: %@. You can update without erasing macOS data."),
+            PadL(@"当前已安装 v%@，最新版本为 %@。无需退回 Android，可直接在线无损升级并保留所有个人数据。",
+                 @"Installed: v%@, Latest: %@. You can upgrade directly in macOS without erasing data."),
             currentVer, tagLabel];
-        [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
-        [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
-        if ([alert runModal] == NSAlertFirstButtonReturn) {
-            NSString *fallback = @"https://github.com/xin1104/oneplus-pad-pro-macos/releases";
-            NSString *chosen = (htmlUrl && opd2404_is_safe_release_url(htmlUrl.UTF8String)) ? htmlUrl : fallback;
-            NSURL *target = [NSURL URLWithString:chosen];
-            if (target) {
-                [[NSWorkspace sharedWorkspace] openURL:target];
+        if (canOnlineUpdate) {
+            [alert addButtonWithTitle:PadL(@"立即在线升级", @"Upgrade Now")];
+            [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
+            [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
+            NSModalResponse resp = [alert runModal];
+            if (resp == NSAlertFirstButtonReturn) {
+                [self runOnlineUpdateWithTag:tag];
+            } else if (resp == NSAlertSecondButtonReturn) {
+                [self actionOpenReleasesPage:nil];
+            }
+        } else {
+            [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
+            [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
+            if ([alert runModal] == NSAlertFirstButtonReturn) {
+                [self actionOpenReleasesPage:nil];
             }
         }
     } else if (cmp == 0 || cmp == 1) {

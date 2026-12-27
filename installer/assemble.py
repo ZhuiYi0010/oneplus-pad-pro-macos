@@ -571,7 +571,8 @@ def _compose_components(inputs, stage, *, install_id=None):
         if folder.is_dir():
             verified = {}
             report = verify(verified, hashes, folder, required=True)
-            if report["cdhash"].lower() not in listed:
+            required_hashes = [report["cdhash"], *(report.get("extra_cdhashes") or ())]
+            if any(h.lower() not in listed for h in required_hashes):
                 raise ValueError(f"{package} 缺少签名摘要")
             for name, (mode, _) in verified.items():
                 if name in modes:

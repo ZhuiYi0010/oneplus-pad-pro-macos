@@ -6,6 +6,7 @@ extern "C" IOReturn opd2404_pogo_uart_write(void *, void *, const uint8_t *, uns
 extern "C" void opd2404_pogo_wireless_pad_update(IOService *, const uint8_t *, size_t);
 extern "C" int opd2404_backlight_step(int) __attribute__((weak_import));
 extern "C" void opd2404_display_input_activity(uint32_t sourceMask) __attribute__((weak_import));
+extern "C" void opd2404_pogo_wake_worker(void) __attribute__((weak_import));
 // The Tinno MCU sends eight-byte boot-keyboard reports on command 1, consumer
 // media keys on command 2, 5-finger trackpad coordinates on command 3, and
 // cover battery telemetry on general-command 0x3b sub-commands 0x08/0x09/0x0e.
@@ -260,7 +261,23 @@ class PadPogoKeyboard : public IOHIDDevice {
     IOLock *serialLock = nullptr;
     void *engine = nullptr, *direction = nullptr;
     int indicatorState = -1, touchpadDisabled = -1;
+    volatile uint64_t ledReqSeq = 0;
+    volatile uint8_t ledTargetCaps = 0;
+    volatile uint8_t ledHasRequest = 0;
 public:
+    bool peekLedState(uint64_t *reqSeqOut, uint8_t *targetCapsOut, bool *hasReqOut, int *observedIndOut) const {
+        if (!serialLock) return false;
+        IOLockLock(serialLock);
+        const bool connected = engine != nullptr;
+        const int obs = indicatorState;
+        IOLockUnlock(serialLock);
+        if (!connected) return false;
+        if (reqSeqOut) *reqSeqOut = __atomic_load_n(&ledReqSeq, __ATOMIC_ACQUIRE);
+        if (targetCapsOut) *targetCapsOut = __atomic_load_n(&ledTargetCaps, __ATOMIC_ACQUIRE);
+        if (hasReqOut) *hasReqOut = __atomic_load_n(&ledHasRequest, __ATOMIC_ACQUIRE) != 0;
+        if (observedIndOut) *observedIndOut = obs;
+        return true;
+    }
     bool attachTrackpad(IOService *provider) {
         if (trackpad || wirelessMap) return trackpad != nullptr;
         auto *tp = new PadPogoTrackpadHid;
@@ -376,29 +393,38 @@ public:
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
         if (!serialLock || type != kIOHIDReportTypeOutput || (options & 0xff) != 1)
             return kIOReturnUnsupported;
-        uint8_t output[2];
-        if (!report || report->getLength() != sizeof(output) ||
-            report->readBytes(0, output, sizeof(output)) != sizeof(output) || output[0] != 1)
+        if (!report) return kIOReturnBadArgument;
+        const IOByteCount len = report->getLength();
+        uint8_t output[2] = {0, 0};
+        uint8_t ledMask = 0;
+        if (len == 2) {
+            if (report->readBytes(0, output, 2) != 2 || output[0] != 1) return kIOReturnBadArgument;
+            ledMask = output[1];
+        } else if (len == 1) {
+            if (report->readBytes(0, output, 1) != 1) return kIOReturnBadArgument;
+            ledMask = output[0];
+        } else {
             return kIOReturnBadArgument;
-        IOLockLock(serialLock);
-        IOReturn result = kIOReturnOffline;
-        if (engine && indicatorState >= 0) {
-            // The stock command leaves byte five zero and preserves mute and mic.
-            const uint8_t cmd[] = {0x20, 6, 0x0d, 4, uint8_t((output[1] >> 1) & 1), 0,
-                uint8_t((indicatorState >> 2) & 1),
-                uint8_t((indicatorState >> 3) & 1)};
-            result = opd2404_pogo_uart_write(engine, direction, cmd, sizeof(cmd));
-        } else if (engine) {
-            result = kIOReturnNotReady;
         }
+        IOLockLock(serialLock);
+        const bool connected = engine != nullptr;
         IOLockUnlock(serialLock);
-        return result;
+        if (!connected) return kIOReturnOffline;
+        /* 仅原子排队目标 LED 状态，交由 pogoServe 单线串口唯一线程在总线空闲时发送，消除半双工撞车与早期心跳前丢包 */
+        __atomic_store_n(&ledTargetCaps, static_cast<uint8_t>((ledMask >> 1) & 1u), __ATOMIC_RELEASE);
+        __atomic_store_n(&ledHasRequest, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&ledReqSeq, 1ULL, __ATOMIC_ACQ_REL);
+        if (&opd2404_pogo_wake_worker) opd2404_pogo_wake_worker();
+        return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
         // Each application collection gets its own IOHIDInterface and primary usage.
         if (!wirelessMap) setProperty("MultipleInterfaceEnabled", true);
+        if (!isWireless()) setProperty("Built-In", true);
+        setProperty("AppleVendorSupported", true);
+        setProperty("CapsLockDelayOverride", 0ULL, 64);
         setProperty("HIDDefaultBehavior", true);
         setProperty("Accessory Category", "Keyboard");
         setProperty("HasBattery", true);
@@ -449,6 +475,13 @@ extern "C" IOReturn opd2404_pogo_send(IOService *service, const uint8_t *cmd, un
 extern "C" void opd2404_pogo_sync_status(IOService *service, const uint8_t *data, unsigned length)
 {
     static_cast<PadPogoKeyboard *>(service)->observeSync(data, length);
+}
+
+extern "C" bool opd2404_pogo_peek_led(IOService *service, uint64_t *reqSeqOut, uint8_t *targetCapsOut,
+                                      bool *hasReqOut, int *observedIndOut)
+{
+    if (!service) return false;
+    return static_cast<PadPogoKeyboard *>(service)->peekLedState(reqSeqOut, targetCapsOut, hasReqOut, observedIndOut);
 }
 
 static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size)

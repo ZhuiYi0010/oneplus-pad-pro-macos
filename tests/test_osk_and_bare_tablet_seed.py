@@ -132,8 +132,11 @@ class TabletTests(unittest.TestCase):
         header = osk.SRC.with_name("OskPolicy.h").read_text(encoding="utf-8")
         agent = osk.SRC.read_text(encoding="utf-8")
         for symbol in ("opd2404_osk_evaluate", "opd2404_osk_is_cover_keyboard",
-                       "opd2404_osk_is_external_keyboard", "opd2404_osk_init"):
+                       "opd2404_osk_is_external_keyboard", "opd2404_osk_init",
+                       "opd2404_osk_dual_target"):
             self.assertIn(symbol, header)
+        for symbol in ("opd2404_osk_dual_target", "opd2404_osk_is_cover_keyboard",
+                       "opd2404_osk_is_external_keyboard_ex"):
             self.assertIn(symbol, agent)
         for token in ("0x22d9", "0x3869", "PadPogoKeyboard", "Virtual", "closed-without-keyboard"):
             self.assertIn(token, header)
