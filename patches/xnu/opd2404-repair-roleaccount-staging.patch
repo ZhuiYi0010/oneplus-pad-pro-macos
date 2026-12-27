@@ -19,7 +19,7 @@ exec/tmp subdirs if present) before launchd starts. Fast no-op once repaired;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -10600,8 +10600,99 @@
+@@ -10684,10 +10684,101 @@
  	printf(mla_fmt, err, dirs);
  	kfree_data(c.w, sizeof(*c.w));
  	vnode_put(src);
@@ -119,6 +119,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static int
  native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  {
+ 	extern void native_owner_macos_data_device_internal(const char *data_mntfrom);
+ 	extern void native_owner_macos_volume_group(const char *sys_mntfrom,
 @@ -10690,6 +10781,7 @@
  	if (!error) native_owner_macos_boot_shims(p, scratch);
  	if (!error) native_gpu_addon_release();

@@ -1,0 +1,92 @@
+OPD2404 macOS 27.3 (26C62) syscall ABI
+
+UniXNU's darwin26-syscalls.patch supplies the syscall table, sys_dup3,
+the ENOTSUP stubs for aio_readv/aio_writev and the flag-aware pipe_common.
+Keep the F_DUPFD_CLOFORK and FD_CLOFORK handling in the app compatibility
+patch. Only libc writes the pipe2 descriptor array. A second copyout in the
+kernel can fail after publishing both descriptors.
+
+Match k273/0002-k273-pipe2-retval-abi and the two path lookup corrections
+from local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.
+
+diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
+index 312a1b7..bf4f5b6 100644
+--- a/bsd/kern/sys_pipe.c
++++ b/bsd/kern/sys_pipe.c
+@@ -397,30 +397,16 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+ }
+ 
+ /*
+- * pipe2(int fildes[2], int flags): pipe(2) that stores both descriptors at
+- * fildes and applies O_CLOEXEC, O_CLOFORK and O_NONBLOCK to them.
++ * Darwin 26 libsystem_kernel keeps fildes in the first argument slot and
++ * stores x0/x1 itself. As for pipe(), falloc fills retval[0] and retval[1].
+  */
+ int
+-pipe2(proc_t p, struct pipe2_args *uap, __unused int32_t *retval)
++pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
+ {
+-	int32_t fds[2];
+-	int error;
+-
+ 	if (uap->flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
+ 		return EINVAL;
+ 	}
+-	error = pipe_common(p, uap->flags, fds);
+-	if (error) {
+-		return error;
+-	}
+-	error = copyout(fds, uap->fildes, sizeof(fds));
+-	if (error) {
+-		kauth_cred_t p_cred = current_cached_proc_cred(p);
+-
+-		(void)close_nocancel(p, p_cred, fds[0]);
+-		(void)close_nocancel(p, p_cred, fds[1]);
+-	}
+-	return error;
++	return pipe_common(p, uap->flags, retval);
+ }
+ 
+ static int
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 79947ec..b82d186 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8088,7 +8088,7 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
+ 
+ /*
+  * Change flags of a file given a path name relative to a directory
+- * descriptor; flag takes the AT_* lookup flags of fchmodat(2).
++ * descriptor. Darwin 26 fchflagsat rejects AT_UNIQUE.
+  */
+ /* ARGSUSED */
+ int
+@@ -8100,7 +8100,7 @@ fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *ret
+ 	struct nameidata nd;
+ 	uint32_t wantparent = 0;
+ 
+-	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
++	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)) {
+ 		return EINVAL;
+ 	}
+ 
+@@ -8119,9 +8119,6 @@ fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *ret
+ 	if (uap->flag & AT_RESOLVE_BENEATH) {
+ 		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
+ 	}
+-	if (uap->flag & AT_UNIQUE) {
+-		nd.ni_flag |= NAMEI_UNIQUE;
+-	}
+ 	error = nameiat(&nd, uap->fd);
+ 	if (error) {
+ 		return error;
+@@ -13941,6 +13938,9 @@ fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
+ 	if (options & FSOPT_NOFOLLOW_ANY) {
+ 		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
+ 	}
++	if (options & FSOPT_RESOLVE_BENEATH) {
++		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
++	}
+ 	if (options & FSOPT_UNIQUE) {
+ 		nd.ni_flag |= NAMEI_UNIQUE;
+ 	}

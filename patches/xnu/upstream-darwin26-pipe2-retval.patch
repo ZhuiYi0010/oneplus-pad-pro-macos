@@ -1,28 +1,23 @@
-Fix Darwin 26 pipe2() syscall to populate retval[0..1] (upstream UniXNU f7ea553).
-libsystem_kernel's __pipe2 stub overwrites fildes[0..1] from x0/x1 on return.
+Check the Darwin 26 pipe2 register ABI in the Edge kernel.
 
-diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
---- a/bsd/kern/sys_pipe.c
-+++ b/bsd/kern/sys_pipe.c
-@@ -392,7 +392,7 @@
-  * fildes and applies O_CLOEXEC, O_CLOFORK and O_NONBLOCK to them.
-  */
- int
--pipe2(proc_t p, struct pipe2_args *uap, __unused int32_t *retval)
-+pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
- {
- 	int32_t fds[2];
- 	int error;
-@@ -413,8 +413,11 @@
+The board series now implements the dual return for all configurations.
+Keep this edge-series entry as a build check against the generated syscall
+arguments and the actual arm64 return storage. Do not wrap pipe2 a second time.
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 0906700..aca7267 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -41,6 +41,12 @@ extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
+ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
+ #endif  /* CONFIG_DTRACE */
  
- 		(void)close_nocancel(p, p_cred, fds[0]);
- 		(void)close_nocancel(p, p_cred, fds[1]);
-+		return error;
- 	}
--	return error;
-+	retval[0] = fds[0];
-+	retval[1] = fds[1];
-+	return 0;
- }
++/* Darwin 26 pipe2 takes flags in x1 and returns the fd pair in x0/x1. */
++_Static_assert(offsetof(struct pipe2_args, flags) == sizeof(uint64_t),
++    "pipe2 must retain the fildes argument slot");
++_Static_assert(sizeof(((struct uthread *)0)->uu_rval) == 2 * sizeof(int32_t),
++    "pipe2 requires two integer return slots");
++
+ extern void
+ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
  
- static int

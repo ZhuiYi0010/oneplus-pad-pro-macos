@@ -115,7 +115,7 @@ OPD2404 ARMv9.2 CPU feature exposure fix & heterogeneous multi-core ID/PMUv3 pro
  void
  cpu_init(void)
  {
-@@ -721,7 +745,8 @@
+@@ -721,8 +745,9 @@
  		do_cacheid();
  
  		/* ARM_SMP: Assuming identical cpu */
@@ -124,4 +124,5 @@ OPD2404 ARMv9.2 CPU feature exposure fix & heterogeneous multi-core ID/PMUv3 pro
  
  		cpu_info_p = cpuid_info();
  
+ 		/* switch based on CPU's reported architecture */
 

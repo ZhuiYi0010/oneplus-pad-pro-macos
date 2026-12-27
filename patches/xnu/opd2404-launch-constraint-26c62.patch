@@ -102,7 +102,7 @@ XPC launcher identity before exec replaces it:
  #include <sys/reason.h>
  #include <sys/vnode_internal.h>
  #include <mach/mach_types.h>
-@@ -957,7 +958,10 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+@@ -957,10 +958,13 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
  		size_t spawnattrlen = 0;
  		void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
  		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
@@ -114,3 +114,5 @@ XPC launcher identity before exec replaces it:
  
  		/* Check to see if psa_launch_type was initalized */
  		if (psa != (struct _posix_spawnattr*)NULL) {
+ 		        lcd.launch_type = psa->psa_launch_type;
+ 		}

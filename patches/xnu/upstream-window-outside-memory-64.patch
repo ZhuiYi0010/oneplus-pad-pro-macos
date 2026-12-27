@@ -85,7 +85,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -608,8 +608,11 @@
+@@ -610,9 +610,12 @@
  	 * A probe of memory that may not be the kernel's (ml_memory_probe): the refused load is skipped and
  	 * the probe reports it.
  	 */
@@ -98,3 +98,4 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  		add_saved_state_pc(state, 4);
  		return;
  	}
+ 

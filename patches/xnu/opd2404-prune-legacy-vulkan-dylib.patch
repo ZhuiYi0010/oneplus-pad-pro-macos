@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9907,8 +9907,50 @@
+@@ -9642,12 +9642,54 @@
  {
  	uint32_t enabled = 0;
  	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
@@ -51,3 +51,7 @@
 +#endif
  	/* The plugin is a file of the Data volume's /Library/GPUBundles (GPUBundles/ files of the addon), not a union view. */
  	vnode_t probe = NULLVP;
+ 	native_gpu_addon_stage = 1;
+ 	native_gpu_addon_status = vnode_lookup("/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Info.plist", 0, &probe,
+ 	    vfs_context_current());
+ 	if (!native_gpu_addon_status) {
