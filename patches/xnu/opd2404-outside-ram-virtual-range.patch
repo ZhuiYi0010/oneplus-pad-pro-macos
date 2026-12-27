@@ -5,7 +5,7 @@ DarwinBoot's exclusion map and the per-page probe still control adoption.
 
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -2260,9 +2260,14 @@
+@@ -2259,10 +2259,15 @@
  		 * The aperture's addresses for the memory outside the span: below the static region, 4 GiB and the
  		 * span's own length (to a whole L1 entry) under it, far above the low globals' alias at the bottom.
  		 */
@@ -21,3 +21,4 @@ DarwinBoot's exclusion map and the per-page probe still control adoption.
 +#endif
  		arm_vm_outside_va_end = arm_vm_outside_va + length;
  		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
+ 			panic("%s: no addresses below the static region for the memory outside the span", __func__);

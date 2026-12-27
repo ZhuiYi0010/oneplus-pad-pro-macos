@@ -9,7 +9,7 @@ macOS 27.3 third-party app and addon unpacking compatibility:
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8616,12 +8616,23 @@ static int
+@@ -8524,13 +8524,24 @@ static int
  native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
  {
  	char parent[192];
@@ -34,6 +34,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  		struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
  		int32_t result = 0;
  		int error = copyout(parent, request.path, i + 1);
+ 		if (!error) {
 diff --git a/bsd/sys/persona.h b/bsd/sys/persona.h
 --- a/bsd/sys/persona.h
 +++ b/bsd/sys/persona.h

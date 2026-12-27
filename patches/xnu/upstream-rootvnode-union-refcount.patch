@@ -14,7 +14,7 @@ immediately before union mount("/"), rolling it back if mount() fails.
 
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8137,9 +8137,21 @@
+@@ -8348,12 +8348,24 @@
  	if ((error = copyout("apfs", request.type, 5)) != 0 ||
  	    (error = copyout(mountpoint, request.path, strlen(mountpoint) + 1)) != 0 ||
  	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
@@ -36,3 +36,6 @@ immediately before union mount("/"), rolling it back if mount() fails.
 +#endif
  	if (error) goto done;
  	native_owner_cache_stage = 4;
+ 	error = vnode_lookup(mountpoint, 0, &mounted_root, vfs_context_current());
+ 	if (error) goto done;
+ 	mount_t cache_mount = vnode_mount(mounted_root);

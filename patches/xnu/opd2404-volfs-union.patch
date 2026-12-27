@@ -1,0 +1,59 @@
+Resolve /.vol paths across the SystemOS union on OPD2404.
+
+The macOS profile's macos-machine-config.patch already selects nullfs
+(App Translocation) and config_volfs in FILESYS_BASE. Complete the lookup
+side of local/vfs-enable-CONFIG_VOLFS-and-traverse-union-mounts-in-volfs.
+Preserve root aliases, EINVAL for unknown volume IDs and ENOENT if the
+covered volume is unavailable.
+
+diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+index 0e23dd7..bb5a6d2 100644
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -103,6 +103,10 @@ extern  struct vfsops mockfs_vfsops;
+ extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
+ #endif /* MOCKFS */
+ 
++#if XNU_BOARD_OPD2404 && XNU_TARGET_OS_OSX && (!NULLFS || !CONFIG_VOLFS)
++#error "OPD2404 macOS requires nullfs for App Translocation and config_volfs for /.vol"
++#endif
++
+ enum fs_type_num {
+ 	FT_DEVFS = 19,
+ 	FT_SYNTHFS = 20,
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index 3570c7b..ab7c97a 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -2702,6 +2702,9 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 		ino = strtouq(str, &str, 10);
+ 	}
+ 
++#if CONFIG_UNION_MOUNTS
++unionget:
++#endif
+ 	/* Get the target vnode. */
+ 	if (ino == 2) {
+ 		struct vfs_attr vfsattr;
+@@ -2725,6 +2728,21 @@ vfs_getrealpath_with_vp(const char * path, char * realpath, size_t bufsize, vfs_
+ 	} else {
+ 		error = VFS_VGET(mp, ino, &vp, ctx);
+ 	}
++#if CONFIG_UNION_MOUNTS
++	/*
++	 * Like vnode_getfromid(), resolve a lower file ID reported with the
++	 * union's fsid. Keep the upper mount busy until the lower is pinned.
++	 */
++	if (error == ENOENT && (mp->mnt_flag & MNT_UNION) &&
++	    mp->mnt_vnodecovered != NULLVP) {
++		mount_t lower = vnode_mount(mp->mnt_vnodecovered);
++		if (lower != NULL && lower != mp && vfs_busy(lower, LK_NOWAIT) == 0) {
++			vfs_unbusy(mp);
++			mp = lower;
++			goto unionget;
++		}
++	}
++#endif
+ 	vfs_unbusy(mp);
+ 	if (error) {
+ 		goto out;
