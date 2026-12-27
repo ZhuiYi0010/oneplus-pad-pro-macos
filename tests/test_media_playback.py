@@ -93,8 +93,11 @@ class PlaybackTests(unittest.TestCase):
             enum { KERN_SUCCESS, ShengAudioStartOutput, ShengAudioStopOutput, ShengAudioStartInput,
                    ShengAudioStopInput, PadAudioStartDpOutput, PadAudioStopDpOutput,
                    PadAudioStartHphOutput, PadAudioStopHphOutput, ShengAudioInputReady };
-            static struct Control { unsigned state; } control, *gControl;
-            static uint64_t now, gLocalAnchor[3];
+            static struct Control { unsigned state; } control;
+            static _Atomic(struct Control *) gControl;
+            static int16_t *gIn;
+            static uint64_t now;
+            static _Atomic uint64_t gLocalAnchor[3];
             static PadAudioClockEntry gClk[3];
             static PadAudioClkSnapshot gLastValidClk[3];
             static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
@@ -122,6 +125,7 @@ class PlaybackTests(unittest.TestCase):
                 now += 24000000;
                 assert(!GetZeroTimeStamp(NULL,kDevice,1,&sample,&host,&seed));
                 assert(sample == 11*4096 && seed == 1000 && host <= now);
+                control.state = ShengAudioInputReady; // capture mapping unavailable
                 gControl = &control;
                 fail = 1;
                 attachSpeaker();
@@ -139,10 +143,71 @@ class PlaybackTests(unittest.TestCase):
                 assert(sample == 12*4096 && seed == 1000 && host == 1000+12*4096*500);
                 assert(!StopIO(NULL,kDevice,2) && calls[ShengAudioStopOutput] == 1);
                 assert(GetZeroTimeStamp(NULL,kDevice,2,&sample,&host,&seed) == kAudioHardwareNotRunningError);
-                assert(!StartIO(NULL,kDevice,3));
+                int16_t input[2];
+                gIn = input;
+                assert(!StartIO(NULL,kDevice,3) && calls[ShengAudioStartInput] == 1);
                 assert(!GetZeroTimeStamp(NULL,kDevice,3,&sample,&host,&seed));
                 assert(sample == 0 && seed == now && host == now);
-                assert(!StopIO(NULL,kDevice,3));
+                assert(!StopIO(NULL,kDevice,3) && calls[ShengAudioStopInput] == 1);
                 return 0;
             }
         """, *flags)
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
+    def test_kernel_dma_publisher_uses_current_epoch_and_recovers_after_gap(self):
+        src = (ROOT / "package/PadAudio.cpp").read_text(encoding="utf-8")
+        state = src[src.index("    struct OutStreamSync {"):src.index("    uint32_t token = 100")]
+        methods = src[src.index("void clkStartSession("):src.index("// Perceptual mid/low-volume")]
+        code = r"""
+            #include <cassert>
+            #include "PadAudioClock.h"
+            enum { PadAudioClkSpeaker = 0, PadAudioClkCount = 3 };
+            struct Control { uint64_t ticks_per_frame_q32 = 500ull << 32; } control;
+            PadAudioClockEntry clocks[PadAudioClkCount]{};
+            struct AudioState {
+                Control *ctl = &control;
+                PadAudioClockEntry *clk = clocks;
+                unsigned resyncs = 0;
+                int lock = 0;
+        """ + state + r"""
+            } gAudio;
+            uint64_t now = 1000;
+            uint64_t mach_absolute_time() { return now; }
+            uint64_t framesSinceAt(uint64_t a, uint64_t b) { return (b-a)/500; }
+            void IOLockLock(int) {}
+            void IOLockUnlock(int) {}
+        """ + methods + r"""
+            int main() {
+                auto &st = gAudio.outSync[0];
+                clkStartSession(0);
+                resetOutStreamSync(0,false);
+                onOutputDmaTick(0,3840,now+3840*500);
+                assert(!clocks[0].active);
+                onOutputDmaTick(0,4320,now+4320*500);
+                auto first = padAudioDmaStamp(clocks,now);
+                assert(first.sample == 4096 && first.host == now+4096*500);
+                onOutputDmaTick(0,8640,now+8640*500+240000);
+                auto second = padAudioDmaStamp(clocks,now);
+                assert(second.sample == 8192 && second.host > first.host);
+                assert(second.host <= now+8192*500+4096);
+                st.dmaLatched = true;
+                noteWriteDonePacing(0,second.host);
+                noteWriteDonePacing(0,second.host+8192*500);
+                assert(!st.dmaLatched && !st.prevDmaHost && gAudio.resyncs == 1);
+                now = second.host+9000*500;
+                clkStartSession(0);
+                onOutputDmaTick(0,17000,now+1000);
+                assert(!clocks[0].active && !clocks[0].wrap_count);
+                resetOutStreamSync(0,true);
+                onOutputDmaTick(0,4000,now+4000*500);
+                onOutputDmaTick(0,4480,now+4480*500);
+                assert(padAudioDmaStamp(clocks,now).sample == 4096 && clocks[0].seed == 2);
+                return 0;
+            }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "publisher"
+            subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
+                            "-I", ROOT / "package", "-x", "c++", "-", "-o", exe],
+                           input=code, text=True, check=True)
+            subprocess.run([exe], check=True, timeout=5)

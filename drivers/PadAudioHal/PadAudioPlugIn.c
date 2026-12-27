@@ -101,10 +101,11 @@ static int connectService(void) {
     if (kr != KERN_SUCCESS) return -1;
     void *control = NULL, *out = NULL, *in = NULL, *dpOut = NULL, *hphOut = NULL;
     if (mapType(ShengAudioMemoryControl, &control) ||
-        mapType(ShengAudioMemoryOutput, &out) ||
-        mapType(ShengAudioMemoryInput, &in)) goto failed;
+        mapType(ShengAudioMemoryOutput, &out)) goto failed;
     ShengAudioControl *c = control;
     if (c->magic != SHENG_AUDIO_MAGIC || c->version != SHENG_AUDIO_VERSION) goto failed;
+    /* A capture mapping failure must not discard a usable output ring. */
+    if (c->state & ShengAudioInputReady) (void)mapType(ShengAudioMemoryInput, &in);
     if (mapType(PadAudioMemoryDpOutput, &dpOut) == 0) {
         gDpOut = dpOut;
     }
@@ -128,7 +129,6 @@ static int connectService(void) {
     return 0;
 
 failed:
-    if (in) IOConnectUnmapMemory64(gConnect, ShengAudioMemoryInput, mach_task_self(), (uintptr_t)in);
     if (out) IOConnectUnmapMemory64(gConnect, ShengAudioMemoryOutput, mach_task_self(), (uintptr_t)out);
     if (control) IOConnectUnmapMemory64(gConnect, ShengAudioMemoryControl, mach_task_self(), (uintptr_t)control);
     IOServiceClose(gConnect);
@@ -148,7 +148,7 @@ static void attachSpeaker(void) {
     const uint64_t origin = gLocalAnchor[PadAudioClkSpeaker];
     const uint64_t start = gClk[PadAudioClkSpeaker].anchor_host;
     gSpeakerOffset = start > origin ? (uint64_t)((start - origin) / gHostTicksPerFrame) : 0;
-    if (gControl->state & ShengAudioInputReady)
+    if (gIn && (gControl->state & ShengAudioInputReady))
         gInputStarted = call(ShengAudioStartInput) == KERN_SUCCESS;
 }
 

@@ -37,9 +37,9 @@ enum {
 
 /* CoreAudio HAL clock & disjoint read-lag geometry (native 24 MHz timebase-hz=24000000):
  * - Keep 65536-frame (1.37 s) shared ring buffer for collision-free headroom.
- * - Use 4096-frame (85.3 ms) ZeroTimeStampPeriod locked 1:1 to ADSP DMA completions
- *   at exact 500 ticks/frame (24.0 MHz / 48 kHz) from Wrap 1 onward (zero slew needed
- *   and 0% rate mismatch when a 2nd/3rd client joins an active stream).
+ * - Use 4096-frame (85.3 ms) ZeroTimeStampPeriod at a nominal 500 ticks/frame.
+ *   All clients share one Mach timeline. Fresh ADSP observations correct its
+ *   phase within 2000 ppm without changing the seed at late attachment.
  * - Latch kernel reads 1440 frames (30.0 ms) behind anchor so steady-state reads run
  *   at [H - 1440 .. H - 960), strictly disjoint from CoreAudio writes at [H + 192 .. H + 1216+). */
 #define PAD_AUDIO_SAFETY_OFFSET_FRAMES 192u
