@@ -84,7 +84,7 @@ def _stage_kernel(dest, kernel, startup_json, unixnu_root):
 
 
 def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_service=None,
-                    powerd=None, torch=None, rotated=None):
+                    powerd=None, torch=None, rotated=None, audio_hal=None, video_service=None):
     addon = Path(addon)
     prebuilt.audit_prebuilt_tree(addon, kind="userland")
     for source in addon.rglob("*"):
@@ -113,6 +113,14 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
     supplicant_hash = prebuilt.supplicant_cdhash(dest / "addon")
     if supplicant_hash not in {h.lower() for h in hashes}:
         hashes.append(supplicant_hash)
+    media = {}
+    stage.stage_media_into_addon(media, hashes, audio_hal, video_service)
+    for name, (mode, data) in media.items():
+        _audit_name(name)
+        target = dest / "addon" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(mode)
     for label, package, validate in (
             ("boot-switch", boot_switch, stage.stage_boot_switch_into_addon),
             ("pad-companion", companion, stage.stage_companion_into_addon),
@@ -319,7 +327,7 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
                   userland_addon, cdhashes, stage0=None, build_stage0=False, cross_prefix="aarch64-linux-gnu-",
                   unixnu_root=None, boot_switch=None, companion=None, osk=None, wifi_service=None,
                   powerd=None, torch=None, rotated=None, host_tools=None, installer_img=None, version=None,
-                  output=None, publish=False):
+                  output=None, publish=False, audio_hal=None, video_service=None):
     """返回已通过目录审计的 prebuilt-manifest；默认输出到 out/release/v<版本>。"""
     version = prebuilt._version(version)
     output = Path(output) if output else ROOT / "out/release" / ("v" + version)
@@ -340,8 +348,12 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
         stages = {kind: work / kind for kind in ("boot", "kernel", "userland")}
         _stage_boot(stages["boot"], stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies)
         _stage_kernel(stages["kernel"], kernel, startup_json, unixnu_root)
+        if video_service:
+            from scripts.build_pad_video_service import require_iris_host
+            require_iris_host(stages["kernel"] / Path(kernel).name)
         _stage_userland(stages["userland"], userland_addon, cdhashes, boot_switch, companion, osk, wifi_service,
-                        powerd=powerd, torch=torch, rotated=rotated)
+                        powerd=powerd, torch=torch, rotated=rotated, audio_hal=audio_hal,
+                        video_service=video_service)
         if host_tools:
             dest = stages["host_tools"] = work / "host_tools"
             for tool in Path(host_tools).iterdir():
@@ -373,7 +385,7 @@ def main(argv=None):
     required = ("uefi", "adt", "identity-offsets", "unixnu-toml", "root-policies", "kernel",
                 "startup-json", "userland-addon", "cdhashes")
     for name in (*required, "output", "unixnu-root", "boot-switch", "companion", "osk", "wifi-service",
-                 "powerd", "torch", "rotated", "host-tools", "installer-img"):
+                 "powerd", "torch", "rotated", "audio-hal", "video-service", "host-tools", "installer-img"):
         parser.add_argument("--" + name, type=Path)
     options = vars(parser.parse_args(argv))
     directory = options.pop("verify_only")

@@ -1,0 +1,25 @@
+OPD2404: expose the board's VideoToolbox decoder factory to VTDecoderXPCService.
+
+Use the existing read-only Data addon union alongside the other macOS
+runtime bindings. Keep Apple's decoder bundles visible and leave the
+system image untouched. The existing loop skips absent directories.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9459,8 +9459,15 @@
+ native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
+ {
+-	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};
++	unsigned iris = 1;
++	PE_parse_boot_argn("opd2404-iris33", &iris, sizeof(iris));
++	const char *const binds[][2] = {
++		{"/private/var/ngpu/lib", "/usr/lib"},
++		{"/private/var/ngpu/sbin", "/usr/sbin"},
++		{iris ? "/private/var/ngpu/video-plugins" : NULL, "/System/Library/Video/Plug-Ins"}
++	};
+ 	int status = 0;
+ 	for (size_t i = 0; i < sizeof(binds) / sizeof(binds[0]); ++i) {
++		if (!binds[i][0]) continue;
+ 		vnode_t directory = NULLVP;
+ 		int error = vnode_lookup(binds[i][0], 0, &directory, vfs_context_current());
+ 		if (error == ENOENT) {

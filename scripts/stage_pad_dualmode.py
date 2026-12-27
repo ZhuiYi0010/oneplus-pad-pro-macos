@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 
-def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=()):
+def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=(),
+                  bundle=False):
     """校验整个构建结果后再一起写入，避免失败时留下部分文件或信任项。"""
     directory = Path(directory)
     manifest = directory / "report.json"
@@ -65,7 +66,17 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *
         is_exec = name in executable_paths or name.startswith("bin/")
         staged[name] = (0o755 if is_exec else 0o644, data)
     from build_pad_boot_switch import verify_macho_cdhash
-    if verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT)["cdhash"] != cdhash.lower():
+    options = {}
+    if bundle:
+        plist = staged[spec.PLIST][1]
+        info = plistlib.loads(plist)
+        if (info.get("CFBundleIdentifier") != spec.IDENT or
+                info.get("CFBundleExecutable") != Path(spec.BINARY).name):
+            raise ValueError(f"{directory.name} 插件标识与可执行文件不匹配")
+        options["bundle"] = True
+        if spec.SEAL in staged:
+            options.update(special_slots={1: plist, 3: staged[spec.SEAL][1]}, require_execseg=True)
+    if verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT, **options)["cdhash"] != cdhash.lower():
         raise ValueError(f"{directory.name} 签名与清单不匹配")
     collected_cdhashes = [cdhash]
     for bin_rel, bin_ident in spec_extra_bins.items():
@@ -102,6 +113,18 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *
         if not any(existing.lower() == h.lower() for existing in extra_cdhashes):
             extra_cdhashes.append(h)
     return report
+
+
+def stage_media_into_addon(files, hashes, audio_hal=None, video_service=None):
+    """Use the same signed Data entries for direct staging and release archives."""
+    if audio_hal:
+        import build_pad_audio_hal as audio
+        # Older audio reports predate the CodeResources file.
+        _stage_signed(files, hashes, audio_hal, True, audio, (audio.PLIST,),
+                      optional_resources=(audio.SEAL,), bundle=True)
+    if video_service:
+        import build_pad_video_service as video
+        _stage_signed(files, hashes, video_service, True, video, (video.PLIST, video.SEAL), bundle=True)
 
 
 def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
@@ -259,6 +282,7 @@ def main() -> None:
     ap.add_argument("--rotated", type=Path, default=ROOT / "out/power-caihong/pad-rotated")
     ap.add_argument("--require-rotated", action="store_true")
     ap.add_argument("--audio-hal", type=Path, default=None)
+    ap.add_argument("--video-service", type=Path, help="Signed IRIS33 VTDecoderXPCService plug-in")
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
     ap.add_argument("--music-bridge", type=Path, default=None,
@@ -290,7 +314,12 @@ def main() -> None:
     from build_pad_bluetooth import add_bluetooth_properties
 
     build = read(args.kernel_build)
+    if args.video_service and not build.get("iris33_linked"):
+        raise ValueError("VideoToolbox service requires a kernel built with --iris33")
     kernel = ROOT / build["kernel"]
+    if args.video_service:
+        from build_pad_video_service import require_iris_host
+        require_iris_host(kernel)
     if not (build["selected_page_size"] == 16384 and build["mapping_complete"]
             and not build["missing"] and not build["stubbed"] and sha(kernel) == build["kernel_sha256"]):
         raise ValueError("Incomplete native 16 KiB kernel build")
@@ -373,16 +402,7 @@ def main() -> None:
                 )
             files[rl_key] = (rl_mode, rl_text.encode("utf-8"))
         extra_cdhashes = [coverd_report["cdhash"]]
-        audio_hal_report = None
-        if args.audio_hal:
-            audio_hal_report = read(args.audio_hal / "report.json")
-            for rel, expected_sha in audio_hal_report["files"].items():
-                src_file = args.audio_hal / rel
-                if sha(src_file) != expected_sha:
-                    raise ValueError(f"audio-hal file sha256 mismatch: {rel}")
-                mode = 0o755 if "/MacOS/" in rel else 0o644
-                files[rel] = (mode, src_file.read_bytes())
-            extra_cdhashes.append(audio_hal_report["cdhash"])
+        stage_media_into_addon(files, extra_cdhashes, args.audio_hal, args.video_service)
         if args.corefp_helper:
             corefp_report = read(args.corefp_helper / "report.json")
             for rel, expected_sha in corefp_report["files"].items():
