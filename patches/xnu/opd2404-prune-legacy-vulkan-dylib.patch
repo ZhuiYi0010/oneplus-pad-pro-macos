@@ -1,0 +1,53 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9907,8 +9907,50 @@
+ {
+ 	uint32_t enabled = 0;
+ 	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	if (!native_gpu_addon_failed && !native_gpu_addon_error) {
++		extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++		static const char new_bin[] = "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal";
++		static const char legacy_dir[] = "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS";
++		static const char legacy_vk[] = "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib";
++		vfs_context_t kctx = vfs_context_kernel();
++		vnode_t nvp = NULLVP, fvp = NULLVP;
++		if (vnode_lookup(new_bin, VNODE_LOOKUP_NOFOLLOW, &nvp, kctx) == 0) {
++			vnode_put(nvp);
++			if (vnode_lookup(legacy_vk, VNODE_LOOKUP_NOFOLLOW, &fvp, kctx) == 0) {
++				const char *const targets[2] = { legacy_vk, legacy_dir };
++				vnode_put(fvp);
++				for (unsigned ti = 0; ti < 2; ++ti) {
++					vnode_t tvp = NULLVP;
++					if (vnode_lookup(targets[ti], VNODE_LOOKUP_NOFOLLOW, &tvp, kctx) == 0) {
++						struct vnode_attr va;
++						VATTR_INIT(&va);
++						VATTR_WANTED(&va, va_flags);
++						if (vnode_getattr(tvp, &va, kctx) == 0) {
++							const uint32_t mask = SF_RESTRICTED | SF_IMMUTABLE | UF_IMMUTABLE;
++							if (va.va_flags & mask) {
++								uint32_t nflags = va.va_flags & ~mask;
++								VATTR_INIT(&va);
++								VATTR_SET(&va, va_flags, nflags);
++								(void)vnode_setattr(tvp, &va, kctx);
++							}
++						}
++						vnode_put(tvp);
++					}
++				}
++				int uerr = unlink1(kctx, NULLVP, CAST_USER_ADDR_T(legacy_vk), UIO_SYSSPACE, 0);
++				(void)native_gpu_bundle_protect(new_bin);
++				if (uerr == 0) {
++					printf("owner Data: pruned stale legacy libvulkan_freedreno.dylib (0)\n");
++				} else {
++					printf("owner Data: failed to prune stale legacy libvulkan_freedreno.dylib (%d)\n", uerr);
++				}
++			}
++		}
++	}
++#endif
+ 	/* The plugin is a file of the Data volume's /Library/GPUBundles (GPUBundles/ files of the addon), not a union view. */
+ 	vnode_t probe = NULLVP;

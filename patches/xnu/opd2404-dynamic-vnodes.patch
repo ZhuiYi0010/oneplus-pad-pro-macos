@@ -1,0 +1,21 @@
+Raise the embedded CONFIG_VNODES=1024 ceiling to the standard macOS 16 GiB desktop cap (263168) on OPD2404 so XNU sizes desiredvnodes dynamically from actual usable RAM (12 GiB / 16 GiB) instead of exhausting the vnode table during early boot.
+
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -180,11 +180,15 @@
+ 			 * but can be smaller or larger.
+ 			 */
+ 			desiredvnodes  = (int)(sane_size / 65536) + 1024;
+-#ifdef CONFIG_VNODES
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++			if (desiredvnodes > 263168) {
++				desiredvnodes = 263168;
++			}
++#elif defined(CONFIG_VNODES)
+ 			if (desiredvnodes > CONFIG_VNODES) {
+ 				desiredvnodes = CONFIG_VNODES;
+ 			}
+ #endif
+ 		}
+ 		vnodes_sized = 1;
+ 	}

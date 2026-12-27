@@ -10,7 +10,10 @@
 #include "PadA750Progress.h"
 
 extern "C" struct msgbuf *msgbufp;
+extern "C" int opd2404_nvram_slot_write(unsigned slot, const void *page4k, bool emergency);
 extern "C" int opd2404_nvram_panic_write(const void *page4k);
+extern "C" volatile uint32_t native_aks_opens __attribute__((weak_import));
+extern "C" volatile uint32_t native_aks_calls __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_stage __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_frame_count __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_retirement_calls __attribute__((weak_import));
@@ -44,6 +47,7 @@ extern "C" int opd2404_watchdog_boot_stage;
 extern "C" uint64_t opd2404_watchdog_last_extend_tick;
 extern "C" uint32_t opd2404_watchdog_extend_count;
 extern "C" uint32_t opd2404_watchdog_disable_count;
+extern "C" uint32_t opd2404_watchdog_userspace_armed;
 extern "C" void opd2404_start_watchdog_service();
 extern "C" volatile int opd2404_watchdog_force_freeze = 0;
 extern "C" volatile uint32_t armcpu_wdt_armed __attribute__((weak_import));
@@ -90,8 +94,11 @@ static unsigned padWatchdogThreadsStarted = 0;
 // 8 CPUs, Gunyah EL2, QSEE/TZ EL3, SDI, SMMU, or GPU/NoC buses are deadlocked.
 static IOMemoryMap *gPmicWdtObsMap = nullptr;
 static IOMemoryMap *gPmicWdtChnMap = nullptr;
+static IOMemoryMap *gPmicSdamChnMap = nullptr;
 static volatile uint32_t *gPmicWdtObsCh = nullptr;
 static volatile uint32_t *gPmicWdtChnCh = nullptr;
+static volatile uint32_t *gPmicSdamChnCh = nullptr;
+static volatile uint32_t gPmicPanicToAndroid = 0;
 static volatile uint32_t gPmicWdtSpmiLock = 0;
 static volatile int32_t gPmicWdtStage = 0; // 1 = ready & verified, <0 = init error
 static int32_t gPmicWdtApid = -1;
@@ -319,13 +326,33 @@ static void padPmicWdtInit(uint8_t timeoutSec)
     }
     int bestApid = -1;
     int bestOwner = -1;
+    int sdamApid = -1;
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t map = core[(0x2000u + 4u * i) / 4u];
-        if (!map || ((map >> 8) & 0xfffu) != kPmicPonPbsPpid) continue;
+        if (!map) continue;
+        const uint32_t ppid = (map >> 8) & 0xfffu;
         const int owner = static_cast<int>(cnfg[i] & 7u);
+        if (ppid == 0x071u && owner == 0 && sdamApid < 0) {
+            sdamApid = static_cast<int>(i);
+        }
+        if (ppid != kPmicPonPbsPpid) continue;
         if (bestApid < 0 || owner == 0) {
             bestApid = static_cast<int>(i);
             bestOwner = owner;
+        }
+    }
+    // 提前映射 PMK8550 SDAM2 (PPID 0x071) EE 0 写通道，供 opd2404-panic-to-android=1 联调模式下免分配安全回切 Android。
+    unsigned p2a = 0;
+    if (PE_parse_boot_argn("opd2404-panic-to-android", &p2a, sizeof(p2a)) && p2a == 1u) {
+        __atomic_store_n(&gPmicPanicToAndroid, 1u, __ATOMIC_RELEASE);
+    }
+    if (sdamApid >= 0 && !gPmicSdamChnMap) {
+        if (IODeviceMemory *sm = IODeviceMemory::withRange(0x0c500000ULL + 0x1000ULL * static_cast<uint32_t>(sdamApid), 0x1000ULL)) {
+            if (IOMemoryMap *smap = sm->map(kIOMapAnywhere | kIOMapInhibitCache)) {
+                gPmicSdamChnMap = smap;
+                __atomic_store_n(&gPmicSdamChnCh, reinterpret_cast<volatile uint32_t *>(smap->getVirtualAddress()), __ATOMIC_RELEASE);
+            }
+            sm->release();
         }
     }
     gPmicWdtApid = bestApid;
@@ -510,8 +537,26 @@ extern "C" void opd2404_sdi_disable_atomic(void)
     }
 }
 
+static void padRequestStage0AndroidRaw(void)
+{
+    if (__atomic_load_n(&gPmicPanicToAndroid, __ATOMIC_ACQUIRE) == 0u) return;
+    volatile uint32_t *ch = __atomic_load_n(&gPmicSdamChnCh, __ATOMIC_ACQUIRE);
+    if (!ch) return;
+    // 向 PMK8550 SDAM2 0x50..0x51 写入一次性 STAGE0_ID_ANDROID 请求 [0x01, 0xFE]，避免联调崩溃后卡在 UEFI 菜单。
+    const uint8_t regs[2] = { 0x50u, 0x51u };
+    const uint8_t vals[2] = { 0x01u, 0xfeu };
+    for (unsigned i = 0; i < 2u; ++i) {
+        ch[4] = vals[i];
+        __asm__ volatile("dsb sy" ::: "memory");
+        ch[0] = (0u << 27) | (uint32_t(regs[i]) << 4);
+        __asm__ volatile("dsb sy" ::: "memory");
+        (void)padPmicSpmiWait(ch);
+    }
+}
+
 static void __attribute__((noreturn)) padSafeEmergencyReset(uint32_t eoiIntId, bool hasEoi)
 {
+    padRequestStage0AndroidRaw();
     if (&armcpu_emergency_reset) {
         armcpu_emergency_reset(eoiIntId, hasEoi);
     }
@@ -538,6 +583,7 @@ static void padWatchdogBarkIrq(void *)
     padSafeEmergencyReset(32u, true);
 }
 extern "C" void opd2404_display_wait_snapshot(bool);
+extern "C" void opd2404_refresh_desktop_session(void);
 extern "C" bool opd2404_desktop_processes_running();
 extern "C" unsigned opd2404_copy_display_wait_samples(char *, size_t);
 extern "C" unsigned opd2404_framebuffer_mode_report(char *, size_t) __attribute__((weak_import));
@@ -620,12 +666,153 @@ static_assert(sizeof(PadBootFrameChunk) == 4096, "OPD2404 scanout chunk must fit
 
 static PadBootTraceSample padPanicSample;
 static PadBootTraceSample padGpuHangSample;
+static PadBootTraceSample padHaltSample;
+static PadBootTraceSample padLiveSample;
 static uint64_t padTraceToken;
 static unsigned padPanicStarted;
 static unsigned padGpuHangTraceCount;
 static unsigned padWatchdogRefreshes;
 static bool padDesktopKeepalive;
 static uint64_t padOutsideEligibleBytes;
+struct PadNvramMsgChunk {
+    char magic[8];
+    uint32_t chunkIndex;
+    uint32_t textBytes;
+    char text[4096 - 16];
+};
+static_assert(sizeof(PadNvramMsgChunk) == 4096, "PADBTMSG must fit one 4K sector");
+static PadNvramMsgChunk padMsgChunkBuf;
+static uint32_t padMsgBufLock = 0;
+static uint32_t padHaltTraceStarted = 0;
+static uint32_t padLiveSeq = 0;
+
+static void padWriteNvramMsgbuf(bool emergency)
+{
+    if (!padNvramLayoutValid()) return;
+    if (__atomic_exchange_n(&padMsgBufLock, 1u, __ATOMIC_ACQUIRE) != 0u) return;
+    const struct msgbuf *messages = msgbufp;
+    if (!messages || messages->msg_magic != MSG_MAGIC || !messages->msg_bufc) {
+        __atomic_store_n(&padMsgBufLock, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    const int size = messages->msg_size;
+    const int next = __atomic_load_n(&messages->msg_bufx, __ATOMIC_RELAXED);
+    if (size <= 0 || size > MAX_MSG_BSIZE || next < 0 || next >= size) {
+        __atomic_store_n(&padMsgBufLock, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    constexpr int kChunkCap = static_cast<int>(sizeof(padMsgChunkBuf.text));
+    constexpr int kMaxTotal = 4 * kChunkCap;
+    const int total = size > kMaxTotal ? kMaxTotal : size;
+    const int first = size - total;
+    int pos = first;
+    for (unsigned idx = 0; idx < 4u && pos < size; ++idx) {
+        memset(&padMsgChunkBuf, 0, sizeof(padMsgChunkBuf));
+        memcpy(padMsgChunkBuf.magic, "PADBTMSG", 8);
+        padMsgChunkBuf.chunkIndex = idx;
+        int out = 0;
+        while (pos < size && out < kChunkCap) {
+            const char c = messages->msg_bufc[(next + pos) % size];
+            ++pos;
+            if (c) padMsgChunkBuf.text[out++] = c;
+        }
+        padMsgChunkBuf.textBytes = static_cast<uint32_t>(out);
+        if (out > 0) {
+            (void)opd2404_nvram_slot_write(4u + idx, &padMsgChunkBuf, emergency);
+        }
+    }
+    __atomic_store_n(&padMsgBufLock, 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2404_nvram_halt_trace(unsigned int type)
+{
+    if (!padNvramLayoutValid() || !gHost.ready || gSlotCount < 2) return;
+    if (__atomic_load_n(&padPanicStarted, __ATOMIC_ACQUIRE) != 0u) return;
+    if (__atomic_exchange_n(&padHaltTraceStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    auto &sample = padHaltSample;
+    memset(&sample, 0, sizeof(sample));
+    memcpy(sample.magic, "PADBTHLT", 8);
+    sample.token = 0x4f50443234303448ULL;
+    sample.sequence = 8u;
+    sample.displayStage = &native_legacy_stage ? native_legacy_stage : 0;
+    sample.ufsStep = native_ufs_root_step;
+    uint64_t uptimeMs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeMs);
+    uptimeMs /= 1000000ULL;
+    snprintf(sample.text, sizeof(sample.text),
+        "OPD2404 HALT/RESTART: type=%u uptime_ms=%llu desktop=%u client_pid=%d frames=%u copies=%llu aks=%u/%u\n",
+        type, static_cast<unsigned long long>(uptimeMs),
+        opd2404_desktop_processes_running() ? 1u : 0u,
+        &native_legacy_client_pid ? native_legacy_client_pid : 0,
+        &native_legacy_frame_count ? native_legacy_frame_count : 0,
+        static_cast<unsigned long long>(&native_legacy_copy_n ? native_legacy_copy_n : 0ULL),
+        &native_aks_opens ? __atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED) : 0u,
+        &native_aks_calls ? __atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED) : 0u);
+    sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
+    (void)opd2404_nvram_slot_write(8u, &sample, true);
+    padWriteNvramMsgbuf(true);
+    if (!opd2404_desktop_processes_running()) {
+        padRequestStage0AndroidRaw();
+    }
+}
+
+static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
+{
+    if (!padNvramLayoutValid() || !gHost.ready || gHostPanic) return;
+    opd2404_refresh_desktop_session();
+    auto &sample = padLiveSample;
+    memset(&sample, 0, sizeof(sample));
+    memcpy(sample.magic, "PADBTLIV", 8);
+    sample.token = 0x4f5044323430344cULL;
+    sample.sequence = ++padLiveSeq;
+    sample.displayStage = &native_legacy_stage ? native_legacy_stage : 0;
+    sample.ufsStep = native_ufs_root_step;
+    uint32_t gpuSub = 0, gpuDone = 0;
+#if defined(XNU_PAD_A750_GRAPHICS)
+    if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) {
+        (void)native_adreno_fences(&gpuSub, &gpuDone);
+    }
+#endif
+    size_t used = static_cast<size_t>(snprintf(sample.text, sizeof(sample.text),
+        "OPD2404 LIVE: seq=%u uptime_ms=%llu desktop=%u client_pid=%d frames=%u copies=%llu "
+        "aks=%u/%u gpu_ready=%u gpu_fence=%u:%u wdtd_ext=%u boot_stage=%d\n",
+        sample.sequence, static_cast<unsigned long long>(uptimeMs),
+        opd2404_desktop_processes_running() ? 1u : 0u,
+        &native_legacy_client_pid ? native_legacy_client_pid : 0,
+        &native_legacy_frame_count ? native_legacy_frame_count : 0,
+        static_cast<unsigned long long>(&native_legacy_copy_n ? native_legacy_copy_n : 0ULL),
+        &native_aks_opens ? __atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED) : 0u,
+        &native_aks_calls ? __atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED) : 0u,
+#if defined(XNU_PAD_A750_GRAPHICS)
+        __atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE),
+#else
+        0u,
+#endif
+        gpuSub, gpuDone,
+        __atomic_load_n(&opd2404_watchdog_extend_count, __ATOMIC_RELAXED),
+        __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED)));
+    if (used + 128 < sizeof(sample.text)) {
+        used += opd2404_copy_display_wait_samples(sample.text + used, sizeof(sample.text) - used);
+    }
+    if (used < sizeof(sample.text)) {
+        const struct msgbuf *messages = msgbufp;
+        if (messages && messages->msg_magic == MSG_MAGIC && messages->msg_bufc) {
+            const int size = messages->msg_size;
+            const int next = __atomic_load_n(&messages->msg_bufx, __ATOMIC_RELAXED);
+            if (size > 0 && size <= MAX_MSG_BSIZE && next >= 0 && next < size) {
+                const int cap = static_cast<int>(sizeof(sample.text) - used - 1);
+                const int first = size > cap ? size - cap : 0;
+                for (int i = first; i < size && used + 1 < sizeof(sample.text); ++i) {
+                    const char c = messages->msg_bufc[(next + i) % size];
+                    if (c) sample.text[used++] = c;
+                }
+                sample.text[used] = '\0';
+            }
+        }
+    }
+    sample.textBytes = static_cast<uint32_t>(used);
+    (void)opd2404_nvram_slot_write(9u, &sample, false);
+}
 #if defined(XNU_PAD_A750_GRAPHICS)
 static uint32_t padFenceQueries[4];
 #endif
@@ -1140,8 +1327,9 @@ extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
             hostWrite4k(0, padTraceFirst + kPadPanicSector, 1, &sample, true);
         }
         if (hasNvramSlot) {
-            // 通过专用单扇区写通道持久化最后一次内核崩溃快照至 macos_nvram 扇区 3（绕过 hostInWindow 限制）。
+            // 通过专用单扇区写通道持久化最后一次内核崩溃快照至 macos_nvram 扇区 3，并将最后 16 KiB msgbuf 写入扇区 4..7。
             (void)opd2404_nvram_panic_write(&sample);
+            padWriteNvramMsgbuf(true);
         }
     }
 
@@ -1815,6 +2003,7 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
         }
         if (hasNvramSlot) {
             (void)opd2404_nvram_panic_write(&sample);
+            padWriteNvramMsgbuf(true);
         }
     }
     padSafeEmergencyReset(0u, false);
@@ -2145,7 +2334,7 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
     }
     const unsigned window = PadGunyahWatchdog::diagnosticWindowSeconds();
     const uint64_t frequency = PadGunyahWatchdog::frequency();
-    const bool keepForever = PadGunyahWatchdog::desktopKeepaliveRequested();
+    const bool keepForever = PadGunyahWatchdog::desktopKeepaliveRequested() || (window == 0u);
     unsigned wdtCpu0Enable = 1u;
     (void)PE_parse_boot_argn("opd2404-wdt-cpu0", &wdtCpu0Enable, sizeof(wdtCpu0Enable));
     // Layer 1: Arm per-CPU hardware timer IRQ watchdog on all 8 CPUs.
@@ -2269,17 +2458,18 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                 }
             }
 #endif
-            // 3. Check macOS watchdogd userspace liveness (if watchdogd has started petting)
+            // 3. Check macOS watchdogd userspace liveness (only while userspace watchdog is armed)
+            const uint32_t armed = __atomic_load_n(&opd2404_watchdog_userspace_armed, __ATOMIC_ACQUIRE);
             const uint32_t extCnt = __atomic_load_n(&opd2404_watchdog_extend_count, __ATOMIC_ACQUIRE);
             const uint64_t lastExt = __atomic_load_n(&opd2404_watchdog_last_extend_tick, __ATOMIC_ACQUIRE);
-            if (extCnt >= 2 && lastExt && now > lastExt) {
+            if (armed != 0u && extCnt >= 2 && lastExt && now > lastExt) {
                 const uint64_t ageMs = (now - lastExt) * 1000ULL / frequency;
-                if (ageMs >= 35000ULL) {
+                if (ageMs >= 90000ULL) {
                     uint32_t s = 0, d = 0;
 #if defined(XNU_PAD_A750_GRAPHICS)
                     if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) (void)native_adreno_fences(&s, &d);
 #endif
-                    padWatchdogDumpAndReset("watchdogd-stalled-35s", s, d, ageMs);
+                    padWatchdogDumpAndReset("watchdogd-stalled-90s", s, d, ageMs);
                     break;
                 }
             }
@@ -2357,6 +2547,21 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                 if (PadGunyahWatchdog::refresh()) {
                     __atomic_add_fetch(&padWatchdogRefreshes, 1, __ATOMIC_RELAXED);
                 }
+            }
+            // 启动前 180 秒内每 4 秒将存活里程碑与最新内核日志尾部持久化至 macos_nvram 扇区 9。
+            uint64_t liveUptimeMs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &liveUptimeMs);
+            liveUptimeMs /= 1000000ULL;
+            if (liveUptimeMs <= 180000ULL) {
+                padWriteNvramLiveHeartbeat(liveUptimeMs);
+            }
+            unsigned autoVerifySec = 0;
+            if (PE_parse_boot_argn("opd2404-autoverify-sec", &autoVerifySec, sizeof(autoVerifySec)) &&
+                autoVerifySec >= 60u && liveUptimeMs >= static_cast<uint64_t>(autoVerifySec) * 1000ULL) {
+                padWriteNvramLiveHeartbeat(liveUptimeMs);
+                padWriteNvramMsgbuf(false);
+                padSafeEmergencyReset(0u, false);
+                break;
             }
             IOSleep(4000);
         }
@@ -2470,10 +2675,6 @@ static uint32_t padBoardDevicesStarted;
 
 static void padEnsureWatchdogStarted(void)
 {
-    if (!PadGunyahWatchdog::diagnosticWindowSeconds() &&
-        !PadGunyahWatchdog::desktopKeepaliveRequested()) {
-        return;
-    }
     if (__atomic_exchange_n(&padWatchdogThreadsStarted, 1u, __ATOMIC_ACQ_REL) != 0u) {
         return;
     }

@@ -1777,6 +1777,8 @@ opd2404_publish_monotonic_clock(void)
     }
 }
 
+extern void opd2404_nvram_halt_trace(unsigned int type) __attribute__((weak_import));
+
 static int
 pad_halt_restart(unsigned int type)
 {
@@ -1791,6 +1793,9 @@ pad_halt_restart(unsigned int type)
     case kPEPanicRestartCPUNoCallouts:
         if (opd2404_pmic_wdt_arm_emergency) {
             opd2404_pmic_wdt_arm_emergency(8);
+        }
+        if (opd2404_nvram_halt_trace) {
+            opd2404_nvram_halt_trace(type);
         }
         if (opd2404_sdi_disable_atomic) {
             opd2404_sdi_disable_atomic();
@@ -1904,8 +1909,7 @@ void opd2404_note_desktop_exit(const char *, int, int, unsigned, uint64_t);
 void
 opd2404_note_desktop_exit(const char *name, int pid, int status, unsigned reason_namespace, uint64_t reason)
 {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("opd2404-boot-trace", &enabled, sizeof(enabled)) || enabled != 1)
+    if (!name)
         return;
     if (!strcmp(name, "WindowServer") || !strcmp(name, "loginwindow"))
         __atomic_store_n(&pad_desktop_processes_ready, false, __ATOMIC_RELEASE);
@@ -2019,17 +2023,61 @@ padSampleDisplayProcess(proc_t proc, void *arg)
     return PROC_RETURNED;
 }
 
+static int
+padCountDisplayProcessFast(proc_t proc, void *arg)
+{
+    struct pad_display_wait_snapshot *snapshot = arg;
+    const char *name = proc_best_name(proc);
+    const int pid = proc_pid(proc);
+    if (!strcmp(name, "WindowServer")) {
+        snapshot->windowserver = pid;
+    } else if (!strcmp(name, "loginwindow")) {
+        snapshot->loginwindow = pid;
+    } else if (!strcmp(name, "Finder")) {
+        snapshot->finder = pid;
+    } else if (!strcmp(name, "Dock")) {
+        snapshot->dock = pid;
+    } else if (!strcmp(name, "Setup Assistant")) {
+        snapshot->setup = pid;
+    } else if (!strcmp(name, "UserAccountUpdater") || !strcmp(name, "UserAccountUpdat")) {
+        snapshot->user_account_updater = pid;
+    }
+    return PROC_RETURNED;
+}
+
+void opd2404_refresh_desktop_session(void);
+void
+opd2404_refresh_desktop_session(void)
+{
+    struct pad_display_wait_snapshot snapshot = {0};
+    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, padCountDisplayProcessFast, &snapshot, NULL, NULL);
+    const bool ready = snapshot.windowserver && snapshot.loginwindow &&
+        ((snapshot.finder && snapshot.dock) || snapshot.setup);
+    if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
+    snprintf(pad_desktop_session, sizeof(pad_desktop_session),
+        "OPD2404 session: WindowServer=%d loginwindow=%d Finder=%d Dock=%d SetupAssistant=%d UserAccountUpdater=%d",
+        snapshot.windowserver, snapshot.loginwindow, snapshot.finder, snapshot.dock, snapshot.setup,
+        snapshot.user_account_updater);
+    __atomic_store_n(&pad_display_wait_lock, 0, __ATOMIC_RELEASE);
+}
+
 void opd2404_display_wait_snapshot(bool primary);
 void
 opd2404_display_wait_snapshot(bool primary)
 {
     struct pad_display_wait_snapshot snapshot = {.primary = primary};
     proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, padSampleDisplayProcess, &snapshot, NULL, NULL);
-    __atomic_store_n(&pad_desktop_processes_ready,
-        snapshot.windowserver && snapshot.loginwindow && snapshot.finder && snapshot.dock,
-        __ATOMIC_RELEASE);
-    if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE))
+    const bool ready = snapshot.windowserver && snapshot.loginwindow &&
+        ((snapshot.finder && snapshot.dock) || snapshot.setup);
+    if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
         return;
+    }
+    __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
     snprintf(pad_desktop_session, sizeof(pad_desktop_session),
         "OPD2404 session: WindowServer=%d loginwindow=%d Finder=%d Dock=%d SetupAssistant=%d UserAccountUpdater=%d",
         snapshot.windowserver, snapshot.loginwindow, snapshot.finder, snapshot.dock, snapshot.setup,
@@ -2083,8 +2131,6 @@ void opd2404_note_windowserver_exec(int pid, uint64_t image_base);
 void
 opd2404_note_windowserver_exec(int pid, uint64_t image_base)
 {
-    if (!init_fault_enabled)
-        return;
     __atomic_store_n(&windowserver_image_base, image_base, __ATOMIC_RELAXED);
     __atomic_store_n(&windowserver_image_pid, pid, __ATOMIC_RELEASE);
 }
@@ -2148,7 +2194,7 @@ void opd2404_trace_windowserver_abort(int pid);
 void
 opd2404_trace_windowserver_abort(int pid)
 {
-    if (!init_fault_enabled || pid != proc_selfpid())
+    if (pid != proc_selfpid())
         return;
     const uint64_t base = __atomic_load_n(&windowserver_image_pid, __ATOMIC_ACQUIRE) == pid
         ? __atomic_load_n(&windowserver_image_base, __ATOMIC_RELAXED) : 0;
@@ -2162,7 +2208,7 @@ void opd2404_trace_windowserver_metal_error(user_addr_t payload, uint32_t length
 void
 opd2404_trace_windowserver_metal_error(user_addr_t payload, uint32_t length)
 {
-    if (!init_fault_enabled || !payload || !length)
+    if (!payload || !length)
         return;
 
     char message[897];

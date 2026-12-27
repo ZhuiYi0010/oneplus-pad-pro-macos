@@ -99,15 +99,31 @@ def make_supplicant(addon, *, interval=1):
     return digest
 
 
+def make_gpu_bundle(addon):
+    from unittest.mock import patch
+    from scripts import build_pad_boot_switch
+    from tests.test_boot_handoff_policy import signed_fixture
+
+    with patch.object(build_pad_boot_switch, "IDENT", "org.blu-sharky.NativeAdrenoMetal"):
+        gpu_bytes, gpu_cdhash = signed_fixture(b"synthetic-route3-native-adreno-metal")
+    gpu_bin = addon / "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+    gpu_bin.parent.mkdir(parents=True, exist_ok=True)
+    gpu_bin.write_bytes(gpu_bytes)
+    gpu_bin.chmod(0o755)
+    (addon / "GPUBundles/NativeAdrenoMetal.publish").write_bytes(b"1\n")
+    return gpu_cdhash
+
+
 def make_board_userland(root):
     from scripts import build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service
     from tests.test_osk_and_bare_tablet_seed import signed_package
 
     supplicant = make_supplicant(root / "addon")
+    gpu_cdhash = make_gpu_bundle(root / "addon")
     modules = (build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service)
     hashes = [signed_package(module, root / name)
               for name, module in zip(prebuilt.BOARD_PACKAGES, modules, strict=True)]
-    (root / "cdhashes.json").write_text(json.dumps(hashes + [supplicant]), encoding="utf-8")
+    (root / "cdhashes.json").write_text(json.dumps(hashes + [supplicant, gpu_cdhash]), encoding="utf-8")
 
 
 def pack_adt_prop(name: str, val: bytes) -> bytes:

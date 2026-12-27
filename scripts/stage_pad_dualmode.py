@@ -376,6 +376,11 @@ def main() -> None:
                     rel = f"{prefix}/{path.relative_to(gpu_src).as_posix()}"
                     mode = 0o755 if "/Contents/MacOS/" in rel else 0o644
                     files[rel] = (mode, path.read_bytes())
+            publish_src = args.gpu_bundle / "staging/NativeAdrenoMetal.publish"
+            files["GPUBundles/NativeAdrenoMetal.publish"] = (
+                0o644,
+                publish_src.read_bytes() if publish_src.is_file() and publish_src.stat().st_size > 0 else b"1\n",
+            )
             extra_cdhashes.append(gpu_meta["plugin"]["cdhash"])
             if gpu_meta.get("turnip"):
                 extra_cdhashes.append(gpu_meta["turnip"]["cdhash"])

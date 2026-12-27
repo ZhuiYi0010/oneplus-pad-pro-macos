@@ -180,7 +180,7 @@ function Ensure-WindowsUsbDriver {
         @'
 $adbGuid = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'
 $inf = Join-Path $PSScriptRoot 'usb_driver\android_winusb.inf'
-if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf | Out-Null }
+if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf /install | Out-Null }
 Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\USB' -ErrorAction SilentlyContinue |
   Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' -and $_.PSChildName -notmatch 'PID_D001' } | ForEach-Object {
     Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {

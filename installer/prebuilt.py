@@ -430,7 +430,7 @@ def require_board_userland(directory):
 def audit_kernel_args(value):
     if isinstance(value, dict):
         for key, entry in value.items():
-            if key in ("wifi-aj", "pad-attempt"):
+            if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
                 raise ComplianceError(f"正式启动配置禁止 {key}")
             if key == "kern.maxvnodes" or (key == "sleep-disabled" and entry != 1):
                 raise ComplianceError(f"正式启动配置冲突 {key}")
@@ -441,7 +441,7 @@ def audit_kernel_args(value):
     elif isinstance(value, str):
         for word in re.split(r"[\s\x00]+", value):
             key, _, option = word.partition("=")
-            if key in ("wifi-aj", "pad-attempt"):
+            if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
                 raise ComplianceError(f"正式启动参数禁止 {key}")
             if key == "kern.maxvnodes":
                 raise ComplianceError("正式启动参数禁止覆盖动态 vnode 缓存大小")
@@ -454,6 +454,8 @@ def audit_kernel_args(value):
 
 def audit_boot_config(text):
     """核对实际传给 XNU 的参数，确保默认入口与可选内核入口一致。"""
+    if "\r" in text or text.startswith("\ufeff"):
+        raise ComplianceError("unixnu.toml 必须使用无 BOM 的 LF 换行符")
     try:
         config = tomllib.loads(text)
     except (ValueError, TypeError) as exc:

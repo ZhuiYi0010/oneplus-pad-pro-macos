@@ -117,27 +117,71 @@ def read_scanout(raw, token, output, first_sector=231, image="scanout.ppm"):
 
 
 def parse_nvram_panic(raw: bytes) -> dict | None:
-    """解析 macos_nvram 分区（16 KiB 整分区或第 3 扇区 4 KiB 切片）中的 PADBTPAN 崩溃快照。"""
-    if len(raw) == 16384:
-        sector = raw[3 * 4096:4 * 4096]
-    elif len(raw) == 4096:
-        sector = raw
+    """解析 macos_nvram 分区（4 KiB 单扇区、16 KiB 前 4 扇区、40 KiB 前 10 扇区或整 8 MiB 分区）中的崩溃与诊断快照。"""
+    if len(raw) == 4096:
+        sectors = {3: raw}
+    elif len(raw) >= 16384 and len(raw) % 4096 == 0:
+        count = min(len(raw) // 4096, 16)
+        sectors = {i: raw[i * 4096:(i + 1) * 4096] for i in range(count)}
     else:
-        raise ValueError(f"macos_nvram 崩溃扇区长度无效（需 4096 或 16384 字节，实际 {len(raw)}）")
+        raise ValueError(f"macos_nvram 诊断数据长度无效（需 4096 或 >=16384 且 4096 对齐，实际 {len(raw)}）")
+
     header = struct.Struct("<8sQIIII")
-    magic, token, sequence, size, display_stage, ufs_step = header.unpack_from(sector, 0)
-    if magic != b"PADBTPAN" or not 0 < size <= 4096 - header.size:
-        return None
-    text = sector[header.size:header.size + size].decode("utf-8", errors="replace")
-    return {
-        "magic": magic.decode("ascii"),
-        "token": f"0x{token:016x}",
-        "sequence": sequence,
-        "text_bytes": size,
-        "display_stage": display_stage,
-        "ufs_step": ufs_step,
-        "text": text,
-    }
+    result = {}
+
+    # 扇区 3: PADBTPAN
+    if 3 in sectors:
+        sec = sectors[3]
+        magic, token, sequence, size, display_stage, ufs_step = header.unpack_from(sec, 0)
+        if magic == b"PADBTPAN" and 0 < size <= 4096 - header.size:
+            result.update({
+                "magic": magic.decode("ascii"),
+                "token": f"0x{token:016x}",
+                "sequence": sequence,
+                "text_bytes": size,
+                "display_stage": display_stage,
+                "ufs_step": ufs_step,
+                "text": sec[header.size:header.size + size].decode("utf-8", errors="replace"),
+            })
+
+    # 扇区 4..7: PADBTMSG (16 KiB msgbuf 环形内核日志)
+    msg_hdr = struct.Struct("<8sII")
+    msg_chunks = []
+    for idx, slot in enumerate(range(4, 8)):
+        if slot not in sectors:
+            continue
+        sec = sectors[slot]
+        m, chunk_idx, chunk_len = msg_hdr.unpack_from(sec, 0)
+        if m == b"PADBTMSG" and chunk_idx == idx and 0 < chunk_len <= 4096 - msg_hdr.size:
+            msg_chunks.append(sec[msg_hdr.size:msg_hdr.size + chunk_len].decode("utf-8", errors="replace"))
+    if msg_chunks:
+        result["msgbuf"] = "".join(msg_chunks)
+
+    # 扇区 8: PADBTHLT (非 panic 早期重启/停机轨迹)
+    if 8 in sectors:
+        sec = sectors[8]
+        magic, token, sequence, size, display_stage, ufs_step = header.unpack_from(sec, 0)
+        if magic == b"PADBTHLT" and 0 < size <= 4096 - header.size:
+            result["halt"] = {
+                "sequence": sequence,
+                "display_stage": display_stage,
+                "ufs_step": ufs_step,
+                "text": sec[header.size:header.size + size].decode("utf-8", errors="replace"),
+            }
+
+    # 扇区 9: PADBTLIV (启动前 180 秒内每 4 秒更新的存活里程碑)
+    if 9 in sectors:
+        sec = sectors[9]
+        magic, token, sequence, size, display_stage, ufs_step = header.unpack_from(sec, 0)
+        if magic == b"PADBTLIV" and 0 < size <= 4096 - header.size:
+            result["live"] = {
+                "sequence": sequence,
+                "display_stage": display_stage,
+                "ufs_step": ufs_step,
+                "text": sec[header.size:header.size + size].decode("utf-8", errors="replace"),
+            }
+
+    return result if result else None
 
 
 def main():
@@ -146,7 +190,7 @@ def main():
     parser.add_argument("--checkpoint", choices=("boot-trace", "graphics-console-trace"), default="boot-trace")
     parser.add_argument("--manifest", type=Path, help="Saved payload build manifest for the installed Boot image")
     parser.add_argument("--host", help="Read the bound tablet over its paired Android Wi-Fi connection")
-    parser.add_argument("--nvram-panic", type=Path, help="Parse PADBTPAN record from macos_nvram (16 KiB) or sector 3 (4 KiB)")
+    parser.add_argument("--nvram-panic", type=Path, help="Parse PADBTPAN/PADBTMSG/PADBTHLT/PADBTLIV records from macos_nvram")
     args = parser.parse_args()
 
     if args.nvram_panic is not None:
@@ -156,7 +200,14 @@ def main():
             return
         if args.output:
             args.output.mkdir(parents=True, exist_ok=True)
-            (args.output / "xnu-panic.log").write_text(record["text"], encoding="utf-8", newline="\n")
+            if "text" in record:
+                (args.output / "xnu-panic.log").write_text(record["text"], encoding="utf-8", newline="\n")
+            if "msgbuf" in record:
+                (args.output / "xnu-msgbuf.log").write_text(record["msgbuf"], encoding="utf-8", newline="\n")
+            if "halt" in record:
+                (args.output / "xnu-halt.log").write_text(record["halt"]["text"], encoding="utf-8", newline="\n")
+            if "live" in record:
+                (args.output / "xnu-live.log").write_text(record["live"]["text"], encoding="utf-8", newline="\n")
         print(json.dumps({"present": True, **record}, ensure_ascii=False, indent=2))
         return
     if args.output is None:

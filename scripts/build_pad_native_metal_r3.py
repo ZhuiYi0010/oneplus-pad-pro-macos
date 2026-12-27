@@ -158,13 +158,28 @@ def build_rust_authenticated(env: dict) -> tuple[Path, dict]:
             with raw_obj.open("wb") as f:
                 subprocess.run([llvm / "llvm-ar", "p", str(raw_archive), member], env=env, check=True, stdout=f)
             input_ir = work / f"member-{idx}.input.bc"
-            subprocess.run(
+            dump = subprocess.run(
                 [llvm / "llvm-objcopy", "--dump-section", f"__LLVM,__bitcode={input_ir}",
                  str(raw_obj), str(work / f"member-{idx}.stripped.o")],
-                check=True, env=env,
+                env=env, capture_output=True, text=True,
             )
-            if not input_ir.is_file() or input_ir.stat().st_size == 0:
-                raise ValueError(f"No embedded bitcode in archive member {member}")
+            if dump.returncode != 0 or not input_ir.is_file() or input_ir.stat().st_size == 0:
+                # 仅放行 Rust 1.98 生成的微型纯叶子分配器跳板（<= 4 KiB 且零任何间接调用指令）。
+                raw_size = raw_obj.stat().st_size
+                insns = machine_authentication(llvm, raw_obj, env)
+                if (
+                    raw_size > 4096
+                    or insns.get("blr", 0) != 0
+                    or insns.get("blraa", 0) != 0
+                    or insns.get("blraaz", 0) != 0
+                ):
+                    raise ValueError(
+                        f"Missing __LLVM,__bitcode in non-leaf Rust member {member} "
+                        f"({raw_size} B, insns={insns})"
+                    )
+                rows.append(dict(member=member, passthrough_leaf_shim=True, machine_code=insns))
+                compiled.append(raw_obj)
+                continue
 
         signed_bc = work / f"member-{idx}.auth.bc"
         out_obj = work / f"member-{idx}.o"
@@ -473,6 +488,9 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
         check=True, env=env,
     )
     plugin_info = signed_plugin(binary, contents)
+    publish_marker = bundle.parent / "NativeAdrenoMetal.publish"
+    publish_marker.write_bytes(b"1\n")
+    publish_marker.chmod(0o644)
 
     record = dict(
         architecture="route3-native-metal-a750",

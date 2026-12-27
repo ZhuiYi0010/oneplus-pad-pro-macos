@@ -3,11 +3,13 @@
 """组装、审计 OPD2404 发布目录，只有显式指定 --publish 才调用 GitHub CLI。"""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -55,7 +57,7 @@ def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_pol
                          (root_policies, "root-policies.bin")):
         _copy(source, boot / name)
     _audit_adt(boot)
-    prebuilt.audit_boot_config((boot / "unixnu.toml").read_text(encoding="utf-8"))
+    prebuilt.audit_boot_config((boot / "unixnu.toml").read_bytes().decode("utf-8"))
     for table in Path(root_policies).parent.glob("*.vroot"):
         _copy(table, boot / table.name)
     try:
@@ -183,6 +185,39 @@ def _audit_image(image, *, expected_version=None):
         )
 
 
+def _extract_macho_cdhash(path: Path) -> str:
+    data = path.read_bytes()
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+        raise ComplianceError(f"发布用户态归档中的 {path.name} 不是有效的 ARM64 Mach-O")
+    _, _, _, _, count = struct.unpack_from("<5I", data, 0)
+    at = 32
+    offset = length = 0
+    for _ in range(count):
+        if at + 8 > len(data):
+            break
+        cmd, sz = struct.unpack_from("<2I", data, at)
+        if sz < 8 or at + sz > len(data):
+            break
+        if cmd == 0x1D and sz >= 16:
+            offset, length = struct.unpack_from("<2I", data, at + 8)
+            break
+        at += sz
+    if not offset or not length or offset + length > len(data):
+        raise ComplianceError(f"发布用户态归档中的 {path.name} 缺少有效代码签名")
+    packed = data[offset : offset + length]
+    if len(packed) < 12:
+        raise ComplianceError(f"发布用户态归档中的 {path.name} 代码签名头不完整")
+    smagic, send, entries = struct.unpack_from(">3I", packed, 0)
+    if smagic != 0xFADE0CC0 or send > len(packed) or 12 + 8 * entries > len(packed):
+        raise ComplianceError(f"发布用户态归档中的 {path.name} 代码签名超级块损坏")
+    for slot, pos in struct.iter_unpack(">2I", packed[12 : 12 + 8 * entries]):
+        if slot == 0 and pos + 8 <= len(packed):
+            clen = struct.unpack_from(">I", packed, pos + 4)[0]
+            if clen >= 8 and pos + clen <= len(packed):
+                return hashlib.sha256(packed[pos : pos + clen]).hexdigest()[:40]
+    raise ComplianceError(f"发布用户态归档中的 {path.name} 缺少 CodeDirectory")
+
+
 def _audit_userland_archive(archive_path, *, require_all_packages=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
@@ -196,6 +231,21 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
                 not isinstance(h, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes):
             raise ComplianceError("发布用户态归档 cdhashes.json 格式无效")
         hash_set = {h.lower() for h in hashes}
+        gpu_bundle = dest / "addon/GPUBundles/NativeAdrenoMetal.bundle"
+        if require_all_packages and not gpu_bundle.is_dir():
+            raise ComplianceError("发布用户态归档缺少 GPUBundles/NativeAdrenoMetal.bundle")
+        if gpu_bundle.is_dir():
+            gpu_bin = gpu_bundle / "Contents/MacOS/NativeAdrenoMetal"
+            if not gpu_bin.is_file() or gpu_bin.is_symlink():
+                raise ComplianceError("发布用户态归档缺少 NativeAdrenoMetal 主程序")
+            gpu_cdhash = _extract_macho_cdhash(gpu_bin).lower()
+            if gpu_cdhash not in hash_set:
+                raise ComplianceError("发布用户态归档中 NativeAdrenoMetal 的 CDHash 未收录在 cdhashes.json 中")
+            publish_marker = dest / "addon/GPUBundles/NativeAdrenoMetal.publish"
+            if not publish_marker.is_file() or publish_marker.is_symlink() or publish_marker.stat().st_size == 0:
+                raise ComplianceError("发布用户态归档缺少 GPUBundles/NativeAdrenoMetal.publish 激活标记")
+            if (gpu_bundle / "Contents/MacOS/libvulkan_freedreno.dylib").exists():
+                raise ComplianceError("发布用户态归档混入已淘汰的 libvulkan_freedreno.dylib")
         for label, validate in REQUIRED_USERLAND_PACKAGES:
             folder = dest / label
             if not folder.is_dir():

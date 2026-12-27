@@ -2017,7 +2017,7 @@ def _maybe_fix_windows_fastboot_guid() -> bool:
     fix_script.write_text(
         "$adbGuid = '{F72FE0D4-CBCB-407d-8814-9ED673D0DD6B}'\n"
         "$inf = Join-Path $PSScriptRoot 'usb_driver\\android_winusb.inf'\n"
-        "if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf | Out-Null }\n"
+        "if (Test-Path -LiteralPath $inf) { pnputil.exe /add-driver $inf /install | Out-Null }\n"
         "Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\USB' -ErrorAction SilentlyContinue |\n"
         "  Where-Object { $_.PSChildName -match '^(VID_22D9|VID_18D1)' -and $_.PSChildName -notmatch 'PID_D001' } | ForEach-Object {\n"
         "    Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {\n"

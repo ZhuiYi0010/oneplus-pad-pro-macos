@@ -1289,16 +1289,18 @@ extern "C" int opd2404_nvram_rtc_io (int write, uint8_t record64[64])
   return status == kIOReturnSuccess && !scsi ? 0 : EIO;
 }
 
-// 持久化最后一次内核崩溃或看门狗复位快照（严格锁死 macos_nvram 扇区 3，绕过运行期 hostInWindow 限制，绝不触碰扇区 0..2）。
-extern "C" int opd2404_nvram_panic_write (const void *page4k)
+// 通用单扇区诊断写入（严格限制在 macos_nvram 扇区 3..2047，绝不触碰扇区 0..1 启动守卫及扇区 2 RTC 校准）。
+extern "C" int opd2404_nvram_slot_write (unsigned slot, const void *page4k, bool emergency)
 {
-  if (!page4k || !gHost.ready || gHost.poisoned || gSlotCount < 2) return EIO;
+  if (!page4k || slot < 3U || slot >= kPadNvramBlocks) return EINVAL;
+  if (!gHost.ready || gHost.poisoned) return EIO;
+  if (emergency && gSlotCount < 2) return EIO;
+  if (!emergency && gHostPanic) return EIO;
   if (!gPadNvramFirst || !padNvramLayoutValid ()) return EINVAL;
-  constexpr unsigned kPanicNvramSlot = 3U;
-  const uint64_t targetLba = gPadNvramFirst + kPanicNvramSlot;
-  if (targetLba != gPadNvramLast || targetLba > 0xffffffffULL) return EINVAL;
+  const uint64_t targetLba = gPadNvramFirst + slot;
+  if (targetLba < gPadNvramFirst + 3ULL || targetLba > gPadNvramLast || targetLba > 0xffffffffULL) return EINVAL;
 
-  gHostPanic = true;
+  if (emergency) gHostPanic = true;
   bool pooled = false;
   const UfsSlot command = hostSlotTake (&pooled);
   gPadSlotCrypto[command.index].enabled = false;
@@ -1307,10 +1309,17 @@ extern "C" int opd2404_nvram_panic_write (const void *page4k)
   putBe32 (cdb + 2, static_cast<uint32_t> (targetLba));
   uint32_t scsi = 0;
   __atomic_store_n (&gPadUfsLastIoTick, mach_absolute_time (), __ATOMIC_RELAXED);
-  // 使用 1.5 秒有界超时（短于 Layer 1 的 3 秒 panic 硬限），确保异常时仍能快速复位。
-  const IOReturn status = hostScsiDir (command, 0, cdb, 10, 1U, 4096U, 1500000U, &scsi);
+  // 紧急崩溃写盘使用 1.5 秒有界超时（短于 Layer 1 的 3 秒 panic 硬限）；常规运行期心跳使用 3 秒超时。
+  const uint32_t timeoutUs = emergency ? 1500000U : 3000000U;
+  const IOReturn status = hostScsiDir (command, 0, cdb, 10, 1U, 4096U, timeoutUs, &scsi);
   hostSlotGive (command, pooled);
   return status == kIOReturnSuccess && !scsi ? 0 : EIO;
+}
+
+// 持久化最后一次内核崩溃或看门狗复位快照（固定写入 macos_nvram 扇区 3）。
+extern "C" int opd2404_nvram_panic_write (const void *page4k)
+{
+  return opd2404_nvram_slot_write (3U, page4k, true);
 }
 
 extern "C" bool native_ufs_pad_start_data (IOService *provider)

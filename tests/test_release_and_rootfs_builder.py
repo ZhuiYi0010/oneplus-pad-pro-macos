@@ -297,7 +297,8 @@ class ReleaseTests(TempCase):
             self.put("boot/" + name + ".vroot")
         for tool in ("mkapfs", "apfsck", "lzfse"):
             self.put("host/" + tool, mode=0o755)
-        cd_list = ["ab" * 20]
+        from tests.synthetic_fixtures import make_gpu_bundle
+        cd_list = ["ab" * 20, make_gpu_bundle(self.root / "addon")]
         for module, folder in ((switch, "boot-switch"), (companion, "pad-companion"),
                                (osk, "pad-osk"), (wifi_svc, "wifi-service")):
             cd_list.append(signed_package(module, self.root / folder))

@@ -37,3 +37,5 @@ opd2404-music-bridge-inject.patch
 opd2404-launch-constraint-26c62.patch
 opd2404-necp-signing-id.patch
 opd2404-armv9-pauth-and-cpu-ids.patch
+opd2404-dynamic-vnodes.patch
+opd2404-prune-legacy-vulkan-dylib.patch

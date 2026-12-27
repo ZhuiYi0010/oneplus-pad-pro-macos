@@ -196,8 +196,10 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             root = Path(tmp)
             addon_src = root / "addon-src"
             supplicant_hash = make_supplicant(addon_src)
+            from tests.synthetic_fixtures import make_gpu_bundle
+            gpu_hash = make_gpu_bundle(addon_src)
             cdhashes_in = root / "cdhashes-in.json"
-            cdhashes_in.write_text(json.dumps([supplicant_hash]), encoding="utf-8")
+            cdhashes_in.write_text(json.dumps([supplicant_hash, gpu_hash]), encoding="utf-8")
 
             pkg_dirs = {}
             pkg_hashes = {}
