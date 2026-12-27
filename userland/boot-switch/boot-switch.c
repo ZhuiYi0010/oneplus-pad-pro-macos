@@ -35,6 +35,7 @@ static unsigned target_id(const char *name)
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <time.h>
@@ -47,6 +48,7 @@ static unsigned target_id(const char *name)
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include "../pad-companion/PadGithubUpdateBackend.h"
 
 static int next_target(unsigned id)
 {
@@ -424,9 +426,87 @@ static void restart_helper(void)
     _exit(127);
 }
 
+static pthread_mutex_t g_ota_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_ota_state = 0; /* 0=idle, 1=running, 2=done, 3=error */
+static int g_ota_percent = 0;
+static int g_ota_code = 0;
+static char g_ota_stage[64] = "idle";
+static char g_ota_version[48] = {0};
+
+static void ota_progress_cb(void *ctx, int percent, const char *stage)
+{
+    (void)ctx;
+    pthread_mutex_lock(&g_ota_lock);
+    if (percent >= 0 && percent <= 100) g_ota_percent = percent;
+    if (stage && *stage) strlcpy(g_ota_stage, stage, sizeof(g_ota_stage));
+    pthread_mutex_unlock(&g_ota_lock);
+}
+
+static void *ota_worker(void *arg)
+{
+    char ver[48] = {0};
+    if (arg) {
+        strlcpy(ver, (const char *)arg, sizeof(ver));
+        free(arg);
+    }
+    PadGithubStatus st = PadGithubRunUpdate(ver[0] ? ver : NULL, NULL, ota_progress_cb, NULL);
+    pthread_mutex_lock(&g_ota_lock);
+    g_ota_code = (int)st;
+    if (st == PadGhOK) {
+        g_ota_state = 2;
+        g_ota_percent = 100;
+        strlcpy(g_ota_stage, "done", sizeof(g_ota_stage));
+    } else {
+        g_ota_state = 3;
+        strlcpy(g_ota_stage, "failed", sizeof(g_ota_stage));
+    }
+    pthread_mutex_unlock(&g_ota_lock);
+    return NULL;
+}
+
+static int start_ota_job(const char *version)
+{
+    PadGhPart core[3];
+    const char *pre = NULL;
+    if (version && *version && !padGhVersion(version, core, &pre)) return -2;
+    pthread_mutex_lock(&g_ota_lock);
+    if (g_ota_state == 1) {
+        pthread_mutex_unlock(&g_ota_lock);
+        return -1;
+    }
+    g_ota_state = 1;
+    g_ota_percent = 0;
+    g_ota_code = 0;
+    strlcpy(g_ota_stage, "starting", sizeof(g_ota_stage));
+    strlcpy(g_ota_version, version ? version : "", sizeof(g_ota_version));
+    pthread_mutex_unlock(&g_ota_lock);
+
+    char *arg = (version && *version) ? strdup(version) : NULL;
+    if (version && *version && !arg) {
+        pthread_mutex_lock(&g_ota_lock);
+        g_ota_state = 3;
+        g_ota_code = (int)PadGhCacheError;
+        strlcpy(g_ota_stage, "failed", sizeof(g_ota_stage));
+        pthread_mutex_unlock(&g_ota_lock);
+        return -3;
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, ota_worker, arg) != 0) {
+        free(arg);
+        pthread_mutex_lock(&g_ota_lock);
+        g_ota_state = 3;
+        g_ota_code = (int)PadGhUpdateFailed;
+        strlcpy(g_ota_stage, "failed", sizeof(g_ota_stage));
+        pthread_mutex_unlock(&g_ota_lock);
+        return -3;
+    }
+    pthread_detach(th);
+    return 0;
+}
+
 static void serve_client(int fd)
 {
-    char line[64], reply[192];
+    char line[96], reply[224];
     size_t used = 0;
     int restart = 0;
     const char *response = "ERR unauthorized\n";
@@ -460,6 +540,21 @@ static void serve_client(int fd)
             strcpy(counters, "guard=unavailable");
         snprintf(reply, sizeof(reply), "OK next=%s %s\n", name, counters);
         response = reply;
+    } else if (!strcmp(line, "ota-status")) {
+        static const char *const kStates[] = {"idle", "running", "done", "error"};
+        pthread_mutex_lock(&g_ota_lock);
+        int st = (g_ota_state >= 0 && g_ota_state <= 3) ? g_ota_state : 3;
+        snprintf(reply, sizeof(reply), "OK state=%s percent=%d stage=%s code=%d\n",
+                 kStates[st], g_ota_percent, g_ota_stage, g_ota_code);
+        pthread_mutex_unlock(&g_ota_lock);
+        response = reply;
+    } else if (!strcmp(line, "ota-start") || !strncmp(line, "ota-start ", 10)) {
+        const char *ver = line[9] == ' ' ? line + 10 : NULL;
+        int rc = start_ota_job(ver);
+        if (rc == 0) response = "OK\n";
+        else if (rc == -1) response = "ERR busy\n";
+        else if (rc == -2) response = "ERR invalid version\n";
+        else response = "ERR ota-start\n";
     } else {
         int request = !strncmp(line, "restart ", 8);
         if (!request && strncmp(line, "set-next ", 9)) goto send_reply;

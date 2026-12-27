@@ -27,6 +27,19 @@
 #include <unistd.h>
 
 #include "CompanionPolicy.h"
+#include "PadGithubUpdateBackend.h"
+
+#ifndef OPD2404_PROJECT_VERSION
+#define OPD2404_PROJECT_VERSION "0.6.60"
+#endif
+
+static NSString *PadCurrentProjectVersion(void) {
+    NSString *bundleVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if ([bundleVer isKindOfClass:[NSString class]] && bundleVer.length > 0) {
+        return bundleVer;
+    }
+    return @OPD2404_PROJECT_VERSION;
+}
 
 #define PAD_BOOTD_SOCK_PATH "/private/var/run/opd2404-boot.sock"
 #define PAD_OSK_BIN_PATH    "/private/var/ngpu/bin/pad-osk"
@@ -77,6 +90,31 @@ static NSString *PadL(NSString *zh, NSString *en) {
     return PadPrefersChinese() ? zh : en;
 }
 
+static NSString *PadLocalizedOtaStage(NSString *stage, int percent) {
+    if ([stage isEqualToString:@"python_check"] || [stage isEqualToString:@"starting"]) {
+        return PadL(@"正在准备本机更新环境…", @"Preparing update runtime…");
+    }
+    if ([stage isEqualToString:@"python_download"]) {
+        return PadL(@"正在首次下载官方 Python 运行时…", @"Downloading official Python runtime…");
+    }
+    if ([stage isEqualToString:@"python_verify"] || [stage isEqualToString:@"python_extract"]) {
+        return PadL(@"正在校验并部署官方运行时…", @"Verifying & unpacking runtime…");
+    }
+    if ([stage isEqualToString:@"download"] || [stage isEqualToString:@"downloading_release"]) {
+        return [NSString stringWithFormat:PadL(@"正在从 GitHub 下载并校验更新 (%d%%)…", @"Downloading from GitHub (%d%%)…"), percent];
+    }
+    if ([stage isEqualToString:@"extract"] || [stage isEqualToString:@"prelink"] || [stage isEqualToString:@"prelinking_kernel"]) {
+        return [NSString stringWithFormat:PadL(@"正在本机预链接新版内核 (%d%%)…", @"Prelinking updated kernel (%d%%)…"), percent];
+    }
+    if ([stage isEqualToString:@"commit"] || [stage isEqualToString:@"committing_esp"]) {
+        return [NSString stringWithFormat:PadL(@"正在备份旧版并写入启动分区 (%d%%)…", @"Backing up & writing boot files (%d%%)…"), percent];
+    }
+    if (percent > 0) {
+        return [NSString stringWithFormat:PadL(@"正在从 GitHub 更新系统 (%d%%)…", @"Updating from GitHub (%d%%)…"), percent];
+    }
+    return PadL(@"正在从 GitHub 更新系统…", @"Updating from GitHub…");
+}
+
 static BOOL PadReadSysctlInt(const char *name, int *outVal) {
     int val = 0;
     size_t len = sizeof(val);
@@ -108,24 +146,6 @@ static NSString *PadLocalIpv4Address(void) {
     }
     freeifaddrs(ifaddr);
     return preferred ?: fallback;
-}
-
-static NSString *PadFindRealPython3(void) {
-    static const char *kCandidates[] = {
-        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-    };
-    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); ++i) {
-        if (access(kCandidates[i], X_OK) == 0) {
-            return [NSString stringWithUTF8String:kCandidates[i]];
-        }
-    }
-    /* 干净 macOS 未安装 CLT 时 /usr/bin/python3 是会弹窗报错的 stub，仅在 CLT 实际存在时使用 */
-    if (access("/Library/Developer/CommandLineTools/usr/bin/python3", X_OK) == 0) {
-        return @"/Library/Developer/CommandLineTools/usr/bin/python3";
-    }
-    return nil;
 }
 
 static NSString *PadReadSysctlString(const char *name, size_t maxBytes) {
@@ -466,7 +486,8 @@ static BOOL PadAutoRotateIsLocked(void) {
     Boolean valid = false;
     Boolean locked = CFPreferencesGetAppBooleanValue(CFSTR(OPD2404_ROTATE_PREFS_KEY),
                                                      CFSTR(OPD2404_ROTATE_PREFS_DOMAIN), &valid);
-    return valid && locked;
+    /* 与 pad-rotated 保持一致：未显式解锁前默认锁定横屏，避免脱离键盘时误转竖屏 */
+    return !valid || locked;
 }
 
 static void PadSetAutoRotateLocked(BOOL locked) {
@@ -629,6 +650,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) CFRunLoopSourceRef scrollRunLoopSource;
 @property (nonatomic, assign) BOOL checkingUpdate;
 @property (nonatomic, assign) BOOL updatingOnline;
+@property (nonatomic, assign) int otaPercent;
+@property (nonatomic, copy) NSString *otaStage;
+@property (nonatomic, strong) NSTimer *otaPollTimer;
 @property (nonatomic, assign) PadUpdateState lastUpdateState;
 @property (nonatomic, copy) NSString *lastCheckedTag;
 @property (nonatomic, copy) NSString *lastCheckedUrl;
@@ -670,12 +694,20 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
     [self rebuildMenu];
+
+    /* 开机静默检测一次 GitHub 最新版本，不弹窗打扰 */
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf checkUpdatesSilently:YES];
+    });
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
     [self.liveTimer invalidate];
     self.liveTimer = nil;
+    [self.otaPollTimer invalidate];
+    self.otaPollTimer = nil;
     [self setKeepAwakeEnabled:NO persist:NO];
     [self teardownScrollTap];
 }
@@ -740,7 +772,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (gAxTrusted && !gAxTrusted()) {
         if (promptUser) {
             [NSApp activateIgnoringOtherApps:YES];
-            NSString *appPath = [[NSBundle mainBundle] bundlePath] ?: @"/Applications/PadCompanion.app";
+            NSString *appPath = [NSProcessInfo processInfo].arguments.firstObject ?: @"/private/var/ngpu/bin/pad-companion";
             NSAlert *alert = [[NSAlert alloc] init];
             alert.alertStyle = NSAlertStyleInformational;
             alert.messageText = PadL(@"需要辅助功能权限以分别反转滚动方向",
@@ -868,7 +900,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self.menu removeAllItems];
 
     /* 一、设备与实时硬件遥测概览 */
-    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"";
+    NSString *ver = PadCurrentProjectVersion();
     NSString *title = ver.length > 0
         ? [NSString stringWithFormat:PadL(@"一加平板 Pro  v%@", @"OnePlus Pad Pro  v%@"), ver]
         : PadL(@"一加平板 Pro", @"OnePlus Pad Pro");
@@ -962,8 +994,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
     NSString *lanIp = PadLocalIpv4Address();
     if (lanIp.length > 0) {
-        NSString *ipLabel = [NSString stringWithFormat:
-            PadL(@"局域网 IP：%@（支持电脑直推更新）", @"LAN IP: %@ (Host Push Ready)"), lanIp];
+        NSString *ipLabel = [NSString stringWithFormat:PadL(@"本机 IP：%@", @"Local IP: %@"), lanIp];
         [self.menu addItem:[self disabledInfoItem:ipLabel]];
     }
 
@@ -1225,8 +1256,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [maintSub addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *maintOnline = [[NSMenuItem alloc] initWithTitle:self.updatingOnline
-                                                                    ? PadL(@"正在执行 macOS 在线升级…", @"Running Online Upgrade…")
-                                                                    : PadL(@"在当前 macOS 内直接在线升级…", @"Online Upgrade Directly in macOS…")
+                                                                    ? PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent)
+                                                                    : (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE && self.lastCheckedTag.length > 0
+                                                                       ? [NSString stringWithFormat:PadL(@"立即从 GitHub 更新至 %@…", @"Update from GitHub to %@…"), self.lastCheckedTag]
+                                                                       : PadL(@"从 GitHub 拉取并在线更新…", @"Update Directly from GitHub…"))
                                                          action:self.updatingOnline ? nil : @selector(actionOnlineUpgradeNow:)
                                                   keyEquivalent:@""];
     maintOnline.target = self;
@@ -1698,7 +1731,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [NSString stringWithFormat:@"OPD2404-Diag-%@.txt", stamp]];
 
     NSMutableString *out = [NSMutableString string];
-    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown";
+    NSString *ver = PadCurrentProjectVersion();
     [out appendFormat:@"OnePlus Pad Pro (OPD2404) Hardware Diagnostics\nGenerated: %@\nPadCompanion Version: %@\nmacOS: %@\n\n",
                       stamp, ver, [NSProcessInfo processInfo].operatingSystemVersionString];
 
@@ -1823,6 +1856,60 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (void)pollOtaStatus {
+    NSString *err = nil;
+    NSString *reply = PadBootdRequest(@"ota-status", &err);
+    if (!reply) return;
+
+    NSString *state = @"idle";
+    NSString *stage = @"";
+    int percent = self.otaPercent;
+    int code = 0;
+    for (NSString *tok in [reply componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+        if ([tok hasPrefix:@"state="]) state = [tok substringFromIndex:6];
+        else if ([tok hasPrefix:@"stage="]) stage = [tok substringFromIndex:6];
+        else if ([tok hasPrefix:@"percent="]) percent = [[tok substringFromIndex:8] intValue];
+        else if ([tok hasPrefix:@"code="]) code = [[tok substringFromIndex:5] intValue];
+    }
+
+    self.otaPercent = percent;
+    self.otaStage = stage;
+    if ([state isEqualToString:@"running"]) {
+        [self rebuildMenu];
+        return;
+    }
+
+    [self.otaPollTimer invalidate];
+    self.otaPollTimer = nil;
+    self.updatingOnline = NO;
+    [self rebuildMenu];
+
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *done = [[NSAlert alloc] init];
+    if ([state isEqualToString:@"done"] && code == 0) {
+        done.alertStyle = NSAlertStyleInformational;
+        done.messageText = PadL(@"GitHub 在线更新已完成", @"GitHub Update Complete");
+        done.informativeText = PadL(
+            @"新版本内核与驱动已写入启动分区，旧版本已自动备份至 EFI/PREV 回退槽。重启平板后即可生效。",
+            @"The updated kernel and drivers have been installed with EFI/PREV backup. Restart to apply.");
+        [done addButtonWithTitle:PadL(@"立即重启", @"Restart Now")];
+        [done addButtonWithTitle:PadL(@"稍后重启", @"Restart Later")];
+        if ([done runModal] == NSAlertFirstButtonReturn) {
+            NSString *reErr = nil;
+            PadBootdRequest(@"restart macos", &reErr);
+        }
+    } else {
+        done.alertStyle = NSAlertStyleWarning;
+        done.messageText = PadL(@"GitHub 在线更新未能完成", @"GitHub Update Failed");
+        done.informativeText = [NSString stringWithFormat:
+            PadL(@"更新在阶段“%@”中止（错误码 %d）。旧系统与个人数据未受影响，请检查网络连通性后重试。",
+                 @"Update stopped at stage '%@' (code %d). Your current system and data remain intact. Check network access and retry."),
+            stage.length > 0 ? stage : @"unknown", code];
+        [done addButtonWithTitle:PadL(@"好", @"OK")];
+        [done runModal];
+    }
+}
+
 - (void)runOnlineUpdateWithTag:(NSString *)tag {
     if (self.updatingOnline) return;
     if (access(PAD_UPDATE_BIN_PATH, X_OK) != 0) {
@@ -1841,10 +1928,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 
     NSString *cleanTag = nil;
-    if (tag.length > 0 && tag.length <= 48) {
-        NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
-            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-"];
-        if ([[tag stringByTrimmingCharactersInSet:allowed] length] == 0) {
+    if (tag.length > 0 && tag.length <= 44) {
+        PadGhPart core[3];
+        const char *pre = NULL;
+        if (padGhVersion(tag.UTF8String, core, &pre)) {
             cleanTag = tag;
         }
     }
@@ -1853,118 +1940,46 @@ static NSImage *PadCreateMenuBarIcon(void) {
     NSAlert *confirm = [[NSAlert alloc] init];
     confirm.alertStyle = NSAlertStyleInformational;
     confirm.messageText = cleanTag
-        ? [NSString stringWithFormat:PadL(@"立即在 macOS 内在线升级至 %@？", @"Upgrade Directly in macOS to %@?"), cleanTag]
-        : PadL(@"立即在当前 macOS 内在线升级？", @"Upgrade Directly in macOS?");
+        ? [NSString stringWithFormat:PadL(@"从 GitHub 直接更新至 %@？", @"Update from GitHub to %@?"), cleanTag]
+        : PadL(@"从 GitHub 拉取并在线更新系统？", @"Update Directly from GitHub?");
     confirm.informativeText = PadL(
-        @"无需退回 Android。系统将自动下载并校验最新驱动与内核，完整保留 macOS 与 Android 个人数据，"
-        @"并将当前引导备份至 EFI/PREV 回退槽。\n\n整个过程通常耗时 1~3 分钟，完成后提示重启生效。",
-        @"No reboot to Android required. The updater will download and verify the latest drivers and kernel, "
-        @"preserve all macOS and Android data, and back up your current boot slot to EFI/PREV.\n\n"
-        @"This usually takes 1-3 minutes. Restart when finished to apply.");
-    [confirm addButtonWithTitle:PadL(@"开始升级", @"Start Upgrade")];
+        @"全程在平板 macOS 本机完成，无需退回 Android，也无需连接另一台电脑。系统会自动从 GitHub 下载并校验新版驱动与内核，完整保留所有个人数据，并将旧版引导备份至 EFI/PREV 回退槽。\n\n首次更新会自动准备官方签名运行环境，整个过程约需 1~3 分钟。",
+        @"Runs directly on this tablet in macOS—no Android reboot or second computer needed. Downloads and verifies the latest GitHub Release, preserves all personal data, and backs up the current boot slot to EFI/PREV.\n\nTypically takes 1-3 minutes.");
+    [confirm addButtonWithTitle:PadL(@"开始更新", @"Start Update")];
     [confirm addButtonWithTitle:PadL(@"取消", @"Cancel")];
     if ([confirm runModal] != NSAlertFirstButtonReturn) {
         return;
     }
 
-    NSString *pythonPath = PadFindRealPython3();
-    if (!pythonPath) {
-        NSString *lanIp = PadLocalIpv4Address() ?: @"<平板IP>";
+    NSString *cmd = cleanTag
+        ? [NSString stringWithFormat:@"ota-start %@", cleanTag]
+        : @"ota-start";
+    NSString *err = nil;
+    NSString *reply = PadBootdRequest(cmd, &err);
+    if (!reply) {
         [NSApp activateIgnoringOtherApps:YES];
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.alertStyle = NSAlertStyleInformational;
-        alert.messageText = PadL(@"推荐使用电脑端局域网直推升级", @"Use Host LAN Push Upgrade");
-        alert.informativeText = [NSString stringWithFormat:PadL(
-            @"当前平板未安装本机 Python 3（无需退回 Android，也无需安装命令行工具）。\n\n"
-            @"直接在同一局域网的电脑上执行以下命令即可无损推送升级并自动重启：\n"
-            @"python3 scripts/pad_install.py push-macos --host %@ --reboot",
-            @"Python 3 is not installed on this tablet (no Android reboot or Xcode CLT needed).\n\n"
-            @"Run the following command from your PC/Mac on the same Wi-Fi to push an upgrade directly:\n"
-            @"python3 scripts/pad_install.py push-macos --host %@ --reboot"),
-            lanIp];
-        [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
-        [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
-        if ([alert runModal] == NSAlertFirstButtonReturn) {
-            [self actionOpenReleasesPage:nil];
-        }
+        NSAlert *fail = [[NSAlert alloc] init];
+        fail.alertStyle = NSAlertStyleWarning;
+        fail.messageText = PadL(@"无法启动 GitHub 在线更新", @"Unable to Start GitHub Update");
+        fail.informativeText = err ?: PadL(@"后台引导服务未就绪，请稍后重试。", @"Boot switch service is not ready.");
+        [fail addButtonWithTitle:PadL(@"好", @"OK")];
+        [fail runModal];
         return;
     }
 
     self.updatingOnline = YES;
+    self.otaPercent = 0;
+    self.otaStage = @"starting";
     [self rebuildMenu];
 
-    NSString *shellCmd = cleanTag
-        ? [NSString stringWithFormat:@"%@ %s --yes --version %@", pythonPath, PAD_UPDATE_BIN_PATH, cleanTag]
-        : [NSString stringWithFormat:@"%@ %s --yes", pythonPath, PAD_UPDATE_BIN_PATH];
-    NSString *appleScript = [NSString stringWithFormat:
-        @"do shell script \"%@\" with administrator privileges", shellCmd];
-
+    [self.otaPollTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSTask *task = [[NSTask alloc] init];
-        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-        task.arguments = @[@"-e", appleScript];
-        NSPipe *outPipe = [NSPipe pipe];
-        NSPipe *errPipe = [NSPipe pipe];
-        task.standardOutput = outPipe;
-        task.standardError = errPipe;
-
-        NSError *launchErr = nil;
-        BOOL launched = [task launchAndReturnError:&launchErr];
-        int status = -1;
-        NSString *outText = @"";
-        NSString *errText = @"";
-        if (launched) {
-            [task waitUntilExit];
-            status = task.terminationStatus;
-            NSData *oData = [[outPipe fileHandleForReading] readDataToEndOfFile];
-            NSData *eData = [[errPipe fileHandleForReading] readDataToEndOfFile];
-            if (oData.length > 0) outText = [[NSString alloc] initWithData:oData encoding:NSUTF8StringEncoding] ?: @"";
-            if (eData.length > 0) errText = [[NSString alloc] initWithData:eData encoding:NSUTF8StringEncoding] ?: @"";
-        } else {
-            errText = launchErr.localizedDescription ?: @"";
-        }
-
-        BOOL cancelled = ([errText rangeOfString:@"User canceled" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                          [errText rangeOfString:@"(-128)"].location != NSNotFound);
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf.updatingOnline = NO;
-            [strongSelf rebuildMenu];
-            if (cancelled) return;
-
-            [NSApp activateIgnoringOtherApps:YES];
-            NSAlert *done = [[NSAlert alloc] init];
-            if (launched && status == 0) {
-                done.alertStyle = NSAlertStyleInformational;
-                done.messageText = PadL(@"macOS 在线升级已完成", @"macOS Online Upgrade Complete");
-                done.informativeText = PadL(
-                    @"新版驱动与内核已写入启动分区，旧版引导已备份至回退槽。重启平板后新版本即可生效。",
-                    @"The new kernel and drivers are installed and the previous boot slot is backed up. Restart to apply.");
-                [done addButtonWithTitle:PadL(@"立即重启", @"Restart Now")];
-                [done addButtonWithTitle:PadL(@"稍后重启", @"Restart Later")];
-                if ([done runModal] == NSAlertFirstButtonReturn) {
-                    NSString *err = nil;
-                    PadBootdRequest(@"restart macos", &err);
-                }
-            } else {
-                done.alertStyle = NSAlertStyleWarning;
-                done.messageText = PadL(@"在线升级未能完成", @"Online Upgrade Failed");
-                NSString *detail = errText.length > 0 ? errText : outText;
-                if (detail.length > 500) {
-                    detail = [detail substringFromIndex:detail.length - 500];
-                }
-                done.informativeText = detail.length > 0
-                    ? detail
-                    : PadL(@"请检查网络连接，或在终端运行 sudo /private/var/ngpu/bin/pad-update 查看详细日志。",
-                           @"Check your network connection or run sudo /private/var/ngpu/bin/pad-update in Terminal.");
-                [done addButtonWithTitle:PadL(@"好", @"OK")];
-                [done runModal];
-            }
-        });
-    });
+    self.otaPollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                        repeats:YES
+                                                          block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        [weakSelf pollOtaStatus];
+    }];
 }
 
 - (void)actionOnlineUpgradeNow:(id)sender {
@@ -1977,28 +1992,20 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)actionShowMaintenanceGuide:(id)sender {
     (void)sender;
-    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"unknown";
+    NSString *ver = PadCurrentProjectVersion();
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = [NSString stringWithFormat:
         PadL(@"无损升级与重装维护指引（当前 v%@）", @"Upgrade & Maintenance Guide (Current v%@)"), ver];
     alert.informativeText = PadL(
-        @"三种官方维护方式均支持保留 macOS 与 Android 个人数据无损升级：\n\n"
-        @"1. macOS 内直接在线升级（免退回 Android）：在状态栏选择“在当前 macOS 内直接在线升级…”，或在终端执行：\n"
-        @"   sudo /private/var/ngpu/bin/pad-update\n\n"
-        @"2. 电脑端局域网直推升级（免退回 Android）：开启“系统设置 > 通用 > 共享 > 远程登录”后在电脑执行：\n"
-        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade -MacosHost <平板IP>\n"
-        @"   macOS/Linux: python3 scripts/pad_install.py push-macos --host <平板IP>\n\n"
-        @"3. Fastboot 触控 / USB 引导维护：进入 Fastboot 后通过 installer.img 或电脑端一键脚本无损升级或恢复原厂。\n\n"
+        @"推荐在当前 macOS 内直接完成 GitHub 在线更新，完整保留 macOS 与 Android 个人数据：\n\n"
+        @"1. 平板本机 GitHub 在线更新（推荐）：点击菜单栏“从 GitHub 拉取并在线更新…”，无需退回 Android、无需第二台电脑，自动备份旧版至 EFI/PREV。\n\n"
+        @"2. Fastboot 触控 / USB 引导维护：进入 Fastboot 后通过 installer.img 或电脑端脚本无损升级或恢复原厂。\n\n"
         @"提示：升级前请确保电量充足，并保留重要文件备份。",
-        @"All three official maintenance paths preserve macOS and Android personal data:\n\n"
-        @"1. Direct Online Upgrade in macOS (No Android reboot): Click Online Upgrade in the menu bar or run:\n"
-        @"   sudo /private/var/ngpu/bin/pad-update\n\n"
-        @"2. Host LAN Push Upgrade (No Android reboot): Enable Remote Login in macOS Settings, then run on host:\n"
-        @"   Windows: pwsh -File scripts\\win_install.ps1 -Action upgrade -MacosHost <TabletIP>\n"
-        @"   macOS/Linux: python3 scripts/pad_install.py push-macos --host <TabletIP>\n\n"
-        @"3. Fastboot Touch Wizard / USB CLI: Boot installer.img in Fastboot to upgrade or restore stock.\n\n"
+        @"Update directly from GitHub in macOS while preserving all macOS and Android data:\n\n"
+        @"1. On-Device GitHub Update (Recommended): Click 'Update Directly from GitHub…' in the menu bar. No Android reboot or second computer required; automatically backs up to EFI/PREV.\n\n"
+        @"2. Fastboot Touch Wizard / USB CLI: Boot installer.img in Fastboot to upgrade or restore stock.\n\n"
         @"Tip: Keep sufficient battery charge and maintain backups before upgrading.");
     [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
     [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
@@ -2154,46 +2161,50 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [task resume];
 }
 
-- (void)actionCheckUpdates:(id)sender {
-    (void)sender;
+- (void)checkUpdatesSilently:(BOOL)silent {
     if (self.checkingUpdate) return;
     self.checkingUpdate = YES;
+    if (!silent) [self rebuildMenu];
 
-    NSURL *apiURL = [NSURL URLWithString:@"https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases/latest"];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:apiURL
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:8.0];
-    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-    [req setValue:@"OPD2404-PadCompanion" forHTTPHeaderField:@"User-Agent"];
-
-    NSString *currentVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
+    NSString *currentVer = PadCurrentProjectVersion();
     __weak typeof(self) weakSelf = self;
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
-        dataTaskWithRequest:req
-          completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *res = PadGithubCheckLatest(currentVer, nil);
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
-
-            NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
-            if (!error && http && opd2404_should_fallback_to_releases_list((int)http.statusCode)) {
-                [strongSelf fetchReleasesListFallbackWithCurrentVer:currentVer];
+            NSString *errCode = [res[@"error_code"] isKindOfClass:[NSString class]] ? res[@"error_code"] : @"";
+            if (errCode.length > 0) {
+                strongSelf.checkingUpdate = NO;
+                if (!silent) {
+                    [strongSelf presentUpdateUnavailableAlert];
+                } else {
+                    [strongSelf rebuildMenu];
+                }
                 return;
             }
-            if (error || !data || !http || http.statusCode != 200) {
-                [strongSelf presentUpdateUnavailableAlert];
-                return;
+            NSString *latest = [res[@"latest_version"] isKindOfClass:[NSString class]] ? res[@"latest_version"] : @"";
+            NSString *tag = latest.length > 0 ? [@"v" stringByAppendingString:latest] : nil;
+            NSString *url = [res[@"release_url"] isKindOfClass:[NSString class]] ? res[@"release_url"] : nil;
+            BOOL pre = [latest containsString:@"-"];
+            if (silent) {
+                strongSelf.checkingUpdate = NO;
+                strongSelf.lastCheckedTag = tag;
+                strongSelf.lastCheckedUrl = url;
+                strongSelf.lastCheckedPrerelease = pre;
+                strongSelf.lastUpdateState = [res[@"has_update"] boolValue]
+                    ? PAD_UPDATE_STATE_AVAILABLE : PAD_UPDATE_STATE_UP_TO_DATE;
+                [strongSelf rebuildMenu];
+            } else {
+                [strongSelf presentUpdateResultWithTag:tag htmlUrl:url prerelease:pre currentVer:currentVer];
             }
-
-            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-            NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
-            NSString *tag = [dict[@"tag_name"] isKindOfClass:[NSString class]] ? dict[@"tag_name"] : nil;
-            NSString *htmlUrl = [dict[@"html_url"] isKindOfClass:[NSString class]] ? dict[@"html_url"] : nil;
-            BOOL pre = [dict[@"prerelease"] respondsToSelector:@selector(boolValue)] ? [dict[@"prerelease"] boolValue] : NO;
-            [strongSelf presentUpdateResultWithTag:tag htmlUrl:htmlUrl prerelease:pre currentVer:currentVer];
         });
-    }];
-    [task resume];
+    });
+}
+
+- (void)actionCheckUpdates:(id)sender {
+    (void)sender;
+    [self checkUpdatesSilently:NO];
 }
 
 - (void)actionClearNext:(id)sender {

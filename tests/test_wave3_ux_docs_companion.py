@@ -73,7 +73,7 @@ class Wave3UxDocsCompanionTests(unittest.TestCase):
             "重装 / 升级维护引导",
             "当前已安装版本",
             "操作步骤：",
-            "bundlePath",
+            "/private/var/ngpu/bin/pad-companion",
             "PadCompanion",
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         ):

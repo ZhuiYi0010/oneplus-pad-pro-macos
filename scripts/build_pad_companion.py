@@ -109,8 +109,11 @@ def main():
         PAD_METAL_LLVM=str(llvm_bin),
         LD_LIBRARY_PATH=f"{llvm}/lib/x86_64-linux-gnu:{llvm}/lib/llvm-24/lib",
     )
+    ver_file = build.ROOT / "VERSION"
+    project_ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "0.0.0"
     flags = (
         "-fobjc-arc", "-fblocks", "-Wno-deprecated-declarations", "-Wno-unused-parameter",
+        f'-DOPD2404_PROJECT_VERSION="{project_ver}"',
         "-framework", "AppKit", "-framework", "Foundation", "-framework", "IOKit",
     )
     subprocess.run(

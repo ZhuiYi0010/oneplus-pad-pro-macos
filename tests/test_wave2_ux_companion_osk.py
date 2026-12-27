@@ -249,7 +249,9 @@ class Wave2UxCompanionOskTests(unittest.TestCase):
     def test_pad_companion_wave2_source_contracts(self):
         src = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
         for token in (
-            "opd2404_should_fallback_to_releases_list",
+            "PadGithubCheckLatest",
+            "ota-start",
+            "ota-status",
             "releases?per_page=10",
             "opd2404_select_latest_release",
             "opd2404_compare_release_tag",
