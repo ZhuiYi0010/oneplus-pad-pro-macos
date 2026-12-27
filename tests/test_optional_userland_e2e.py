@@ -196,6 +196,11 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             root = Path(tmp)
             addon_src = root / "addon-src"
             supplicant_hash = make_supplicant(addon_src)
+            old_app = addon_src / "Applications/PadCompanion.app/Contents/MacOS"
+            old_app.mkdir(parents=True)
+            (old_app / "PadCompanion").write_bytes(b"legacy")
+            (addon_src / companion.PLIST).parent.mkdir(parents=True)
+            (addon_src / companion.PLIST).write_bytes(b"legacy")
             from tests.synthetic_fixtures import make_gpu_bundle
             gpu_hash = make_gpu_bundle(addon_src)
             cdhashes_in = root / "cdhashes-in.json"
@@ -234,6 +239,8 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             # 3. 端到端 _compose_components 确认 3 个可选组件均进入 addon.bin 与 trustcache
             unpack_stage = root / "unpack-stage"
             prebuilt.extract_archive(archive, unpack_stage / "userland", kind="userland")
+            self.assertFalse((unpack_stage / "userland/addon" / companion.PLIST).exists())
+            self.assertFalse(list(unpack_stage.rglob("PadCompanion.app")))
             base = struct.pack("<I16sI", 2, bytes(16), 0)
             assemble._compose_components(dict.fromkeys(assemble.TRUST, base), unpack_stage)
             # 解析 NGPUADD2 归档校验条目路径、权限与解压载荷完整性
@@ -255,6 +262,8 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             self.assertEqual(pos, total_len)
 
             for expected_entry, expected_mode in (
+                ("bin/pad-companion", 0o755),
+                (companion.PLIST, 0o644),
                 ("bin/pad-powerd", 0o755),
                 ("Library/LaunchDaemons/org.opd2404.powerd.plist", 0o644),
                 ("bin/pad-torch", 0o755),
@@ -269,8 +278,16 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             count, _, _, _, offset = struct.unpack_from("<5I", cache)
             self.assertEqual(count, 4)
             trust_hashes = {cache[i:i + 20].hex() for i in range(offset + 24, len(cache), 24)}
-            for opt_name in ("pad-powerd", "pad-torch", "pad-rotated"):
-                self.assertIn(pkg_hashes[opt_name].lower(), trust_hashes)
+            for name in ("pad-companion", "pad-powerd", "pad-torch", "pad-rotated"):
+                self.assertIn(pkg_hashes[name].lower(), trust_hashes)
+            self.assertFalse(any(stage.is_legacy_companion_path(name) for name in parsed))
+
+            listed = unpack_stage / "userland/cdhashes.json"
+            hashes = json.loads(listed.read_bytes())
+            hashes.remove(pkg_hashes["pad-companion"])
+            listed.write_text(json.dumps(hashes), encoding="utf-8")
+            with self.assertRaisesRegex(prebuilt.ComplianceError, "pad-companion"):
+                prebuilt.require_board_userland(unpack_stage / "userland")
 
             # 4. 反向拦截 A：从 cdhashes.json 移除 pad-rotated 后发布审计必须拒绝
             bad_userland = root / "bad-userland"

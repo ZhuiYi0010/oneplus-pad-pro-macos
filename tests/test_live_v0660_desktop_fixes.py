@@ -16,43 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 from scripts import build_pad_boot_switch as switch
 from scripts import build_pad_companion as companion
 from scripts import pad_install
-
-
-def _make_minimal_arm64_macho() -> bytes:
-    """构造最小合法 64 位 ARM64 Mach-O（含 __TEXT + __LINKEDIT + 占位 LC_CODE_SIGNATURE）。"""
-    page = 0x4000
-    text_seg = struct.pack(
-        "<II16sQQQQIIII",
-        0x19,  # LC_SEGMENT_64
-        72,
-        b"__TEXT".ljust(16, b"\0"),
-        0x100000000,
-        page,
-        0,
-        page,
-        5,
-        5,
-        0,
-        0,
-    )
-    linkedit_seg = struct.pack(
-        "<II16sQQQQIIII",
-        0x19,
-        72,
-        b"__LINKEDIT".ljust(16, b"\0"),
-        0x100004000,
-        page,
-        page,
-        16,
-        1,
-        1,
-        0,
-        0,
-    )
-    sig_cmd = struct.pack("<IIII", 0x1D, 16, page, 16)
-    cmds = text_seg + linkedit_seg + sig_cmd
-    hdr = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0x80000002, 2, 3, len(cmds), 0, 0)
-    return (hdr + cmds).ljust(page, b"\0") + b"\0" * 16
+from tests.synthetic_fixtures import make_minimal_arm64_macho
 
 
 class DesktopV0660FixesTests(unittest.TestCase):
@@ -61,7 +25,7 @@ class DesktopV0660FixesTests(unittest.TestCase):
             td = Path(tmp)
             bin_path = td / "sample"
             ent_path = td / "ent.plist"
-            bin_path.write_bytes(_make_minimal_arm64_macho())
+            bin_path.write_bytes(make_minimal_arm64_macho())
             ent_path.write_bytes(
                 b'<?xml version="1.0" encoding="UTF-8"?>'
                 b'<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>'

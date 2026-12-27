@@ -330,8 +330,7 @@ class Wave6CodexR2InstallerClosureTests(unittest.TestCase):
                 macos_seed.normalize_settings({"device_serial": "SER-SEED"}), originals
             )
         )
-        # R2-11：PadCompanion.app 由内核直接解包真实目录，seed 不再写入冲突软链
-        self.assertNotIn(macos_seed.PAD_COMPANION_APP_LINK, entries)
+        self.assertNotIn("Applications/PadCompanion.app", entries)
         # R2-27：合并 SYSTEM_PREFS 时保留原有配置键
         merged = plistlib.loads(entries[macos_seed.SYSTEM_PREFS])
         self.assertEqual(merged.get("CustomNetworkKey"), "preserve-me")

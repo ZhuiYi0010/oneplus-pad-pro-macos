@@ -152,8 +152,9 @@ def _check_items(items, kind):
         elif stat.S_ISDIR(mode):
             info.type, info.mode = tarfile.DIRTYPE, 0o755
         elif stat.S_ISREG(mode):
-            executable = mode & 0o111 or (os.name == "nt" and kind == "userland"
-                                            and name == "addon/" + WIFI_SUPPLICANT[0])
+            executable = mode & 0o111 or (os.name == "nt" and kind == "userland" and name in {
+                "addon/" + WIFI_SUPPLICANT[0], "pad-companion/bin/pad-companion", "pad-companion/bin/pad-update",
+            })
             info.mode = 0o755 if executable else 0o644
             info.size = path.stat().st_size
             with path.open("rb") as stream:
@@ -460,21 +461,36 @@ LEGACY_ACCOUNT_JOB = "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist
 
 
 def require_board_userland(directory):
+    from scripts.stage_pad_dualmode import (LEGACY_COMPANION_APP, stage_companion_into_addon,
+                                            stage_wifi_service_into_addon)
+
     base = Path(directory)
     if (base / "addon" / LEGACY_ACCOUNT_JOB).exists():
         raise ComplianceError("用户态包包含旧版全账户修改任务，请重建插件")
+    for folder in ("addon", "pad-companion"):
+        legacy = base / folder / LEGACY_COMPANION_APP
+        if legacy.exists() or legacy.is_symlink():
+            raise ComplianceError("用户态包包含旧版 PadCompanion.app，请重建插件")
     for rel in [*(f"addon/{p}" for p in WIFI_SUPPLICANT),
                 *(f"{p}/report.json" for p in BOARD_PACKAGES)]:
         path = base / rel
         if not path.is_file() or path.is_symlink() or not path.stat().st_size:
             raise ComplianceError(f"正式用户态归档缺少必需文件 {rel}")
     digest = supplicant_cdhash(base / "addon")
-    from scripts.stage_pad_dualmode import stage_wifi_service_into_addon
     stage_wifi_service_into_addon({}, [], base / "wifi-service", required=True)
+    try:
+        companion = stage_companion_into_addon({}, [], base / "pad-companion", required=True)
+    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+        raise ComplianceError(f"pad-companion 程序或启动任务无效 {exc}") from exc
     hashes = json.loads((base / "cdhashes.json").read_bytes())
-    if (not isinstance(hashes, list) or not all(isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes)
-            or digest not in {h.lower() for h in hashes}):
+    if not isinstance(hashes, list) or not all(
+            isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes):
+        raise ComplianceError("用户态 cdhashes.json 格式无效")
+    listed = {h.lower() for h in hashes}
+    if digest not in listed:
         raise ComplianceError("无线认证程序签名未收录在 cdhashes.json 中")
+    if companion["cdhash"].lower() not in listed:
+        raise ComplianceError("pad-companion 签名未收录在 cdhashes.json 中")
 
 
 
@@ -825,18 +841,27 @@ def verify_release_dir(release_dir, *, audit=True):
                 with _audited(archive_file, kind) as (archive, members), tempfile.TemporaryDirectory() as tmp:
                     # Verify the archived modes and bytes, even on a host whose
                     # native filesystem does not preserve Unix execute bits.
-                    from scripts import build_pad_wifi_service as service
+                    from scripts import build_pad_companion as companion, build_pad_wifi_service as service
+                    from scripts.stage_pad_dualmode import is_legacy_companion_path
+                    if any(is_legacy_companion_path(m.name.partition("/")[2]) for m in members
+                           if m.name.startswith(("addon/", "pad-companion/"))):
+                        raise ComplianceError("用户态归档包含旧版 PadCompanion.app")
                     addon = [m.name[6:] for m in members if m.isfile() and m.name.startswith("addon/")]
                     if len(addon) > 4096 or any(".." in name or len(name.encode()) >= 160 for name in addon):
                         raise ComplianceError("用户态归档中的插件不符合内核数量或路径限制")
                     needed = {"cdhashes.json", *("addon/" + rel for rel in WIFI_SUPPLICANT),
                               *(pkg + "/report.json" for pkg in BOARD_PACKAGES),
+                              "pad-companion/" + companion.BINARY, "pad-companion/" + companion.PLIST,
                               *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
+                    optional = {"pad-companion/" + path for path in companion.OPTIONAL_RESOURCES}
+                    needed.update(m.name for m in members if m.name in optional)
                     selected = {m.name: m for m in members if m.isfile() and m.name in needed}
                     if selected.keys() != needed:
                         raise ComplianceError("正式用户态归档缺少必需文件 " + ", ".join(sorted(needed - selected.keys())))
                     if not selected["addon/" + WIFI_SUPPLICANT[0]].mode & 0o111:
                         raise ComplianceError("归档中的无线认证程序缺少可执行权限")
+                    if not selected["pad-companion/" + companion.BINARY].mode & 0o111:
+                        raise ComplianceError("归档中的 pad-companion 缺少可执行权限")
                     for name, member in selected.items():
                         dest = Path(tmp) / name
                         dest.parent.mkdir(parents=True, exist_ok=True)

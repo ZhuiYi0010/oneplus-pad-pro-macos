@@ -21,7 +21,7 @@ if __name__ == "__main__":
 from installer import prebuilt
 from installer.assemble import PRELINK_FILES, derive_device_identity, validate_prelink_inputs
 from installer.prebuilt import ComplianceError
-from scripts import stage_pad_dualmode as stage
+from scripts import build_pad_companion, stage_pad_dualmode as stage
 from tools.build_installer_img import RUNTIME, extract_ramdisk_file, inspect_installer_img
 
 PROFILE = "profiles/os/macos-27.3-26C5035r/profile.toml"
@@ -94,6 +94,9 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             raise ComplianceError(f"NGPUADD2 插件路径过长 {name}")
         if source.is_symlink() or source.is_junction():
             raise ComplianceError(f"插件含链接 {name}")
+        # 复用旧插件时，登录项和可执行文件均以本次校验的组件为准。
+        if stage.is_legacy_companion_path(name) or name in (build_pad_companion.PLIST, build_pad_companion.BINARY):
+            continue
         if source.is_file():
             _copy(source, dest / "addon" / name)
     # Account setup is scoped to the new Data volume's seeded user.

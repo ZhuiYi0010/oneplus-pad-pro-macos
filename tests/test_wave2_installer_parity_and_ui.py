@@ -123,8 +123,7 @@ class PrelinkRootsAndMacosSeedTests(unittest.TestCase):
         self.assertTrue(host_a.startswith("OnePlus-Pad-Pro-"))
         self.assertNotEqual(host_a, host_b)
 
-        # /Applications/PadCompanion.app 由内核 macos-addon-applications 直接解包真实目录，不再由 seed 创建悬空软链
-        self.assertNotIn(macos_seed.PAD_COMPANION_APP_LINK, entries_a)
+        self.assertNotIn("Applications/PadCompanion.app", entries_a)
 
 
 class LayoutReinstallAndWizardTests(unittest.TestCase):

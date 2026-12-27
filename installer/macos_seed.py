@@ -61,8 +61,6 @@ WIFI_PROFILE_DIR = "private/var/db/opd2404-wifi"
 WIFI_PROFILE = WIFI_PROFILE_DIR + "/profile"
 SYSTEM_PREFS = "Library/Preferences/SystemConfiguration/preferences.plist"
 MIGRATION_UNBLOCK_PLIST = "Library/LaunchDaemons/org.opd2404.migration-unblock.plist"
-PAD_COMPANION_APP_LINK = "Applications/PadCompanion.app"
-PAD_COMPANION_APP_TARGET = "/private/var/ngpu/Applications/PadCompanion.app"
 IMMUTABLE_PATHS = frozenset({SETUP, "private/var/db/.AppleSetupDone"})
 SYMLINK = 0o120755
 KCPASSWORD_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
@@ -345,9 +343,6 @@ def generate_seed_entries(settings, originals=None, *, now=None):
     sys_sec["Network"] = net_inner
     sys_prefs["System"] = sys_sec
     yield SYSTEM_PREFS, plistlib.dumps(sys_prefs, fmt=plistlib.FMT_XML), 0o644, 0, 0
-
-    # NGPUADD2 内核补丁已将 Applications/PadCompanion.app 直接解包至 /Applications/PadCompanion.app，
-    # 不再在此预置指向 /private/var/ngpu/Applications/PadCompanion.app 的悬空符号链接，避免解包冲突。
 
     wifi_blob = format_wifi_profile(
         settings.get("wifi_ssid", ""),

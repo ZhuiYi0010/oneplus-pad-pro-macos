@@ -16,6 +16,43 @@ BOOT_TOML = (
 )
 
 
+def make_minimal_arm64_macho() -> bytes:
+    """构造最小合法 64 位 ARM64 Mach-O（含 __TEXT + __LINKEDIT + 占位 LC_CODE_SIGNATURE）。"""
+    page = 0x4000
+    text_seg = struct.pack(
+        "<II16sQQQQIIII",
+        0x19,  # LC_SEGMENT_64
+        72,
+        b"__TEXT".ljust(16, b"\0"),
+        0x100000000,
+        page,
+        0,
+        page,
+        5,
+        5,
+        0,
+        0,
+    )
+    linkedit_seg = struct.pack(
+        "<II16sQQQQIIII",
+        0x19,
+        72,
+        b"__LINKEDIT".ljust(16, b"\0"),
+        0x100004000,
+        page,
+        page,
+        16,
+        1,
+        1,
+        0,
+        0,
+    )
+    sig_cmd = struct.pack("<IIII", 0x1D, 16, page, 16)
+    cmds = text_seg + linkedit_seg + sig_cmd
+    hdr = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0x80000002, 2, 3, len(cmds), 0, 0)
+    return (hdr + cmds).ljust(page, b"\0") + b"\0" * 16
+
+
 def wifi_kernel():
     # Minimal header and linked-unit identifiers, with no executable payload.
     return (struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0x80000002, 2, 0, 0, 0, 0)

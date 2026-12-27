@@ -74,6 +74,8 @@ static int status(void)
 
 #define BOOT_SOCKET "/private/var/run/opd2404-boot.sock"
 #define COMPANION_AGENT "/Library/LaunchAgents/org.opd2404.companion.plist"
+#define COMPANION_BINARY "/private/var/ngpu/bin/pad-companion"
+#define LEGACY_COMPANION_APP "/Applications/PadCompanion.app"
 #define OSK_AGENT "/Library/LaunchAgents/org.opd2404.osk.plist"
 
 static int write_all(int fd, const char *bytes, size_t size)
@@ -88,23 +90,36 @@ static int write_all(int fd, const char *bytes, size_t size)
     return 0;
 }
 
-static int sync_agent(const char *source, const char *agent)
+/* 只读取可信的板级 LaunchAgent，保留本次对比过的内容供原子替换。 */
+#define AGENT_CAPACITY 16384
+static int read_agent(const char *path, char *buf)
 {
-    int src = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (src < 0) {
-        struct stat existing;
-        /* macOS 内核 NGPUADD2 已将 Library/LaunchAgents/ 直接写入 /Library/LaunchAgents/ */
-        if (errno == ENOENT && !lstat(agent, &existing) && S_ISREG(existing.st_mode) &&
-            existing.st_uid == 0 && !(existing.st_mode & 0022))
-            return 0;
-        return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    int result = -1;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022) ||
+        st.st_size <= 0 || st.st_size >= AGENT_CAPACITY) goto done;
+    size_t used = 0;
+    while (used < (size_t)st.st_size) {
+        ssize_t n = read(fd, buf + used, (size_t)st.st_size - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) goto done;
+        used += (size_t)n;
     }
-    struct stat st, dir_st;
+    buf[used] = 0;
+    result = (int)used;
+done:
+    close(fd);
+    return result;
+}
+
+static int install_agent(const char *agent, const char *bytes, size_t size)
+{
+    struct stat dir_st;
     char tmp[] = "/Library/LaunchAgents/.opd2404.XXXXXX";
     int dirfd = -1;
     int result = -1;
-    if (fstat(src, &st) || !S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022))
-        goto done;
     if (mkdir("/Library/LaunchAgents", 0755)) {
         if (errno != EEXIST) goto done;
     } else if (chmod("/Library/LaunchAgents", 0755)) {
@@ -119,17 +134,22 @@ static int sync_agent(const char *source, const char *agent)
         goto done;
     int dest = mkstemp(tmp);
     if (dest < 0) goto done;
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(src, buf, sizeof(buf))) > 0)
-        if (write_all(dest, buf, (size_t)n)) { n = -1; break; }
-    int failed = n < 0 || fchown(dest, 0, 0) || fchmod(dest, 0644) || fsync(dest);
+    int failed = write_all(dest, bytes, size) || fchown(dest, 0, 0) || fchmod(dest, 0644) || fsync(dest);
     if (!close(dest) && !failed) result = rename(tmp, agent);
     if (result) unlink(tmp);
 done:
     if (dirfd >= 0) close(dirfd);
-    close(src);
     return result;
+}
+
+static int sync_agent(const char *source, const char *agent)
+{
+    char buf[AGENT_CAPACITY];
+    int size = read_agent(source, buf);
+    if (size < 0) return -1;
+    /* NGPUADD2 也可以直接将 LaunchAgent 解包到 /Library。 */
+    if (!size) return read_agent(agent, buf) > 0 ? 0 : -1;
+    return install_agent(agent, buf, (size_t)size);
 }
 
 static uid_t console_owner(void)
@@ -138,18 +158,27 @@ static uid_t console_owner(void)
     return stat("/dev/console", &st) ? (uid_t)-1 : st.st_uid;
 }
 
-static int run_launchctl(const char *cmd, const char *arg1, const char *arg2)
+/* launchctl print 成功只说明作业存在，launchd 可能仍缓存着旧的可执行文件路径。 */
+static int launchctl(const char *cmd, const char *arg1, const char *arg2, int *legacy)
 {
+    int output[2];
+    if (legacy && pipe(output)) return -1;
     void (*prev)(int) = signal(SIGCHLD, SIG_DFL);
     pid_t pid = fork();
     if (pid < 0) {
+        if (legacy) { close(output[0]); close(output[1]); }
         signal(SIGCHLD, prev);
         return -1;
     }
     if (!pid) {
+        if (legacy) {
+            close(output[0]);
+            if (dup2(output[1], STDOUT_FILENO) < 0) _exit(127);
+            if (output[1] != STDOUT_FILENO) close(output[1]);
+        }
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
+            if (!legacy) dup2(devnull, STDOUT_FILENO);
             dup2(devnull, STDERR_FILENO);
             if (devnull > STDERR_FILENO) close(devnull);
         }
@@ -157,7 +186,22 @@ static int run_launchctl(const char *cmd, const char *arg1, const char *arg2)
         else execl("/bin/launchctl", "launchctl", cmd, arg1, (char *)NULL);
         _exit(127);
     }
-    int status = 0;
+    int status = 0, failed = 0;
+    if (legacy) {
+        close(output[1]);
+        FILE *stream = fdopen(output[0], "r");
+        *legacy = 0;
+        if (stream) {
+            char line[1024];
+            while (fgets(line, sizeof(line), stream))
+                if (strstr(line, LEGACY_COMPANION_APP)) *legacy = 1;
+            failed = ferror(stream);
+            fclose(stream);
+        } else {
+            close(output[0]);
+            failed = 1;
+        }
+    }
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
             signal(SIGCHLD, prev);
@@ -165,7 +209,12 @@ static int run_launchctl(const char *cmd, const char *arg1, const char *arg2)
         }
     }
     signal(SIGCHLD, prev);
-    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+    return (!failed && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static int run_launchctl(const char *cmd, const char *arg1, const char *arg2)
+{
+    return launchctl(cmd, arg1, arg2, NULL);
 }
 
 static int bootstrap_agent(const char *domain, const char *agent)
@@ -179,6 +228,53 @@ static int bootstrap_agent(const char *domain, const char *agent)
     if (run_launchctl("print", target, NULL) == 0) return 0;
     (void)run_launchctl("bootstrap", domain, agent);
     return run_launchctl("print", target, NULL);
+}
+
+/* 仅由 remove_legacy_companion 从 /Applications 下的固定条目进入。
+ * 每一级都以已打开的目录为锚点。链接只删除自身，也不跨越挂载点。 */
+static int remove_legacy_entry(int parent, const char *name, dev_t volume, int top)
+{
+    struct stat entry, opened;
+    if (fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? 0 : -1;
+    if (entry.st_dev != volume) return -1;
+    if (!S_ISDIR(entry.st_mode)) {
+        if (top && !S_ISLNK(entry.st_mode)) return 0;
+        return unlinkat(parent, name, 0);
+    }
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &opened) || opened.st_dev != volume || opened.st_ino != entry.st_ino) {
+        close(fd);
+        return -1;
+    }
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return -1; }
+    int failed = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *child = readdir(dir);
+        if (!child) {
+            if (errno) failed = 1;
+            break;
+        }
+        if (!strcmp(child->d_name, ".") || !strcmp(child->d_name, "..")) continue;
+        if (remove_legacy_entry(dirfd(dir), child->d_name, volume, 0)) failed = 1;
+    }
+    closedir(dir);
+    if (failed || fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) ||
+        entry.st_dev != volume || entry.st_ino != opened.st_ino) return -1;
+    return unlinkat(parent, name, AT_REMOVEDIR);
+}
+
+static void remove_legacy_companion(void)
+{
+    int apps = open("/Applications", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (apps < 0) return;
+    struct stat st;
+    if (!fstat(apps, &st))
+        (void)remove_legacy_entry(apps, "PadCompanion.app", st.st_dev, 1);
+    close(apps);
 }
 
 static void clear_quarantine_tree(const char *path, int depth)
@@ -205,12 +301,6 @@ static void repair_builtin_app_bundles(void)
     static int repaired = 0;
     if (repaired) return;
     repaired = 1;
-    struct stat lst, tst;
-    if (lstat("/Applications/PadCompanion.app", &lst) == 0 && S_ISLNK(lst.st_mode)) {
-        if (stat("/Applications/PadCompanion.app/Contents/MacOS/PadCompanion", &tst) != 0)
-            (void)unlink("/Applications/PadCompanion.app");
-    }
-    clear_quarantine_tree("/Applications/PadCompanion.app", 0);
     clear_quarantine_tree("/Library/Input Methods/PadTouchKeyboard.app", 0);
     /* 确保远程登录 SSH 在开机时自动就绪，便于电脑端免回 Android 直接推送更新与查看实时日志 */
     (void)run_launchctl("enable", "system/com.openssh.sshd", NULL);
@@ -219,32 +309,93 @@ static void repair_builtin_app_bundles(void)
     }
 }
 
+static int read_companion_source(char *desired, const char *installed, int current)
+{
+    int size = read_agent("/private/var/ngpu" COMPANION_AGENT, desired);
+    if (size < 0) return -1;
+    /* 内核可直接写入 /Library。旧 Data 卷上的镜像副本不能覆盖新版。 */
+    if (!size || strstr(desired, LEGACY_COMPANION_APP)) {
+        if (current <= 0) return -1;
+        memcpy(desired, installed, (size_t)current + 1);
+        size = current;
+        /* 仅有旧版直写 plist 时，迁移其唯一变更的 ProgramArguments 字符串。 */
+        static const char old[] = "<string>" LEGACY_COMPANION_APP "/Contents/MacOS/PadCompanion</string>";
+        static const char replacement[] = "<string>" COMPANION_BINARY "</string>";
+        char *arg = strstr(desired, old);
+        if (arg) {
+            char *tail = arg + sizeof(old) - 1;
+            memmove(arg + sizeof(replacement) - 1, tail, strlen(tail) + 1);
+            memcpy(arg, replacement, sizeof(replacement) - 1);
+            size -= (int)(sizeof(old) - sizeof(replacement));
+        }
+    }
+    if (strlen(desired) != (size_t)size || !strstr(desired, COMPANION_BINARY) ||
+        strstr(desired, LEGACY_COMPANION_APP)) return -1;
+    return size;
+}
+
+static void refresh_companion(const char *domain, uid_t uid)
+{
+    static uid_t owner;
+    static char loaded[AGENT_CAPACITY];
+    static int reload;
+    char installed[AGENT_CAPACITY], desired[AGENT_CAPACITY];
+    if (owner != uid) {
+        owner = uid;
+        loaded[0] = 0;
+        reload = 0;
+    }
+    int current = read_agent(COMPANION_AGENT, installed);
+    int size = read_companion_source(desired, installed, current);
+    if (size <= 0) return;
+    int changed = current != size || memcmp(installed, desired, (size_t)size);
+    if (!uid) {
+        if (changed) (void)install_agent(COMPANION_AGENT, desired, (size_t)size);
+        return;
+    }
+    /* 对比上次实际加载的内容，捕获同一会话中直接覆盖 /Library 的更新。 */
+    if (changed || (loaded[0] && strcmp(loaded, desired))) reload = 1;
+    if (!reload && loaded[0]) return;
+    char target[128];
+    snprintf(target, sizeof(target), "%s/org.opd2404.companion", domain);
+    int legacy = 0;
+    int present = !reload && !launchctl("print", target, NULL, &legacy);
+    if (reload || legacy) {
+        reload = 1;
+        if (run_launchctl("bootout", target, NULL) && !run_launchctl("print", target, NULL))
+            return;
+        if (install_agent(COMPANION_AGENT, desired, (size_t)size)) return;
+        reload = 0;
+        loaded[0] = 0;
+        present = 0;
+    }
+    if (!present) {
+        struct stat st;
+        if (lstat(COMPANION_BINARY, &st) || !S_ISREG(st.st_mode) || !(st.st_mode & 0111)) return;
+        (void)run_launchctl("bootstrap", domain, COMPANION_AGENT);
+        if (launchctl("print", target, NULL, &legacy) || legacy) return;
+    }
+    memcpy(loaded, desired, (size_t)size + 1);
+}
+
 static void refresh_agent(void)
 {
     static uid_t previous = (uid_t)-1;
-    static int osk_done, companion_done;
+    static int osk_done;
+    remove_legacy_companion();
     repair_builtin_app_bundles();
     uid_t uid = console_owner();
     // 登录窗口可能先后由多个系统账号持有，统一按同一会话处理。
     if (uid == (uid_t)-1 || uid < 500) uid = 0;
     if (uid != previous) {
-        osk_done = companion_done = 0;
+        osk_done = 0;
         previous = uid;
     }
-    if (osk_done && companion_done) return;
     char domain[32] = "loginwindow";
     if (uid) snprintf(domain, sizeof(domain), "gui/%u", (unsigned)uid);
+    refresh_companion(domain, uid);
     if (!osk_done && !sync_agent("/private/var/ngpu" OSK_AGENT, OSK_AGENT))
         osk_done = !bootstrap_agent(domain, OSK_AGENT);
-    if (!companion_done && !sync_agent("/private/var/ngpu" COMPANION_AGENT, COMPANION_AGENT)) {
-        struct stat bin_st;
-        if (!uid) {
-            companion_done = 1;
-        } else if (stat("/Applications/PadCompanion.app/Contents/MacOS/PadCompanion", &bin_st) == 0 &&
-                   S_ISREG(bin_st.st_mode)) {
-            companion_done = !bootstrap_agent(domain, COMPANION_AGENT);
-        }
-    }
 }
 
 static int authorized(int fd)
@@ -330,6 +481,7 @@ static int run_daemon(void)
 {
     if (geteuid()) { errno = EPERM; return -1; }
     umask(0007);
+    remove_legacy_companion();
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_len = sizeof(addr)};

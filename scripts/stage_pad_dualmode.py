@@ -13,11 +13,18 @@ import sys
 import tempfile
 import tomllib
 import uuid
+from xml.parsers.expat import ExpatError
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+
+LEGACY_COMPANION_APP = "Applications/PadCompanion.app"
+
+
+def is_legacy_companion_path(name):
+    return (name + "/").casefold().startswith(LEGACY_COMPANION_APP.casefold() + "/")
 
 
 def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=()):
@@ -65,8 +72,22 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *
         is_exec = name in executable_paths or name.startswith("bin/")
         staged[name] = (0o755 if is_exec else 0o644, data)
     from build_pad_boot_switch import verify_macho_cdhash
-    if verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT)["cdhash"] != cdhash.lower():
+    is_companion = spec.IDENT == "org.opd2404.companion"
+    signature = verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT, require_execseg=is_companion)
+    if signature["cdhash"] != cdhash.lower():
         raise ValueError(f"{directory.name} 签名与清单不匹配")
+    if is_companion:
+        # boot-switch 对比并迁移随包分发的 XML plist。
+        try:
+            job = plistlib.loads(staged[spec.PLIST][1], fmt=plistlib.FMT_XML)
+        except (ExpatError, plistlib.InvalidFileException) as exc:
+            raise ValueError("pad-companion 启动任务需要有效的 XML plist") from exc
+        program = "/private/var/ngpu/" + spec.BINARY
+        if (not isinstance(job, dict) or job.get("Label") != spec.IDENT
+                or job.get("Program", program) != program or job.get("ProgramArguments") != [program]
+                or job.get("LimitLoadToSessionType") not in ("Aqua", ["Aqua"])
+                or job.get("RunAtLoad") is not True):
+            raise ValueError("pad-companion 启动任务与当前程序不匹配")
     collected_cdhashes = [cdhash]
     for bin_rel, bin_ident in spec_extra_bins.items():
         if bin_rel not in report_extra_bins:
@@ -111,9 +132,13 @@ def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, require
 
 def stage_companion_into_addon(files, extra_cdhashes, companion_dir, required=False):
     import build_pad_companion as companion
-    opt = tuple(getattr(companion, "OPTIONAL_RESOURCES", ()))
-    return _stage_signed(files, extra_cdhashes, companion_dir, required, companion,
-                         (companion.INFO, companion.PLIST), optional_resources=opt)
+    # 父镜像可能仍带旧应用包，必须先验证替代品，避免生成指向空路径的登录项。
+    legacy = [name for name in files if is_legacy_companion_path(name)]
+    report = _stage_signed(files, extra_cdhashes, companion_dir, required or bool(legacy), companion,
+                           (companion.PLIST,), optional_resources=companion.OPTIONAL_RESOURCES)
+    for name in legacy:
+        del files[name]
+    return report
 
 
 def stage_osk_into_addon(files, extra_cdhashes, osk_dir, required=False):

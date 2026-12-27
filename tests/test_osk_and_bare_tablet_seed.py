@@ -17,8 +17,9 @@ import zlib
 
 from installer import assemble, macos_seed as seed
 from installer.wizard_controller import WizardController
-from scripts import build_pad_boot_switch as switch, build_pad_osk as osk, pad_install
+from scripts import build_pad_boot_switch as switch, build_pad_companion as companion, build_pad_osk as osk, pad_install
 from scripts.stage_pad_dualmode import stage_osk_into_addon
+from tests.synthetic_fixtures import make_minimal_arm64_macho
 from tests.test_boot_handoff_policy import signed_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,17 +88,22 @@ int main(void) {
 
 def signed_package(module, folder):
     """用真实 CodeDirectory 和分页摘要构造可由生产校验器验证的最小签名包。"""
-    with patch.object(switch, "IDENT", module.IDENT):
-        marker = b"opd2404-wifi-v3-service-r2" if module.IDENT == "org.opd2404.wifi-service" else b""
-        binary, cdhash = signed_fixture(marker)
+    if module.IDENT == companion.IDENT:
+        path = folder / module.BINARY
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(make_minimal_arm64_macho())
+        binary = switch.resign_macho_adhoc(path, module.IDENT)
+        cdhash = switch.verify_macho_cdhash(binary, module.IDENT, require_execseg=True)["cdhash"]
+    else:
+        with patch.object(switch, "IDENT", module.IDENT):
+            marker = b"opd2404-wifi-v3-service-r2" if module.IDENT == "org.opd2404.wifi-service" else b""
+            binary, cdhash = signed_fixture(marker)
     files = {module.BINARY: binary}
     if hasattr(module, "RESOURCES"):
         for rel in module.RESOURCES:
             files[rel] = module.SRC.with_name(Path(rel).name).read_bytes()
     else:
         files[module.PLIST] = module.SRC.with_name(Path(module.PLIST).name).read_bytes()
-        if hasattr(module, "INFO"):
-            files[module.INFO] = module.SRC.with_name("Info.plist").read_bytes()
         if hasattr(module, "BOOTD"):
             files[module.BOOTD] = module.SRC.with_name(Path(module.BOOTD).name).read_bytes()
     digests = {}
@@ -105,6 +111,8 @@ def signed_package(module, folder):
         dest = folder / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
+        if name == module.BINARY:
+            dest.chmod(0o755)
         digests[name] = hashlib.sha256(data).hexdigest()
     report = dict(built=True, files=digests, cdhash=cdhash, sha256=digests[module.BINARY])
     (folder / "report.json").write_text(json.dumps(report), encoding="utf-8")
@@ -151,11 +159,14 @@ class TabletTests(unittest.TestCase):
         self.assertTrue(spec["RunAtLoad"])
         self.assertIs(xml("entitlements.plist")["com.apple.private.accessibility.visuals"], True)
         daemon = switch.SRC.read_text(encoding="utf-8")
-        for label in ("osk", "companion"):
-            macro = label.upper() + "_AGENT"
-            self.assertIn(f"/Library/LaunchAgents/org.opd2404.{label}.plist", daemon)
-            self.assertIn(f'sync_agent("/private/var/ngpu" {macro}, {macro})', daemon)
-            self.assertIn(f"bootstrap_agent(domain, {macro})", daemon)
+        self.assertIn("/Library/LaunchAgents/org.opd2404.osk.plist", daemon)
+        self.assertIn('sync_agent("/private/var/ngpu" OSK_AGENT, OSK_AGENT)', daemon)
+        self.assertIn("bootstrap_agent(domain, OSK_AGENT)", daemon)
+        self.assertIn("/" + companion.PLIST, daemon)
+        self.assertIn("/private/var/ngpu/" + companion.BINARY, daemon)
+        self.assertIn("refresh_companion(domain, uid)", daemon)
+        startup = daemon.split("static int run_daemon(void)", 1)[1].split("for (;;)", 1)[0]
+        self.assertIn("remove_legacy_companion();", startup)
 
     def test_defaults_and_password(self):
         self.assertEqual(seed.normalize_settings(), dict(user="pad", password="oneplus", auto_login=True,

@@ -20,13 +20,10 @@ else:
 SRC = build.ROOT / "userland/pad-companion/PadCompanion.m"
 UPDATE_ENTRY = build.ROOT / "userland/pad-companion/pad-update.py"
 IDENT = "org.opd2404.companion"
-CONTENTS = "Applications/PadCompanion.app/Contents"
-BINARY = CONTENTS + "/MacOS/PadCompanion"
-INFO = CONTENTS + "/Info.plist"
-CODE_RESOURCES = CONTENTS + "/_CodeSignature/CodeResources"
+BINARY = "bin/pad-companion"
 PLIST = "Library/LaunchAgents/org.opd2404.companion.plist"
 UPDATE_BIN = "bin/pad-update"
-OPTIONAL_RESOURCES = (UPDATE_BIN, CODE_RESOURCES)
+OPTIONAL_RESOURCES = (UPDATE_BIN,)
 
 # 构建单文件自包含 bin/pad-update 所需的纯标准库源码文件清单
 _UPDATE_BUNDLE_FILES = (
@@ -125,53 +122,33 @@ def main():
         check=True,
     )
     subprocess.run([llvm_bin / "llvm-strip", "-x", binary], env=env, check=True)
-    files = {}
-    for name in (INFO, PLIST):
-        dest = out / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(SRC.with_name(dest.name), dest)
-        files[name] = hashlib.sha256(dest.read_bytes()).hexdigest()
-    seal = build.write_bundle_code_resources(out / CONTENTS)
-    files[CODE_RESOURCES] = hashlib.sha256(seal.read_bytes()).hexdigest()
+    entitlements = SRC.with_name("entitlements.plist")
     subprocess.run(
-        [
-            tools / "ldid-metal",
-            f"-S{SRC.with_name('entitlements.plist')}",
-            "-Hsha256",
-            f"-I{IDENT}",
-            f"-E1:{out / INFO}",
-            f"-E3:{seal}",
-            binary,
-        ],
+        [tools / "ldid-metal", f"-S{entitlements}", "-Hsha256", f"-I{IDENT}", binary],
         env=env,
         check=True,
     )
-    ldid_bin = tools / "ldid-metal"
-    real_signer = ldid_bin.is_file() and binary.is_file() and b"__LINKEDIT" in binary.read_bytes()[:4096]
-    bundle_slots = {1: (out / INFO).read_bytes(), 3: seal.read_bytes()}
-    if real_signer:
-        build.resign_macho_adhoc(
-            binary,
-            IDENT,
-            entitlements_plist=SRC.with_name("entitlements.plist"),
-            special_slots=bundle_slots,
-            main_binary=True,
-        )
+    build.resign_macho_adhoc(binary, IDENT, entitlements_plist=entitlements, main_binary=True)
     info = build.verify_macho_cdhash(
-        binary.read_bytes(),
-        IDENT,
-        special_slots={**bundle_slots, 2: build.EMPTY_REQUIREMENTS_BLOB} if real_signer else None,
-        require_execseg=real_signer,
+        binary.read_bytes(), IDENT, special_slots={2: build.EMPTY_REQUIREMENTS_BLOB}, require_execseg=True,
     )
-    files[BINARY] = info["sha256"]
+    plist = out / PLIST
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(SRC.with_name(plist.name), plist)
+    files = {BINARY: info["sha256"], PLIST: hashlib.sha256(plist.read_bytes()).hexdigest()}
 
-    if (build.ROOT / "board.toml").is_file() and (build.ROOT / "userland/pad-companion/pad-update.py").is_file():
+    if (build.ROOT / "board.toml").is_file() and UPDATE_ENTRY.is_file():
         upd_bytes = build_self_contained_pad_update(out / UPDATE_BIN)
         files[UPDATE_BIN] = hashlib.sha256(upd_bytes).hexdigest()
 
-    report = dict(built=True, target="macos27", source=SRC.relative_to(build.ROOT).as_posix(), **info, files=files)
-    (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"pad-companion 构建完成，CDHash {info['cdhash']}（含 bin/pad-update）")
+    report = dict(built=True, target="macos27", binary=BINARY, source=SRC.relative_to(build.ROOT).as_posix(),
+                  **info, files=files)
+    manifest = json.dumps(report, indent=2) + "\n"
+    (out / "cdhashes.txt").write_text(info["cdhash"] + "\n", encoding="ascii", newline="\n")
+    (out / "manifest.json").write_text(manifest, encoding="utf-8")
+    # 发布工具沿用各板级组件统一的 report.json 入口。
+    (out / "report.json").write_text(manifest, encoding="utf-8")
+    print(f"pad-companion 构建完成，CDHash {info['cdhash']}")
 
 
 if __name__ == "__main__":

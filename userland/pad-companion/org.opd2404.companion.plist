@@ -6,7 +6,7 @@
     <key>Label</key><string>org.opd2404.companion</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/PadCompanion.app/Contents/MacOS/PadCompanion</string>
+        <string>/private/var/ngpu/bin/pad-companion</string>
     </array>
     <key>LimitLoadToSessionType</key>
     <array>

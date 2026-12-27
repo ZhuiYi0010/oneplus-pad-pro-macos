@@ -20,6 +20,7 @@ import zlib
 from installer import assemble, f2fs_shrink, layout, tablet_server, tablet_setup, wizard_controller as wizard
 from scripts import build_pad_boot_switch as switch, build_pad_companion as companion
 from scripts import prepare_pad_firmware as firmware, stage_pad_dualmode as stage
+from tests.synthetic_fixtures import make_minimal_arm64_macho
 from tests.test_boot_handoff_policy import signed_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -346,8 +347,11 @@ class TouchWizardTests(unittest.TestCase):
 
 class PackagingTests(unittest.TestCase):
     def build(self, module, folder):
-        with patch.object(switch, "IDENT", module.IDENT):
-            data, cdhash = signed_fixture()
+        if module is companion:
+            data = make_minimal_arm64_macho()
+        else:
+            with patch.object(switch, "IDENT", module.IDENT):
+                data, cdhash = signed_fixture()
         calls = []
 
         def tool(cmd, *, env, check):
@@ -364,6 +368,18 @@ class PackagingTests(unittest.TestCase):
             self.assertIn("-fobjc-arc", calls[0])
             self.assertEqual([calls[0][i + 1] for i, arg in enumerate(calls[0]) if arg == "-framework"],
                              ["AppKit", "Foundation", "IOKit"])
+            self.assertEqual(calls[-1][4:], [str(folder / "bin/pad-companion")])
+            self.assertFalse((folder / "Applications").exists())
+            data = (folder / module.BINARY).read_bytes()
+            info = switch.verify_macho_cdhash(data, module.IDENT, require_execseg=True,
+                                               special_slots={2: switch.EMPTY_REQUIREMENTS_BLOB})
+            self.assertEqual(info["version"], 0x20400)
+            cdhash = info["cdhash"]
+            self.assertEqual((folder / "cdhashes.txt").read_bytes(), (cdhash + "\n").encode())
+            manifest = json.loads((folder / "manifest.json").read_bytes())
+            self.assertEqual(manifest, json.loads((folder / "report.json").read_bytes()))
+            self.assertEqual(manifest["cdhash"], cdhash)
+            self.assertEqual(set(manifest["files"]), {"bin/pad-companion", module.PLIST, "bin/pad-update"})
         self.assertEqual(calls[-1][1:4], [f"-S{module.SRC.with_name('entitlements.plist')}",
                                          "-Hsha256", f"-I{module.IDENT}"])
         self.assertEqual(switch.verify_macho_cdhash(data, module.IDENT)["cdhash"], cdhash)
@@ -380,13 +396,16 @@ class PackagingTests(unittest.TestCase):
                 stage.stage_companion_into_addon(files, hashes, app, required=True)
             expected = [self.build(companion, app), self.build(switch, boot)]
             stage.stage_boot_switch_into_addon(files, hashes, boot, required=True)
+            files["Applications/PadCompanion.app/Contents/Info.plist"] = (0o644, b"stale")
             for _ in range(2):
                 stage.stage_companion_into_addon(files, hashes, app, required=True)
             self.assertCountEqual(hashes, expected)
-            self.assertEqual(files[companion.BINARY][0], 0o755)
-            self.assertEqual(files[companion.INFO][0], 0o644)
+            self.assertFalse(any(name.startswith("Applications/") for name in files))
+            self.assertEqual(files["bin/pad-companion"][0], 0o755)
+            self.assertEqual(files["bin/pad-update"][0], 0o755)
+            self.assertEqual(files[companion.PLIST][0], 0o644)
             agent = plistlib.loads(files[companion.PLIST][1])
-            self.assertEqual(agent["ProgramArguments"], ["/" + companion.BINARY])
+            self.assertEqual(agent["ProgramArguments"], ["/private/var/ngpu/bin/pad-companion"])
             self.assertIn(agent["LimitLoadToSessionType"], ("Aqua", ["Aqua"]))
             self.assertEqual(agent["KeepAlive"], {"SuccessfulExit": False})
             daemon = plistlib.loads(files[switch.BOOTD][1])
@@ -416,9 +435,19 @@ class PackagingTests(unittest.TestCase):
                 actual[name] = mode, raw
                 at += compressed + (-compressed % 8)
             self.assertEqual(actual, files)
-            (app / companion.INFO).write_bytes(b"!")
+            agent["ProgramArguments"] = ["/Applications/PadCompanion.app/Contents/MacOS/PadCompanion"]
+            stale = plistlib.dumps(agent)
+            (app / companion.PLIST).write_bytes(stale)
             with self.assertRaises(ValueError):
                 stage.stage_companion_into_addon({}, [], app)
+            report = json.loads((app / "report.json").read_bytes())
+            report["files"][companion.PLIST] = hashlib.sha256(stale).hexdigest()
+            (app / "report.json").write_text(json.dumps(report), encoding="utf-8")
+            parent = {"Applications/PadCompanion.app/Contents/Info.plist": (0o644, b"old")}
+            untouched, digests = parent.copy(), []
+            with self.assertRaisesRegex(ValueError, "启动任务"):
+                stage.stage_companion_into_addon(parent, digests, app)
+            self.assertEqual((parent, digests), (untouched, []))
 
     def test_protocol(self):
         client = companion.SRC.read_text(encoding="utf-8")
