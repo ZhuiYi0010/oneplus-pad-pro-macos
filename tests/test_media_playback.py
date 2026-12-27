@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Run board media code on a Linux host without IOKit or a DSP."""
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+HAL = ROOT / "drivers/PadAudioHal/PadAudioPlugIn.c"
+CC = shutil.which("clang") or shutil.which("cc")
+
+
+@unittest.skipUnless(CC, "C compiler required")
+class PlaybackTests(unittest.TestCase):
+    def run_c(self, code, *flags):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "playback"
+            subprocess.run([CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-I", str(ROOT / "package"), "-x", "c", "-", *flags, "-o", exe],
+                           input=code, text=True, check=True)
+            subprocess.run([exe], check=True, timeout=5)
+
+    def test_zero_timestamp_periods_and_dma_recovery(self):
+        self.run_c(r"""
+            #include <assert.h>
+            #include "PadAudioClock.h"
+            int main(void) {
+                _Static_assert(sizeof(PadAudioClockEntry) == 48, "control page ABI");
+                const uint64_t p = 4096 * 500, a = 12345;
+                PadAudioClockEntry ce = {2, 1, 11, a, 4096, a+p+320, 1};
+                PadAudioClkSnapshot s = {0, a}, dma = padAudioDmaStamp(&ce, a);
+                assert(dma.host == ce.host_time);
+                assert(!padAudioAdvance(s, dma, 0, a+p-1, p).sample);
+                s = padAudioAdvance(s, dma, 0, a+p+400, p);
+                assert(s.sample == 4096 && s.host == dma.host);
+                // Missing next interrupt must not hold the previous stamp for two periods.
+                s = padAudioAdvance(s, dma, 0, dma.host+p, p);
+                assert(s.sample == 8192 && s.host == dma.host+p);
+                ce.seq = 3;
+                assert(!padAudioDmaStamp(&ce, a).host);
+                s = padAudioAdvance(s, padAudioDmaStamp(&ce, a), 0, s.host+30*p, p);
+                assert(s.sample == 32*4096);
+                ce.seq = 4;
+                ce.wrap_count = 2;
+                assert(!padAudioDmaStamp(&ce, a).host);
+                ce.wrap_count = 1;
+                assert(!padAudioDmaStamp(&ce, a+1).host);
+                // A delayed, then a future DMA observation cannot roll back the HAL.
+                const uint64_t h = s.host;
+                ce.host_time = h+p;
+                s = padAudioAdvance(s, padAudioDmaStamp(&ce, a), 0, h+p, p);
+                assert(s.sample == 33*4096 && s.host == h+p);
+                ce.host_time = h+4*p;
+                s = padAudioAdvance(s, padAudioDmaStamp(&ce, a), 32*4096, h+2*p, p);
+                assert(s.sample == 34*4096 && s.host == h+2*p);
+                assert(padAudioAdvance(s, dma, 0, h, p).host == s.host);
+                assert(padAudioAdvance(s, dma, 0, h+3*p, 0).host == s.host);
+                // Long gap at 19.2 MHz, no per-wrap catch-up loop.
+                const uint64_t t = 4096*400, n = UINT64_C(1)<<32;
+                s = padAudioAdvance(s, dma, 0, s.host+n*t, t);
+                assert(s.sample == (n+34)*4096);
+                return 0;
+            }
+        """)
+
+    def test_hal_late_attach_multiple_clients_and_restart(self):
+        # Compile the actual callbacks. Only CoreAudio types, hardware calls,
+        # and the Mach counter are substituted.
+        src = HAL.read_text(encoding="utf-8")
+        callbacks = (src[src.index("static void attachSpeaker("):src.index("static int dpAvailable(")]
+                     + src[src.index("static void setClock("):src.index("static OSStatus WillDoIOOperation(")])
+        flags = ["-pthread"]
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            flags.append("-mcx16")
+        if platform.system() == "Linux":
+            flags.append("-latomic")
+        self.run_c(r"""
+            #include <assert.h>
+            #include <pthread.h>
+            #include <stdbool.h>
+            #include <stdatomic.h>
+            #include "PadAudioClock.h"
+            typedef void *AudioServerPlugInDriverRef;
+            typedef unsigned AudioObjectID, UInt32;
+            typedef uint64_t UInt64;
+            typedef double Float64;
+            typedef int OSStatus;
+            enum { PadAudioClkSpeaker, PadAudioClkDp, PadAudioClkHph, PadAudioClkCount };
+            enum { kDevice=2, kDpDevice, kHphDevice, kAudioHardwareBadObjectError,
+                   kAudioHardwareNotRunningError, kZeroPeriod=PAD_AUDIO_ZTS_PERIOD_FRAMES };
+            enum { KERN_SUCCESS, ShengAudioStartOutput, ShengAudioStopOutput, ShengAudioStartInput,
+                   ShengAudioStopInput, PadAudioStartDpOutput, PadAudioStopDpOutput,
+                   PadAudioStartHphOutput, PadAudioStopHphOutput, ShengAudioInputReady };
+            static struct Control { unsigned state; } control, *gControl;
+            static uint64_t now, gLocalAnchor[3];
+            static PadAudioClockEntry gClk[3];
+            static PadAudioClkSnapshot gLastValidClk[3];
+            static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
+            static atomic_uint gIoUsers, gDpIoUsers, gHphIoUsers;
+            static atomic_bool gInputStarted;
+            static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+            static const double gHostTicksPerFrame = 500;
+            static int gWatchStarted = 1, calls[10], fail;
+            static uint64_t mach_absolute_time(void) { return now; }
+            static int call(unsigned op) {
+                ++calls[op];
+                if (op == ShengAudioStartOutput) gClk[0].anchor_host = now;
+                return fail;
+            }
+            static int connectService(void) { assert(0); return -1; }
+            static int dpAvailable(void) { return 0; }
+            static int hphAvailable(void) { return 0; }
+        """ + callbacks + r"""
+            int main(void) {
+                uint64_t host, seed;
+                double sample;
+                now = 1000;
+                assert(!StartIO(NULL,kDevice,1));
+                assert(StartIO(NULL,kDpDevice,1) == kAudioHardwareNotRunningError);
+                now += 24000000;
+                assert(!GetZeroTimeStamp(NULL,kDevice,1,&sample,&host,&seed));
+                assert(sample == 11*4096 && seed == 1000 && host <= now);
+                gControl = &control;
+                fail = 1;
+                attachSpeaker();
+                assert(gSpeakerOffset == UINT64_MAX);
+                fail = 0;
+                attachSpeaker();
+                assert(gSpeakerOffset == 48000);
+                assert(!StartIO(NULL,kDevice,2));
+                attachSpeaker();
+                assert(calls[ShengAudioStartOutput] == 2 && !calls[ShengAudioStartInput]);
+                assert(!StopIO(NULL,kDevice,1) && !calls[ShengAudioStopOutput]);
+                now += 4096*500;
+                gClk[0] = (PadAudioClockEntry){2,1,2,now-4096*500,4096,now,1};
+                assert(!GetZeroTimeStamp(NULL,kDevice,2,&sample,&host,&seed));
+                assert(sample == 12*4096 && seed == 1000 && host == 1000+12*4096*500);
+                assert(!StopIO(NULL,kDevice,2) && calls[ShengAudioStopOutput] == 1);
+                assert(GetZeroTimeStamp(NULL,kDevice,2,&sample,&host,&seed) == kAudioHardwareNotRunningError);
+                assert(!StartIO(NULL,kDevice,3));
+                assert(!GetZeroTimeStamp(NULL,kDevice,3,&sample,&host,&seed));
+                assert(sample == 0 && seed == now && host == now);
+                assert(!StopIO(NULL,kDevice,3));
+                return 0;
+            }
+        """, *flags)

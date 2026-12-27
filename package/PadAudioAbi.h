@@ -7,6 +7,7 @@
 #ifndef PAD_AUDIO_ABI_H
 #define PAD_AUDIO_ABI_H
 #include "ShengAudioAbi.h"
+#include "PadAudioClock.h"
 
 /* Extra memory type & scalar selectors extending ShengAudioAbi.h */
 enum { PadAudioMemoryDpOutput = 3, PadAudioMemoryHphOutput = 4 };
@@ -41,7 +42,6 @@ enum {
  *   and 0% rate mismatch when a 2nd/3rd client joins an active stream).
  * - Latch kernel reads 1440 frames (30.0 ms) behind anchor so steady-state reads run
  *   at [H - 1440 .. H - 960), strictly disjoint from CoreAudio writes at [H + 192 .. H + 1216+). */
-#define PAD_AUDIO_ZTS_PERIOD_FRAMES    4096u
 #define PAD_AUDIO_SAFETY_OFFSET_FRAMES 192u
 #define PAD_AUDIO_OUT_READ_LAG_INIT    1440u
 #define PAD_AUDIO_OUT_READ_LAG_STEADY  1440u
@@ -53,16 +53,6 @@ enum {
     PadAudioClkHph     = 2,
     PadAudioClkCount   = 3,
 };
-
-typedef struct {
-    volatile uint32_t seq;          /* seqlock: odd while kernel updates */
-    volatile uint32_t active;       /* 1 once DMA-locked wraps are publishing */
-    volatile uint64_t seed;         /* bumped on every StartIO session */
-    volatile uint64_t anchor_host;  /* host tick at sample_time = 0 of session */
-    volatile uint64_t sample_time;  /* latest published ZTS sample time (multiple of 4096) */
-    volatile uint64_t host_time;    /* exact host tick corresponding to sample_time */
-    volatile uint64_t wrap_count;   /* number of 4096-frame wraps published */
-} PadAudioClockEntry; /* 48 bytes; 3 entries = 144 bytes @ 1536..1680 */
 
 typedef struct {
     volatile uint64_t dp_out_frames;

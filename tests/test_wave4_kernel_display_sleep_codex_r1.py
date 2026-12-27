@@ -25,10 +25,11 @@ class Wave4KernelDisplaySleepCodexR1Tests(unittest.TestCase):
         src = (ROOT / "drivers/PadAudioHal/PadAudioPlugIn.c").read_text(encoding="utf-8")
         self.assertIn("PadAudioClkSnapshot", src)
         self.assertIn("gLastValidClk[PadAudioClkCount]", src)
-        self.assertIn("uint32_t seq = 0, active = 0;", src)
-        self.assertIn("uint64_t kSeed = 0, anchor = 0, st = 0, ht = 0, wraps = 0;", src)
-        self.assertIn("bool consistent = false;", src)
-        self.assertIn("else if (__atomic_load_n(&gLastValidClk[idx].valid, __ATOMIC_ACQUIRE))", src)
+        clock = (ROOT / "package/PadAudioClock.h").read_text(encoding="utf-8")
+        self.assertIn("if (seq & 1u) continue;", clock)
+        self.assertIn("if (seq != __atomic_load_n(&ce->seq, __ATOMIC_RELAXED)) continue;", clock)
+        self.assertIn("padAudioDmaStamp(entry, anchor)", src)
+        self.assertIn("padAudioAdvance(last, dma, offset, mach_absolute_time(), period)", src)
 
     def test_codex_r1_13_boot_healthy_same_pid_and_clear_retry(self):
         plist_path = ROOT / "userland/boot-switch/org.opd2404.boot-healthy.plist"
