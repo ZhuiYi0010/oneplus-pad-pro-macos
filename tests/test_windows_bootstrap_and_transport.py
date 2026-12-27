@@ -539,6 +539,36 @@ class BootstrapTests(TemporaryCase):
         self.channel.send_window.assert_called_once_with(root, "apple/OS.raw.dmg", 0,
                                                          hashlib.sha256(b"raw").hexdigest())
 
+    def test_host_usb_injects_upstream_wcn7850_firmware_for_install(self):
+        root = self.base / "OS.dmg"
+        root.write_bytes(b"raw")
+        fake_fw = {
+            "opt/caihong/upstream-ath12k/fw_amss": (0o644, b"AMSS_V2"),
+            "opt/caihong/upstream-ath12k/fw_m3": (0o644, b"M3_V2"),
+        }
+        with (patch.object(cli, "_fetch_upstream_wcn7850", return_value=fake_fw) as fetch_fw,
+              patch.object(cli, "_boot") as boot_mock,
+              patch.object(prebuilt, "download_release", side_effect=self.release),
+              patch.object(tablet_setup, "fetch_apple", return_value={"OS.raw.dmg": root})):
+            self.execute("--yes", "--action", "install", "--mode", "host-usb", "--data-gib", "40")
+        fetch_fw.assert_called_once()
+        self.assertEqual(boot_mock.call_args.kwargs.get("extra_files"), fake_fw)
+
+    def test_host_usb_injects_upstream_wcn7850_firmware_for_upgrade(self):
+        root = self.base / "OS.dmg"
+        root.write_bytes(b"raw")
+        fake_fw = {
+            "opt/caihong/upstream-ath12k/fw_amss": (0o644, b"AMSS_V2"),
+            "opt/caihong/upstream-ath12k/fw_m3": (0o644, b"M3_V2"),
+        }
+        with (patch.object(cli, "_fetch_upstream_wcn7850", return_value=fake_fw) as fetch_fw,
+              patch.object(cli, "_boot") as boot_mock,
+              patch.object(prebuilt, "download_release", side_effect=self.release),
+              patch.object(tablet_setup, "fetch_apple", return_value={"OS.raw.dmg": root})):
+            self.execute("--yes", "--action", "upgrade", "--mode", "host-usb")
+        fetch_fw.assert_called_once()
+        self.assertEqual(boot_mock.call_args.kwargs.get("extra_files"), fake_fw)
+
     def test_tablet_wifi_handoff(self):
         with (patch.object(cli, "prepare_encrypted_userdata_online", return_value=None),
               patch.object(prebuilt, "download_release", side_effect=self.release) as download,

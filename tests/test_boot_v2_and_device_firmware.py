@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 import gzip
 import hashlib
+import io
 from pathlib import Path
 import struct
 import tempfile
@@ -611,6 +612,47 @@ class DeviceFirmwareTests(unittest.TestCase):
         with patch.object(cli.urllib.request, "build_opener") as opener:
             opener.return_value.open.side_effect = OSError("offline")
             self.assertEqual(cli._fetch_upstream_wcn7850(self.root / "empty-cache"), {})
+        # 主镜像失败时自动回退备用公开镜像并校验 SHA-256
+        mirror_cache = self.root / "mirror-cache"
+        payloads = {
+            remote: f"mirror-{staged}".encode()
+            for remote, staged, _ in cli.UPSTREAM_WCN7850_FILES
+        }
+        mirror_specs = tuple(
+            (remote, staged, hashlib.sha256(payloads[remote]).hexdigest())
+            for remote, staged, _ in cli.UPSTREAM_WCN7850_FILES
+        )
+        seen_urls = []
+        def fake_open(req, timeout=60):
+            url = req.full_url
+            seen_urls.append(url)
+            if url.startswith("https://mirror-1.example/"):
+                raise OSError("primary timeout")
+            name = url.rsplit("/", 1)[-1]
+            return io.BytesIO(payloads[name])
+        with (patch.object(cli, "UPSTREAM_WCN7850_FILES", mirror_specs),
+              patch.object(cli, "UPSTREAM_WCN7850_MIRRORS", ("https://mirror-1.example/", "https://mirror-2.example/")),
+              patch.object(cli.urllib.request, "build_opener") as opener):
+            opener.return_value.open.side_effect = fake_open
+            got_mirror = cli._fetch_upstream_wcn7850(mirror_cache)
+        self.assertEqual(len(got_mirror), len(mirror_specs))
+        self.assertTrue(any(u.startswith("https://mirror-2.example/") for u in seen_urls))
+
+    def test_select_wifi_firmware_prefers_hw20_stock_candidates_when_offline(self):
+        stock = {
+            "amss.bin": b"HW10_AMSS" + bytes(range(256)),
+            "amss20.bin": b"HW20_AMSS" + bytes(range(256)),
+            "phy_ucode.elf": b"HW10_PHY" + bytes(range(256)),
+            "phy_ucode20.elf": b"HW20_PHY" + bytes(range(256)),
+            "bdwlan.elf": b"BOARD" + bytes(range(256)),
+            "regdb.bin": b"REGDB" + bytes(range(256)),
+        }
+        sources = {}
+        selected = df.select_wifi_firmware(stock.get, lambda _k: None, sources=sources)
+        self.assertEqual(selected["amss.bin"], stock["amss20.bin"])
+        self.assertEqual(selected["m3.bin"], stock["phy_ucode20.elf"])
+        self.assertEqual(sources["amss.bin"], "modem/kiwi/amss20.bin")
+        self.assertEqual(sources["m3.bin"], "modem/kiwi/phy_ucode20.elf")
 
     def test_tablet_setup_backup_copy_skips_addon_subdir(self):
         # 验证 ESP 备份拷贝逻辑只传递文件，跳过 addon 子目录

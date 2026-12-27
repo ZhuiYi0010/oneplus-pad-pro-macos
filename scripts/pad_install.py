@@ -34,6 +34,10 @@ from tools.build_installer_img import clone_with_extra_cmdline, extract_ramdisk_
 
 # 主线 Linux 7.4 ath12k 所需公开上游 linux-firmware WCN7850 固件（仅在用户本机临时注入内存启动镜像）。
 UPSTREAM_WCN7850_BASE = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/ath12k/WCN7850/hw2.0/"
+UPSTREAM_WCN7850_MIRRORS = (
+    UPSTREAM_WCN7850_BASE,
+    "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/ath12k/WCN7850/hw2.0/",
+)
 UPSTREAM_WCN7850_FILES = (
     ("amss.bin", "fw_amss", "43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68"),
     ("m3.bin", "fw_m3", "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055"),
@@ -383,15 +387,26 @@ def _fetch_upstream_wcn7850(cache_dir: Path, proxy: str | None = None) -> dict[s
             if not (local.is_file() and file_sha256(local) == expected_sha):
                 with tempfile.TemporaryDirectory(dir=folder) as tmp:
                     part = Path(tmp) / staged_name
-                    req = urllib.request.Request(
-                        UPSTREAM_WCN7850_BASE + remote_name,
-                        headers={"User-Agent": "curl/8.5.0"},
-                    )
-                    with opener.open(req, timeout=60) as resp, part.open("wb") as out:
-                        shutil.copyfileobj(resp, out)
-                    if file_sha256(part) != expected_sha:
-                        raise ValueError(f"{remote_name} SHA-256 校验失败")
-                    part.replace(local)
+                    last_exc = None
+                    for base_url in UPSTREAM_WCN7850_MIRRORS:
+                        try:
+                            req = urllib.request.Request(
+                                base_url + remote_name,
+                                headers={"User-Agent": "curl/8.5.0"},
+                            )
+                            with opener.open(req, timeout=60) as resp, part.open("wb") as out:
+                                shutil.copyfileobj(resp, out)
+                            if file_sha256(part) != expected_sha:
+                                raise ValueError(f"{remote_name} SHA-256 校验失败")
+                            part.replace(local)
+                            last_exc = None
+                            break
+                        except (OSError, ValueError) as exc:
+                            last_exc = exc
+                            with suppress(OSError):
+                                part.unlink()
+                    if last_exc is not None:
+                        raise last_exc
             staged["opt/caihong/upstream-ath12k/" + staged_name] = (0o644, local.read_bytes())
     except (OSError, ValueError) as exc:
         print(f"提示：未能缓存上游 WCN7850 无线固件（{exc}），将回退使用平板原厂固件", file=sys.stderr)
@@ -2187,7 +2202,7 @@ def execute_bootstrap(args, plan=None, *, adb=subprocess.run, fastboot=subproces
         plan["root_uploads"] = params["root_uploads"]
         plan["apple_paths"] = {Path(name).name: path for path, name, _ in uploads if name.startswith("apple/")}
     extra_files = None
-    if args.mode in ("tablet-wizard", "tablet-wifi") and args.action != "restore":
+    if args.action != "restore":
         extra_files = _fetch_upstream_wcn7850(args.cache_dir, proxy=args.proxy) or None
     if extra_files:
         plan["extra_files"] = extra_files

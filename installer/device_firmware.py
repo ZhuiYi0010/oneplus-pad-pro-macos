@@ -1406,8 +1406,8 @@ WIFI_FIRMWARE = ("amss.bin", "m3.bin", "board.bin", "regdb.bin")
 
 
 WIFI_SOURCES = {
-    "amss.bin": ("fw_amss", ("amss.bin", "amss20.bin")),
-    "m3.bin": ("fw_m3", ("phy_ucode.elf",)),
+    "amss.bin": ("fw_amss", ("amss20.bin", "amss.bin")),
+    "m3.bin": ("fw_m3", ("phy_ucode20.elf", "phy_ucode.elf")),
     "board.bin": (None, ("bdwlan.elf",)),
     "regdb.bin": (None, ("regdb.bin",)),
 }
