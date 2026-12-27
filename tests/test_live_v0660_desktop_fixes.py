@@ -224,6 +224,29 @@ int main() {
         self.assertEqual(log_args.minutes, 5)
         self.assertEqual(log_args.lines, 80)
 
+    def test_keystore_corecrypto_redirects_to_prelinked_kext(self):
+        """确保 PadKeyStoreStandIn 的 ccrng/ccec 全部通过专用别名跳向预链接 com.apple.kec.corecrypto。"""
+        ks = (ROOT / "package/keystore/PadKeyStoreStandIn.cpp").read_text(encoding="utf-8")
+        self.assertIn("PAD_KC_CRYPTO_SYM", ks)
+        for sym in (
+            "ccec_cp_256",
+            "ccec_cp_384",
+            "ccrng",
+            "ccec_compact_generate_key",
+            "ccec_x963_export",
+            "ccec_x963_import_priv",
+            "ccec_x963_import_pub",
+            "ccec_compact_import_pub",
+            "ccec_sign",
+            "ccecdh_compute_shared_secret",
+        ):
+            self.assertIn(f'PAD_KC_CRYPTO_SYM("{sym}")', ks)
+
+        builder = (ROOT / "scripts/build_pad_display.py").read_text(encoding="utf-8")
+        self.assertIn("cc_aliased_bases", builder)
+        self.assertIn("_opd2404_kc_", builder)
+        self.assertIn("NativeKeyStoreEvents.late.o", builder)
+
 
 if __name__ == "__main__":
     unittest.main()

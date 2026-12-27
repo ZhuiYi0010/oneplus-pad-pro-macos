@@ -1040,9 +1040,22 @@ def main():
             subprocess.run(["llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
                             "--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp",
                             ks_dir / "NativeKeyStoreEvents.o", ks_late], check=True)
-            # 绑定 Apple 预链接 com.apple.kec.corecrypto 中的后量子 cckem_*（Kyber / ML-KEM）API
+            # 绑定 Apple 预链接 com.apple.kec.corecrypto 中的 ccrng / ccec / ccecdh 与后量子 cckem_* API，
+            # 防止静态链接到开源 XNU 中未启动初始化的 corecrypto14 副本导致 _ccrng_prng 空指针 PAC 崩溃。
             cc_image = Image(cache, root.entries["com.apple.kec.corecrypto"][1])
             cc_symbols = {n: addr for addr, names in cc_image.symbols().items() for n in names}
+            cc_aliased_bases = (
+                "ccrng",
+                "ccec_cp_256",
+                "ccec_cp_384",
+                "ccec_compact_generate_key",
+                "ccec_x963_export",
+                "ccec_x963_import_priv",
+                "ccec_x963_import_pub",
+                "ccec_compact_import_pub",
+                "ccec_sign",
+                "ccecdh_compute_shared_secret",
+            )
             cckem_needed = (
                 "_cckem_decapsulate",
                 "_cckem_encapsulate",
@@ -1065,14 +1078,25 @@ def main():
                 "_cckem_sizeof_full_ctx",
                 "_cckem_sizeof_pub_ctx",
             )
-            missing_cckem = [n for n in cckem_needed if n not in cc_symbols]
-            if missing_cckem:
-                raise SystemExit("Unbound corecrypto KEM imports: " + ", ".join(missing_cckem))
+            cc_pairs = [
+                *((f"_opd2404_kc_{base}", f"_{base}") for base in cc_aliased_bases),
+                *((sym, sym) for sym in cckem_needed),
+            ]
+            missing_cc = [target for _local, target in cc_pairs if target not in cc_symbols]
+            if missing_cc:
+                raise SystemExit("Unbound prelinked corecrypto imports: " + ", ".join(missing_cc))
+            # 校验 NativeKeyStoreEvents.late.o 不再引用裸未初始化的 _ccrng / _ccec_*
+            ks_undef = set(
+                subprocess.check_output(["llvm-nm", "-u", "--just-symbol-name", str(ks_late)], text=True).splitlines()
+            )
+            leaked_raw = [f"_{base}" for base in cc_aliased_bases if f"_{base}" in ks_undef]
+            if leaked_raw:
+                raise SystemExit("PadKeyStoreStandIn still references uninitialized raw corecrypto symbols: " + ", ".join(leaked_raw))
             cckem_text, cckem_addrs = ".text\n.p2align 2\n", ""
-            for sym_name in cckem_needed:
-                va = cc_symbols[sym_name] + namespace["slide"]
-                cckem_addrs += f".globl {sym_name}.original\n.set {sym_name}.original, {va:#x}\n"
-                cckem_text += f".globl {sym_name}\n{sym_name}:\n bti c\n b {sym_name}.original\n"
+            for local_sym, target_sym in cc_pairs:
+                va = cc_symbols[target_sym] + namespace["slide"]
+                cckem_addrs += f".globl {local_sym}.original\n.set {local_sym}.original, {va:#x}\n"
+                cckem_text += f".globl {local_sym}\n{local_sym}:\n bti c\n b {local_sym}.original\n"
             (ks_dir / "cckem-bindings.S").write_text(cckem_text)
             (ks_dir / "cckem-addresses.S").write_text(cckem_addrs)
             for stem in ("cckem-bindings", "cckem-addresses"):

@@ -66,18 +66,31 @@ using cckem_full_ctx_t = struct cckem_full_ctx *;
 using cckem_pub_ctx_t = struct cckem_pub_ctx *;
 #endif
 
-ccec_const_cp_t ccec_cp_256(void);
-ccec_const_cp_t ccec_cp_384(void);
-struct ccrng_state *ccrng(int *error);
-int ccec_compact_generate_key(ccec_const_cp_t cp, struct ccrng_state *rng, ccec_full_ctx_t key);
-void ccec_x963_export(int fullkey, uint8_t *out, ccec_full_ctx_t key);
-int ccec_x963_import_priv(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_full_ctx_t key);
-int ccec_x963_import_pub(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_pub_ctx_t key);
-int ccec_compact_import_pub(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_pub_ctx_t key);
+#ifndef ERHAI_HOST_TEST
+#define PAD_KC_CRYPTO_SYM(sym) __asm("_opd2404_kc_" sym)
+#else
+#define PAD_KC_CRYPTO_SYM(sym)
+#endif
+
+ccec_const_cp_t ccec_cp_256(void) PAD_KC_CRYPTO_SYM("ccec_cp_256");
+ccec_const_cp_t ccec_cp_384(void) PAD_KC_CRYPTO_SYM("ccec_cp_384");
+struct ccrng_state *ccrng(int *error) PAD_KC_CRYPTO_SYM("ccrng");
+int ccec_compact_generate_key(ccec_const_cp_t cp, struct ccrng_state *rng, ccec_full_ctx_t key)
+    PAD_KC_CRYPTO_SYM("ccec_compact_generate_key");
+void ccec_x963_export(int fullkey, uint8_t *out, ccec_full_ctx_t key)
+    PAD_KC_CRYPTO_SYM("ccec_x963_export");
+int ccec_x963_import_priv(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_full_ctx_t key)
+    PAD_KC_CRYPTO_SYM("ccec_x963_import_priv");
+int ccec_x963_import_pub(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_pub_ctx_t key)
+    PAD_KC_CRYPTO_SYM("ccec_x963_import_pub");
+int ccec_compact_import_pub(ccec_const_cp_t cp, size_t in_len, const uint8_t *in, ccec_pub_ctx_t key)
+    PAD_KC_CRYPTO_SYM("ccec_compact_import_pub");
 int ccec_sign(ccec_full_ctx_t key, size_t digest_len, const uint8_t *digest,
-              size_t *sig_len, uint8_t *sig, struct ccrng_state *rng);
+              size_t *sig_len, uint8_t *sig, struct ccrng_state *rng)
+    PAD_KC_CRYPTO_SYM("ccec_sign");
 int ccecdh_compute_shared_secret(ccec_full_ctx_t priv, ccec_pub_ctx_t pub,
-                                 size_t *out_len, uint8_t *out, struct ccrng_state *rng);
+                                 size_t *out_len, uint8_t *out, struct ccrng_state *rng)
+    PAD_KC_CRYPTO_SYM("ccecdh_compute_shared_secret");
 #ifndef ERHAI_HOST_TEST
 const struct cckem_info *cckem_kyber768(void);
 const struct cckem_info *cckem_kyber1024(void);
