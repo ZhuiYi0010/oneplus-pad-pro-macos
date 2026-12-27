@@ -316,15 +316,16 @@ public:
         OSObject *val = dict->getObject(OPD2404_TOUCH_ROTATION_PROPERTY);
         if (!val) return kIOReturnUnsupported;
         auto *num = OSDynamicCast(OSNumber, val);
-        if (!num) return kIOReturnBadArgument;
+        // Reject out-of-range OSNumbers before narrowing (e.g. 2^32 + 90).
+        if (!num || num->unsigned64BitValue() > 270u) return kIOReturnBadArgument;
         const uint32_t deg = num->unsigned32BitValue();
         if (!opd2404_touch_rot_valid(deg)) return kIOReturnBadArgument;
         if (!&opd2404_touch_set_rotation) return kIOReturnUnsupported;
-        if (opd2404_touch_set_rotation(static_cast<int>(deg)) != 0) {
-            return kIOReturnBadArgument;
-        }
-        return setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, static_cast<unsigned long long>(deg), 32u)
-            ? kIOReturnSuccess : kIOReturnNoMemory;
+        // Publish first so an allocation failure cannot leave an unreported mapping active.
+        if (!setProperty(OPD2404_TOUCH_ROTATION_PROPERTY, static_cast<unsigned long long>(deg), 32u))
+            return kIOReturnNoMemory;
+        return opd2404_touch_set_rotation(static_cast<int>(deg)) == 0
+            ? kIOReturnSuccess : kIOReturnBadArgument;
     }
 
     void stop(IOService *provider) override {

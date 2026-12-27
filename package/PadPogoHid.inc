@@ -252,6 +252,8 @@ public:
 };
 OSDefineMetaClassAndStructors(PadPogoTrackpadHid, IOHIDDevice)
 
+static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size);
+
 class PadPogoKeyboard : public IOHIDDevice {
     OSDeclareDefaultStructors(PadPogoKeyboard)
     IOWorkLoop *loop = nullptr;
@@ -264,7 +266,48 @@ class PadPogoKeyboard : public IOHIDDevice {
     volatile uint64_t ledReqSeq = 0;
     volatile uint8_t ledTargetCaps = 0;
     volatile uint8_t ledHasRequest = 0;
+    // The wired path stretches short Caps taps in pogoServe. Bluetooth bypasses
+    // that worker, so keep the latest release on this device's HID work loop.
+    IOTimerEventSource *capsTimer = nullptr;
+    bool capsDown = false, holdCaps = false;
+    uint8_t pendingRelease[9]{};
+
+    static void capsTimeout(OSObject *owner, IOTimerEventSource *) {
+        auto *kb = OSDynamicCast(PadPogoKeyboard, owner);
+        if (!kb || !kb->holdCaps) return;
+        kb->holdCaps = false;
+        if (!kb->capsDown) (void)pogoSubmit(kb, kb->pendingRelease, sizeof(kb->pendingRelease));
+    }
 public:
+    bool submitWirelessKeys(uint8_t (&report)[9], bool detach = false) {
+        if (!capsTimer) return pogoSubmit(this, report, sizeof(report));
+        return loop->runAction([](OSObject *owner, void *data, void *reset, void *, void *) -> IOReturn {
+            auto *kb = static_cast<PadPogoKeyboard *>(owner);
+            auto *keys = static_cast<uint8_t *>(data);
+            bool down = false;
+            unsigned empty = 9;
+            for (unsigned i = 3; i < 9; ++i) {
+                if (keys[i] == 0x39) down = true;
+                if (!keys[i] && empty == 9) empty = i;
+            }
+            if (reset) {
+                kb->capsTimer->cancelTimeout();
+                kb->holdCaps = false;
+            } else if (down && !kb->capsDown) {
+                kb->holdCaps = kb->capsTimer->setTimeoutMS(95) == kIOReturnSuccess;
+            } else if (!down && kb->holdCaps) {
+                // Never displace an actual key in a full six-key report.
+                if (empty < 9) {
+                    memcpy(kb->pendingRelease, keys, sizeof(kb->pendingRelease));
+                    keys[empty] = 0x39;
+                } else {
+                    kb->holdCaps = false;
+                }
+            }
+            kb->capsDown = down;
+            return pogoSubmit(kb, keys, 9) ? kIOReturnSuccess : kIOReturnError;
+        }, this, report, detach ? this : nullptr) == kIOReturnSuccess;
+    }
     bool peekLedState(uint64_t *reqSeqOut, uint8_t *targetCapsOut, bool *hasReqOut, int *observedIndOut) const {
         if (!serialLock) return false;
         IOLockLock(serialLock);
@@ -377,21 +420,28 @@ public:
         return *out ? kIOReturnSuccess : kIOReturnNoMemory;
     }
     IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
-        if (serialLock && type == kIOHIDReportTypeOutput && (options & 0xff) == 1) {
-            if (!report) return kIOReturnBadArgument;
+        if (type != kIOHIDReportTypeOutput || (options & 0xff) != 1)
+            return kIOReturnUnsupported;
+        if (!report) return kIOReturnBadArgument;
+        int state;
+        if (isWireless()) {
+            // HOGP has no UART heartbeat. Read back the host's output report.
+            if (!__atomic_load_n(&ledHasRequest, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+            state = __atomic_load_n(&ledTargetCaps, __ATOMIC_ACQUIRE);
+        } else {
+            if (!serialLock) return kIOReturnUnsupported;
             IOLockLock(serialLock);
-            const int state = indicatorState;
+            state = indicatorState;
             const bool connected = engine != nullptr;
             IOLockUnlock(serialLock);
             if (!connected) return kIOReturnOffline;
             if (state < 0) return kIOReturnNotReady;
-            const uint8_t bytes[] = {1, uint8_t((state & 1) << 1)};
-            return report->writeBytes(0, bytes, sizeof(bytes)) == sizeof(bytes) ? kIOReturnSuccess : kIOReturnNoSpace;
         }
-        return kIOReturnUnsupported;
+        const uint8_t bytes[] = {1, uint8_t((state & 1) << 1)};
+        return report->writeBytes(0, bytes, sizeof(bytes)) == sizeof(bytes) ? kIOReturnSuccess : kIOReturnNoSpace;
     }
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
-        if (!serialLock || type != kIOHIDReportTypeOutput || (options & 0xff) != 1)
+        if (type != kIOHIDReportTypeOutput || (options & 0xff) != 1)
             return kIOReturnUnsupported;
         if (!report) return kIOReturnBadArgument;
         const IOByteCount len = report->getLength();
@@ -406,13 +456,21 @@ public:
         } else {
             return kIOReturnBadArgument;
         }
-        IOLockLock(serialLock);
-        const bool connected = engine != nullptr;
-        IOLockUnlock(serialLock);
-        if (!connected) return kIOReturnOffline;
-        /* 仅原子排队目标 LED 状态，交由 pogoServe 单线串口唯一线程在总线空闲时发送，消除半双工撞车与早期心跳前丢包 */
-        __atomic_store_n(&ledTargetCaps, static_cast<uint8_t>((ledMask >> 1) & 1u), __ATOMIC_RELEASE);
+        const uint8_t caps = (ledMask >> 1) & 1u;
+        if (isWireless()) {
+            // Expose the requested bit separately from the MCU-observed indicator.
+            if (!setProperty("CaihongCapsLockTarget", caps != 0)) return kIOReturnNoMemory;
+        } else {
+            if (!serialLock) return kIOReturnUnsupported;
+            IOLockLock(serialLock);
+            const bool connected = engine != nullptr;
+            IOLockUnlock(serialLock);
+            if (!connected) return kIOReturnOffline;
+        }
+        __atomic_store_n(&ledTargetCaps, caps, __ATOMIC_RELEASE);
         __atomic_store_n(&ledHasRequest, 1u, __ATOMIC_RELEASE);
+        if (isWireless()) return kIOReturnSuccess;
+        /* 仅原子排队目标 LED 状态，交由 pogoServe 单线串口唯一线程在总线空闲时发送，消除半双工撞车与早期心跳前丢包 */
         __atomic_add_fetch(&ledReqSeq, 1ULL, __ATOMIC_ACQ_REL);
         if (&opd2404_pogo_wake_worker) opd2404_pogo_wake_worker();
         return kIOReturnSuccess;
@@ -423,16 +481,26 @@ public:
         // Each application collection gets its own IOHIDInterface and primary usage.
         if (!wirelessMap) setProperty("MultipleInterfaceEnabled", true);
         if (!isWireless()) setProperty("Built-In", true);
-        setProperty("AppleVendorSupported", true);
+        // Both transports use standard Keyboard/Caps Lock (0x39), including on zh-Hans.
         setProperty("CapsLockDelayOverride", 0ULL, 64);
         setProperty("HIDDefaultBehavior", true);
         setProperty("Accessory Category", "Keyboard");
         setProperty("HasBattery", true);
         if (!IOHIDDevice::start(provider)) return false;
+        if (isWireless()) {
+            capsTimer = IOTimerEventSource::timerEventSource(this, capsTimeout);
+            if (capsTimer && loop->addEventSource(capsTimer) != kIOReturnSuccess)
+                OSSafeReleaseNULL(capsTimer);
+        }
         if (!wirelessMap) (void)attachTrackpad(provider);
         return true;
     }
     void stop(IOService *provider) override {
+        if (capsTimer) {
+            capsTimer->cancelTimeout();
+            loop->removeEventSource(capsTimer);
+            OSSafeReleaseNULL(capsTimer);
+        }
         detachTrackpad();
         IOHIDDevice::stop(provider);
     }
@@ -648,7 +716,7 @@ static bool wirelessSearchCombo = false;
 static uint64_t wirelessSearchDownAbs = 0;
 static uint8_t wirelessLastKeys[8]{};
 
-static bool submitWirelessMergedKeys(IOService *kb)
+static bool submitWirelessMergedKeys(PadPogoKeyboard *kb)
 {
     uint8_t report[9] = { 1 };
     memcpy(report + 1, wirelessLastKeys, sizeof(wirelessLastKeys));
@@ -679,7 +747,7 @@ static bool submitWirelessMergedKeys(IOService *kb)
             }
         }
     }
-    return pogoSubmit(kb, report, sizeof(report));
+    return kb->submitWirelessKeys(report);
 }
 
 static void pulseWirelessInputSourceSwitch(IOService *kb)
@@ -698,9 +766,9 @@ static void removeWirelessCover()
     wirelessSearchDownAbs = 0;
     memset(wirelessLastKeys, 0, sizeof(wirelessLastKeys));
     if (!wirelessCover) return;
-    const uint8_t releasedKeys[9] = {1};
+    uint8_t releasedKeys[9] = {1};
     const uint8_t releasedConsumer[3] = {3, 0, 0};
-    (void)pogoSubmit(wirelessCover, releasedKeys, sizeof(releasedKeys));
+    (void)wirelessCover->submitWirelessKeys(releasedKeys, true);
     (void)pogoSubmit(wirelessCover, releasedConsumer, sizeof(releasedConsumer));
     const uint8_t liftAll = 0xff;
     opd2404_pogo_wireless_pad_update(wirelessCover, &liftAll, 1);

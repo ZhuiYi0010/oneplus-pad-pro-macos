@@ -6,8 +6,7 @@
  * - 通过运行时动态加载 MonitorPanel.framework 并校验全部方法类型编码后调用 MPDisplay -setOrientation:，
  *   每次旋转后均通过公开 CGDisplayRotation() 回读实际生效角度，再无特权同步至 PadTouchDigitizer 的
  *   opd2404-touch-rotation 属性，确保画面、触控与手写笔坐标始终一致。
- * - 硬安全门禁：若当前运行内核尚未导出 opd2404-touch-rotation 属性（例如旧预构建内核），默认保持只读观察，
- *   绝不将内屏旋转离开 0°，避免画面与触控坐标错位。
+ * - 旧内核未导出 opd2404-touch-rotation 时，只允许归位到无需坐标变换的 0°。
  * - 响应 PadCompanion 写入的 org.opd2404.rotated / Locked 偏好与 org.opd2404.rotated.prefs 通知。
  */
 #import <Foundation/Foundation.h>
@@ -174,6 +173,7 @@ static void refresh_touch_service(void) {
         gTouchSvc = IO_OBJECT_NULL;
     }
     gTouchSyncReady = false;
+    gLastSyncedTouchDeg = -1;
 
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PAD_TOUCH_CLASS));
     if (svc == IO_OBJECT_NULL) return;
@@ -187,7 +187,6 @@ static void refresh_touch_service(void) {
 }
 
 static bool push_touch_rotation_once(int deg) {
-    if (gTouchSvc == IO_OBJECT_NULL) refresh_touch_service();
     if (gTouchSvc == IO_OBJECT_NULL || !gTouchSyncReady) return false;
 
     CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &deg);
@@ -201,18 +200,16 @@ static bool push_touch_rotation_once(int deg) {
     return false;
 }
 
-static bool push_touch_rotation(int deg) {
-    if (!opd2404_rot_valid_deg(deg)) return false;
-    if (push_touch_rotation_once(deg)) return true;
-    /* 驱动服务可能已重启或句柄失效，释放后重新匹配并重试一次 */
-    if (gTouchSvc != IO_OBJECT_NULL) {
-        IOObjectRelease(gTouchSvc);
-        gTouchSvc = IO_OBJECT_NULL;
-    }
-    gTouchSyncReady = false;
-    gLastSyncedTouchDeg = -1;
+/* 只同步 CGDisplayRotation 的回读值。首次启动、服务迟到或写入失败后都需重新同步。 */
+static bool sync_shown_rotation(int shown) {
+    if (!opd2404_rot_valid_deg(shown)) return false;
+    opd2404_rotate_note_shown(&gState, shown);
+    if (!gTouchSyncReady) refresh_touch_service();
+    if (!gTouchSyncReady) return shown == 0;
+    if (gLastSyncedTouchDeg == shown || push_touch_rotation_once(shown)) return true;
+    /* 驱动可能已重启，重新匹配后重试一次。 */
     refresh_touch_service();
-    return push_touch_rotation_once(deg);
+    return push_touch_rotation_once(shown);
 }
 
 static bool read_sensors_status_text(char *buf, size_t cap) {
@@ -253,12 +250,21 @@ static void load_boot_arg_map(void) {
     }
 }
 
-static bool read_lock_pref(void) {
+static bool read_lock_pref(bool initialize) {
     CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_APP_ID));
     Boolean valid = false;
     Boolean locked = CFPreferencesGetAppBooleanValue(CFSTR(OPD2404_ROTATE_LOCK_KEY),
                                                      CFSTR(OPD2404_ROTATE_APP_ID), &valid);
-    return valid && locked;
+    if (valid) return locked;
+    /* 伴侣应用直接读取同一键。首次启动写入默认值，让菜单首次点击即可解锁。 */
+    if (initialize) {
+        CFPreferencesSetAppValue(CFSTR(OPD2404_ROTATE_LOCK_KEY), kCFBooleanTrue,
+                                 CFSTR(OPD2404_ROTATE_APP_ID));
+        if (!CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_APP_ID))) {
+            os_log_error(gLog, "无法保存默认方向锁定偏好");
+        }
+    }
+    return true;
 }
 
 static bool query_cover_attached_from_service(io_service_t svc) {
@@ -327,28 +333,18 @@ static void release_cover_watch(void) {
 static void step_rotation_once(bool forceReadSensor) {
     uint64_t now = monotonic_ms();
     CGDirectDisplayID disp = builtin_panel_display();
-    int shown = read_display_degrees(disp);
-    if (shown >= 0) {
-        opd2404_rotate_note_shown(&gState, shown);
-        if (gTouchSyncReady && gLastSyncedTouchDeg != shown) {
-            (void)push_touch_rotation(shown);
-        }
-    }
-
     if (!disp || CGDisplayIsAsleep(disp) || !session_is_on_console()) {
+        /* 唤醒或切回本会话时，其他会话可能已经改写触控服务。 */
+        gLastSyncedTouchDeg = -1;
         return;
     }
-
-    if (!gTouchSyncReady && !gAllowUnrotatedTouch) {
-        refresh_touch_service();
-        if (!gTouchSyncReady) {
-            /* 旧内核不支持触控坐标旋转时保持观察，避免画面与触控错位 */
-            return;
-        }
-    }
+    int shown = read_display_degrees(disp);
+    if (shown < 0) return;
+    bool synced = sync_shown_rotation(shown);
 
     int edge = PAD_EDGE_NONE;
-    if (!gState.cover_attached && !gState.locked) {
+    if (!gState.cover_attached && !gState.locked &&
+        (gAllowUnrotatedTouch || (gTouchSyncReady && synced))) {
         char status[2048];
         if (read_sensors_status_text(status, sizeof(status))) {
             PadAccelReading accel;
@@ -362,36 +358,34 @@ static void step_rotation_once(bool forceReadSensor) {
 
     int target = opd2404_rotate_step(&gState, &gCfg, edge, now);
     if (target < 0) return;
-    if (target != 0 && !gTouchSyncReady && !gAllowUnrotatedTouch) return;
+    if (target != 0 && !gAllowUnrotatedTouch && (!gTouchSyncReady || !synced)) {
+        opd2404_rotate_notify_failed(&gState, now);
+        return;
+    }
 
-    int prevDeg = (shown >= 0) ? shown : 0;
     char errBuf[200];
-    if (apply_display_rotation(disp, target, errBuf, sizeof(errBuf))) {
-        int actual = read_display_degrees(disp);
-        if (actual >= 0) {
-            if (!gAllowUnrotatedTouch && !push_touch_rotation(actual)) {
-                os_log(gLog, "触控旋转同步失败，自动回退内屏至 %d° 以防坐标错位", prevDeg);
-                if (actual != prevDeg) {
-                    char revertErr[200];
-                    (void)apply_display_rotation(disp, prevDeg, revertErr, sizeof(revertErr));
-                    int reverted = read_display_degrees(disp);
-                    if (reverted >= 0) opd2404_rotate_note_shown(&gState, reverted);
-                }
-                opd2404_rotate_notify_failed(&gState, monotonic_ms());
-                return;
-            }
-            opd2404_rotate_note_shown(&gState, actual);
-            if (actual != target) {
-                opd2404_rotate_notify_failed(&gState, monotonic_ms());
-            }
-            os_log(gLog, "自动旋屏：目标 %d° -> 实际 %d°", target, actual);
-        } else {
-            opd2404_rotate_notify_failed(&gState, monotonic_ms());
-        }
-    } else {
+    if (!apply_display_rotation(disp, target, errBuf, sizeof(errBuf))) {
         opd2404_rotate_notify_failed(&gState, monotonic_ms());
         os_log(gLog, "自动旋屏请求失败（目标 %d°）：%{public}s", target, errBuf);
+        return;
     }
+
+    int actual = read_display_degrees(disp);
+    if (actual < 0) {
+        opd2404_rotate_notify_failed(&gState, monotonic_ms());
+        return;
+    }
+    if (!sync_shown_rotation(actual) && !gAllowUnrotatedTouch) {
+        if (actual != shown) {
+            os_log(gLog, "触控旋转同步失败，尝试回退内屏至 %d°", shown);
+            (void)apply_display_rotation(disp, shown, errBuf, sizeof(errBuf));
+            (void)sync_shown_rotation(read_display_degrees(disp));
+        }
+        opd2404_rotate_notify_failed(&gState, monotonic_ms());
+        return;
+    }
+    if (actual != target) opd2404_rotate_notify_failed(&gState, monotonic_ms());
+    os_log(gLog, "自动旋屏：目标 %d° -> 实际 %d°", target, actual);
 }
 
 static void cover_interest_cb(void *refCon, io_service_t service, natural_t messageType, void *messageArgument) {
@@ -477,8 +471,8 @@ static int run_probe(void) {
            disp, shown, gMp.reason);
     printf("  触控坐标同步：%s\n",
            gTouchSyncReady ? "已支持（内核已导出 opd2404-touch-rotation）"
-                           : "未就绪（旧内核或驱动未启动，自动旋屏保持只读观察模式）");
-    printf("  旋转锁定偏好：%s\n", read_lock_pref() ? "已锁定" : "未锁定（允许自动旋转）");
+                           : "未就绪（旧内核或驱动未启动，仅允许归位横屏）");
+    printf("  旋转锁定偏好：%s\n", read_lock_pref(false) ? "已锁定" : "未锁定（允许自动旋转）");
     printf("  磁吸键盘状态：%s\n", coverAttached ? "已吸合（强制横屏 0°）" : "未吸合");
     if (hasAccel) {
         printf("  加速度计：事件=%u，重力=(%d, %d, %d) mm/s^2，判定朝上边=%s\n",
@@ -514,10 +508,16 @@ static int run_set_degrees(int deg) {
         return 1;
     }
     int actual = read_display_degrees(disp);
-    if (actual >= 0 && !gAllowUnrotatedTouch && !push_touch_rotation(actual)) {
+    /* --set 没有常驻轮询，给 WindowServer 留出异步切换时间。 */
+    for (int i = 0; i < 30 && actual != deg; ++i) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+        actual = read_display_degrees(disp);
+    }
+    if (actual >= 0 && !sync_shown_rotation(actual) && !gAllowUnrotatedTouch) {
         if (actual != prevDeg) {
             char revertErr[200];
             (void)apply_display_rotation(disp, prevDeg, revertErr, sizeof(revertErr));
+            (void)sync_shown_rotation(read_display_degrees(disp));
         }
         fprintf(stderr, "错误：触控坐标旋转同步失败，已回退内屏方向以防坐标错位。\n");
         return 1;
@@ -574,8 +574,7 @@ int main(int argc, char **argv) {
         if (probe) return run_probe();
         if (setDeg >= 0) return run_set_degrees(setDeg);
 
-        refresh_touch_service();
-        opd2404_rotate_set_locked(&gState, read_lock_pref());
+        opd2404_rotate_set_locked(&gState, read_lock_pref(true));
 
         gIoPort = IONotificationPortCreate(kIOMainPortDefault);
         if (gIoPort) {
@@ -596,7 +595,7 @@ int main(int argc, char **argv) {
         int prefsToken = NOTIFY_TOKEN_INVALID;
         (void)notify_register_dispatch(OPD2404_ROTATE_NOTIFY, &prefsToken, dispatch_get_main_queue(), ^(int token) {
             (void)token;
-            opd2404_rotate_set_locked(&gState, read_lock_pref());
+            opd2404_rotate_set_locked(&gState, read_lock_pref(true));
             step_rotation_once(true);
         });
 

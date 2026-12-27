@@ -113,13 +113,19 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
         const int reqDeg = opd2404_touch_get_rotation();
         if (reqDeg >= 0) (void)opd2404_touch_rot_request(&panelPenRot, static_cast<uint32_t>(reqDeg));
     }
-    (void)opd2404_touch_rot_latch(&panelPenRot, panelPenTipDown ? 0 : 1);
+    const uint32_t shown = opd2404_touch_rot_latch(&panelPenRot, !panelPenTipDown);
     panelPenTipDown = (pressure != 0);
-    /* PadPanelPen 已绑定内屏 displayUUID + DisplayIntegrated，由 macOS WindowServer 统一旋转坐标 */
     uint32_t outX = y;
     uint32_t outY = 21199u - x;
     int outTiltX = tiltY;
     int outTiltY = -tiltX;
+    if (shown != 0u) {
+        // Same inverse panel-to-desktop transform as Direct Touch, held for the stroke.
+        const uint32_t inverse = (360u - shown) % 360u;
+        opd2404_touch_map_scaled(inverse, outX, outY, OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H,
+                                 29999u, 21199u, &outX, &outY);
+        opd2404_pen_rotate_tilt(inverse, outTiltX, outTiltY, &outTiltX, &outTiltY);
+    }
     /* 外接 DP 显示器激活时强制将手写笔坐标钳制并绑定在内屏逻辑坐标域内防跨屏漂移 */
     const bool extDp = (&opd2404_dp_is_ready != nullptr) && opd2404_dp_is_ready();
     __atomic_store_n(&gPenBoundInternalOnly, 1u, __ATOMIC_RELEASE);
