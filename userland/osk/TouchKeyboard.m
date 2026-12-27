@@ -517,7 +517,7 @@ static Keyboard *keyboard;
     }
     if (!screen) screen = NSScreen.mainScreen;
     const BOOL wantText = (takesText || secureInput) && !inhibited;
-    const BOOL raise = screen && !locked && (choice == kNoChoice ? wantText : (choice == kRaise && !inhibited));
+    const BOOL raise = screen && !locked && (choice == kNoChoice ? wantText : (choice == kRaise));
     if (raise) {
         NSRect place = screen.frame;
         place.size.height = touch_height((float)place.size.width, (float)place.size.height);

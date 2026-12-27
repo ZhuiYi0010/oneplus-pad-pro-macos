@@ -384,6 +384,7 @@ static void refresh_agent(void)
 {
     static uid_t previous = (uid_t)-1;
     static int osk_done;
+    static char osk_loaded[AGENT_CAPACITY];
     remove_legacy_companion();
     repair_builtin_app_bundles();
     uid_t uid = console_owner();
@@ -391,13 +392,26 @@ static void refresh_agent(void)
     if (uid == (uid_t)-1 || uid < 500) uid = 0;
     if (uid != previous) {
         osk_done = 0;
+        osk_loaded[0] = 0;
         previous = uid;
     }
     char domain[32] = "loginwindow";
     if (uid) snprintf(domain, sizeof(domain), "gui/%u", (unsigned)uid);
     refresh_companion(domain, uid);
-    if (!osk_done && !sync_agent("/private/var/ngpu" OSK_AGENT, OSK_AGENT))
+    char osk_desired[AGENT_CAPACITY];
+    int osk_size = read_agent("/private/var/ngpu" OSK_AGENT, osk_desired);
+    if (osk_size > 0 && osk_loaded[0] &&
+        (strlen(osk_loaded) != (size_t)osk_size || memcmp(osk_loaded, osk_desired, (size_t)osk_size))) {
+        char osk_target[128];
+        snprintf(osk_target, sizeof(osk_target), "%s/org.opd2404.osk", domain);
+        (void)run_launchctl("bootout", osk_target, NULL);
+        osk_done = 0;
+        osk_loaded[0] = 0;
+    }
+    if (!osk_done && !sync_agent("/private/var/ngpu" OSK_AGENT, OSK_AGENT)) {
         osk_done = !bootstrap_agent(domain, OSK_AGENT);
+        if (osk_done && osk_size > 0) memcpy(osk_loaded, osk_desired, (size_t)osk_size + 1);
+    }
 }
 
 static int authorized(int fd)

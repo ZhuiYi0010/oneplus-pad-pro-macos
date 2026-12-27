@@ -66,6 +66,7 @@ typedef struct {
     uint64_t regId;
     io_service_t service;
     io_object_t interest;
+    bool isSerial;
     bool attached;
 } Cover;
 
@@ -162,15 +163,20 @@ static PadOskDualFacts currentFacts(void) {
 
 static void reconcile(const char *trigger);
 
-static void touchKeyboardFailed(const char *trigger) {
-    gTouchKeyboard = PAD_TOUCH_FAILED;
-    reconcile(trigger);
+static void scheduleTouchKeyboardRetry(void) {
     /* 保留系统辅助键盘兜底，5 秒后解除粘性失败以允许后续自愈重启 */
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (gTouchKeyboard == PAD_TOUCH_FAILED && gTouchDevice == 0) {
             gTouchKeyboard = PAD_TOUCH_ABSENT;
+            reconcile("touch-retry");
         }
     });
+}
+
+static void touchKeyboardFailed(const char *trigger) {
+    gTouchKeyboard = PAD_TOUCH_FAILED;
+    reconcile(trigger);
+    scheduleTouchKeyboardRetry();
 }
 
 static void startTouchKeyboard(void) {
@@ -223,6 +229,7 @@ static void setTouchKeyboard(bool on) {
     TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
     if (!source && on) {
         gTouchKeyboard = PAD_TOUCH_FAILED;
+        scheduleTouchKeyboardRetry();
         return;
     }
     if (!source) return;
@@ -232,7 +239,10 @@ static void setTouchKeyboard(bool on) {
     OSStatus err = on ? TISEnableInputSourceWithOptions(source, 2) : TISDeselectInputSource(source);
     if (on && !err) err = TISSelectInputSource(source);
     note("touch keyboard %s: %d", on ? "on" : "off", (int)err);
-    if (on && err) gTouchKeyboard = PAD_TOUCH_FAILED;
+    if (on && err) {
+        gTouchKeyboard = PAD_TOUCH_FAILED;
+        scheduleTouchKeyboardRetry();
+    }
 }
 
 static void reconcile(const char *trigger) {
@@ -285,7 +295,8 @@ static void coverChanged(void *context, io_service_t service, natural_t message,
             releaseCover(cover);
         } else if (message == kIOMessageServicePropertyChange) {
             NSNumber *value = numberProp(service, CFSTR(COVER_ATTACH_KEY));
-            cover->attached = !value || value.boolValue;
+            cover->attached = opd2404_osk_cover_is_attached(
+                cover->isSerial ? "Serial" : "Bluetooth", value != nil, value.boolValue);
         } else {
             return;
         }
@@ -304,8 +315,11 @@ static void trackCover(io_service_t service, uint64_t regId) {
     slot->regId = regId;
     slot->service = service;
     IOServiceAddInterestNotification(gPort, service, kIOGeneralInterest, coverChanged, slot, &slot->interest);
+    NSString *transport = stringProp(service, CFSTR(kIOHIDTransportKey), true);
+    slot->isSerial = transport && [transport isEqualToString:@"Serial"];
     NSNumber *value = numberProp(service, CFSTR(COVER_ATTACH_KEY));
-    slot->attached = opd2404_osk_is_cover_keyboard(COVER_CLASS, 0, 0, value != nil, value.boolValue);
+    slot->attached = opd2404_osk_cover_is_attached(
+        slot->isSerial ? "Serial" : "Bluetooth", value != nil, value.boolValue);
 }
 
 static bool isOwnTouchKeyboardDevice(NSString *productName, NSString *serial) {
@@ -428,6 +442,29 @@ static bool watchKeyboards(void) {
     return true;
 }
 
+static void migrateCapsLockSwitchPreferenceOnce(void) {
+    if (atLoginWindow()) return;
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    id done = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("CapsLockSwitchMigratedV1"), CFSTR(APP_ID)));
+    if ([done isKindOfClass:[NSNumber class]] && [(NSNumber *)done boolValue]) return;
+    if (!CFPreferencesAppValueIsForced(CFSTR("TISRomanSwitchState"), kCFPreferencesAnyApplication)) {
+        CFPreferencesSetValue(CFSTR("TISRomanSwitchState"), (__bridge CFNumberRef)@0,
+                              kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+    if (!CFPreferencesAppValueIsForced(CFSTR("UseCapsLockSwitchToRomanMode"), CFSTR("com.apple.inputmethod.SCIM"))) {
+        CFPreferencesSetAppValue(CFSTR("UseCapsLockSwitchToRomanMode"), kCFBooleanFalse,
+                                 CFSTR("com.apple.inputmethod.SCIM"));
+        CFPreferencesAppSynchronize(CFSTR("com.apple.inputmethod.SCIM"));
+    }
+    CFPreferencesSetAppValue(CFSTR("CapsLockSwitchMigratedV1"), kCFBooleanTrue, CFSTR(APP_ID));
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDistributedCenter(),
+                                         CFSTR("com.apple.HIToolbox.TISRomanSwitchStateChanged"),
+                                         NULL, NULL, TRUE);
+    note("已执行简体中文 Caps Lock 默认大小写切换一次性偏好迁移");
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         bool probe = false, once = false, toggle = false;
@@ -459,6 +496,18 @@ int main(int argc, char **argv) {
         if (toggle) {
             if (!atLoginWindow() && !gLocked && !gAlwaysSystemOsk &&
                 [[NSFileManager defaultManager] fileExistsAtPath:@TOUCH_KEYBOARD_APP]) {
+                NSArray<NSRunningApplication *> *running =
+                    [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
+                if (!running.count) {
+                    setTouchKeyboard(true);
+                    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
+                    how.activates = NO;
+                    how.addsToRecentItems = NO;
+                    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]
+                                                        configuration:how
+                                                    completionHandler:nil];
+                    usleep(350000);
+                }
                 /* 仅通过单一 Darwin notify 通道发送，避免与分布式通知双重投递导致“刚弹出瞬间又关闭” */
                 notify_post(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY);
                 return 0;
@@ -500,6 +549,7 @@ int main(int argc, char **argv) {
             reconcile("prefs-changed");
         });
         notify_register_check(TOUCH_KEYBOARD_INHIBIT_NOTIFY, &gInhibitNotifyToken);
+        migrateCapsLockSwitchPreferenceOnce();
         readLocked();
         reconcile("startup");
         CFRunLoopRun();

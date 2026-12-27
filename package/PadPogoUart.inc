@@ -707,6 +707,11 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             }
                             const uint64_t minCapsTicks = (timerHz * 95u) / 1000u;
                             if (hasCaps && !capsPhysDown) {
+                                if (capsHoldDeadline && now < capsHoldDeadline) {
+                                    // 展宽保持期内收到新一轮 Caps Lock 按下时，先补发释放帧防止快速连击吞键
+                                    capsHoldDeadline = 0;
+                                    submitMergedKeys(keyboard, now);
+                                }
                                 capsPhysDown = true;
                                 capsPressTicks = now;
                                 capsHoldDeadline = 0;

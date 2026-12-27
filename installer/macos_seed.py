@@ -306,7 +306,13 @@ def generate_seed_entries(settings, originals=None, *, now=None):
                 if key in originals:
                     base = original(key)
                     break
-        yield user_global, _binary(base | preferences), 0o600, 501, 20
+        user_prefs = dict(preferences)
+        if language == "zh-Hans":
+            # 简体中文默认关闭 Caps Lock 切换中英文输入法，保持标准大小写锁定体验
+            user_prefs["TISRomanSwitchState"] = 0
+            yield updated(f"{home}/Library/Preferences/com.apple.inputmethod.SCIM.plist",
+                          {"UseCapsLockSwitchToRomanMode": False}, 0o600, 501, 20)
+        yield user_global, _binary(base | user_prefs), 0o600, 501, 20
         yield updated(f"{home}/{HITOOLBOX}", _input_sources(language), 0o600, 501, 20)
         zone = "/var/db/timezone/zoneinfo/" + settings["time_zone"]
         yield "private/etc/localtime", zone.encode(), SYMLINK, 0, 0
