@@ -365,7 +365,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
     // Scratch buffer in SMMU slot 11 (for initial black screen, blank swaps, and RGhA conversion)
     bool ensureScratch(uint32_t w, uint32_t h) {
         if (!w || !h) return false;
-        if (!&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) return false;
+        if (!&native_ufs_dpu_map || !&native_ufs_dpu_state ||
+            !(native_ufs_dpu_state >> 31) || (native_ufs_dpu_state & 0xFFFF0000u) == 0xDEAD0000u) return false;
         const uint32_t stride = (w * 4u + 63u) & ~63u;
         const uint32_t bytes  = (stride * h + 16383u) & ~16383u;
         if (bytes > kExtMaxPages * 4096u) return false;
@@ -438,7 +439,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     int mapDirectSlot(OSObject *surface, IOMemoryDescriptor *memory) {
-        if (!pageList || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) {
+        if (!pageList || !&native_ufs_dpu_map || !&native_ufs_dpu_state ||
+            !(native_ufs_dpu_state >> 31) || (native_ufs_dpu_state & 0xFFFF0000u) == 0xDEAD0000u) {
             return -1;
         }
         ++directClock;

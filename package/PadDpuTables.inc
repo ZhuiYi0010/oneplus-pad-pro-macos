@@ -25,7 +25,7 @@ if (!groups || groups > 128 || (id1 & (1u << 31)) || bank >= banks || outputSize
     (read32(smmu, 0xc00 + smrSlot * 4) & 0x300ff) != bank ||
     !(read32(smmu, 0x1800 + bank * 4) & 1) ||
     (oldSctlr & 1u) || (read32(cb, 0x58) & kDpuFaults)) {
-    native_ufs_dpu_state = 0xdead0010; return;
+    native_ufs_dpu_state = 0x7ead0010; return;
 }
 for (unsigned i = 0; i < groups; ++i) {
     if (i == smrSlot) continue;
@@ -33,13 +33,13 @@ for (unsigned i = 0; i < groups; ++i) {
     if (!(smr & (1u << 31))) continue;
     const uint32_t compare = ~(smr >> 16) & 0x7fff;
     if (((route & 0x300ff) == bank) || !((smr ^ 0x1c00) & compare) || !((smr ^ 0x1c02) & compare)) {
-        native_ufs_dpu_state = 0xdead0011; return;
+        native_ufs_dpu_state = 0x7ead0011; return;
     }
 }
 IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
     static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone),
     bytes, 16384);
-if (!tables) { native_ufs_dpu_state = 0xdead0002; return; }
+if (!tables) { native_ufs_dpu_state = 0x7ead0002; return; }
 uint64_t *l1 = static_cast<uint64_t *>(tables->getBytesNoCopy());
 auto page = [&](unsigned index) -> uint64_t {
     IOByteCount length = 0;
@@ -49,7 +49,7 @@ auto page = [&](unsigned index) -> uint64_t {
 bool valid = l1 != nullptr;
 for (unsigned i = 0; valid && i < bytes / 4096; ++i) valid = page(i) != 0;
 gDpuLock = valid ? IOLockAlloc() : nullptr;
-if (!gDpuLock) { tables->release(); native_ufs_dpu_state = 0xdead0012; return; }
+if (!gDpuLock) { tables->release(); native_ufs_dpu_state = 0x7ead0012; return; }
 bzero(l1, bytes);
 const uint64_t pa = page(0);
 l1[0] = page(1) | 3;

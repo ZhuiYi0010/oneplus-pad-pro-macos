@@ -9,8 +9,6 @@ import re
 import shlex
 import struct
 
-from prepare_pad_ufs_gpt import ROOT, PadRecoveryADB, require
-
 
 def desktop_charging_intervals(polls, sessions, *, window_ms=None):
     """Summarize complete PM8550 polls under the same USB source and macOS session."""
@@ -118,14 +116,53 @@ def read_scanout(raw, token, output, first_sector=231, image="scanout.ppm"):
     return result
 
 
+def parse_nvram_panic(raw: bytes) -> dict | None:
+    """解析 macos_nvram 分区（16 KiB 整分区或第 3 扇区 4 KiB 切片）中的 PADBTPAN 崩溃快照。"""
+    if len(raw) == 16384:
+        sector = raw[3 * 4096:4 * 4096]
+    elif len(raw) == 4096:
+        sector = raw
+    else:
+        raise ValueError(f"macos_nvram 崩溃扇区长度无效（需 4096 或 16384 字节，实际 {len(raw)}）")
+    header = struct.Struct("<8sQIIII")
+    magic, token, sequence, size, display_stage, ufs_step = header.unpack_from(sector, 0)
+    if magic != b"PADBTPAN" or not 0 < size <= 4096 - header.size:
+        return None
+    text = sector[header.size:header.size + size].decode("utf-8", errors="replace")
+    return {
+        "magic": magic.decode("ascii"),
+        "token": f"0x{token:016x}",
+        "sequence": sequence,
+        "text_bytes": size,
+        "display_stage": display_stage,
+        "ufs_step": ufs_step,
+        "text": text,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--checkpoint", choices=("boot-trace", "graphics-console-trace"), default="boot-trace")
     parser.add_argument("--manifest", type=Path, help="Saved payload build manifest for the installed Boot image")
     parser.add_argument("--host", help="Read the bound tablet over its paired Android Wi-Fi connection")
+    parser.add_argument("--nvram-panic", type=Path, help="Parse PADBTPAN record from macos_nvram (16 KiB) or sector 3 (4 KiB)")
     args = parser.parse_args()
 
+    if args.nvram_panic is not None:
+        record = parse_nvram_panic(args.nvram_panic.read_bytes())
+        if record is None:
+            print(json.dumps({"present": False}, ensure_ascii=False))
+            return
+        if args.output:
+            args.output.mkdir(parents=True, exist_ok=True)
+            (args.output / "xnu-panic.log").write_text(record["text"], encoding="utf-8", newline="\n")
+        print(json.dumps({"present": True, **record}, ensure_ascii=False, indent=2))
+        return
+    if args.output is None:
+        parser.error("the following arguments are required: --output")
+
+    from prepare_pad_ufs_gpt import ROOT, PadRecoveryADB, require
     manifest_path = args.manifest or ROOT / f"evidence/direct-ufs-{args.checkpoint}-build.json"
     manifest = json.loads(manifest_path.read_text())
     trace = manifest["boot_trace"]

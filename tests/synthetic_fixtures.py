@@ -9,7 +9,11 @@ import struct
 from installer import assemble, device_firmware, prebuilt
 
 
-BOOT_TOML = b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\nargs = "opd2404-a750-clock-observe=1 gpu-addon=1"\n'
+BOOT_TOML = (
+    b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\n'
+    b'args = "opd2404-a750-clock-observe=1 gpu-addon=1 '
+    b'offline-key-events=1 aks=1 aks-sls=3 acm_fastsim=1"\n'
+)
 
 
 def wifi_kernel():

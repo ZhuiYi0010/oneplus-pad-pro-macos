@@ -10,6 +10,7 @@
 #include "PadA750Progress.h"
 
 extern "C" struct msgbuf *msgbufp;
+extern "C" int opd2404_nvram_panic_write(const void *page4k);
 extern "C" volatile uint32_t native_legacy_stage __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_frame_count __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_retirement_calls __attribute__((weak_import));
@@ -260,21 +261,26 @@ static bool padPmicWdtProgramSplitRaw(uint8_t s1, uint8_t s2, uint8_t rstype, bo
 {
     if (s1 > 127u) s1 = 127u;
     if (s2 > 127u) s2 = 127u;
-    // Match Qualcomm PMK8550 PON Gen3 32.768 kHz sleep-clock domain synchronization:
-    // disable EN -> wait 1 ms (>= 32 sleep clk cycles) -> program S2/S1/CTL ->
-    // clear latched WD bark -> enable EN -> wait 1 ms -> direct PET write.
+    // 先在关闭 ENABLE 的状态下写入 S2/S1/CTL 并回读确认参数完全匹配，再置位 ENABLE，避免半编程状态下意外开启看门狗。
     bool ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x00u);
     padPmicDelayUs(1000ULL);
     ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Timer, 0x7fu, s2) && ok;
     ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS1Timer, 0x7fu, s1) && ok;
     ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl, 0x0fu, rstype & 0x0fu) && ok;
     (void)padPmicSpmiWrite8Raw(kPmicRegIntLatClr, 0x08u);
+    padPmicReadStateRaw();
+    const bool cfgMatched = ok && (gPmicWdtCurS1 & 0x7fu) == s1 &&
+                            (gPmicWdtCurS2 & 0x7fu) == s2 &&
+                            (gPmicWdtCurCtl & 0x0fu) == (rstype & 0x0fu);
+    if (!cfgMatched) {
+        return false;
+    }
     if (enable) {
         ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x80u) && ok;
         padPmicDelayUs(1000ULL);
         ok = padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u) && ok;
+        padPmicReadStateRaw();
     }
-    padPmicReadStateRaw();
     return ok;
 }
 
@@ -394,12 +400,26 @@ static void padPmicWdtInit(uint8_t timeoutSec)
     const uint8_t wantS1 = static_cast<uint8_t>(timeoutSec / 2u);
     const uint8_t wantS2 = static_cast<uint8_t>(timeoutSec - wantS1);
     const bool progOk = padPmicWdtProgramSplitRaw(wantS1, wantS2, kPmicWdResetHard, true);
-    padPmicSpmiRelease();
     if (!progOk || (gPmicWdtCurS1 & 0x7fu) != wantS1 || (gPmicWdtCurS2 & 0x7fu) != wantS2 ||
         (gPmicWdtCurCtl & 0x0fu) != kPmicWdResetHard || (gPmicWdtCurEn & 0x80u) != 0x80u) {
-        __atomic_store_n(&gPmicWdtStage, -9, __ATOMIC_RELEASE);
+        // 校验失败时显式尝试关闭硬件 ENABLE，避免硬件持续倒计时而软件拒喂狗；若无法关闭则仍保持喂狗态。
+        (void)padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x00u);
+        padPmicDelayUs(1000ULL);
+        padPmicReadStateRaw();
+        const bool stillEnabled = (gPmicWdtCurEn & 0x80u) != 0u;
+        if (stillEnabled) {
+            (void)padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u);
+        }
+        padPmicSpmiRelease();
+        if (stillEnabled) {
+            __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gPmicWdtStage, 1, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&gPmicWdtStage, -9, __ATOMIC_RELEASE);
+        }
         return;
     }
+    padPmicSpmiRelease();
     __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gPmicWdtStage, 1, __ATOMIC_RELEASE);
 }
@@ -1120,8 +1140,8 @@ extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
             hostWrite4k(0, padTraceFirst + kPadPanicSector, 1, &sample, true);
         }
         if (hasNvramSlot) {
-            // 持久化最后一次内核崩溃快照至 macos_nvram 扇区 3（与扇区 0..1 启动守卫及扇区 2 RTC 校准严格隔离）。
-            hostWrite4k(0, gPadNvramFirst + 3ULL, 1, &sample, true);
+            // 通过专用单扇区写通道持久化最后一次内核崩溃快照至 macos_nvram 扇区 3（绕过 hostInWindow 限制）。
+            (void)opd2404_nvram_panic_write(&sample);
         }
     }
 
@@ -1794,7 +1814,7 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
             hostWrite4k(0, padTraceFirst + kPadPanicSector, 1, &sample, true);
         }
         if (hasNvramSlot) {
-            hostWrite4k(0, gPadNvramFirst + 3ULL, 1, &sample, true);
+            (void)opd2404_nvram_panic_write(&sample);
         }
     }
     padSafeEmergencyReset(0u, false);
@@ -2129,8 +2149,10 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
     unsigned wdtCpu0Enable = 1u;
     (void)PE_parse_boot_argn("opd2404-wdt-cpu0", &wdtCpu0Enable, sizeof(wdtCpu0Enable));
     // Layer 1: Arm per-CPU hardware timer IRQ watchdog on all 8 CPUs.
+    const uint64_t bootWatchStart = PadGunyahWatchdog::counter();
+    uint64_t initCpu0Cnt = bootWatchStart;
     if (frequency && frequency <= UINT32_MAX && &armcpu_wdt_freq && &armcpu_wdt_last_pet_cnt && &armcpu_wdt_armed) {
-        const uint64_t initCnt = PadGunyahWatchdog::counter();
+        const uint64_t initCnt = bootWatchStart;
         __atomic_store_n(&armcpu_wdt_freq, static_cast<uint32_t>(frequency), __ATOMIC_RELEASE);
         __atomic_store_n(&armcpu_wdt_last_pet_cnt, initCnt, __ATOMIC_RELEASE);
         if (&armcpu_wdt_cpu0_cnt) {
@@ -2161,10 +2183,6 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
             const uint64_t now = PadGunyahWatchdog::counter();
             padEnsureBarkCoreRoute(now, frequency);
             if (__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE) > 0) {
-                if (wdtCpu0Enable != 0u && &armcpu_wdt_cpu0_check &&
-                    __atomic_load_n(&armcpu_wdt_cpu0_check, __ATOMIC_RELAXED) == 0u) {
-                    __atomic_store_n(&armcpu_wdt_cpu0_check, 1u, __ATOMIC_RELEASE);
-                }
                 // Ping CPU 0 and the dedicated Bark core every 4s so idle tickless CPUs
                 // stamp their liveness counters while IRQ-masked lockups trip in 12s.
                 if (&armcpu_wdt_ping_core) {
@@ -2173,6 +2191,13 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                     if (bc > 0u && bc < 8u) {
                         armcpu_wdt_ping_core(bc);
                     }
+                }
+                // 仅在确认 CPU 0 中断计数已真实推进且度过前 20 秒启动高峰后，再激活 Layer 1 cpu0Stuck 监控。
+                if (wdtCpu0Enable != 0u && &armcpu_wdt_cpu0_check && &armcpu_wdt_cpu0_cnt &&
+                    __atomic_load_n(&armcpu_wdt_cpu0_check, __ATOMIC_RELAXED) == 0u &&
+                    __atomic_load_n(&armcpu_wdt_cpu0_cnt, __ATOMIC_ACQUIRE) > initCpu0Cnt &&
+                    now > bootWatchStart && (now - bootWatchStart) >= 20ULL * frequency) {
+                    __atomic_store_n(&armcpu_wdt_cpu0_check, 1u, __ATOMIC_RELEASE);
                 }
             }
             // 1. Check userspace deadman timer if armed via hw.opd2404_watchdog_arm_sec

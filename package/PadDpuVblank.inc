@@ -281,8 +281,9 @@ extern "C" volatile uint32_t opd2404_dpu_unrecovered_fail = 0;
 
 static inline uint64_t padDpuRawCntpct(void)
 {
+    // 与 PadGunyahWatchdog::counter() 统一使用虚拟计数器 cntvct_el0，避免 Gunyah CNTVOFF_EL2 偏移导致 24s DPU 看门狗瞬间误触发。
     uint64_t v = 0;
-    __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(v));
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v ? v : 1ULL;
 }
 

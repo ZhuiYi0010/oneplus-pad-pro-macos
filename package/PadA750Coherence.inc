@@ -20,6 +20,9 @@ static IOReturn padSelectGpuCoherence(NativeAdrenoVm *vm)
     unsigned cursor = 0;
     bool qualified = false;
     IOReturn status = kIOReturnSuccess;
+    // 默认先清零缓存一致性开关，仅在双向硬件实测通过后再开启，避免上游默认初值与未通过实测状态失配。
+    native_adreno_owned_coherent = 0;
+    native_adreno_io_coherent = 0;
 
     // Each set owns a whole native CPU page. No physical page has multiple
     // GPU cache attributes. The client aperture is still unpublished.

@@ -161,7 +161,8 @@ class CoreAuditRegressionTests(unittest.TestCase):
             'title = "OPD2404 macOS"\n'
             'type = "xnu"\n'
             'path = "Payloads/kernel.macho"\n'
-            'args = "-v gpu-addon=1 opd2404-a750-clock-observe=1"\n'
+            'args = "-v gpu-addon=1 opd2404-a750-clock-observe=1 '
+            'offline-key-events=1 aks=1 aks-sls=3 acm_fastsim=1"\n'
             '[[entry]]\n'
             'id = "android"\n'
             'title = "Android"\n'
@@ -196,7 +197,8 @@ class CoreAuditRegressionTests(unittest.TestCase):
             'type = "xnu"\n'
             'path = "Payloads/kernel.macho"\n'
             'args = "-v cpus=8 armcpu-self-ipi=1 armcpu-spi-ipi=1 gpu-addon=1 '
-            'opd2404-a750-clock-observe=1 opd2404-a750-client-vm=1"\n'
+            'opd2404-a750-clock-observe=1 opd2404-a750-client-vm=1 '
+            'offline-key-events=1 aks=1 aks-sls=3 acm_fastsim=1"\n'
         )
         self.assertEqual(prebuilt.audit_boot_config(valid_smp_toml), valid_smp_toml)
         with self.assertRaisesRegex(prebuilt.ComplianceError, "互斥"):
@@ -247,8 +249,8 @@ class CoreAuditRegressionTests(unittest.TestCase):
         sleep_tick_start = trace_src.index('extern "C" void opd2404_wdt_sleep_tick(void)')
         sleep_tick_end = trace_src.index('extern "C" void opd2404_wdt_sleep_prepare(void)')
         self.assertIn("armcpu_wdt_last_pet_cnt", trace_src[sleep_tick_start:sleep_tick_end])
-        # 2) macos_nvram 崩溃快照只能写第 3 扇区（gPadNvramFirst + 3ULL），严禁触碰 0..1 启动守卫与 2 号 RTC 扇区
-        self.assertGreaterEqual(trace_src.count("gPadNvramFirst + 3ULL"), 2)
+        # 2) macos_nvram 崩溃快照只能通过专用单扇区接口写第 3 扇区，严禁触碰 0..1 启动守卫与 2 号 RTC 扇区
+        self.assertGreaterEqual(trace_src.count("opd2404_nvram_panic_write(&sample)"), 2)
         for forbidden_slot in ("gPadNvramFirst + 0", "gPadNvramFirst + 1", "gPadNvramFirst + 2"):
             self.assertNotIn(forbidden_slot, trace_src)
         # 3) USB / Haptics / Camera 的 SPMI 0x0c500000 写通道必须校验 EE 0 所有权并单页 0x1000 映射

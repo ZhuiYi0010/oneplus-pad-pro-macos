@@ -52,7 +52,17 @@ bool native_aks_state_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         unsigned value = 0;
-        cached = PE_parse_boot_argn("aks", &value, sizeof(value)) && value == 1;
+        if (PE_parse_boot_argn("aks", &value, sizeof(value))) {
+            cached = (value == 1) ? 1 : 0;
+        }
+#if !defined(NATIVE_AKS_HOST_TEST)
+        else if (PE_get_default("aks", &value, sizeof(value))) {
+            cached = (value == 1) ? 1 : 0;
+        }
+#endif
+        else {
+            cached = 0;
+        }
     }
     return cached == 1;
 }
@@ -61,7 +71,11 @@ uint32_t native_aks_lock_state(void) {
     static int cached = -1;
     if (cached < 0) {
         unsigned value = 0;
-        if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) || value > 7) value = 0;
+        bool found = PE_parse_boot_argn("aks-sls", &value, sizeof(value));
+#if !defined(NATIVE_AKS_HOST_TEST)
+        if (!found) found = PE_get_default("aks-sls", &value, sizeof(value));
+#endif
+        if (!found || value > 7) value = 0;
         cached = (int)value;
     }
     return (uint32_t)cached;
@@ -334,8 +348,11 @@ void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_
 }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
-    if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||
-        native_keyevents_stage) return;
+    bool hasEnabled = PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled));
+#if !defined(NATIVE_AKS_HOST_TEST)
+    if (!hasEnabled) hasEnabled = PE_get_default("offline-key-events", &enabled, sizeof(enabled));
+#endif
+    if (!hasEnabled || enabled != 1 || native_keyevents_stage) return;
     native_keyevents_stage = 1;
     PE_parse_boot_argn("offline-keystore", &original, sizeof(original));
     native_keyevents_status = kIOReturnNotPermitted;

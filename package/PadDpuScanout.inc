@@ -1924,7 +1924,8 @@ bool padInitialize() {
     padPackWorker = thread_call_allocate_with_priority(padFrameWorker, &padJob, THREAD_CALL_PRIORITY_USER);
     unsigned mode = 0;
     if (PE_get_default("opd2404-dpu-scanout", &mode, sizeof(mode)) && mode == 2 &&
-        &native_ufs_dpu_map && &native_ufs_dpu_state && (native_ufs_dpu_state >> 31)) {
+        &native_ufs_dpu_map && &native_ufs_dpu_state &&
+        (native_ufs_dpu_state >> 31) != 0 && (native_ufs_dpu_state & 0xFFFF0000u) != 0xDEAD0000u) {
         directPages = static_cast<uint64_t *>(IOMallocData(16384 * sizeof(uint64_t)));
         padUseSlots = directPages != nullptr;
     }

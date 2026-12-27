@@ -538,17 +538,20 @@ static IOReturn padPublishA750Graphics(unsigned &stage, uint32_t &irq)
     status = native_adreno_publish(vm, &padA750Submit, &padA750CpRing, &padA750RingClock,
         timing ? nullptr : &padA750Timer, &padA750GraphicsInfo, 39, 36);
     if (status) {
+        (void)armcpu_spi_mask(kPadA750GpuSpi, true);
         accelerator->detach(attachParent);
         if (gpuNodeUp) attachParent->detach(platform);
         return status;
     }
-    padA750GraphicsLive = true;
     if (padWriteA750Cp(&io, PAD_CP_RBBM_INT_CLEAR_CMD, PAD_CP_A750_GPU_IRQ_MASK) ||
         padWriteA750Cp(&io, PAD_CP_RBBM_INT_0_MASK, PAD_CP_A750_GPU_IRQ_MASK) || io.barrier(io.cookie)) {
+        (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+        padA750GraphicsLive = false;
         accelerator->detach(attachParent);
         if (gpuNodeUp) attachParent->detach(platform);
         return kIOReturnIOError;
     }
+    padA750GraphicsLive = true;
     accelerator->registerService();
     if (gpuNodeUp) attachParent->registerService();
     padA750Accelerator = accelerator;
@@ -565,6 +568,10 @@ static void padStartA750Graphics()
     snprintf(padA750GraphicsReport, sizeof(padA750GraphicsReport),
         "OPD2404 A750 graphics: result=%08x stage=%u irq=%08x gx_held=%u\n",
         static_cast<unsigned>(status), stage, irq, padA750GraphicsLive);
-    __atomic_store_n(&padA750GraphicsReady, 1, __ATOMIC_RELEASE);
+    IOLog("%s", padA750GraphicsReport);
+    // 仅当 GPU 驱动与中断通道均成功发布后才置就绪标志，防止初始化失败时触发看门狗误判 gpu-hfi-dead 反复硬重启。
+    if (status == kIOReturnSuccess && padA750GraphicsLive) {
+        __atomic_store_n(&padA750GraphicsReady, 1, __ATOMIC_RELEASE);
+    }
 }
 #endif

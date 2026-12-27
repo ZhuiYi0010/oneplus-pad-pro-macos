@@ -463,10 +463,10 @@ if direct_ufs:
             "        gDpuSmrSlot = pickSmr; gDpuColdBind = true;\n"
             "        dpuEnable (s, s + (pages + pickBank) * 4096, pickBank, 0U);\n"
             "      } else {\n"
-            "        native_ufs_dpu_state = 0xdead0013U;\n"
+            "        native_ufs_dpu_state = 0x7ead0013U;\n"
             "      }\n"
             "    } else if (scanout) {\n"
-            "      native_ufs_dpu_state = 0xdead0001U;\n"
+            "      native_ufs_dpu_state = 0x7ead0001U;\n"
             "    }",
         "write32 (cb, 0x10, 5U | (7U << 15));": "write32 (cb, 0x10, outputSize | (7U << 15));",
         'PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));':

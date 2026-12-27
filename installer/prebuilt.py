@@ -446,7 +446,8 @@ def audit_kernel_args(value):
             if key == "kern.maxvnodes":
                 raise ComplianceError("正式启动参数禁止覆盖动态 vnode 缓存大小")
             expected = {"sleep-disabled": "1", "ethernet": "1", "opd2404-wifi-pcie": "4",
-                        "opd2404-a750-clock-observe": "1", "gpu-addon": "1", "wifi-fw": "1"}
+                        "opd2404-a750-clock-observe": "1", "gpu-addon": "1", "wifi-fw": "1",
+                        "offline-key-events": "1", "aks": "1", "aks-sls": "3", "acm_fastsim": "1"}
             if key in expected and option != expected[key]:
                 raise ComplianceError(f"正式启动参数冲突 {key}")
 
@@ -474,6 +475,9 @@ def audit_boot_config(text):
         tokens = args.split()
         if tokens.count("gpu-addon=1") != 1:
             raise ComplianceError("每个 XNU 入口必须且只能启用一次 gpu-addon=1")
+        for req_tok in ("offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1"):
+            if tokens.count(req_tok) != 1:
+                raise ComplianceError(f"正式引导入口必须且只能包含一次 {req_tok}")
         if tokens.count("wifi-fw=1") > 1:
             raise ComplianceError("无线固件选择参数重复")
         if "opd2404-a750-bo=1" in tokens and "opd2404-a750-client-vm=1" in tokens:

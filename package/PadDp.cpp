@@ -2223,7 +2223,8 @@ bool dpDpuStartTestBarsLocked() {
         dpBringUpLocked(false);
         if (!gDp.trained) return false;
     }
-    if (!&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) {
+    if (!&native_ufs_dpu_map || !&native_ufs_dpu_state ||
+        !(native_ufs_dpu_state >> 31) || (native_ufs_dpu_state & 0xFFFF0000u) == 0xDEAD0000u) {
         return false;
     }
     PadDpTiming mode = gDp.activeModeValid ? gDp.activeMode : PadDpTiming{};
@@ -2729,7 +2730,8 @@ void dpAudioShutdownLocked() {
 void dpWorker(void *, wait_result_t) {
     // Wait for internal DPU SMMU bring-up before attaching external display or touching DP MMIO
     for (unsigned w = 0; w < 60; ++w) {
-        if (&native_ufs_dpu_state && (native_ufs_dpu_state >> 31)) break;
+        if (&native_ufs_dpu_state && (native_ufs_dpu_state >> 31) &&
+            (native_ufs_dpu_state & 0xFFFF0000u) != 0xDEAD0000u) break;
         IOSleep(500);
     }
     // Settle so USB DWC3 QMP PHY COM clocks and WindowServer are fully up

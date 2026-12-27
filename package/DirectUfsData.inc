@@ -1289,6 +1289,30 @@ extern "C" int opd2404_nvram_rtc_io (int write, uint8_t record64[64])
   return status == kIOReturnSuccess && !scsi ? 0 : EIO;
 }
 
+// 持久化最后一次内核崩溃或看门狗复位快照（严格锁死 macos_nvram 扇区 3，绕过运行期 hostInWindow 限制，绝不触碰扇区 0..2）。
+extern "C" int opd2404_nvram_panic_write (const void *page4k)
+{
+  if (!page4k || !gHost.ready || gHost.poisoned || gSlotCount < 2) return EIO;
+  if (!gPadNvramFirst || !padNvramLayoutValid ()) return EINVAL;
+  constexpr unsigned kPanicNvramSlot = 3U;
+  const uint64_t targetLba = gPadNvramFirst + kPanicNvramSlot;
+  if (targetLba != gPadNvramLast || targetLba > 0xffffffffULL) return EINVAL;
+
+  gHostPanic = true;
+  bool pooled = false;
+  const UfsSlot command = hostSlotTake (&pooled);
+  gPadSlotCrypto[command.index].enabled = false;
+  memcpy (command.data, page4k, 4096U);
+  uint8_t cdb[10] = { 0x2a, 0x08, 0, 0, 0, 0, 0, 0, 1, 0 };
+  putBe32 (cdb + 2, static_cast<uint32_t> (targetLba));
+  uint32_t scsi = 0;
+  __atomic_store_n (&gPadUfsLastIoTick, mach_absolute_time (), __ATOMIC_RELAXED);
+  // 使用 1.5 秒有界超时（短于 Layer 1 的 3 秒 panic 硬限），确保异常时仍能快速复位。
+  const IOReturn status = hostScsiDir (command, 0, cdb, 10, 1U, 4096U, 1500000U, &scsi);
+  hostSlotGive (command, pooled);
+  return status == kIOReturnSuccess && !scsi ? 0 : EIO;
+}
+
 extern "C" bool native_ufs_pad_start_data (IOService *provider)
 {
   const bool legacy = !gPadNvramFirst && !gPadNvramLast && gStoreGeometry.first == gPadBootLast + 1;
@@ -1374,54 +1398,72 @@ extern "C" int native_ufs_pad_volume (const char *uuid, dev_t *device, char *pat
   path[0] = 0;
   *bytes = 0;
 
-  // 第一优先级：按编译期指定的 Data 卷 UUID 精确匹配。
-  OSDictionary *matching = IOService::serviceMatching ("IOMedia");
-  OSDictionary *properties = OSDictionary::withCapacity (1);
-  OSString *wanted = OSString::withCString (uuid);
-  const bool ready = matching && properties && wanted && properties->setObject ("UUID", wanted) &&
-                     matching->setObject ("IOPropertyMatch", properties);
-  OSIterator *iterator = ready ? IOService::getMatchingServices (matching) : nullptr;
-  OSSafeReleaseNULL (wanted);
-  OSSafeReleaseNULL (properties);
-  OSSafeReleaseNULL (matching);
-  if (iterator) {
-    IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
-    const bool unique = media && !iterator->getNextObject ();
-    if (unique && padResolveDataMedia (media, device, path, size, bytes)) {
+  // 有界等待 APFS 容器在 unixnu-data 上异步完成叶卷枚举与 BSD 节点注册（最长 200 次 × 50 ms = 10 秒）。
+  constexpr unsigned kMaxAttempts = 200U;
+  constexpr unsigned kLeafFallbackAttempt = 80U;
+  for (unsigned attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    // 第一优先级：按编译期指定的 Data 卷 UUID 精确匹配。
+    OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+    OSDictionary *properties = OSDictionary::withCapacity (1);
+    OSString *wanted = OSString::withCString (uuid);
+    const bool ready = matching && properties && wanted && properties->setObject ("UUID", wanted) &&
+                       matching->setObject ("IOPropertyMatch", properties);
+    OSIterator *iterator = ready ? IOService::getMatchingServices (matching) : nullptr;
+    OSSafeReleaseNULL (wanted);
+    OSSafeReleaseNULL (properties);
+    OSSafeReleaseNULL (matching);
+    if (iterator) {
+      IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
+      const bool unique = media && !iterator->getNextObject ();
+      if (unique && padResolveDataMedia (media, device, path, size, bytes)) {
+        iterator->release ();
+        return 1;
+      }
       iterator->release ();
-      return 1;
     }
-    iterator->release ();
-  }
 
-  // 第二优先级：兼容每台平板首次安装时随机生成的独立 APFS Data 卷 UUID，
-  // 在专属 macOS Data UFS 分区下唯一识别名为 "Data"（或唯一叶节点）的 APFS 卷。
-  OSDictionary *allMedia = IOService::serviceMatching ("IOMedia");
-  OSIterator *allIter = allMedia ? IOService::getMatchingServices (allMedia) : nullptr;
-  OSSafeReleaseNULL (allMedia);
-  if (!allIter) return 0;
+    // 第二优先级：兼容每台平板首次安装时随机生成的独立 APFS Data 卷 UUID，
+    // 在专属 macOS Data UFS 分区下唯一识别名为 "Data"（等待满 4 秒后才允许唯一叶节点兜底）的 APFS 卷。
+    OSDictionary *allMedia = IOService::serviceMatching ("IOMedia");
+    OSIterator *allIter = allMedia ? IOService::getMatchingServices (allMedia) : nullptr;
+    OSSafeReleaseNULL (allMedia);
+    if (allIter) {
+      IOService *namedMatch = nullptr, *leafMatch = nullptr;
+      unsigned namedCount = 0, leafCount = 0;
+      while (IOService *cand = OSDynamicCast (IOService, allIter->getNextObject ())) {
+        OSBoolean *leaf = OSDynamicCast (OSBoolean, cand->getProperty ("Leaf"));
+        OSBoolean *whole = OSDynamicCast (OSBoolean, cand->getProperty ("Whole"));
+        if (leaf != kOSBooleanTrue || whole == kOSBooleanTrue) continue;
+        dev_t tmpDev = NODEV;
+        char tmpPath[64] = {};
+        uint64_t tmpBytes = 0;
+        if (!padResolveDataMedia (cand, &tmpDev, tmpPath, sizeof (tmpPath), &tmpBytes)) continue;
+        const char *nm = cand->getName ();
+        if (nm && !strcmp (nm, "Data")) {
+          namedMatch = cand;
+          ++namedCount;
+        }
+        leafMatch = cand;
+        ++leafCount;
+      }
 
-  IOService *namedMatch = nullptr, *leafMatch = nullptr;
-  unsigned namedCount = 0, leafCount = 0;
-  while (IOService *cand = OSDynamicCast (IOService, allIter->getNextObject ())) {
-    OSBoolean *leaf = OSDynamicCast (OSBoolean, cand->getProperty ("Leaf"));
-    OSBoolean *whole = OSDynamicCast (OSBoolean, cand->getProperty ("Whole"));
-    if (leaf != kOSBooleanTrue || whole == kOSBooleanTrue) continue;
-    dev_t tmpDev = NODEV;
-    char tmpPath[64] = {};
-    uint64_t tmpBytes = 0;
-    if (!padResolveDataMedia (cand, &tmpDev, tmpPath, sizeof (tmpPath), &tmpBytes)) continue;
-    const char *nm = cand->getName ();
-    if (nm && !strcmp (nm, "Data")) {
-      namedMatch = cand;
-      ++namedCount;
+      if (namedCount > 1) {
+        allIter->release ();
+        return 0;
+      }
+      IOService *selected = (namedCount == 1)
+                              ? namedMatch
+                              : ((attempt >= kLeafFallbackAttempt && namedCount == 0 && leafCount == 1) ? leafMatch : nullptr);
+      if (selected && padResolveDataMedia (selected, device, path, size, bytes)) {
+        allIter->release ();
+        return 1;
+      }
+      allIter->release ();
     }
-    leafMatch = cand;
-    ++leafCount;
-  }
 
-  IOService *selected = (namedCount == 1) ? namedMatch : ((namedCount == 0 && leafCount == 1) ? leafMatch : nullptr);
-  const int found = (selected && padResolveDataMedia (selected, device, path, size, bytes)) ? 1 : 0;
-  allIter->release ();
-  return found;
+    if (attempt + 1 < kMaxAttempts) {
+      IOSleep (50);
+    }
+  }
+  return 0;
 }
