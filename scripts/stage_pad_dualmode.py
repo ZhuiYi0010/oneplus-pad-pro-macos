@@ -135,19 +135,26 @@ def stage_media_into_addon(files, hashes, audio_hal=None, video_service=None, *,
     """Use the same signed Data entries for direct staging and release archives."""
     staged, trusted = {}, list(hashes)
     metadata = {}
+    replaced_prefixes = []
+    replaced_labels = []
     for label, spec, directory in (("audio_hal", audio, audio_hal), ("video_service", video, video_service)):
         if directory:
             report = _stage_signed(staged, trusted, directory, True, spec, (spec.PLIST, spec.SEAL), bundle=True)
             metadata[label + "_cdhash"] = report["cdhash"]
             metadata[label + "_sha256"] = report["sha256"]
-    # Replace the parent bundles only after both reports have passed.
+            replaced_prefixes.append(spec.BUNDLE_REL + "/")
+            replaced_labels.append(label)
+    if not replaced_prefixes:
+        return
+    # Replace only the bundles explicitly supplied in this staging call.
+    prefixes = tuple(replaced_prefixes)
     for name in list(files):
-        if name.startswith((audio.BUNDLE_REL + "/", video.BUNDLE_REL + "/")):
+        if name.startswith(prefixes):
             del files[name]
     files.update(staged)
     hashes[:] = trusted
     if payload is not None:
-        for label in ("audio_hal", "video_service"):
+        for label in replaced_labels:
             payload.pop(label + "_cdhash", None)
             payload.pop(label + "_sha256", None)
         payload.update(metadata)

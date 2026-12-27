@@ -57,7 +57,8 @@ _Static_assert(__atomic_always_lock_free(sizeof(PadAudioClkSnapshot), 0),
 static PadAudioClkSnapshot gLastValidClk[PadAudioClkCount];
 /* UINT64_MAX means that the built-in device is clocking silence. */
 static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
-static atomic_bool gInputActive = false;
+static atomic_bool gInputActive = true;
+static atomic_bool gInputWanted = false;
 static atomic_bool gInputStarted;
 
 static AudioServerPlugInHostRef gHost;
@@ -142,9 +143,9 @@ static kern_return_t call(uint32_t selector) {
 }
 
 /* gLock serializes stream activation, client changes and service discovery.
- * A speaker client alone never requests capture. */
+ * A speaker client alone never requests capture; ReadInput raises gInputWanted. */
 static void syncInput(void) {
-    if (gInputActive && gIoUsers && gSpeakerOffset != UINT64_MAX && gIn &&
+    if (gInputActive && gInputWanted && gIoUsers && gSpeakerOffset != UINT64_MAX && gIn &&
         gControl && (gControl->state & ShengAudioInputReady)) {
         if (!gInputStarted) gInputStarted = call(ShengAudioStartInput) == KERN_SUCCESS;
     } else if (atomic_exchange(&gInputStarted, false)) {
@@ -673,6 +674,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     (void)d; (void)client;
     pthread_mutex_lock(&gLock);
     if (o == kDevice && gIoUsers && --gIoUsers == 0) {
+        gInputWanted = false;
         if (atomic_exchange(&gSpeakerOffset, UINT64_MAX) != UINT64_MAX)
             call(ShengAudioStopOutput);
         syncInput();
@@ -763,6 +765,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)client; (void)secondary;
     if (!info || !main) return 0;
+    if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && gInputActive)
+        atomic_store_explicit(&gInputWanted, true, memory_order_relaxed);
     const uint64_t offset = o == kDevice ? gSpeakerOffset : 0;
     if (!gControl || offset == UINT64_MAX ||
         (op == kAudioServerPlugInIOOperationReadInput && (!gInputActive || !gInputStarted))) {

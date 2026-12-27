@@ -181,6 +181,7 @@ class PlaybackTests(unittest.TestCase):
                 assert(setActive(kInStream,1,1) == kAudioHardwareBadPropertySizeError);
                 assert(!setActive(kOutStream,4,1) && !isActive(kInStream));
                 control.state = 0;
+                gInputWanted = true;
                 assert(!setActive(kInStream,4,1) && isActive(kInStream));
                 assert(!calls[ShengAudioStartInput]);
                 control.state = ShengAudioInputReady;
@@ -188,10 +189,14 @@ class PlaybackTests(unittest.TestCase):
                 assert(gInputStarted && calls[ShengAudioStartInput] == 1);
                 assert(!setActive(kInStream,4,1) && calls[ShengAudioStartInput] == 1);
                 assert(!setActive(kInStream,4,0) && !isActive(kInStream) && !gInputStarted);
-                assert(!StopIO(NULL,kDevice,3) && calls[ShengAudioStopInput] == 1);
+                assert(!StopIO(NULL,kDevice,3) && calls[ShengAudioStopInput] == 1 && !gInputWanted);
                 assert(!setActive(kInStream,4,1) && calls[ShengAudioStartInput] == 1);
-                assert(!StartIO(NULL,kDevice,4) && calls[ShengAudioStartInput] == 2);
-                assert(!StopIO(NULL,kDevice,4) && calls[ShengAudioStopInput] == 2);
+                // 仅扬声器播放（无 ReadInput 置位 gInputWanted）不启动麦克风
+                assert(!StartIO(NULL,kDevice,4) && calls[ShengAudioStartInput] == 1);
+                gInputWanted = true;
+                attachSpeaker();
+                assert(gInputStarted && calls[ShengAudioStartInput] == 2);
+                assert(!StopIO(NULL,kDevice,4) && calls[ShengAudioStopInput] == 2 && !gInputWanted);
                 return 0;
             }
         """, *flags)
