@@ -8,9 +8,119 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 CC = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+CXX = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")
 
 
 class Wave6KernelPenAudioHardeningTests(unittest.TestCase):
+    @unittest.skipUnless(CXX, "需要 C++17 编译器")
+    def test_touch_and_pen_packets_follow_display_edges(self):
+        # 直接编译驱动的报文处理函数，替换内核时钟和 HID 输出端。
+        touch = (ROOT / "package/PadTouchHid.cpp").read_text(encoding="utf-8")
+        pen = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
+        functions = [
+            pen[pen.index('extern "C" void opd2404_pen_frame('):
+                pen.index('extern "C" void opd2404_pen_stats(')],
+            touch[touch.index('extern "C" int opd2404_touch_get_rotation('):
+                  touch.index('extern "C" void native_touch_set_sink(')],
+            touch[touch.index('extern "C" void opd2404_digitizer_frame('):
+                  touch.index('extern "C" unsigned opd2404_digitizer_report(')],
+        ]
+        harness = r"""
+#include <cassert>
+#include <cerrno>
+#include <cstring>
+#include "package/PadTouchRotation.h"
+
+PadTouchRotationState touchRot{}, panelPenRot{};
+extern "C" int opd2404_touch_get_rotation() __attribute__((weak));
+unsigned native_touch_seq, native_touch_count, malformedFrames, stationaryFrames, accepted;
+int native_touch_ids[10], native_touch_xs[10], native_touch_ys[10], native_touch_ws[10];
+int pointerId, pointerX, pointerY;
+uint64_t lastValidFrame, lastContact, heldReportDeadline, gPenLastContactAbs;
+unsigned gPenInRange, gPenBoundInternalOnly, gPenDualScreenClamps;
+bool panelPenTipDown;
+void (*touchSink)(void *);
+void *touchContext, *activitySource;
+void (*opd2404_display_input_activity)(uint32_t);
+void opd2404_panel_pen_activity(bool) __attribute__((weak));
+bool (*opd2404_system_sleep_in_progress)();
+bool opd2404_dp_is_ready() __attribute__((weak));
+uint64_t mach_absolute_time() { return 42; }
+constexpr int kMillisecondScale = 1;
+void clock_interval_to_deadline(int, int, uint64_t *) {}
+struct IOService {
+    static IOService *getPMRootDomain() { return nullptr; }
+    void requestUserActive(void *, const char *) {}
+};
+void trackPointer(unsigned n, const int *, const int *xs, const int *ys, uint64_t) {
+    if (n) { pointerX = xs[0]; pointerY = ys[0]; }
+}
+struct Pen {
+    uint8_t bytes[10];
+    void publish(const uint8_t *p) { memcpy(bytes, p, sizeof(bytes)); }
+    void leaveRange() {}
+} device, *panelPen = &device;
+""" + "\n".join(functions) + r"""
+static void send(int x, int y, int expectedX, int expectedY, int tx, int ty) {
+    // 编码为 NT36532 原生竖向坐标，笔压为 1，横屏倾角为 (15, -20)。
+    const int rawX = 21199 - y, rawY = x;
+    uint8_t packet[60] = {9, uint8_t(rawX >> 8), uint8_t(rawX),
+                          uint8_t(rawY >> 8), uint8_t(rawY), 8};
+    opd2404_digitizer_frame(packet);
+    assert(native_touch_count == 1 && native_touch_ids[0] == 1);
+    assert(native_touch_xs[0] == expectedX && native_touch_ys[0] == expectedY);
+    assert(pointerX == expectedX && pointerY == expectedY);
+    packet[0] = 1;
+    packet[5] = 0; packet[6] = 1; packet[7] = 20; packet[8] = 15;
+    for (int i = 0; i < 13; ++i) packet[13] -= packet[i];
+    opd2404_pen_frame(packet);
+    const auto *b = device.bytes;
+    assert(b[1] == 3 && b[6] == 1 && b[7] == 0);
+    assert((b[2] | (b[3] << 8)) == expectedX && (b[4] | (b[5] << 8)) == expectedY);
+    assert(int8_t(b[8]) == tx && int8_t(b[9]) == ty);
+}
+static void lift() {
+    uint8_t empty[60]{};
+    opd2404_digitizer_frame(empty);
+    empty[0] = 0xff; empty[13] = 1;
+    opd2404_pen_frame(empty);
+}
+int main() {
+    assert(opd2404_touch_get_rotation() == 0);
+    assert(opd2404_touch_set_rotation(-90) == EINVAL && opd2404_touch_set_rotation(45) == EINVAL);
+    // 非方形 HID 范围，按长短边分别取整。四个角可区分 90 和 270 的方向。
+    constexpr int w = 29999, h = 21199, x = 12345, y = 6789;
+    constexpr int sx = (y * w + h / 2) / h, sy = (x * h + w / 2) / w;
+    send(x, y, x, y, 15, -20);
+    assert(opd2404_touch_set_rotation(90) == 0 && opd2404_touch_get_rotation() == 90);
+    send(w, 0, w, 0, 15, -20); // 进行中的拖拽和笔划保持原角度
+    lift();
+    send(w, 0, 0, 0, -20, -15); // USB-C 边为桌面顶部
+    send(w, h, w, 0, -20, -15);
+    send(0, 0, 0, h, -20, -15);
+    send(0, h, w, h, -20, -15);
+    send(x, y, sx, h - sy, -20, -15);
+    lift();
+    assert(opd2404_touch_set_rotation(180) == 0);
+    send(x, y, w - x, h - y, -15, 20);
+    lift();
+    assert(opd2404_touch_set_rotation(270) == 0);
+    send(0, h, 0, 0, 20, 15);
+    send(x, y, w - sx, sy, 20, 15);
+    lift();
+    assert(opd2404_touch_set_rotation(0) == 0);
+    send(x, y, x, y, 15, -20);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "panel_reports"
+            subprocess.run(
+                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
+                 "-x", "c++", "-", "-o", str(exe)],
+                input=harness, text=True, check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
     def test_pen_status_sysctl_and_dual_screen_internal_binding(self):
         ks = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
         self.assertIn("extern unsigned opd2404_pen_status_report(", ks)

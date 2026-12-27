@@ -26,8 +26,8 @@ extern "C" {
 #define OPD2404_ACCEL_STALE_MS       3000ULL
 
 /* 重力方向分类阈值（毫 m/s^2，1g ≈ 9810） */
-#define OPD2404_ACCEL_FLAT_Z_MILLI   7600   /* |z| 超过此值且平面分量不足视为平放，保持现状 */
-#define OPD2404_ACCEL_MIN_AXIS_MILLI 5600   /* 主轴绝对值下限，防止桌面微倾误触发 */
+#define OPD2404_ACCEL_FLAT_Z_MILLI   7000   /* 接近水平时，即使桌面敲击增大平面分量也不旋转 */
+#define OPD2404_ACCEL_MIN_AXIS_MILLI 7000   /* 静止时需从水平抬起约 46°，主轴才足以触发 */
 #define OPD2404_ACCEL_HYST_RATIO_NUM 14     /* 主轴需大于次轴的 1.4 倍（45° 对角死区防抖） */
 #define OPD2404_ACCEL_HYST_RATIO_DEN 10
 
@@ -103,6 +103,7 @@ typedef struct {
     bool detach_hold_active;
     uint64_t detach_until_ms;
     bool locked;
+    bool startup_landscape_pending;
 } PadRotateState;
 
 static inline bool opd2404_rot_valid_deg(int deg) {
@@ -148,6 +149,8 @@ static inline void opd2404_rotate_init(PadRotateState *st) {
     st->current_degrees = -1;
     st->last_requested = -1;
     st->pending_edge = PAD_EDGE_NONE;
+    st->locked = true;
+    st->startup_landscape_pending = true;
 }
 
 static inline const char *opd2404_edge_name(int edge) {
@@ -281,29 +284,17 @@ static inline int opd2404_classify_gravity_edge(int32_t x_milli, int32_t y_milli
     int32_t ay = opd2404_abs_i32(y_milli);
     int32_t az = opd2404_abs_i32(z_milli);
 
-    /* 过大的异常读数或接近水平放置时，保持当前方向不误转 */
-    if (az >= OPD2404_ACCEL_FLAT_Z_MILLI && ax < OPD2404_ACCEL_MIN_AXIS_MILLI &&
-        ay < OPD2404_ACCEL_MIN_AXIS_MILLI) {
-        return PAD_EDGE_NONE;
-    }
+    if (az >= OPD2404_ACCEL_FLAT_Z_MILLI) return PAD_EDGE_NONE;
 
-    /*
-     * OPD2404 原生竖屏传感器坐标系（icm4x607 orient: -x, -y, +z）：
-     * - 正向横屏立放（前摄 Top 边朝上，USB-C 在右，磁吸口在下）：x_milli ≈ -9810, y_milli ≈ 0
-     * - 倒置横屏立放（磁吸 Bottom 边朝上）：x_milli ≈ +9810, y_milli ≈ 0
-     * - 右侧朝上竖屏（USB-C Right 边朝上）：y_milli ≈ +9810, x_milli ≈ 0
-     * - 左侧朝上竖屏（无接口 Left 边朝上）：y_milli ≈ -9810, x_milli ≈ 0
-     */
-    if (ax >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
-        (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_NUM &&
-        (int64_t)ax * 10 >= (int64_t)az * 9) {
-        return (x_milli <= 0) ? PAD_EDGE_TOP : PAD_EDGE_BOTTOM;
-    }
-
+    /* ADSP SEE 已应用 icm4x607 的横屏轴向，+Y 指向前摄，+X 指向 USB-C。 */
     if (ay >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
-        (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_NUM &&
-        (int64_t)ay * 10 >= (int64_t)az * 9) {
-        return (y_milli >= 0) ? PAD_EDGE_RIGHT : PAD_EDGE_LEFT;
+        (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_NUM) {
+        return y_milli > 0 ? PAD_EDGE_TOP : PAD_EDGE_BOTTOM;
+    }
+
+    if (ax >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
+        (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_NUM) {
+        return x_milli > 0 ? PAD_EDGE_RIGHT : PAD_EDGE_LEFT;
     }
 
     return PAD_EDGE_NONE;
@@ -330,6 +321,9 @@ static inline void opd2404_rotate_set_locked(PadRotateState *st, bool locked) {
     st->locked = locked;
     if (locked) {
         st->pending_edge = PAD_EDGE_NONE;
+    } else {
+        /* 解锁后再手动锁定时保留当前方向，不重复执行启动归位。 */
+        st->startup_landscape_pending = false;
     }
 }
 
@@ -345,9 +339,11 @@ static inline int opd2404_rotate_step(PadRotateState *st, const PadRotateConfig 
                                       int edge, uint64_t now_ms) {
     if (!st || !cfg) return -1;
 
-    /* 1. 磁吸键盘已连接时强制归位至 0° 横屏（不受自动旋转锁限制，便于直接打字） */
-    if (st->cover_attached) {
-        int dock_deg = (int)cfg->edge_degrees[PAD_EDGE_TOP];
+    /* 1. 启动时锁定则归位至 0°。和磁吸键盘共用回读确认及失败重试冷却。 */
+    if (st->current_degrees == 0) st->startup_landscape_pending = false;
+    if (st->startup_landscape_pending || st->cover_attached) {
+        if (st->current_degrees < 0) return -1;
+        int dock_deg = st->startup_landscape_pending ? 0 : (int)cfg->edge_degrees[PAD_EDGE_TOP];
         if (st->current_degrees != dock_deg && st->last_requested != dock_deg) {
             if (st->has_changed && now_ms >= st->last_change_ms &&
                 (now_ms - st->last_change_ms) < cfg->min_interval_ms) {
