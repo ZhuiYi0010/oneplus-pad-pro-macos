@@ -152,8 +152,8 @@ def _check_items(items, kind):
         elif stat.S_ISDIR(mode):
             info.type, info.mode = tarfile.DIRTYPE, 0o755
         elif stat.S_ISREG(mode):
-            executable = mode & 0o111 or (os.name == "nt" and kind == "userland"
-                                            and name == "addon/" + WIFI_SUPPLICANT[0])
+            executable = mode & 0o111 or (kind == "userland" and (
+                "/Contents/MacOS/" in name or (os.name == "nt" and name == "addon/" + WIFI_SUPPLICANT[0])))
             info.mode = 0o755 if executable else 0o644
             info.size = path.stat().st_size
             with path.open("rb") as stream:
@@ -459,23 +459,41 @@ def supplicant_cdhash(addon):
 LEGACY_ACCOUNT_JOB = "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist"
 
 
-def require_board_userland(directory):
+def require_board_userland(directory, *, require_audio_hal=False, require_video_service=False):
     base = Path(directory)
     if (base / "addon" / LEGACY_ACCOUNT_JOB).exists():
         raise ComplianceError("用户态包包含旧版全账户修改任务，请重建插件")
-    for rel in [*(f"addon/{p}" for p in WIFI_SUPPLICANT),
+    for rel in ["cdhashes.json", *(f"addon/{p}" for p in WIFI_SUPPLICANT),
                 *(f"{p}/report.json" for p in BOARD_PACKAGES)]:
         path = base / rel
         if not path.is_file() or path.is_symlink() or not path.stat().st_size:
             raise ComplianceError(f"正式用户态归档缺少必需文件 {rel}")
     digest = supplicant_cdhash(base / "addon")
-    from scripts.stage_pad_dualmode import stage_wifi_service_into_addon
+    from scripts.stage_pad_dualmode import audio, video, stage_wifi_service_into_addon, verify_media_bundle
     stage_wifi_service_into_addon({}, [], base / "wifi-service", required=True)
     hashes = json.loads((base / "cdhashes.json").read_bytes())
-    if (not isinstance(hashes, list) or not all(isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes)
-            or digest not in {h.lower() for h in hashes}):
+    if not isinstance(hashes, list) or not all(
+            isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes):
+        raise ComplianceError("用户态归档 cdhashes.json 格式无效")
+    listed = {h.lower() for h in hashes}
+    if digest not in listed:
         raise ComplianceError("无线认证程序签名未收录在 cdhashes.json 中")
-
+    addon = base / "addon"
+    for spec, required in ((audio, require_audio_hal), (video, require_video_service)):
+        bundle = addon / spec.BUNDLE_REL
+        if not required and not bundle.exists() and not bundle.is_symlink():
+            continue
+        paths = [addon / name for name in (spec.BINARY, spec.PLIST, spec.SEAL)]
+        for path in paths:
+            if (not path.is_file() or path.is_symlink() or not path.stat().st_size or
+                    any(p.is_symlink() for p in path.parents if p.is_relative_to(addon))):
+                raise ComplianceError(f"媒体插件缺少有效文件 {path.relative_to(addon)}")
+        try:
+            cdhash = verify_media_bundle(spec, *(path.read_bytes() for path in paths))
+        except (OSError, ValueError) as exc:
+            raise ComplianceError(f"{spec.BUNDLE_REL} 签名无效 {exc}") from exc
+        if cdhash not in listed:
+            raise ComplianceError(f"{spec.BUNDLE_REL} 的 CDHash 未收录在 cdhashes.json 中")
 
 
 def audit_kernel_args(value):
@@ -826,18 +844,25 @@ def verify_release_dir(release_dir, *, audit=True):
                     # Verify the archived modes and bytes, even on a host whose
                     # native filesystem does not preserve Unix execute bits.
                     from scripts import build_pad_wifi_service as service
+                    from scripts.stage_pad_dualmode import audio, video
                     addon = [m.name[6:] for m in members if m.isfile() and m.name.startswith("addon/")]
                     if len(addon) > 4096 or any(".." in name or len(name.encode()) >= 160 for name in addon):
                         raise ComplianceError("用户态归档中的插件不符合内核数量或路径限制")
                     needed = {"cdhashes.json", *("addon/" + rel for rel in WIFI_SUPPLICANT),
                               *(pkg + "/report.json" for pkg in BOARD_PACKAGES),
                               *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
+                    for spec in (audio, video):
+                        prefix = "addon/" + spec.BUNDLE_REL
+                        if any(m.name == prefix or m.name.startswith(prefix + "/") for m in members):
+                            needed.update("addon/" + name for name in (spec.BINARY, spec.PLIST, spec.SEAL))
                     selected = {m.name: m for m in members if m.isfile() and m.name in needed}
                     if selected.keys() != needed:
                         raise ComplianceError("正式用户态归档缺少必需文件 " + ", ".join(sorted(needed - selected.keys())))
                     if not selected["addon/" + WIFI_SUPPLICANT[0]].mode & 0o111:
                         raise ComplianceError("归档中的无线认证程序缺少可执行权限")
                     for name, member in selected.items():
+                        if "/Contents/MacOS/" in name and member.mode != 0o755:
+                            raise ComplianceError(f"归档中的媒体插件可执行权限错误 {name}")
                         dest = Path(tmp) / name
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         with archive.extractfile(member) as source, dest.open("wb") as out:

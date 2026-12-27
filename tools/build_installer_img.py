@@ -31,7 +31,7 @@ RUNTIME = {
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
                 "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion",
                 "build_pad_osk", "build_pad_wifi_service", "build_pad_powerd", "build_pad_torch",
-                "build_pad_rotated"),
+                "build_pad_rotated", "build_pad_audio_hal", "build_pad_video_service"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
 HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model",

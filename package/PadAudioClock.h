@@ -71,8 +71,10 @@ static inline PadAudioClkSnapshot padAudioAdvance(PadAudioClkSnapshot last,
     const uint64_t limit = period / 500u;
     if (target < next.host)
         next.host -= next.host - target > limit ? limit : next.host - target;
-    else if (target <= now)
-        next.host += target - next.host > limit ? limit : target - next.host;
+    else {
+        const uint64_t advance = target - next.host > limit ? limit : target - next.host;
+        next.host += advance > now - next.host ? now - next.host : advance;
+    }
     return next;
 }
 

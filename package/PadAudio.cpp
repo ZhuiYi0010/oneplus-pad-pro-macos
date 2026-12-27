@@ -68,6 +68,7 @@ constexpr uint32_t kHphBytes = kPeriodFrames * kOutChannels * 2u;         // 192
 constexpr uint32_t kBufferBytes = kHphOffset + kHphSlots * kHphSlotStride; // 320 KiB total
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
 constexpr uint32_t kInFlight = 4u;
+static_assert(kInFlight < kSlots, "speaker DMA must always have a spare slot");
 constexpr uint32_t kLeadFrames = PAD_AUDIO_OUT_LATENCY_FRAMES;            // 70 ms (1440 read lag + 1920 DMA pipeline)
 constexpr uint32_t kKeepMs = 5000u;
 constexpr uint32_t kMsgRing = 64u;
@@ -217,6 +218,8 @@ struct AudioState {
     bool running = false, tone = false, statusRead = false;
     uint64_t next = 0, done = 0, first = 0, stopAsked = 0;
     uint32_t inFlight = 0;
+    uint64_t lastSpeakerSubmitHost = 0;
+    uint64_t speakerPending[kSlots]{}; // sequence + 1, zero for a free slot
     int64_t baseLead = 0;
 
     // Microphone (WCD939x SoundWire TX + LPASS TX macro + AudioReach CODEC_DMA_SOURCE)
@@ -1001,6 +1004,21 @@ static inline void mapSpeakerTdmSlots(int rotationDeg, int32_t l32, int32_t r32,
     }
 }
 
+void latchOutput(AudioState::OutStreamSync &st, int16_t *ring, uint64_t elapsed)
+{
+    // Drop skipped stereo pairs once, or the additive HAL mix replays them
+    // on wrap. Keep clear of the next half-ring owned by the producer.
+    const uint64_t first = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
+    const uint64_t safeHistory = kRingFrames / 2u;
+    uint64_t skipped = st.readFrame;
+    if (first > safeHistory && skipped < first - safeHistory) skipped = first - safeHistory;
+    for (; skipped < first; ++skipped)
+        __atomic_store_n(reinterpret_cast<uint32_t *>(&ring[2u * (skipped % kRingFrames)]),
+                         0u, __ATOMIC_RELAXED);
+    st.readFrame = first;
+    st.dmaLatched = true;
+}
+
 // Expands 480 stereo S16 frames from the shared ring into 8-slot S32 TDM frames
 // with screen-rotation stereo channel remapping and mid/low-volume loudness compensation.
 bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool fadeIn, bool fadeOut)
@@ -1070,6 +1088,8 @@ bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool
                                     gAudio.dspAddr + slot * kSlotStride, gAudio.handle, kTdmPeriodBytes)))
         return false;
     gAudio.sentPeriods = gAudio.sentPeriods + 1;
+    gAudio.lastSpeakerSubmitHost = mach_absolute_time();
+    gAudio.speakerPending[slot] = seqId + 1u;
     gAudio.inFlight++;
     return true;
 }
@@ -1082,6 +1102,8 @@ void pumpSpeakerOutput()
         resetOutStreamSync(PadAudioClkSpeaker, true);
     }
     while (gAudio.running && gAudio.inFlight < kInFlight) {
+        // A single missing completion must not cause reuse of its DMA slot.
+        while (gAudio.speakerPending[gAudio.next % kSlots]) ++gAudio.next;
         if (gAudio.tone) {
             if (!submitSpeakerPeriod(gAudio.next, gAudio.next * kPeriodFrames, false, false, false)) break;
             gAudio.next++;
@@ -1103,22 +1125,15 @@ void pumpSpeakerOutput()
             ? st.lastWriteDoneHost : mach_absolute_time();
         if (!st.dmaLatched) {
             const uint64_t elapsed = framesSinceAt(st.activeAnchor, submitHost);
-            if (elapsed < PAD_AUDIO_OUT_READ_LAG_INIT || (st.pacedStreak < 2u && elapsed < 19200u)) {
+            // Prime with silence until a real completion supplies the new
+            // pacing point. A failed prime must not advance the ring cursor.
+            if (!st.lastWriteDoneHost || elapsed < PAD_AUDIO_OUT_READ_LAG_INIT ||
+                (st.pacedStreak < 2u && elapsed < 19200u)) {
                 if (!submitSpeakerPeriod(gAudio.next, 0, true, false, false)) break;
                 gAudio.next++;
                 continue;
             }
-            const uint64_t first = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
-            // Drop skipped samples once. Otherwise the additive HAL mix
-            // replays them when this 65536-frame ring wraps around.
-            const uint64_t safeHistory = kRingFrames / 2u;
-            uint64_t skipped = st.readFrame;
-            if (first > safeHistory && skipped < first - safeHistory) skipped = first - safeHistory;
-            for (; skipped < first; ++skipped)
-                __atomic_store_n(reinterpret_cast<uint32_t *>(&gAudio.out[2u * (skipped % kRingFrames)]),
-                                 0u, __ATOMIC_RELAXED);
-            st.readFrame = first;
-            st.dmaLatched = true;
+            latchOutput(st, gAudio.out, elapsed);
         }
         if (!submitSpeakerPeriod(gAudio.next, st.readFrame, false, st.fadeInPending, false)) break;
         st.fadeInPending = false;
@@ -1126,6 +1141,43 @@ void pumpSpeakerOutput()
         gAudio.next++;
         onOutputDmaTick(PadAudioClkSpeaker, st.readFrame + (PAD_AUDIO_OUT_READ_LAG_INIT - kPeriodFrames), submitHost);
     }
+}
+
+void clearSpeakerQueue()
+{
+    gAudio.inFlight = 0;
+    gAudio.lastSpeakerSubmitHost = 0;
+    memset(gAudio.speakerPending, 0, sizeof(gAudio.speakerPending));
+}
+
+bool completeSpeakerPeriod(uint32_t token)
+{
+    auto &pending = gAudio.speakerPending[token % kSlots];
+    if (!pending || static_cast<uint32_t>(pending - 1u) != token) return false;
+    pending = 0;
+    --gAudio.inFlight;
+    return true;
+}
+
+void serviceSpeakerOutput()
+{
+    if (gAudio.inFlight) {
+        auto &st = gAudio.outSync[PadAudioClkSpeaker];
+        const uint64_t last = st.lastWriteDoneHost > gAudio.lastSpeakerSubmitHost
+            ? st.lastWriteDoneHost : gAudio.lastSpeakerSubmitHost;
+        // Allow 500 ms without any progress for a 40 ms DMA pipeline.
+        if (framesSinceAt(last, mach_absolute_time()) < kRate / 2u) return;
+        // Preserve the HAL epoch, published clock and next token. A late
+        // WRITE_DONE from the lost batch cannot retire a new submission.
+        clearSpeakerQueue();
+        st.lastWriteDoneHost = st.prevDmaHost = 0;
+        st.pacedStreak = 0;
+        st.dmaLatched = false;
+        st.fadeInPending = true;
+        gAudio.resyncs = gAudio.resyncs + 1;
+    }
+    // Also retry an empty queue after a failed prime.
+    pumpSpeakerOutput();
 }
 
 void updateAdspActive()
@@ -1251,9 +1303,9 @@ void startOutput()
 
     ShengAudioControl *c = gAudio.ctl;
     resetOutStreamSync(PadAudioClkSpeaker, false);
-    gAudio.next = gAudio.done = gAudio.first = 0;
+    gAudio.done = gAudio.first = 0;
     c->out_frames = 0;
-    gAudio.inFlight = 0;
+    clearSpeakerQueue();
     gAudio.statusRead = false;
     gAudio.running = true;
     pumpSpeakerOutput();
@@ -1388,8 +1440,7 @@ void pumpDpOutput()
                 gAudio.dpNext++;
                 continue;
             }
-            st.readFrame = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
-            st.dmaLatched = true;
+            latchOutput(st, gAudio.dpOut, elapsed);
         }
         if (!submitDpPeriod(gAudio.dpNext, st.readFrame, false, st.fadeInPending, false)) break;
         st.fadeInPending = false;
@@ -1728,8 +1779,7 @@ void pumpHphOutput()
                 gAudio.hphNext++;
                 continue;
             }
-            st.readFrame = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
-            st.dmaLatched = true;
+            latchOutput(st, gAudio.hphOut, elapsed);
         }
         if (!submitHphPeriod(gAudio.hphNext, st.readFrame, false, st.fadeInPending, false)) break;
         st.fadeInPending = false;
@@ -1855,10 +1905,9 @@ void handleAnswer(const PadArAnswer &a, uint64_t rxHost)
         noteWriteDonePacing(PadAudioClkHph, rxHost);
         if (gAudio.hphRunning) pumpHphOutput();
     } else if (a.opcode == PAD_AR_OP_WRITE_DONE && a.src_port == PAD_AR_IID_PLAY_SHMEM) {
-        if (!gAudio.inFlight) return;
+        if (!completeSpeakerPeriod(a.token)) return;
         gAudio.donePeriods = gAudio.donePeriods + 1;
         if (a.status) gAudio.lastStatus = static_cast<int32_t>(a.status);
-        gAudio.inFlight--;
         gAudio.done++;
         gAudio.ctl->out_frames = (gAudio.done - gAudio.first) * kPeriodFrames;
         noteWriteDonePacing(PadAudioClkSpeaker, rxHost);
@@ -1890,13 +1939,10 @@ void serveLoop(uint32_t ms)
                 const uint32_t reqEp = __atomic_load_n(&st.reqEpoch, __ATOMIC_ACQUIRE);
                 if (!gAudio.running) {
                     startOutput();
-                } else if (reqEp != st.activeEpoch) {
+                } else {
                     // Warm restart while AW88261 amps & TDM clock are still live (zero DC pop!).
-                    resetOutStreamSync(PadAudioClkSpeaker, true);
-                } else if (!gAudio.inFlight) {
-                    // No WRITE_DONE can arrive after an empty or failed prime.
-                    // Retry from the worker, never reuse a slot still owned by ADSP.
-                    pumpSpeakerOutput();
+                    if (reqEp != st.activeEpoch) resetOutStreamSync(PadAudioClkSpeaker, true);
+                    serviceSpeakerOutput();
                 }
             } else if (gAudio.running && !gAudio.stopAsked) {
                 gAudio.stopAsked = nowMs();

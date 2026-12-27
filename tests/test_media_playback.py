@@ -57,6 +57,14 @@ class PlaybackTests(unittest.TestCase):
                 assert(s.sample == 34*4096 && s.host == h+2*p);
                 assert(padAudioAdvance(s, dma, 0, h, p).host == s.host);
                 assert(padAudioAdvance(s, dma, 0, h+3*p, 0).host == s.host);
+                // A past DMA stamp can project a target beyond now. Use the
+                // available headroom, bounded by 2000 ppm, on every period.
+                PadAudioClkSnapshot late = {s.sample, s.host + 10000};
+                assert(padAudioAdvance(s, late, 0, s.host+p, p).host == s.host+p);
+                assert(padAudioAdvance(s, late, 0, s.host+p+123, p).host == s.host+p+123);
+                assert(padAudioAdvance(s, late, 0, s.host+p+9000, p).host == s.host+p+p/500);
+                late.host = s.host + 100;
+                assert(padAudioAdvance(s, late, 0, s.host+p+123, p).host == s.host+p+100);
                 // Long gap at 19.2 MHz, no per-wrap catch-up loop.
                 const uint64_t t = 4096*400, n = UINT64_C(1)<<32;
                 s = padAudioAdvance(s, dma, 0, s.host+n*t, t);
@@ -69,8 +77,11 @@ class PlaybackTests(unittest.TestCase):
         # Compile the actual callbacks. Only CoreAudio types, hardware calls,
         # and the Mach counter are substituted.
         src = HAL.read_text(encoding="utf-8")
-        callbacks = (src[src.index("static void attachSpeaker("):src.index("static int dpAvailable(")]
+        callbacks = (src[src.index("static void syncInput("):src.index("static int dpAvailable(")]
                      + src[src.index("static void setClock("):src.index("static OSStatus WillDoIOOperation(")])
+        selector = src.index(" && a->mSelector == kAudioStreamPropertyIsActive)")
+        setter = src[src.rindex("    if (", 0, selector):src.index("static OSStatus SetPropertyData(", selector)]
+        getter = src[src.index("case kAudioStreamPropertyIsActive:"):src.index("case kAudioStreamPropertyDirection:")]
         flags = ["-pthread"]
         if platform.machine().lower() in ("x86_64", "amd64"):
             flags.append("-mcx16")
@@ -102,7 +113,13 @@ class PlaybackTests(unittest.TestCase):
             static PadAudioClkSnapshot gLastValidClk[3];
             static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
             static atomic_uint gIoUsers, gDpIoUsers, gHphIoUsers;
-            static atomic_bool gInputStarted;
+            enum { kInStream, kOutStream, kDpOutStream, kHphOutStream, kAudioStreamPropertyIsActive,
+                   kAudioHardwareBadPropertySizeError, kAudioHardwareUnknownPropertyError };
+            typedef struct { unsigned mSelector; } Address;
+            static struct Host {
+                void (*PropertiesChanged)(struct Host *, AudioObjectID, UInt32, const Address *);
+            } *gHost;
+        """ + src[src.index("static atomic_bool gInputActive"):src.index("static AudioServerPlugInHostRef gHost")] + r"""
             static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
             static const double gHostTicksPerFrame = 500;
             static int gWatchStarted = 1, calls[10], fail;
@@ -116,6 +133,16 @@ class PlaybackTests(unittest.TestCase):
             static int dpAvailable(void) { return 0; }
             static int hphAvailable(void) { return 0; }
         """ + callbacks + r"""
+            static OSStatus setActive(AudioObjectID o, UInt32 size, UInt32 value) {
+                const Address addr = {kAudioStreamPropertyIsActive}, *a = &addr;
+                const void *data = &value;
+        """ + setter + r"""
+            #define REPLY(type, value) return (value)
+            static UInt32 isActive(AudioObjectID o) {
+                switch (kAudioStreamPropertyIsActive) {
+        """ + getter + r"""
+                }
+            }
             int main(void) {
                 uint64_t host, seed;
                 double sample;
@@ -126,6 +153,7 @@ class PlaybackTests(unittest.TestCase):
                 assert(!GetZeroTimeStamp(NULL,kDevice,1,&sample,&host,&seed));
                 assert(sample == 11*4096 && seed == 1000 && host <= now);
                 control.state = ShengAudioInputReady; // capture mapping unavailable
+                assert(!setActive(kInStream,4,1));
                 gControl = &control;
                 fail = 1;
                 attachSpeaker();
@@ -136,6 +164,7 @@ class PlaybackTests(unittest.TestCase):
                 assert(!StartIO(NULL,kDevice,2));
                 attachSpeaker();
                 assert(calls[ShengAudioStartOutput] == 2 && !calls[ShengAudioStartInput]);
+                assert(!setActive(kInStream,4,0));
                 assert(!StopIO(NULL,kDevice,1) && !calls[ShengAudioStopOutput]);
                 now += 4096*500;
                 gClk[0] = (PadAudioClockEntry){2,1,2,now-4096*500,4096,now,1};
@@ -145,10 +174,24 @@ class PlaybackTests(unittest.TestCase):
                 assert(GetZeroTimeStamp(NULL,kDevice,2,&sample,&host,&seed) == kAudioHardwareNotRunningError);
                 int16_t input[2];
                 gIn = input;
-                assert(!StartIO(NULL,kDevice,3) && calls[ShengAudioStartInput] == 1);
+                assert(!isActive(kInStream) && isActive(kOutStream));
+                assert(!StartIO(NULL,kDevice,3) && !calls[ShengAudioStartInput]);
                 assert(!GetZeroTimeStamp(NULL,kDevice,3,&sample,&host,&seed));
                 assert(sample == 0 && seed == now && host == now);
+                assert(setActive(kInStream,1,1) == kAudioHardwareBadPropertySizeError);
+                assert(!setActive(kOutStream,4,1) && !isActive(kInStream));
+                control.state = 0;
+                assert(!setActive(kInStream,4,1) && isActive(kInStream));
+                assert(!calls[ShengAudioStartInput]);
+                control.state = ShengAudioInputReady;
+                attachSpeaker();
+                assert(gInputStarted && calls[ShengAudioStartInput] == 1);
+                assert(!setActive(kInStream,4,1) && calls[ShengAudioStartInput] == 1);
+                assert(!setActive(kInStream,4,0) && !isActive(kInStream) && !gInputStarted);
                 assert(!StopIO(NULL,kDevice,3) && calls[ShengAudioStopInput] == 1);
+                assert(!setActive(kInStream,4,1) && calls[ShengAudioStartInput] == 1);
+                assert(!StartIO(NULL,kDevice,4) && calls[ShengAudioStartInput] == 2);
+                assert(!StopIO(NULL,kDevice,4) && calls[ShengAudioStopInput] == 2);
                 return 0;
             }
         """, *flags)
@@ -205,6 +248,96 @@ class PlaybackTests(unittest.TestCase):
                 return 0;
             }
         """
+        self.run_cpp(code)
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
+    def test_lost_speaker_completions_and_external_ring_relatch(self):
+        src = (ROOT / "package/PadAudio.cpp").read_text(encoding="utf-8")
+        state = src[src.index("    struct OutStreamSync {"):src.index("    int64_t baseLead")]
+        latch = src[src.index("void latchOutput("):src.index("// Expands 480 stereo")]
+        # Substitute the DSP write, then exercise the actual submission accounting,
+        # watchdog, completion filter and all three output pumps.
+        speaker = src[src.index("    gAudio.sentPeriods ="):src.index("void updateAdspActive(")]
+        dp = src[src.index("void pumpDpOutput()"):src.index("void startDpOutput()")]
+        hph = src[src.index("void pumpHphOutput()"):src.index("void setHphCodecPower(")]
+        self.run_cpp(r"""
+            #include <cassert>
+            #include <cstdint>
+            #include <cstring>
+            enum { PadAudioClkSpeaker, PadAudioClkDp, PadAudioClkHph, PadAudioClkCount };
+            enum { ShengAudioOutputRunning=1, PadAudioDpRunning=2, PadAudioHphRunning=4 };
+            constexpr unsigned kRate=48000, kSlots=8, kInFlight=4, kRingFrames=65536;
+            constexpr unsigned PAD_AUDIO_OUT_READ_LAG_INIT=1440, kPeriodFrames=480;
+            struct AudioState {
+                alignas(4) int16_t out[2*kRingFrames], dpOut[2*kRingFrames], hphOut[2*kRingFrames];
+                unsigned resyncs=0, sentPeriods=0, dpInFlight=0, hphInFlight=0;
+                uint64_t dpNext=0, hphNext=0;
+                bool dpRunning=true, hphRunning=true;
+        """ + state + r"""
+            } gAudio;
+            uint64_t now=1000;
+            bool fail=false;
+            uint64_t mach_absolute_time() { return now; }
+            uint64_t framesSinceAt(uint64_t a, uint64_t b) { return b > a ? (b-a)/500 : 0; }
+            void resetOutStreamSync(unsigned, bool) { assert(false); }
+            void onOutputDmaTick(unsigned, uint64_t, uint64_t) {}
+            bool submitDpPeriod(uint64_t, uint64_t, bool, bool, bool) { return false; }
+            bool submitHphPeriod(uint64_t, uint64_t, bool, bool, bool) { return false; }
+        """ + latch + r"""
+            bool submitSpeakerPeriod(uint64_t seqId, uint64_t, bool, bool, bool) {
+                const auto slot = seqId % kSlots;
+                assert(!gAudio.speakerPending[slot]);
+                if (fail) return false;
+        """ + speaker + dp + hph + r"""
+            int main() {
+                auto &st = gAudio.outSync[PadAudioClkSpeaker];
+                st.activeAnchor = st.lastPubHost = now;
+                gAudio.running = true;
+                gAudio.want = ShengAudioOutputRunning | PadAudioDpRunning | PadAudioHphRunning;
+                serviceSpeakerOutput();
+                assert(gAudio.inFlight == 4 && gAudio.next == 4 && gAudio.lastSpeakerSubmitHost == now);
+                now += 24000*500-1;
+                serviceSpeakerOutput();
+                assert(!gAudio.resyncs && gAudio.next == 4);
+                ++now;
+                serviceSpeakerOutput();
+                assert(gAudio.resyncs == 1 && gAudio.inFlight == 4 && gAudio.next == 8);
+                assert(st.activeAnchor == 1000 && st.lastPubHost == 1000 && !st.dmaLatched);
+                assert(completeSpeakerPeriod(4) && !completeSpeakerPeriod(4));
+                st.lastWriteDoneHost = now;
+                pumpSpeakerOutput(); // token 8 now owns token 0's slot
+                assert(st.dmaLatched && !st.fadeInPending && st.readFrame == 24000-1440+480);
+                assert(!completeSpeakerPeriod(0) && gAudio.inFlight == 4);
+                now += 23000*500;
+                assert(completeSpeakerPeriod(5));
+                st.lastWriteDoneHost = now;
+                fail = true;
+                pumpSpeakerOutput();
+                now += 1000*500;
+                serviceSpeakerOutput();
+                assert(gAudio.inFlight == 3 && gAudio.resyncs == 1);
+                now += 23000*500;
+                serviceSpeakerOutput();
+                assert(!gAudio.inFlight && !st.dmaLatched && !st.prevDmaHost && st.fadeInPending);
+                fail = false;
+                serviceSpeakerOutput();
+                assert(gAudio.inFlight == 4 && gAudio.resyncs == 2 && gAudio.lastSpeakerSubmitHost == now);
+                for (unsigned i=PadAudioClkDp; i<=PadAudioClkHph; ++i) {
+                    auto &ext = gAudio.outSync[i];
+                    auto ring = i == PadAudioClkDp ? gAudio.dpOut : gAudio.hphOut;
+                    memset(ring, 1, sizeof(gAudio.dpOut));
+                    ext.activeAnchor = 1000;
+                    ext.readFrame = kRingFrames-3;
+                    now = 1000+(kRingFrames+2+PAD_AUDIO_OUT_READ_LAG_INIT)*500;
+                    if (i == PadAudioClkDp) pumpDpOutput(); else pumpHphOutput();
+                    assert(ext.dmaLatched && ext.readFrame == kRingFrames+2);
+                    for (unsigned j=0; j<2*kRingFrames; ++j)
+                        assert((ring[j] == 0) == (j < 4 || j >= 2*(kRingFrames-3)));
+                }
+            }
+        """)
+
+    def run_cpp(self, code):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "publisher"
             subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",

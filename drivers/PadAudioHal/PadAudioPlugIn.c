@@ -57,6 +57,7 @@ _Static_assert(__atomic_always_lock_free(sizeof(PadAudioClkSnapshot), 0),
 static PadAudioClkSnapshot gLastValidClk[PadAudioClkCount];
 /* UINT64_MAX means that the built-in device is clocking silence. */
 static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
+static atomic_bool gInputActive = false;
 static atomic_bool gInputStarted;
 
 static AudioServerPlugInHostRef gHost;
@@ -140,16 +141,26 @@ static kern_return_t call(uint32_t selector) {
     return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;
 }
 
-/* gLock serializes the first client, last client and the discovery thread.
- * The kernel acknowledges the request before starting the graph asynchronously. */
+/* gLock serializes stream activation, client changes and service discovery.
+ * A speaker client alone never requests capture. */
+static void syncInput(void) {
+    if (gInputActive && gIoUsers && gSpeakerOffset != UINT64_MAX && gIn &&
+        gControl && (gControl->state & ShengAudioInputReady)) {
+        if (!gInputStarted) gInputStarted = call(ShengAudioStartInput) == KERN_SUCCESS;
+    } else if (atomic_exchange(&gInputStarted, false)) {
+        call(ShengAudioStopInput);
+    }
+}
+
 static void attachSpeaker(void) {
-    if (!gIoUsers || !gControl || gSpeakerOffset != UINT64_MAX) return;
-    if (call(ShengAudioStartOutput) != KERN_SUCCESS) return;
-    const uint64_t origin = gLocalAnchor[PadAudioClkSpeaker];
-    const uint64_t start = gClk[PadAudioClkSpeaker].anchor_host;
-    gSpeakerOffset = start > origin ? (uint64_t)((start - origin) / gHostTicksPerFrame) : 0;
-    if (gIn && (gControl->state & ShengAudioInputReady))
-        gInputStarted = call(ShengAudioStartInput) == KERN_SUCCESS;
+    if (!gIoUsers || !gControl) return;
+    if (gSpeakerOffset == UINT64_MAX) {
+        if (call(ShengAudioStartOutput) != KERN_SUCCESS) return;
+        const uint64_t origin = gLocalAnchor[PadAudioClkSpeaker];
+        const uint64_t start = gClk[PadAudioClkSpeaker].anchor_host;
+        gSpeakerOffset = start > origin ? (uint64_t)((start - origin) / gHostTicksPerFrame) : 0;
+    }
+    syncInput();
 }
 
 static int dpAvailable(void) {
@@ -339,8 +350,18 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
     if ((o == kDevice || o == kDpDevice || o == kHphDevice) && a->mSelector == kPadPropHogMode)
         return size >= sizeof(pid_t) ? 0 : kAudioHardwareBadPropertySizeError;
-    if ((o == kOutStream || o == kInStream || o == kDpOutStream || o == kHphOutStream) && a->mSelector == kAudioStreamPropertyIsActive)
-        return size >= sizeof(UInt32) ? 0 : kAudioHardwareBadPropertySizeError;
+    if ((o == kOutStream || o == kInStream || o == kDpOutStream || o == kHphOutStream) && a->mSelector == kAudioStreamPropertyIsActive) {
+        if (size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        if (o == kInStream) {
+            const bool active = *(const UInt32 *)data != 0;
+            pthread_mutex_lock(&gLock);
+            const bool changed = atomic_exchange(&gInputActive, active) != active;
+            syncInput();
+            pthread_mutex_unlock(&gLock);
+            if (changed && gHost) gHost->PropertiesChanged(gHost, o, 1, a);
+        }
+        return 0;
+    }
     return kAudioHardwareUnknownPropertyError;
 }
 
@@ -555,7 +576,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             if (o == kHphOutStream) REPLY_STR("External Headphones");
             REPLY_STR("Microphone");
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
-        case kAudioStreamPropertyIsActive: REPLY(UInt32, 1);
+        case kAudioStreamPropertyIsActive: REPLY(UInt32, o == kInStream ? gInputActive : 1);
         case kAudioStreamPropertyDirection: REPLY(UInt32, o == kInStream);
         case kAudioStreamPropertyTerminalType:
             REPLY(UInt32, o == kInStream ? kAudioStreamTerminalTypeMicrophone :
@@ -654,7 +675,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     if (o == kDevice && gIoUsers && --gIoUsers == 0) {
         if (atomic_exchange(&gSpeakerOffset, UINT64_MAX) != UINT64_MAX)
             call(ShengAudioStopOutput);
-        if (atomic_exchange(&gInputStarted, false)) call(ShengAudioStopInput);
+        syncInput();
         setClock(PadAudioClkSpeaker, 0);
     } else if (o == kDpDevice && gDpIoUsers && --gDpIoUsers == 0) {
         call(PadAudioStopDpOutput);
@@ -744,7 +765,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     if (!info || !main) return 0;
     const uint64_t offset = o == kDevice ? gSpeakerOffset : 0;
     if (!gControl || offset == UINT64_MAX ||
-        (op == kAudioServerPlugInIOOperationReadInput && !gInputStarted)) {
+        (op == kAudioServerPlugInIOOperationReadInput && (!gInputActive || !gInputStarted))) {
         if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream)
             memset(main, 0, (size_t)frames * inChannels() * sizeof(Float32));
         return 0;

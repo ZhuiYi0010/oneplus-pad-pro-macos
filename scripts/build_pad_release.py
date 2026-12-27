@@ -87,6 +87,8 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
                     powerd=None, torch=None, rotated=None, audio_hal=None, video_service=None):
     addon = Path(addon)
     prebuilt.audit_prebuilt_tree(addon, kind="userland")
+    replaced = tuple(spec.BUNDLE_REL + "/" for spec, source in
+                     ((stage.audio, audio_hal), (stage.video, video_service)) if source)
     for source in addon.rglob("*"):
         name = source.relative_to(addon).as_posix()
         _audit_name(name)
@@ -94,7 +96,7 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             raise ComplianceError(f"NGPUADD2 插件路径过长 {name}")
         if source.is_symlink() or source.is_junction():
             raise ComplianceError(f"插件含链接 {name}")
-        if source.is_file():
+        if source.is_file() and not name.startswith(replaced):
             _copy(source, dest / "addon" / name)
     # Account setup is scoped to the new Data volume's seeded user.
     # Do not carry forward the legacy all-users launch daemon from an old addon.
@@ -152,7 +154,8 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             target.chmod(mode)
         validate({}, [], folder, required=True)
     (dest / "cdhashes.json").write_text(json.dumps(hashes) + "\n", encoding="utf-8")
-    prebuilt.require_board_userland(dest)
+    prebuilt.require_board_userland(dest, require_audio_hal=bool(audio_hal),
+                                    require_video_service=bool(video_service))
 
 
 REQUIRED_USERLAND_PACKAGES = (
@@ -230,11 +233,13 @@ def _extract_macho_cdhash(path: Path) -> str:
     raise ComplianceError(f"发布用户态归档中的 {path.name} 缺少 CodeDirectory")
 
 
-def _audit_userland_archive(archive_path, *, require_all_packages=False):
+def _audit_userland_archive(archive_path, *, require_all_packages=False,
+                            require_audio_hal=False, require_video_service=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
-        prebuilt.require_board_userland(dest)
+        prebuilt.require_board_userland(dest, require_audio_hal=require_audio_hal,
+                                        require_video_service=require_video_service)
         cdhashes_path = dest / "cdhashes.json"
         if not cdhashes_path.is_file():
             raise ComplianceError("发布用户态归档缺少 cdhashes.json")
@@ -279,7 +284,7 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
                 raise ComplianceError(f"发布用户态可选组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
 
 
-def verify_release(directory):
+def verify_release(directory, *, require_audio_hal=False, require_video_service=False):
     directory = Path(directory)
     allowed = {prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME, prebuilt.INSTALLER_NAME,
                *prebuilt.ARCHIVE_NAMES.values()}
@@ -302,6 +307,7 @@ def verify_release(directory):
     _audit_userland_archive(
         directory / manifest["archives"]["userland"]["filename"],
         require_all_packages=True,
+        require_audio_hal=require_audio_hal, require_video_service=require_video_service,
     )
     if has_installer:
         _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])
@@ -348,12 +354,14 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
         stages = {kind: work / kind for kind in ("boot", "kernel", "userland")}
         _stage_boot(stages["boot"], stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies)
         _stage_kernel(stages["kernel"], kernel, startup_json, unixnu_root)
-        if video_service:
-            from scripts.build_pad_video_service import require_iris_host
-            require_iris_host(stages["kernel"] / Path(kernel).name)
         _stage_userland(stages["userland"], userland_addon, cdhashes, boot_switch, companion, osk, wifi_service,
                         powerd=powerd, torch=torch, rotated=rotated, audio_hal=audio_hal,
                         video_service=video_service)
+        addon = stages["userland"] / "addon"
+        has_audio = (addon / stage.audio.BUNDLE_REL).is_dir()
+        has_video = (addon / stage.video.BUNDLE_REL).is_dir()
+        if has_video:
+            stage.video.require_iris_host(stages["kernel"] / Path(kernel).name)
         if host_tools:
             dest = stages["host_tools"] = work / "host_tools"
             for tool in Path(host_tools).iterdir():
@@ -367,7 +375,7 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
             if kind != "kernel":
                 prebuilt.audit_prebuilt_tree(folder, kind="kernel")
         prebuilt.pack_release(stages, output, version=version, installer_img=installer_img)
-    manifest = verify_release(output)
+    manifest = verify_release(output, require_audio_hal=has_audio, require_video_service=has_video)
     if publish:
         _publish(output, version, manifest)
     return manifest

@@ -66,11 +66,12 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 +++ b/kernel/VtHost.cpp	2026-12-11 10:49:48.310766939 +0900
 @@ -0,0 +1,1 @@
 +#include "PadIrisAccessUnit.h"
-@@ -703,6 +704,28 @@
+@@ -703,6 +704,29 @@
          }
          return true;
      }
 +    if (d.codec == cc("av01")) {
++        s->parameterSetsSize = 0;
 +        s->nalLength = 0;
 +        if (find(d.extensions, d.extensionsSize, cc("av1C"), ext) && ext.size >= 4) {
 +            s->tenBit = ((ext.body[2] >> 6) & 1u) != 0;
@@ -95,7 +96,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      return false;
  }
  
-@@ -1644,6 +1667,7 @@
+@@ -1644,6 +1668,7 @@
  
  bool hevcSession(const Session *s) { return s->codec == cc("hvc1") || s->codec == cc("hev1"); }
  bool vp9Session(const Session *s) { return s->codec == cc("vp09"); }
@@ -103,7 +104,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
  
  // The avcC or hvcC of the session's parameter sets.
  uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) {
-@@ -2454,22 +2478,34 @@
+@@ -2454,22 +2479,34 @@
      return offered != 0;
  }
  
@@ -142,7 +143,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
                  const int type = p->string(codecs[i][0]);
                  const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
                                       p->string("VTRating"), p->string("CMClassImplementationID")};
-@@ -2606,6 +2642,17 @@
+@@ -2606,6 +2643,17 @@
          }
          return true;
      }
@@ -160,7 +161,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      return false;
  }
  
-@@ -2631,13 +2678,14 @@
+@@ -2631,13 +2679,14 @@
  void replayInputs(Session *s) {
      for (unsigned i = 0; i < s->replayCount; ++i) {
          const Session::Saved &saved = s->replay[i];
@@ -180,7 +181,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      }
  }
  
-@@ -2732,9 +2780,10 @@
+@@ -2732,9 +2781,10 @@
      Param fds;
      ImageDescription d;
      if (!param(m, n, cc(",fds"), fds) || !imageDescription(fds.value, fds.size, d)) return -12902;
@@ -192,7 +193,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
      if (!parameterSets(s, d)) {
          trace("vt configuration refused: codec %08x extensions %u copied %u capacity %u",
-@@ -2760,7 +2809,8 @@
+@@ -2760,7 +2810,8 @@
      auto refuse = [s](int error) { closeDevice(s); return error; };
      registerSession(s);
      s->fast = true;
@@ -202,7 +203,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      if (!decodableSize(s, v4l2Fourcc)) { teardown(s); return -12910; }
      uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
      r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
-@@ -2838,6 +2888,11 @@
+@@ -2838,6 +2889,11 @@
          const uint8_t frameType = (b >> (2 - shift)) & 1u;
          return frameType == 0;
      }
@@ -214,7 +215,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      while (uint32_t(end - p) > s->nalLength) {
          uint32_t length = 0;
          for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-@@ -2930,36 +2985,19 @@
+@@ -2930,36 +2986,19 @@
      }
      if (!s->outputStreaming) return -12902;
 -    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
