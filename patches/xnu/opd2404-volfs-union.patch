@@ -10,12 +10,16 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
 index 0e23dd7..bb5a6d2 100644
 --- a/bsd/vfs/vfs_conf.c
 +++ b/bsd/vfs/vfs_conf.c
-@@ -103,6 +103,10 @@ extern  struct vfsops mockfs_vfsops;
+@@ -103,6 +103,14 @@ extern  struct vfsops mockfs_vfsops;
  extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
  #endif /* MOCKFS */
  
 +#if XNU_BOARD_OPD2404 && XNU_TARGET_OS_OSX && (!NULLFS || !CONFIG_VOLFS)
 +#error "OPD2404 macOS requires nullfs for App Translocation and config_volfs for /.vol"
++#endif
++
++#if XNU_BOARD_OPD2404 && XNU_TARGET_OS_OSX && XNU_OWNER_UNION_SYSTEMOS && !CONFIG_UNION_MOUNTS
++#error "OPD2404 SystemOS requires CONFIG_UNION_MOUNTS"
 +#endif
 +
  enum fs_type_num {

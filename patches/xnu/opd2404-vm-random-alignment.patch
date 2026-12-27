@@ -12,7 +12,7 @@ diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
 index a55d833..970c909 100644
 --- a/osfmk/vm/vm_map_store.c
 +++ b/osfmk/vm/vm_map_store.c
-@@ -1650,24 +1650,33 @@ vm_map_store_find_space_random(
+@@ -1650,24 +1650,34 @@ vm_map_store_find_space_random(
  	vm_map_t                map,
  	struct mach_vm_range    range,
  	vm_map_size_t           size,
@@ -24,7 +24,8 @@ index a55d833..970c909 100644
  
 -	if (size >= total_size) {
 +	/* Keep the caller's alignment, including the native map page mask. */
-+	if (os_add_overflow(range.min_address, mask, &first) ||
++	if ((mask & (mask + 1)) != 0 ||
++	    os_add_overflow(range.min_address, mask, &first) ||
 +	    os_add_overflow(mask, 1, &stride)) {
 +		return KERN_NO_SPACE;
 +	}
@@ -46,19 +47,21 @@ index a55d833..970c909 100644
 -		    (early_random() % (total_size - size)),
 -		    VM_MAP_PAGE_MASK(map));
 -
-+		/* Mach also accepts masks with non-contiguous bits. */
++		/* Guard against lower-bound underflow on masked addresses. */
 +		if (address < range.min_address) {
 +			continue;
 +		}
  		slot = vm_map_store_lookup(map, address);
  		if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
  			*rsv = vmsr_make(address, vms_slot_next_entry(map, slot));
-@@ -1693,7 +1702,7 @@ vm_map_store_find_space(
+@@ -1693,7 +1703,9 @@ vm_map_store_find_space(
  	mask |= VM_MAP_PAGE_MASK(map);
  
  	if (!map->disable_vmentry_reuse && vmk_flags.vmf_random_addr) {
 -		return vm_map_store_find_space_random(map, range, size, rsv);
-+		return vm_map_store_find_space_random(map, range, size, mask, rsv);
++		if (vm_map_store_find_space_random(map, range, size, mask, rsv) == KERN_SUCCESS) {
++			return KERN_SUCCESS;
++		}
  	}
  
  	if (vmk_flags.vmkf_last_free) {

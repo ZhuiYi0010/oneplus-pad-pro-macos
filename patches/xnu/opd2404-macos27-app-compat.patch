@@ -49,7 +49,7 @@ diff --git a/bsd/sys/persona.h b/bsd/sys/persona.h
 diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
 --- a/bsd/kern/sys_persona.c
 +++ b/bsd/kern/sys_persona.c
-@@ -396,6 +396,45 @@ kpersona_pidinfo_syscall(user_addr_t idp, user_addr_t infop)
+@@ -396,6 +396,46 @@ kpersona_pidinfo_syscall(user_addr_t idp, user_addr_t infop)
  	return error;
  }
  
@@ -60,7 +60,7 @@ diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
 +	audit_token_t token;
 +	proc_t proc;
 +	struct persona *persona;
-+	struct kpersona_info kinfo;
++	struct kpersona_info kinfo = {0};
 +
 +	error = copyin(idp, &token, sizeof(token));
 +	if (error) {
@@ -72,7 +72,8 @@ diff --git a/bsd/kern/sys_persona.c b/bsd/kern/sys_persona.c
 +		return ESRCH;
 +	}
 +
-+	if (!kauth_cred_issuser(kauth_cred_get()) && proc != current_proc()) {
++	if (!kauth_cred_issuser(kauth_cred_get()) && proc != current_proc() &&
++	    !IOTaskHasEntitlement(current_task(), PERSONA_MGMT_ENTITLEMENT)) {
 +		proc_rele(proc);
 +		return EPERM;
 +	}

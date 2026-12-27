@@ -80,6 +80,7 @@ class Darwin26PatchTests(unittest.TestCase):
     def test_translocation_and_volfs_union(self):
         src = postimage(VOLFS)
         self.assertIn("!NULLFS || !CONFIG_VOLFS", src)
+        self.assertIn("XNU_OWNER_UNION_SYSTEMOS && !CONFIG_UNION_MOUNTS", src)
         self.assertIn("error == ENOENT && (mp->mnt_flag & MNT_UNION)", src)
         self.assertIn("mp->mnt_vnodecovered != NULLVP", src)
         self.assertIn("lower != NULL && lower != mp", src)
@@ -89,11 +90,17 @@ class Darwin26PatchTests(unittest.TestCase):
     def test_random_placement_uses_native_mask_and_checked_bounds(self):
         src = postimage(VM)
         self.assertIn("mask |= VM_MAP_PAGE_MASK(map);", src)
-        self.assertIn("vm_map_store_find_space_random(map, range, size, mask, rsv)", src)
+        self.assertIn("(mask & (mask + 1)) != 0", src)
+        self.assertIn("if (vm_map_store_find_space_random(map, range, size, mask, rsv) == KERN_SUCCESS)", src)
         self.assertIn("os_add_overflow(range.min_address, mask, &first)", src)
         self.assertIn("size > range.max_address - first", src)
         self.assertIn("early_random() % slots", src)
         self.assertIn("address < range.min_address", src)
+
+    def test_persona_audit_token_zero_inits_and_checks_entitlement(self):
+        app = postimage(APP)
+        self.assertIn("struct kpersona_info kinfo = {0};", app)
+        self.assertIn("IOTaskHasEntitlement(current_task(), PERSONA_MGMT_ENTITLEMENT)", app)
 
 
 @unittest.skipUnless(os.environ.get("OPD2404_XNU_TREE"), "requires an applied XNU patch stack")
