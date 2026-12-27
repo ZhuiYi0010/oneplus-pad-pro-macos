@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
+from collections.abc import Callable
 from contextlib import suppress
+import errno
 import hashlib
 import json
+import mmap
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import plistlib
 import re
 import secrets
@@ -17,18 +21,23 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
+from types import SimpleNamespace
 import urllib.error
-import urllib.parse
 import urllib.request
 import zlib
 
 from . import apple_inputs, assemble, device_firmware, prebuilt, root_policy
-from .layout import BOARD, CFG
-from .state import file_sha256
+from .layout import BOARD
+from .state import file_sha256, work_lock
 
 DEFAULT_CACHE_DIR = Path("/private/var/db/opd2404-update")
 DEFAULT_GITHUB_REPO = "xin1104/oneplus-pad-pro-macos"
 BOOT_SWITCH_BIN = Path("/private/var/ngpu/bin/boot-switch")
+_DISKUTIL = "/usr/sbin/diskutil"
+_BOOT_NAMES = {"unixnupad", "unixnu-boot", "unixnu_boot", "opd2404 boot"}
+_OLD_PAYLOADS = tuple("kernel.macho." + kind for kind in ("adt", "gpuaddon", "trustcache", "vroot"))
+Progress = Callable[[int, str], None]
 
 # 从旧版已安装 ADT 无损继承的本机设备树属性（身份、内存布局与本机专有固件）
 _INHERITED_ROOT_PROPS = ("serial-number",)
@@ -67,15 +76,14 @@ def _extract_archive_compat(archive_path: Path, dest_root: Path, *, kind: str | 
         check=True,
     )
     for raw_line in listing.stdout.splitlines():
-        name = raw_line.strip().lstrip("./")
-        if not name or name.endswith("/"):
-            continue
+        name = raw_line.removeprefix("./").removesuffix("/")
         prebuilt.audit_member_name(name)
     dest_root.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["/usr/bin/tar", "-xf", str(archive_path), "-C", str(dest_root), "--no-same-owner"],
         check=True,
     )
+    prebuilt.audit_prebuilt_tree(dest_root, kind=kind)
 
 
 def parse_ngpuadd2_entries(addon_path: Path) -> dict[str, tuple[int, bytes]]:
@@ -100,6 +108,9 @@ def parse_ngpuadd2_entries(addon_path: Path) -> dict[str, tuple[int, bytes]]:
         if not raw_name.endswith(b"\0"):
             raise ValueError("旧版 kernel.macho.gpuaddon 条目路径缺少终止符")
         name = raw_name[:-1].decode("utf-8")
+        if (not name or name in entries or "\0" in name or "\\" in name or ":" in name
+                or any(p in ("", ".", "..") for p in name.split("/"))):
+            raise ValueError("旧版 kernel.macho.gpuaddon 条目路径无效或重复")
         pos += name_pad
         comp_pad = (comp_size + 7) & ~7
         if pos + comp_pad > total_size:
@@ -140,6 +151,9 @@ def inherit_adt_from_previous(template_adt_bytes: bytes, previous_adt_bytes: byt
         raise ValueError("旧版 kernel.macho.adt 结构损坏")
     if () not in prev_nodes or ("chosen",) not in prev_nodes:
         raise ValueError("旧版 kernel.macho.adt 缺少根节点或 /chosen 节点")
+    old_ecid = prev_nodes[("chosen",)][3].get("unique-chip-id")
+    if not old_ecid or old_ecid[1] != 8 or not any(previous_adt_bytes[old_ecid[0]:old_ecid[0] + 8]):
+        raise ValueError("旧版 ADT 缺少有效的 unique-chip-id，已中止在线升级")
 
     adt = bytearray(template_adt_bytes)
     new_nodes: dict = {}
@@ -177,12 +191,24 @@ def inherit_adt_from_previous(template_adt_bytes: bytes, previous_adt_bytes: byt
         raise ValueError("合并后的 kernel.macho.adt 结构校验失败")
     final_chosen = final_nodes[("chosen",)][3]
     ecid_meta = final_chosen.get("unique-chip-id")
-    if not ecid_meta or ecid_meta[1] != 8 or not any(adt[ecid_meta[0]:ecid_meta[0] + 8]):
-        raise ValueError("旧版 ADT 缺少有效的 unique-chip-id，已中止在线升级")
+    if (not ecid_meta or ecid_meta[1] != 8
+            or adt[ecid_meta[0]:ecid_meta[0] + 8] != previous_adt_bytes[old_ecid[0]:old_ecid[0] + 8]):
+        raise ValueError("合并后的 ADT 未保留本机 unique-chip-id")
     if "random-seed" in final_chosen and final_chosen["random-seed"][1] == 256:
         seed_off = final_chosen["random-seed"][0]
         adt[seed_off:seed_off + 256] = secrets.token_bytes(256)
     return bytes(adt)
+
+
+def _release_version(tag: str) -> str:
+    # 和原生检测端一致，禁止把任意 Git 标签传给下载器。
+    number = r"(?:0|[1-9][0-9]*)"
+    identifier = rf"(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    version = (rf"v?{number}\.{number}\.{number}(?:-{identifier}(?:\.{identifier})*)?"
+               rf"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+    if not isinstance(tag, str) or not re.fullmatch(version, tag):
+        raise ValueError("GitHub Release 版本号无效")
+    return tag.removeprefix("v")
 
 
 def resolve_latest_release_version(
@@ -197,75 +223,120 @@ def resolve_latest_release_version(
         "Accept": "application/vnd.github+json",
         "User-Agent": "oneplus-pad-pro-macos",
     }
-    latest_url = f"https://api.github.com/repos/{repo}/releases/latest"
-    try:
-        req = urllib.request.Request(latest_url, headers=headers)
-        with opener.open(req, timeout=timeout) as resp:
-            if resp.status == 200:
+    base = f"https://api.github.com/repos/{repo}/releases"
+    for suffix in ("/latest", "?per_page=10"):
+        latest = suffix == "/latest"
+        req = urllib.request.Request(base + suffix, headers=headers)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                if latest and resp.status == 404:
+                    continue
+                if resp.status != 200:
+                    raise ValueError(f"查询远端发布失败: HTTP {resp.status}")
                 data = json.loads(resp.read(1 << 20))
-                tag = data.get("tag_name") if isinstance(data, dict) else None
-                if isinstance(tag, str) and tag.strip():
-                    return prebuilt._version(tag.strip())
-    except urllib.error.HTTPError as err:
-        if err.code != 404:
+        except urllib.error.HTTPError as err:
+            if latest and err.code == 404:
+                err.close()
+                continue
             raise
-    list_url = f"https://api.github.com/repos/{repo}/releases?per_page=10"
-    req = urllib.request.Request(list_url, headers=headers)
-    with opener.open(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise ValueError(f"查询远端发布列表失败: HTTP {resp.status}")
-        items = json.loads(resp.read(1 << 20))
-    if not isinstance(items, list):
-        raise ValueError("远端发布列表格式无效")
-    for item in items:
-        if not isinstance(item, dict) or item.get("draft"):
-            continue
-        tag = item.get("tag_name")
-        if isinstance(tag, str) and tag.strip():
-            return prebuilt._version(tag.strip())
+        if not isinstance(data, dict if latest else list):
+            raise ValueError("远端发布格式无效")
+        for item in ([data] if latest else data):
+            if isinstance(item, dict) and item.get("draft", False) is False:
+                return _release_version(item.get("tag_name"))
+        break
     raise ValueError("未找到可用的远端发布版本")
+
+
+def _payload_dir(unixnu: Path, *, discovery: bool = False) -> Path | None:
+    """一次选择一整套载荷，避免混用不同版本的文件。"""
+    if unixnu.is_symlink() or unixnu.parent.is_symlink():
+        return None
+    required = _OLD_PAYLOADS[:1] if discovery else _OLD_PAYLOADS
+    for directory in (unixnu / "Payloads", unixnu):
+        if not directory.is_symlink() and all(
+            (directory / name).is_file() and not (directory / name).is_symlink() for name in required
+        ):
+            return directory
+    return None
+
+
+def _boot_priority(entry: dict) -> int:
+    labels = {str(entry.get(key, "")).strip().casefold() for key in (
+        "VolumeName", "MediaName", "DeviceName", "IORegistryEntryName", "Content",
+        "FilesystemName", "FilesystemType",
+    )}
+    labels.add(Path(entry.get("MountPoint") or "/").name.casefold())
+    if labels & _BOOT_NAMES:
+        return 0
+    if labels & {"efi", "dos_fat_32", "windows_fat_32", "ms-dos fat32", "fat32", "msdos"}:
+        return 1
+    return 2
+
+
+def _disk_info(dev: str) -> dict:
+    info = subprocess.run([_DISKUTIL, "info", "-plist", dev], capture_output=True, check=False)
+    if info.returncode or not info.stdout:
+        return {}
+    with suppress(plistlib.InvalidFileException, ValueError):
+        value = plistlib.loads(info.stdout)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _unmount(dev: str) -> None:
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([_DISKUTIL, "unmount", dev], capture_output=True, check=False)
 
 
 def locate_macos_esp_mount() -> tuple[Path, str | None, bool]:
     """在运行中的 macOS 中查找并按需挂载 unixnu-boot 分区，返回 (mount_path, device_id, mounted_by_us)。"""
     if sys.platform != "darwin":
         raise RuntimeError("自动定位 unixnu-boot 分区仅支持在 macOS 内运行，请使用 --esp-dir 指定目录")
-    out = subprocess.run(["/usr/sbin/diskutil", "list", "-plist"], capture_output=True, check=True).stdout
+    out = subprocess.run([_DISKUTIL, "list", "-plist"], capture_output=True, check=True).stdout
     listing = plistlib.loads(out)
-    candidates: list[str] = []
+    candidates = []
     for disk in listing.get("AllDisksAndPartitions", []):
-        for part in disk.get("Partitions", []):
-            dev = part.get("DeviceIdentifier")
-            vol = str(part.get("VolumeName") or "")
-            content = str(part.get("Content") or "")
-            if not dev:
+        # DirectUfsData 的 OPD2404 Boot 是整盘 FAT32，无分区表。
+        for entry in (disk, *(disk.get("Partitions") or [])):
+            dev = entry.get("DeviceIdentifier", "")
+            if not isinstance(dev, str) or not re.fullmatch(r"disk[0-9]+(?:s[0-9]+)*", dev):
                 continue
-            if vol.casefold() in ("unixnu-boot", "unixnu_boot", "unixnupad", "efi") or "DOS_FAT_32" in content or "EFI" in content:
-                candidates.append(dev)
-    for dev in candidates:
-        info_raw = subprocess.run(["/usr/sbin/diskutil", "info", "-plist", dev], capture_output=True, check=False).stdout
-        if not info_raw:
-            continue
-        info = plistlib.loads(info_raw)
-        mnt = info.get("MountPoint") or ""
-        mounted_by_us = False
-        if not mnt:
-            res = subprocess.run(["/usr/sbin/diskutil", "mount", dev], capture_output=True, check=False)
-            if res.returncode != 0:
+            priority = _boot_priority(entry)
+            info = None
+            if priority == 2:
+                if entry is not disk or entry.get("Partitions"):
+                    continue
+                # 有些整盘条目只有大小和 BSD 名，卷标只在 info 中。
+                info = _disk_info(dev)
+                priority = _boot_priority(info)
+            if priority < 2:
+                candidates.append((priority, dev, entry.get("MountPoint"), info))
+    for _, dev, mount, info in sorted(candidates, key=lambda item: item[0]):
+        mounted = False
+        try:
+            if not mount:
+                if info is None:
+                    info = _disk_info(dev)
+                if not info:
+                    continue
+                mount = info.get("MountPoint")
+            if not mount:
+                res = subprocess.run([_DISKUTIL, "mount", dev], capture_output=True, check=False)
+                if res.returncode:
+                    continue
+                mounted = True
+                mount = _disk_info(dev).get("MountPoint")
+            if not mount or not Path(mount).is_absolute():
                 continue
-            mounted_by_us = True
-            info_raw2 = subprocess.run(["/usr/sbin/diskutil", "info", "-plist", dev], capture_output=True, check=False).stdout
-            if not info_raw2:
-                continue
-            mnt = plistlib.loads(info_raw2).get("MountPoint") or ""
-        if not mnt:
-            continue
-        mnt_path = Path(mnt)
-        if (mnt_path / "EFI/UniXNU/Payloads/kernel.macho.adt").is_file():
-            return mnt_path, dev, mounted_by_us
-        if mounted_by_us:
-            subprocess.run(["/usr/sbin/diskutil", "unmount", dev], capture_output=True, check=False)
-    raise RuntimeError("未找到包含 EFI/UniXNU/Payloads/kernel.macho.adt 的 unixnu-boot 启动分区")
+            if _payload_dir(Path(mount) / "EFI/UniXNU", discovery=True):
+                owned, mounted = mounted, False  # 由调用者在升级结束时卸载
+                return Path(mount), dev, owned
+        finally:
+            if mounted:
+                _unmount(dev)
+    raise RuntimeError("未找到含 EFI/UniXNU/[Payloads/]kernel.macho.adt 的 unixnu-boot 启动分区")
 
 
 def ensure_decompressed_kernelcache(
@@ -306,8 +377,8 @@ def ensure_decompressed_kernelcache(
 
     ipsw_source = ipsw or BOARD["ipsw"]["url"]
     _log("  -> 正在按需提取 Apple KernelCache（仅下载单个内核缓存成员，不下载整包 IPSW）...")
-    fetcher = apple_inputs.IpswFetcher(ipsw_source, cache_dir=cache_dir, proxy=proxy)
-    raw_kc = fetcher.extract_member("KernelCache")
+    with apple_inputs.IpswFetcher(ipsw_source, cache_dir=cache_dir, proxy=proxy) as fetcher:
+        raw_kc = fetcher.extract_member("KernelCache")
     apple_inputs.decode_kernelcache(raw_kc.read_bytes(), cached_dec, expected_sha256=expected_sha)
     return cached_dec
 
@@ -362,6 +433,158 @@ def _stage_vendor_firmware_from_previous(
     device_firmware.require_wifi_firmware(vendor_addon_dir)
 
 
+def _verify_root_policy(policy: Path, kernel: Path) -> None:
+    """原生 Python 包无 cryptography 时仍须校验内核锚点和全部三个签名。"""
+    try:
+        root_policy.load(policy, check_tables=False, kernel=kernel)
+        return
+    except ValueError as exc:
+        if not isinstance(exc.__cause__, ImportError):
+            raise
+
+    headers = []
+    root_policy.inspect_bundle(policy.read_bytes(), signed_headers=headers)
+    owner = headers[0][120:152]
+    with kernel.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        pos = image.find(b"VROOTKEY")
+        while pos >= 0:
+            anchor = image[pos:pos + 8 + 384 + 3]
+            if len(anchor) == 395 and hashlib.sha256(anchor).digest() == owner:
+                break
+            pos = image.find(b"VROOTKEY", pos + 1)
+        else:
+            raise ValueError("目标内核缺少与根策略配套的公钥")
+    modulus = anchor[8:-3]
+    if not (modulus[0] & 128 and modulus[-1] & 1 and anchor[-3:] == b"\x01\x00\x01"):
+        raise ValueError("内核根策略公钥格式错误")
+    # 与 root_policy.verify_kernel 一致的 RSA-3072 / 65537 SubjectPublicKeyInfo。
+    prefix = bytes.fromhex("308201a2300d06092a864886f70d01010105000382018f003082018a0282018100")
+    der = prefix + modulus + b"\x02\x03\x01\x00\x01"
+    with tempfile.TemporaryDirectory(dir=kernel.parent) as tmp:
+        key, sig = Path(tmp) / "key.pem", Path(tmp) / "signature"
+        key.write_bytes(b"-----BEGIN PUBLIC KEY-----\n" + base64.encodebytes(der) + b"-----END PUBLIC KEY-----\n")
+        for header in headers:
+            sig.write_bytes(header[160:])
+            result = subprocess.run(
+                ["/usr/bin/openssl", "dgst", "-sha256", "-verify", key, "-signature", sig],
+                input=header[:160], capture_output=True, check=False,
+            )
+            if result.returncode:
+                raise ValueError("根策略签名与目标内核不匹配")
+
+
+def _swap_dirs(first: Path, second: Path) -> bool:
+    """在支持 RENAME_SWAP 的 macOS 文件系统中一次性交换两个目录。"""
+    import ctypes
+    swap = getattr(ctypes.CDLL(None, use_errno=True), "renamex_np", None)
+    if not swap:
+        return False
+    swap.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    if swap(os.fsencode(first), os.fsencode(second), 0x02) == 0:
+        return True
+    code = ctypes.get_errno()
+    if code in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL}:
+        return False
+    raise OSError(code, os.strerror(code))
+
+
+def _publish_boot(candidate: Path, current: Path) -> None:
+    """同卷提交，只轮转 UniXNU，不删除 PREV 中其他备份或复制另一份大内核。"""
+    previous = current.parent / "PREV/UniXNU"
+    if (previous.parent.is_symlink() or previous.is_symlink()
+            or (previous.exists() and not previous.is_dir())):
+        raise ValueError("EFI/PREV 备份路径无效")
+    previous.parent.mkdir(exist_ok=True)
+    retired = previous.with_name(".retired-" + secrets.token_hex(8))
+    if previous.exists():
+        previous.replace(retired)
+    try:
+        # 交换成功即同时发布新版和备份。FAT 不支持交换时，先将完整旧树
+        # 移至固件可启动的 PREV，再用同卷 rename 提交已校验的候选目录。
+        swapped = False
+        if sys.platform == "darwin":
+            candidate.replace(previous)
+            try:
+                swapped = _swap_dirs(previous, current)
+            finally:
+                if not swapped:
+                    previous.replace(candidate)
+        if not swapped:
+            current.replace(previous)
+            try:
+                candidate.replace(current)
+            except BaseException:
+                if not current.exists():
+                    previous.replace(current)
+                raise
+    except BaseException:
+        if retired.exists() and not previous.exists():
+            retired.replace(previous)
+        raise
+    if retired.exists():
+        shutil.rmtree(retired, ignore_errors=True)
+
+
+def _stage_boot(esp: Path, stage: Path, config: str, progress: Progress) -> None:
+    efi = esp / "EFI"
+    current = efi / "UniXNU"
+    if efi.is_symlink() or current.is_symlink() or any(p.is_symlink() for p in current.rglob("*")):
+        raise ValueError("旧 EFI 树包含链接")
+    paths = {entry.get("path", "Payloads/kernel.macho") for entry in tomllib.loads(config)["entry"]
+             if entry.get("type") == "xnu"}
+    if paths not in ({"Payloads/kernel.macho"}, {"kernel.macho"}):
+        raise ValueError("新版 XNU 引导入口的载荷路径无效或不一致")
+    files = {
+        "kernel.macho": stage / "kernel.macho",
+        "kernel.macho.adt": stage / "board.adt",
+        "kernel.macho.gpuaddon": stage / "addon.bin",
+        "kernel.macho.trustcache": stage / "trustcache",
+        "kernel.macho.vroot": stage / "root.vroot",
+    }
+    # build_boot_fat_tree 在 stage_dir.parent 创建临时目录，不能直接传挂载点。
+    with tempfile.TemporaryDirectory(prefix=".ota-", dir=efi) as tmp:
+        candidate = assemble.build_boot_fat_tree(
+            Path(tmp) / "next", kernel_path=files["kernel.macho"], adt_path=files["kernel.macho.adt"],
+            addon_path=files["kernel.macho.gpuaddon"], trustcache_path=files["kernel.macho.trustcache"],
+            vroot_path=files["kernel.macho.vroot"], unixnu_toml_text=config,
+        )
+        if (current / "Resources").is_dir():
+            shutil.copytree(current / "Resources", candidate / "Resources", copy_function=shutil.copyfile)
+        if (candidate / "unixnu.toml").read_bytes() != config.encode():
+            raise ValueError("启动配置回读不一致")
+        if paths == {"kernel.macho"}:
+            for name in files:
+                (candidate / "Payloads" / name).replace(candidate / name)
+            (candidate / "Payloads").rmdir()
+        destination = candidate if paths == {"kernel.macho"} else candidate / "Payloads"
+        for name, source in files.items():
+            if not source.stat().st_size or file_sha256(destination / name) != file_sha256(source):
+                raise ValueError(f"启动载荷回读不一致: {name}")
+
+        # 固件的 PAD_DARWIN_PREV_KERNEL 固定指向 PREV/UniXNU/Payloads。
+        # 仅旧版平铺且有完整旧内核时，额外准备该入口，保留所有原始路径。
+        compat = Path(tmp) / "fallback"
+        old_payloads = current / "Payloads"
+        flat = (not old_payloads.exists() and (current / "kernel.macho").is_file())
+        if flat:
+            compat.mkdir()
+            for name in files:
+                shutil.copyfile(current / name, compat / name)
+                if file_sha256(compat / name) != file_sha256(current / name):
+                    raise ValueError(f"旧版回退载荷回读不一致: {name}")
+        if sys.platform == "darwin":
+            os.sync()
+        progress(96, "switch")
+        if flat:
+            compat.replace(old_payloads)
+        try:
+            _publish_boot(candidate, current)
+        except BaseException:
+            if flat and candidate.exists() and old_payloads.is_dir():
+                old_payloads.replace(compat)
+            raise
+
+
 def perform_online_update(
     *,
     release_dir: Path | None = None,
@@ -374,9 +597,12 @@ def perform_online_update(
     proxy: str | None = None,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     dry_run: bool = False,
+    progress_cb: Progress | None = None,
 ) -> dict:
     """执行免退回 Android 的 macOS 在线无损升级：备份 EFI/PREV 后原子替换 EFI/UniXNU。"""
-    cache_root = Path(cache_dir)
+    progress = progress_cb or (lambda percent, stage: None)
+    progress(1, "release")
+    cache_root = Path(cache_dir).resolve()
     cache_root.mkdir(parents=True, exist_ok=True)
 
     # 1. 获取并严格校验发布包（本地目录或在线 GitHub Release）
@@ -388,23 +614,37 @@ def perform_online_update(
         if missing:
             raise ValueError("发布包缺少必需归档: " + ", ".join(sorted(missing)))
     else:
-        target_version = prebuilt._version(version) if version else resolve_latest_release_version(proxy=proxy)
+        target_version = _release_version(version) if version else resolve_latest_release_version(proxy=proxy)
         rel_path = cache_root / f"release-v{target_version}"
         manifest = None
         if not dry_run:
             _log(f"[1/5] 正在下载并校验 v{target_version} 发布包...")
+            progress(4, "download")
+            names = [prebuilt.ARCHIVE_NAMES[k] for k in ("boot", "kernel", "userland")]
+            reported = 4
+
+            def download_progress(name, done, size):
+                nonlocal reported
+                if name in names and size:
+                    percent = 4 + 10 * names.index(name) + min(10, 10 * done // size)
+                    if percent > reported:
+                        progress(percent, "download")
+                        reported = percent
+
             manifest = prebuilt.download_release(
                 rel_path,
                 version=target_version,
                 release_base=release_base,
                 assets=["boot", "kernel", "userland"],
                 proxy=proxy,
+                progress_cb=download_progress,
             )
             missing = {"boot", "kernel", "userland"} - set(manifest.get("archives", {}).keys())
             if missing:
                 raise ValueError("发布包缺少必需归档: " + ", ".join(sorted(missing)))
 
     # 2. 定位并挂载当前 macOS 正在使用的 unixnu-boot (ESP)
+    progress(36, "esp")
     mounted_dev: str | None = None
     mounted_by_us = False
     if esp_dir is not None:
@@ -413,14 +653,12 @@ def perform_online_update(
         _log("[2/5] 正在定位当前 unixnu-boot 启动分区...")
         esp_root, mounted_dev, mounted_by_us = locate_macos_esp_mount()
 
-    prev_unixnu = esp_root / "EFI/UniXNU"
-    prev_payloads = prev_unixnu / "Payloads"
-    for req in ("kernel.macho.adt", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
-        if not (prev_payloads / req).is_file():
-            raise ValueError(f"当前启动分区缺少 {req}，无法安全执行在线升级")
-
     try:
+        prev_payloads = _payload_dir(esp_root / "EFI/UniXNU")
+        if prev_payloads is None:
+            raise ValueError("当前启动分区缺少完整的 ADT、gpuaddon、trustcache 或 vroot 载荷")
         if dry_run:
+            progress(100, "dry_run")
             return {
                 "ok": True,
                 "dry_run": True,
@@ -430,6 +668,7 @@ def perform_online_update(
             }
 
         # 3. 准备明文 KernelCache 并在隔离临时目录解包新版本归档
+        progress(40, "kernelcache")
         kc_file = ensure_decompressed_kernelcache(
             cache_root,
             explicit_path=kernelcache_path,
@@ -440,7 +679,8 @@ def perform_online_update(
         with tempfile.TemporaryDirectory(prefix="opd2404-online-upd-", dir=cache_root) as tmp_str:
             stage = Path(tmp_str)
             _log("[3/5] 正在校验并解压新版引导、内核与用户态组件...")
-            for kind in ("boot", "kernel", "userland"):
+            for idx, kind in enumerate(("boot", "kernel", "userland")):
+                progress(52 + 5 * idx, "verify_" + kind)
                 entry = manifest["archives"][kind]
                 arc_file = rel_path / entry["filename"]
                 if file_sha256(arc_file) != entry["sha256"]:
@@ -455,32 +695,11 @@ def perform_online_update(
 
             # 4. 预链接新版内核 + 继承旧 ADT / 固件 / Apple 基础 TrustCache / vroot
             _log("[4/5] 正在本地预链接新版内核并组装本机驱动插件...")
-            kit, roots, native = assemble.validate_prelink_inputs(stage)
-            spec = BOARD["kernel"]["prelink"]
-            tree = stage / "prelink"
-            script_path = tree / spec["tool"]
-            script_path.parent.mkdir(parents=True)
-            shutil.copyfile(apple_inputs.ROOT / spec["tool"], script_path)
-            shutil.copytree(kit, tree / "kits/XnuPrelink")
-            record = tree / "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json"
-            record.parent.mkdir(parents=True)
-            shutil.copyfile(stage / "kernel/startup.o.json", record)
-            cmd = [
-                sys.executable,
-                str(script_path),
-                "--kernel", str(native),
-                "--prelinked", str(kc_file),
-                "--slide=0",
-                "--page-size", str(BOARD["arch"]["page_size"]),
-                "--early-security-init", spec["early_security_init"],
-            ]
-            for root_name in roots:
-                cmd.extend(["--root", root_name])
-            subprocess.run([*cmd, "--output", str(stage / "kernel.macho")], check=True, cwd=tree)
-            if not (stage / "kernel.macho").is_file():
-                raise ValueError("内核预链接未产出 kernel.macho")
+            progress(68, "prelink")
+            assemble._prelink(SimpleNamespace(inputs={"KernelCache": kc_file}), stage)
 
             # 合并旧版 ADT 中的本机唯一身份与硬件专有固件
+            progress(78, "inherit")
             merged_adt = inherit_adt_from_previous(
                 (stage / "boot/kernel.macho.adt").read_bytes(),
                 (prev_payloads / "kernel.macho.adt").read_bytes(),
@@ -489,7 +708,7 @@ def perform_online_update(
 
             # 校验保留的 vroot 策略与新预链接内核兼容
             prev_vroot = prev_payloads / "kernel.macho.vroot"
-            root_policy.load(prev_vroot, check_tables=False, kernel=stage / "kernel.macho")
+            _verify_root_policy(prev_vroot, stage / "kernel.macho")
             shutil.copyfile(prev_vroot, stage / "root.vroot")
 
             # 从旧 gpuaddon 提取本机 firmware/（按需融合新版上游 WCN7850 固件）
@@ -506,28 +725,22 @@ def perform_online_update(
                 mod_file = stage / f"base-tc-{idx}.bin"
                 mod_file.write_bytes(base_mods[idx])
                 tc_inputs[key] = mod_file
+            progress(84, "compose")
             assemble._compose_components(tc_inputs, stage, install_id="-")
 
             # 5. 原子备份当前 EFI/UniXNU 至 EFI/PREV/UniXNU，并原子提交新版 EFI/UniXNU
             _log("[5/5] 正在备份旧版引导至 EFI/PREV 并原子写入新版本...")
-            assemble.build_boot_fat_tree(
-                esp_root,
-                kernel_path=stage / "kernel.macho",
-                adt_path=stage / "board.adt",
-                addon_path=stage / "addon.bin",
-                trustcache_path=stage / "trustcache",
-                vroot_path=stage / "root.vroot",
-                unixnu_toml_text=unixnu_toml_text,
-                previous_efi_dir=prev_unixnu,
-            )
+            progress(90, "backup")
+            _stage_boot(esp_root, stage, unixnu_toml_text, progress)
 
             if sys.platform == "darwin":
                 with suppress(OSError, subprocess.SubprocessError):
                     subprocess.run(["/bin/sync"], check=False)
-                if BOOT_SWITCH_BIN.is_file():
+                if mounted_dev and BOOT_SWITCH_BIN.is_file():
                     with suppress(OSError, subprocess.SubprocessError):
                         subprocess.run([str(BOOT_SWITCH_BIN), "clear-attempts"], check=False)
 
+        progress(100, "complete")
         _log(f"在线升级至 v{target_version} 已完成！旧版本已备份到 EFI/PREV，重启后即生效。")
         return {
             "ok": True,
@@ -538,11 +751,10 @@ def perform_online_update(
         }
     finally:
         if mounted_by_us and mounted_dev:
-            with suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(["/usr/sbin/diskutil", "unmount", mounted_dev], capture_output=True, check=False)
+            _unmount(mounted_dev)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None) -> int:
     ap = argparse.ArgumentParser(description="一加平板 Pro macOS 免退回 Android 在线无损升级工具")
     ap.add_argument("--version", help="目标版本号（省略则自动查询最新 GitHub Release）")
     ap.add_argument("--release-dir", type=Path, help="使用已下载并校验的本地发布目录")
@@ -565,18 +777,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
-        perform_online_update(
-            release_dir=args.release_dir,
-            version=args.version,
-            release_base=args.release_base,
-            esp_dir=args.esp_dir,
-            kernelcache_path=args.kernelcache,
-            upstream_wifi_dir=args.upstream_wifi_dir,
-            ipsw=args.ipsw,
-            proxy=args.proxy,
-            cache_dir=args.cache_dir,
-            dry_run=args.dry_run,
-        )
+        with work_lock(args.cache_dir):
+            perform_online_update(
+                release_dir=args.release_dir,
+                version=args.version,
+                release_base=args.release_base,
+                esp_dir=args.esp_dir,
+                kernelcache_path=args.kernelcache,
+                upstream_wifi_dir=args.upstream_wifi_dir,
+                ipsw=args.ipsw,
+                proxy=args.proxy,
+                cache_dir=args.cache_dir,
+                dry_run=args.dry_run,
+                progress_cb=progress_cb,
+            )
     except Exception as exc:
         print(f"在线升级失败: {exc}", file=sys.stderr)
         return 1

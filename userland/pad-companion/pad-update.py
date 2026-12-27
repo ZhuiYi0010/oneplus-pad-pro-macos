@@ -4,11 +4,21 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import sys
 import tempfile
 import zipfile
+
+
+def _run(root: Path) -> int:
+    sys.path.insert(0, str(root))
+    from installer.macos_online_update import main
+
+    def progress(percent: int, stage: str) -> None:
+        # stdout 行协议与本地化日志分离，供原生调用者逐行消费。
+        print(f"PROGRESS {percent} {stage}", flush=True)
+
+    return main(sys.argv[1:], progress_cb=progress)
 
 
 def _bootstrap_and_run() -> int:
@@ -20,15 +30,9 @@ def _bootstrap_and_run() -> int:
         with tempfile.TemporaryDirectory(prefix="opd2404-pad-update-") as tmp:
             with zipfile.ZipFile(archive, "r") as zf:
                 zf.extractall(tmp)
-            sys.path.insert(0, tmp)
-            from installer.macos_online_update import main
-            return main(sys.argv[1:])
+            return _run(Path(tmp))
 
-    repo_root = here.parents[2]
-    if str(repo_root) not in sys.path:
-        sys.path.insert(0, str(repo_root))
-    from installer.macos_online_update import main
-    return main(sys.argv[1:])
+    return _run(here.parents[2])
 
 
 if __name__ == "__main__":
