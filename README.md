@@ -162,7 +162,7 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 
 后续升级新版内核、驱动与用户态组件**无需退回 Android**，全程自动将旧版正常引导备份至 `EFI/PREV/` 并保留全部 macOS / Android 个人数据：
 
-- **平板 macOS 内一键在线升级（免电脑）**：联网状态下点击右上角状态栏 `PadCompanion` → **“检查项目更新…”** → 发现新版后点击 **“立即在线升级…”**（或在终端执行 `sudo /usr/bin/python3 /private/var/ngpu/bin/pad-update --upgrade`），校验完成后重启即生效。
+- **平板 macOS 内一键在线升级（免电脑）**：联网状态下点击右上角状态栏 `PadCompanion` → **“检查 GitHub 更新…”** → 发现最新正式版后点击 **“立即在线升级…”**，自动按需缓存官方签名 Python 运行时、本地预链接组装并备份 `EFI/PREV`，完成后重启即生效。
 - **电脑端直接向运行中的 macOS 平板推送更新**：在 macOS“系统设置 → 通用 → 共享”打开“远程登录”后，电脑直接运行：
   ```sh
   # macOS / Linux（Windows 可使用 pwsh -File scripts\win_install.ps1 -Action upgrade -MacosHost <平板IP>）

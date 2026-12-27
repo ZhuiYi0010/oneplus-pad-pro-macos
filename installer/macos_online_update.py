@@ -217,7 +217,7 @@ def resolve_latest_release_version(
     proxy: str | None = None,
     timeout: int = 15,
 ) -> str:
-    """查询 GitHub Releases 最新可用版本号（正式版优先，无正式版时回退最新非草稿预览版）。"""
+    """查询 GitHub Releases 最新正式版版本号（严格忽略草稿与任何 prerelease/beta 预览版）。"""
     opener = apple_inputs.build_url_opener(proxy)
     headers = {
         "Accept": "application/vnd.github+json",
@@ -242,8 +242,17 @@ def resolve_latest_release_version(
         if not isinstance(data, dict if latest else list):
             raise ValueError("远端发布格式无效")
         for item in ([data] if latest else data):
-            if isinstance(item, dict) and item.get("draft", False) is False:
-                return _release_version(item.get("tag_name"))
+            if not isinstance(item, dict):
+                continue
+            if item.get("draft", False) is not False or item.get("prerelease", False) is not False:
+                continue
+            try:
+                ver = _release_version(item.get("tag_name"))
+            except ValueError:
+                continue
+            if "-" in ver.split("+", 1)[0]:
+                continue
+            return ver
         break
     raise ValueError("未找到可用的远端发布版本")
 

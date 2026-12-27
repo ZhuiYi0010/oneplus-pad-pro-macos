@@ -125,10 +125,12 @@ class ReleaseTests(unittest.TestCase):
         opener.open.side_effect = [
             urllib.error.HTTPError("latest", 404, "missing", {}, None),
             self.reply([{"draft": True, "tag_name": "v9.9.9"},
-                        {"draft": False, "tag_name": "v0.6.61-rc.10+arm64"},
-                        {"draft": False, "tag_name": "0.6.60"}]),
+                        {"draft": False, "prerelease": True, "tag_name": "v0.6.62"},
+                        {"draft": False, "prerelease": False, "tag_name": "v0.6.61-rc.10+arm64"},
+                        {"draft": False, "prerelease": False, "tag_name": "v0.6.61-beta.1"},
+                        {"draft": False, "prerelease": False, "tag_name": "0.6.60"}]),
         ]
-        self.assertEqual(ota.resolve_latest_release_version(proxy="http://localhost:7890"), "0.6.61-rc.10+arm64")
+        self.assertEqual(ota.resolve_latest_release_version(proxy="http://localhost:7890"), "0.6.60")
         build.assert_called_once_with("http://localhost:7890")
         base = "https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases"
         self.assertEqual([c.args[0].full_url for c in opener.open.call_args_list],
@@ -140,11 +142,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(opener.open.call_count, 1)
 
     def test_latest_valid_and_invalid_tags(self):
-        for tag in ("v0.6.60", "0.6.61", "v1.2.3-rc.1+build.01", "0.6", "v1.2.03",
+        for tag in ("v0.6.60", "0.6.61", "v1.2.3-rc.1+build.01", "v1.2.3-beta.1", "0.6", "v1.2.03",
                     "1.2.3-01", "1.0.0-rc..1", "v1.2.3\n", "1.2.3+bad/path", None):
             with self.subTest(tag=tag), patch.object(ota.apple_inputs, "build_url_opener") as build:
                 build.return_value.open.return_value = self.reply({"tag_name": tag})
-                if tag in ("v0.6.60", "0.6.61", "v1.2.3-rc.1+build.01"):
+                if tag in ("v0.6.60", "0.6.61"):
                     self.assertEqual(ota.resolve_latest_release_version(), tag.removeprefix("v"))
                 else:
                     with self.assertRaises(ValueError):
@@ -229,6 +231,7 @@ class OnlineUpdateTests(unittest.TestCase):
         self.assertTrue((self.current / "new").is_file())
         self.assertTrue((self.previous / "old").is_file())
 
+    @unittest.skipUnless(Path("/usr/bin/openssl").is_file(), "需要 /usr/bin/openssl")
     def test_no_python_crypto_still_rejects_invalid_policy(self):
         kernel, policy = self.base / "kernel", self.base / "policy"
         kernel.write_bytes(wifi_kernel() + make_policy_anchor())
@@ -347,8 +350,9 @@ class OnlineUpdateTests(unittest.TestCase):
             self.addCleanup(server.shutdown)
             pos = command.index("--release-dir")
             command[pos:pos + 2] = ["--release-base", f"http://127.0.0.1:{server.server_port}", "--version", "v0.6.61"]
-        result = subprocess.run(command, cwd=self.base, capture_output=True, text=True, timeout=45,
-                                env={**os.environ, "no_proxy": "127.0.0.1"})
+        result = subprocess.run(command, cwd=self.base, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=45,
+                                env={**os.environ, "no_proxy": "127.0.0.1", "PYTHONIOENCODING": "utf-8"})
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         events = [line.split() for line in result.stdout.splitlines() if line.startswith("PROGRESS ")]
         numbers = [int(p) for _, p, _ in events]
@@ -388,7 +392,9 @@ class OnlineUpdateTests(unittest.TestCase):
     def test_tampered_archive_never_commits(self):
         command = self._release_and_zipapp()
         (self.base / "release" / prebuilt.ARCHIVE_NAMES["boot"]).write_bytes(b"corrupt")
-        result = subprocess.run(command, cwd=self.base, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(command, cwd=self.base, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=30,
+                                env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SHA-256", result.stderr)
         self.assertNotIn("PROGRESS 100", result.stdout)

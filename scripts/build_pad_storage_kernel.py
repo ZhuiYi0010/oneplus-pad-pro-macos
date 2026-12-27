@@ -120,6 +120,15 @@ def main():
         "com.apple.driver.usb.cdc.acm",
         "com.apple.driver.usb.serial",
         "com.apple.iokit.IOVideoFamily",
+        # 游戏手柄、蓝牙多点手势、WebDAV/AutoFS 与 L2TP/PPPoE（与 installer/assemble.py 保持一致）
+        "com.apple.iokit.IOGameControllerFamily",
+        "com.apple.driver.AppleGameControllerPersonality",
+        "com.apple.driver.AppleBluetoothMultitouch",
+        "com.apple.driver.AppleActuatorDriver",
+        "com.apple.filesystems.webdav",
+        "com.apple.filesystems.autofs",
+        "com.apple.nke.l2tp",
+        "com.apple.nke.pppoe",
     ):
         if extra_root not in roots:
             roots.append(extra_root)

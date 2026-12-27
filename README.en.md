@@ -162,7 +162,7 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 
 Updating the kernel, drivers, and userspace components **does not require booting back into Android**; every upgrade automatically backs up the previous working boot slot to `EFI/PREV/` and preserves all macOS and Android user data:
 
-- **One-click in-macOS live upgrade (no computer needed)**: While online, click `PadCompanion` in the menu bar → **Check for Updates…** → **Upgrade Now…** (or run `sudo /usr/bin/python3 /private/var/ngpu/bin/pad-update --upgrade` in Terminal), then restart.
+- **One-click in-macOS live upgrade (no computer needed)**: While online, click `PadCompanion` in the menu bar → **Check GitHub Updates…** → **Upgrade Now…** when a new stable release is available; it automatically bootstraps the signed Python runtime on demand, prelinks locally, backs up `EFI/PREV/`, and takes effect after restart.
 - **Direct push from a computer to running macOS**: Enable **Remote Login** in macOS (**System Settings → General → Sharing**), then run on your computer:
   ```sh
   # macOS / Linux (on Windows: pwsh -File scripts\win_install.ps1 -Action upgrade -MacosHost <TABLET_IP>)

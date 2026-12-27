@@ -429,14 +429,13 @@ BOARD_PRELINK_EXTRA_ROOTS = (
     "com.apple.driver.usb.cdc.acm",
     "com.apple.driver.usb.serial",
     "com.apple.iokit.IOVideoFamily",
-    # 游戏手柄、Apple 蓝牙妙控鼠板多点手势、访达网络文件系统（WebDAV/NFS/SMB/AutoFS）与 L2TP/PPPoE VPN 原生驱动
+    # 游戏手柄、Apple 蓝牙妙控鼠板多点手势、访达网络文件系统（WebDAV/SMB/AutoFS）与 L2TP/PPPoE VPN 原生驱动
     "com.apple.iokit.IOGameControllerFamily",
     "com.apple.driver.AppleGameControllerPersonality",
     "com.apple.driver.AppleBluetoothMultitouch",
     "com.apple.driver.AppleMultitouchDriver",
     "com.apple.driver.AppleActuatorDriver",
     "com.apple.filesystems.webdav",
-    "com.apple.filesystems.nfs",
     "com.apple.filesystems.autofs",
     "com.apple.filesystems.smbfs",
     "com.apple.nke.l2tp",

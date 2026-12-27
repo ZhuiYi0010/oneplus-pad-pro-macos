@@ -141,16 +141,18 @@ int main(int argc, const char **argv) {
 }
 ''', flags=flags, libs=libs, objc=True)
         (self.root / "list").write_text('[{"draft":true,"tag_name":"v5.0.0"},'
-                                        '{"draft":false,"tag_name":"v0.6.61-rc.2"},'
-                                        '{"tag_name":"v0.6.60"}]\n200')
+                                        '{"draft":false,"prerelease":true,"tag_name":"v0.6.62"},'
+                                        '{"draft":false,"prerelease":false,"tag_name":"v0.6.61-rc.2"},'
+                                        '{"draft":false,"prerelease":false,"tag_name":"v0.6.61"}]\n200')
         for data, error, version, update in [
             ('{"tag_name":"v0.6.61","html_url":"file:///tmp"}\n200', "", "0.6.61", 1),
             ('{"tag_name":"0.6.60+build.2"}\n200', "", "0.6.60+build.2", 0),
-            ('{"tag_name":"0.6.60-rc.1"}\n200', "", "0.6.60-rc.1", 0),
-            ('{}\n404', "", "0.6.61-rc.2", 1),
+            ('{"tag_name":"0.6.60-rc.1"}\n200', "no_release", "", 0),
+            ('{"prerelease":true,"tag_name":"v0.6.61"}\n200', "no_release", "", 0),
+            ('{}\n404', "", "0.6.61", 1),
             ('{}\n403', "http_403", "", 0),
-            ('{"tag_name":"v01.2.3"}\n200', "invalid_version", "", 0),
-            ('{"tag_name":"1.0.0\\u0000bad"}\n200', "invalid_version", "", 0),
+            ('{"tag_name":"v01.2.3"}\n200', "no_release", "", 0),
+            ('{"tag_name":"1.0.0\\u0000bad"}\n200', "no_release", "", 0),
             ('{"draft":true,"tag_name":"2.0.0"}\n200', "no_release", "", 0),
             ('[]\n200', "invalid_response", "", 0),
             ('garbage\n200', "invalid_response", "", 0),

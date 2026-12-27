@@ -77,13 +77,13 @@ class PrelinkRootsAndMacosSeedTests(unittest.TestCase):
             "com.apple.driver.AppleMultitouchDriver",
             "com.apple.driver.AppleActuatorDriver",
             "com.apple.filesystems.webdav",
-            "com.apple.filesystems.nfs",
             "com.apple.filesystems.autofs",
             "com.apple.filesystems.smbfs",
             "com.apple.nke.l2tp",
             "com.apple.nke.pppoe",
         ):
             self.assertIn(required, roots)
+        self.assertNotIn("com.apple.filesystems.nfs", roots)
 
     def test_macos_seed_securetoken_immutable_migration_hostname_and_companion(self):
         entries_a = {

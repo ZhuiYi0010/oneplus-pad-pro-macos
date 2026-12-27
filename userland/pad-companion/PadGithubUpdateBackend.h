@@ -446,7 +446,13 @@ static inline NSDictionary *PadGithubParseRelease(NSString *current, NSData *jso
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         id draft = [item objectForKey:@"draft"];
         if (draft && (![draft isKindOfClass:[NSNumber class]] || [draft boolValue])) continue;
-        return padGhResult(current, [item objectForKey:@"tag_name"], nil);
+        id prerelease = [item objectForKey:@"prerelease"];
+        if (prerelease && (![prerelease isKindOfClass:[NSNumber class]] || [prerelease boolValue])) continue;
+        NSString *tag = [item objectForKey:@"tag_name"];
+        PadGhPart core[3];
+        const char *pre = NULL;
+        if (!padGhString(tag) || !padGhVersion(tag.UTF8String, core, &pre) || pre != NULL) continue;
+        return padGhResult(current, tag, nil);
     }
     return padGhResult(current, nil, @"no_release");
 }
