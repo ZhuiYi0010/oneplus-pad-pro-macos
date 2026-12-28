@@ -138,9 +138,11 @@ int main() {
         glink = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
         off_branch = glink[glink.index("if (!enabled) {"):glink.index("++s->attachPolls;")]
         self.assertIn("opd2404_sc8547_eval_policy(socPct, tempDeciOff, 1u, vbusMvOff, ibusMaOff)", off_branch)
-        self.assertIn("if (!limitAllowOff)", off_branch)
-        self.assertIn("enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);", off_branch)
-        self.assertIn("else if (s->weSuspendedCharger)", off_branch)
+        # 温度异常或达到充电上限均须停充，恢复命令只能位于另一分支。
+        stop, resume = off_branch.split("else if (s->weSuspendedCharger)", 1)
+        stop = stop.split("if (!tempOkOff || !limitAllowOff)", 1)[1]
+        self.assertIn("enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);", stop)
+        self.assertIn("enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 1u);", resume)
 
 
 if __name__ == "__main__":
