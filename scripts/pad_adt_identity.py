@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Inject the bound OPD2404 hardware serial into the ADT root node.
-
-AppleARMPlatform / macOS 27.3 reads root-node ``serial-number`` as a
-NUL-terminated ASCII C-string and publishes it as IOPlatformSerialNumber.
-We derive that string strictly from the local tablet's genuine hardware serial
-(e.g. "OPD" + uppercase hardware serial), never fabricating an Apple factory serial.
-"""
+"""Stage the OPD2404 ADT using the same ECID-based identity as install and OTA."""
 import json
 import re
 import struct
@@ -13,8 +7,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
-from pad_device_identity import resolve_serial
+sys.path.insert(0, str(ROOT))
+from installer.assemble import APPLE_BASE32, apply_board_identity, derive_device_identity
+from scripts.pad_device_identity import resolve_serial
 
 
 def bound_board_serial(device_path=None):
@@ -25,14 +20,14 @@ def bound_board_serial(device_path=None):
         raw_val = resolve_serial("adb", autodetect=False)
     if not raw_val:
         raise ValueError("No local tablet serial configured; run scripts/detect_pad_device.py --save or set OPD2404_SERIAL")
-    raw = str(raw_val).strip().upper()
-    if not re.fullmatch(r"[0-9A-Z]{6,13}", raw):
+    raw = str(raw_val).strip()
+    if not re.fullmatch(r"[0-9A-Za-z]{6,13}", raw):
         raise ValueError(f"Unexpected bound hardware serial {raw!r}")
-    return f"OPD{raw}"
+    return derive_device_identity(raw)["board_serial"]
 
 
 def encode_iodt_serial_number(serial):
-    if not re.fullmatch(r"[0-9A-Z]{8,16}", serial):
+    if not re.fullmatch(f"[{APPLE_BASE32}]{{10}}", serial):
         raise ValueError(f"Unexpected board serial format {serial!r}")
     return serial.encode("ascii") + b"\x00"
 
@@ -140,10 +135,11 @@ def add_board_soc_name(data, *, soc_name="Qualcomm Snapdragon 8 Gen 3"):
 
 
 def add_board_serial_number(data, *, serial=None):
-    """Ensure the ADT root node publishes the bound OPD2404 serial-number."""
+    """Older direct-boot builders use this entry point with the ECID already present."""
     if not isinstance(data, bytearray):
         raise TypeError("Expected mutable bytearray ADT")
-    serial = bound_board_serial() if serial is None else serial
+    if serial is None:
+        return apply_board_identity(data)["board_serial"]
     blob = encode_iodt_serial_number(serial)
     end, count, props_end, properties = _walk_adt(data, 0)
     if end != len(data):

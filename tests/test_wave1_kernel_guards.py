@@ -1,9 +1,23 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Wave 1A kernel, XNU patch, driver, and boot-switch hardening regression tests."""
 
+import hashlib
+import json
 from pathlib import Path
+import plistlib
 import re
+import shutil
+import struct
+import subprocess
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+import zlib
+
+from installer import assemble, macos_online_update, prebuilt
+from scripts import pad_adt_identity, prepare_pad_firmware
+from tests.synthetic_fixtures import make_valid_adt_template
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -39,19 +53,148 @@ def _verify_unified_diff_hunks(patch_path: Path) -> None:
 
 
 class Wave1KernelGuardsTests(unittest.TestCase):
-    def test_1_verified_cryptex_lc_exempts_only_missing_vc_error(self):
+    def test_1_verified_cryptex_retries_only_the_failed_xpc_policy(self):
         path = ROOT / "patches/xnu/opd2404-verified-cryptex-lc.patch"
         _verify_unified_diff_hunks(path)
         src = path.read_text(encoding="utf-8")
-        # Must check fatal_failure_desc for self-constraint missing Cryptex validation category
-        self.assertIn("fatal_failure_desc != NULL && fatal_failure_desc_len > 0", src)
-        self.assertIn('strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL', src)
-        self.assertIn('strnstr(fatal_failure_desc, "e[2]", fatal_failure_desc_len) != NULL', src)
-        # Must explicitly preserve parent / responsible / environment constraints
-        self.assertIn('strnstr(fatal_failure_desc, "c[2]", fatal_failure_desc_len) == NULL', src)
-        self.assertIn('strnstr(fatal_failure_desc, "c[3]", fatal_failure_desc_len) == NULL', src)
-        self.assertIn('strnstr(fatal_failure_desc, "c[4]", fatal_failure_desc_len) == NULL', src)
-        self.assertIn('"validation-category"', src)
+        helper, check = src.split("const int prior_error = error;")
+        self.assertIn("vp != NULLVP ? vnode_mount(vp) : NULL", helper)
+        self.assertIn("(vfs_flags(mp) & MNT_RDONLY) == 0", helper)
+        self.assertIn('strcmp(vfs_statfs(mp)->f_fstypename, "apfs") != 0', helper)
+        self.assertIn("devvp = vfs_devvp(mp)", helper)
+        self.assertIn("dev = vnode_specrdev(devvp)", helper)
+        self.assertIn("vnode_put(devvp)", helper)
+        self.assertIn("return dev != NODEV && native_verified_block_root_authorized(dev);", helper)
+
+        # XNU 12377 walks per-policy hooks with each policy's own spawnattr.
+        retry, fallback = check.split("\n policy_fail:\n")
+        calls = re.findall(r"hook\(curp, original_parent_id, responsible_pid,\s*"
+                           r"spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len\)",
+                           retry.replace("\n+", "\n"))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("error != 0 && prior_error == 0 && !retried", retry)
+        self.assertIn("lcd.launch_type == CS_LAUNCH_TYPE_NONE", retry)
+        change = "lcd.launch_type = CS_LAUNCH_TYPE_SYSTEM_SERVICE;"
+        self.assertLess(retry.index("fatal_failure_desc_len = 0;"), retry.index(change))
+        self.assertLess(retry.index(change), retry.index("error = hook("))
+        self.assertIn("retry_fatal = fatal_failure_desc_len != 0;", retry)
+        self.assertIn("error != 0 && retry_fatal", fallback)
+        for block in (retry, fallback):
+            self.assertIn("imgp->ip_caller_is_xpc_launcher != 0", block)
+            self.assertIn("opd2404_is_verified_ro_apfs_vnode(vp)", block)
+            self.assertIn("fatal_failure_desc != NULL && fatal_failure_desc_len > 0", block)
+            self.assertLess(block.index("kfree_data(fatal_failure_desc, fatal_failure_desc_len);"),
+                            block.index("fatal_failure_desc = NULL;"))
+            self.assertIn("fatal_failure_desc_len = 0;", block)
+        self.assertIn('strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL', fallback)
+        for n in (2, 3, 4):
+            self.assertIn(f'strnstr(fatal_failure_desc, "c[{n}]", fatal_failure_desc_len) == NULL', fallback)
+        self.assertLess(fallback.index("fatal_failure_desc_len = 0;"), fallback.index("error = 0;"))
+        self.assertEqual(src.count("+\t\terror = 0;"), 1)
+        for old in ("validation-category", "validation category", '"vc:"', '"e[2]"'):
+            self.assertNotIn(old, src)
+
+    def test_xnu_patch_order_and_context(self):
+        xnu = ROOT / "patches/xnu"
+        series = (xnu / "series").read_text(encoding="utf-8").splitlines()
+        edge = (xnu / "edge-series").read_text(encoding="utf-8").splitlines()
+        iris = "opd2404-iris-video-service.patch"
+        view = "opd2404-os-name-view.patch"
+        git_env = prepare_pad_firmware._git_env_for_root(ROOT)
+        self.assertEqual(series[series.index(iris) + 1], view)
+        for name in ("verified-cryptex-lc", "os-name-view", "no-cpu-frequency", "exec-firmlink-path"):
+            path = xnu / f"opd2404-{name}.patch"
+            self.assertEqual((series + edge).count(path.name), 1)
+            _verify_unified_diff_hunks(path)
+            self.assertNotIn(b"\r", path.read_bytes())
+            self.assertTrue(path.read_bytes().endswith(b"\n"))
+            self.assertTrue(subprocess.check_output(["git", "apply", "--numstat", str(path)],
+                                                    cwd=ROOT, env=git_env))
+        # The second hunk must consume the actual post-Iris bind table, including its NULL guard.
+        iris_lines = (xnu / iris).read_text(encoding="utf-8").split("@@")[-1].splitlines()
+        after = [line[1:] for line in iris_lines if line.startswith((" ", "+"))]
+        src = (xnu / view).read_text(encoding="utf-8")
+        before = [line[1:] for line in src.split("@@")[-1].splitlines() if line.startswith((" ", "-"))]
+        self.assertEqual(before, after[:len(before)])
+        self.assertIn('PE_parse_boot_argn("opd2404-os-name"', src)
+        self.assertIn("os_name && opd2404_prepare_os_name_view()", src)
+        self.assertIn('vnode_lookup("/private/var/ngpu/coreos", VNODE_LOOKUP_NOFOLLOW', src)
+        self.assertIn('{coreos, "/System/Library/CoreServices"}', src)
+        self.assertIn('{coreos, "/System/Volumes/Preboot/Cryptexes/OS/System/Library/CoreServices"}', src)
+        self.assertIn('"<key>ProductName</key>"', src)
+        self.assertIn('"<string>Mac OS X</string>"', src)
+        self.assertIn("native_gpu_addon_write(dest,", src)
+        self.assertNotRegex(src, r"\b26[A-Z]\d+\b")
+
+        self.assertIn("opd2404-no-cpu-frequency.patch", edge)
+        freq = (xnu / "opd2404-no-cpu-frequency.patch").read_text(encoding="utf-8")
+        self.assertEqual(freq.count("+#if !defined(__arm64__)"), 2)
+        for name in ("bus", "cpu"):
+            self.assertIn(f"gPEClockFrequencyInfo.{name}_frequency_hz", freq)
+        self.assertIn("opd2404-exec-firmlink-path.patch", edge)
+        firmlink = (xnu / "opd2404-exec-firmlink-path.patch").read_text(encoding="utf-8")
+        self.assertIn('"/System/Volumes/Data/Applications/"', firmlink)
+        self.assertIn("vnode_lookup(path + skip, 0, &short_vp, imgp->ip_vfs_context)", firmlink)
+        self.assertLess(firmlink.index("short_vp == imgp->ip_vp"), firmlink.index("memmove(path,"))
+        self.assertIn("imgp->ip_strendp -= skip;", firmlink)
+        self.assertIn("imgp->ip_strspace += skip;", firmlink)
+        self.assertIn("vnode_put(short_vp);", firmlink)
+
+    @unittest.skipUnless(shutil.which("cc"), "需要主机 C 编译器")
+    def test_os_name_xml_preserves_booted_build_metadata(self):
+        import ctypes
+
+        # Exercise the patch's actual buffer transformation without a kernel or a system image.
+        src = (ROOT / "patches/xnu/opd2404-os-name-view.patch").read_text(encoding="utf-8")
+        added = "\n".join(line[1:] for line in src.splitlines() if line.startswith("+"))
+        start = added.index("size_t\nopd2404_os_name_xml(")
+        body = added[start:added.index("\n}", start) + 2]
+        with tempfile.TemporaryDirectory() as temp:
+            library = Path(temp) / "os_name.so"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-shared", "-fPIC", "-x", "c",
+                            "-", "-o", str(library)], input="#include <string.h>\n" + body, text=True, check=True)
+            rewrite = ctypes.CDLL(str(library)).opd2404_os_name_xml
+            rewrite.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t)
+            rewrite.restype = ctypes.c_size_t
+            for version, build in (("27.3", "26C62"), ("27.3.1", "26C91")):
+                metadata = dict(ProductName="macOS", ProductBuildVersion=build, ProductVersion=version,
+                                BuildID=b"\x00\x01" + build.encode(), Extra="macOS")
+                raw = plistlib.dumps(metadata)
+                data = ctypes.create_string_buffer(raw, len(raw) + 3)
+                self.assertEqual(rewrite(data, len(raw), len(raw) + 2), 0)
+                self.assertEqual(data.raw[:len(raw)], raw)
+                size = rewrite(data, len(raw), len(data))
+                self.assertEqual(size, len(raw) + 3)
+                self.assertEqual(plistlib.loads(data.raw[:size]), dict(metadata, ProductName="Mac OS X"))
+            for invalid in (b"<key>ProductName</key>", b"<key>ProductName</key><string>macOS",
+                            b"<key>Other</key><string>macOS</string>", b"bplist00\0"):
+                data = ctypes.create_string_buffer(invalid, 1024)
+                self.assertEqual(rewrite(data, len(invalid), len(data)), 0)
+
+    def test_unhandled_gic_patch_is_idempotent_and_verify_is_read_only(self):
+        fw = prepare_pad_firmware
+        self.assertIn(fw.PATCHES / fw.GIC_PATCH, fw.list_firmware_patches())
+        _verify_unified_diff_hunks(fw.PATCHES / fw.GIC_PATCH)
+        eoi = "GicV3EndOfInterrupt (&gHardwareInterruptV3Protocol, GicInterrupt);"
+        disable = "GicV3DisableInterruptSource (&gHardwareInterruptV3Protocol, GicInterrupt);"
+        snippet = ("    (*InterruptHandlerPtr)(GicInterrupt, SystemContext);\r\n"
+                   "  } else {\r\n"
+                   '    DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\\n", (UINT32)GicInterrupt));\r\n'
+                   f"    {eoi}\r\n  }}\r\n}}\r\n").encode()
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / fw.GIC_SOURCE
+            source.parent.mkdir(parents=True)
+            source.write_bytes(snippet)
+            fw.apply_gic_patch(Path(work), verify_only=True)
+            self.assertEqual(source.read_bytes(), snippet)
+            fw.apply_gic_patch(Path(work))
+            staged = source.read_bytes()
+            self.assertNotIn(b"\r", staged)
+            branch = staged.decode().split("} else {")[1]
+            self.assertEqual(branch.count(disable), 1)
+            self.assertLess(branch.index(disable), branch.index(eoi))
+            fw.apply_gic_patch(Path(work))
+            self.assertEqual(source.read_bytes(), staged)
 
     def test_2_audio_service_and_hal_privilege_singleton_and_bounds(self):
         svc = (ROOT / "package/PadAudioService.cpp").read_text(encoding="utf-8")
@@ -189,6 +332,144 @@ class Wave1KernelGuardsTests(unittest.TestCase):
         als = (ROOT / "package/PadAlsHid.inc").read_text(encoding="utf-8")
         self.assertIn('setProperty("ColorSupport", false)', als)
         self.assertIn('setProperty("NumberOfColorChannels", 0ULL, 32u)', als)
+
+
+class BoardIdentityTests(unittest.TestCase):
+    def read_identity(self, adt, ecid):
+        nodes = {}
+        self.assertEqual(assemble._walk_adt(adt, 0, (), nodes)[0], len(adt))
+
+        def prop(name, path=("chosen",)):
+            off, length = nodes[path][3][name]
+            return bytes(adt[off:off + length])
+
+        self.assertEqual(prop("unique-chip-id"), ecid)
+        serial = prop("serial-number", ())
+        mlb = prop("mlb-serial-number", ())
+        self.assertRegex(serial, rb"^[0-9A-HJKMNP-TV-Z]{10}\x00$")
+        self.assertRegex(mlb, rb"^[0-9A-HJKMNP-TV-Z]{17}\x00$")
+        self.assertEqual(prop("mlb-serial-number"), mlb)
+        rom = prop("mac-address-wifi0")
+        self.assertEqual(len(rom), 6)
+        self.assertTrue(any(rom))
+        bank = prop("nvram-proxy-data")
+        self.assertEqual(len(bank), 65536)
+        for name, expected in (("nvram-bank-size", len(bank)), ("nvram-bank-count", 1),
+                               ("nvram-current-bank", 0), ("nvram-raw", 0)):
+            self.assertEqual(prop(name), struct.pack("<I", expected))
+        self.assertEqual(struct.unpack_from("<IIIBBBBII", bank),
+                         (0x4E565633, 65536, 1, 0, 0, 1, 0, 16384, 49152))
+        at = 24
+        for name, value in ((b"MLB\0", mlb[:-1]), (b"ROM\0", rom)):
+            header = struct.unpack_from("<HBBIII16sI", bank, at)
+            self.assertEqual(header, (0x55AA, 0x7F, 0, 0, len(name), len(value),
+                                      bytes.fromhex("4D1EDE0538C74A6A9CC64BCCA8B38C14"), zlib.crc32(value)))
+            at += 36
+            self.assertEqual(bank[at:at + len(name) + len(value)], name + value)
+            at += len(name) + len(value)
+        self.assertEqual(bank[at:], b"\xff" * (len(bank) - at))
+        return serial[:-1].decode(), mlb[:-1].decode(), rom
+
+    def test_install_keeps_prebuilt_slot_layout_and_existing_ecid_algorithm(self):
+        template, slots = make_valid_adt_template()
+        prebuilt.audit_adt_template(template, slots)
+        self.assertEqual(len(assemble.derive_device_identity("template")["board_serial"]), 12)
+        bad_slots = dict(slots, board_serial=[slots["board_serial"][0] + 1])
+        with self.assertRaises(prebuilt.ComplianceError):
+            prebuilt.audit_adt_template(template, bad_slots)
+        identity = assemble.derive_device_identity("test-tablet")
+        self.assertEqual(identity, assemble.derive_device_identity("test-tablet"))
+        other = assemble.derive_device_identity("another-tablet")
+        for field in ("board_serial", "mlb"):
+            self.assertNotEqual(identity[field], other[field])
+        seed = hashlib.sha256(b"test-tablet").digest()
+        expected = bytearray(hashlib.sha256(b"caihong/ecid\0" + seed).digest()[:8])
+        expected[0] |= 1
+        self.assertEqual(bytes.fromhex(identity["unique_chip_id"]), expected)
+        with tempfile.TemporaryDirectory() as work:
+            stage = Path(work)
+            boot = stage / "boot"
+            boot.mkdir()
+            (boot / "kernel.macho.adt").write_bytes(template)
+            (boot / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
+            (stage / "root-policies.bin").write_bytes(b"fixture")
+            plan = SimpleNamespace(identity=identity, require_device_inputs=False, root_device=None,
+                                   boot_device=None, apple_cache_dir=stage, preserve_previous_efi=False,
+                                   reference_utc=None, reference_utc_anchor=None)
+            with (patch.object(assemble.root_policy, "load", return_value={}),
+                  patch.object(assemble.device_firmware, "collect_rtc_calibration_blob", return_value=None)):
+                assemble._stamp(plan, stage, verified_fw={})
+            adt = bytearray((stage / "board.adt").read_bytes())
+            self.assertEqual((boot / "kernel.macho.adt").read_bytes(), template)
+        serial, mlb, rom = self.read_identity(adt, expected)
+        self.assertEqual((serial, mlb), (identity["board_serial"], identity["mlb"]))
+        self.assertEqual(rom.hex(":"), identity["wifi_mac"])
+        installed = bytes(adt)
+        pad_adt_identity.apply_board_identity(adt)
+        self.assertEqual(adt, installed)
+
+    def test_offline_upgrade_uses_installed_ecid_for_both_adt_and_result(self):
+        ecid = bytes.fromhex("0102030405060708")
+        old, _ = make_valid_adt_template(chip_id_bytes=ecid)
+        template, slots = make_valid_adt_template()
+
+        def copy_efi(command, *, check):
+            self.assertEqual(command[0], "mcopy")
+            self.assertTrue(check)
+            payloads = command[-1] / "UniXNU/Payloads"
+            payloads.mkdir(parents=True)
+            (payloads / "kernel.macho.adt").write_bytes(old)
+            (payloads / "kernel.macho.vroot").write_bytes(b"installed policy")
+
+        with tempfile.TemporaryDirectory() as work:
+            stage = Path(work)
+            boot = stage / "boot"
+            boot.mkdir()
+            (boot / "kernel.macho.adt").write_bytes(template)
+            (boot / "identity-offsets.json").write_text(json.dumps(slots), encoding="utf-8")
+            plan = SimpleNamespace(identity=assemble.derive_device_identity("test-tablet"),
+                                   require_device_inputs=False, root_device=None, boot_device=None,
+                                   apple_cache_dir=stage, preserve_previous_efi=True,
+                                   reference_utc=None, reference_utc_anchor=None)
+            self.assertNotEqual(bytes.fromhex(plan.identity["unique_chip_id"]), ecid)
+            with (patch.object(assemble.root_policy, "load", return_value={}),
+                  patch.object(assemble.device_firmware, "collect_rtc_calibration_blob", return_value=None),
+                  patch.object(assemble.subprocess, "run", side_effect=copy_efi)):
+                assemble._stamp(plan, stage, verified_fw={})
+            self.assertEqual((stage / "root.vroot").read_bytes(), b"installed policy")
+            serial, mlb, rom = self.read_identity((stage / "board.adt").read_bytes(), ecid)
+        self.assertEqual(bytes.fromhex(plan.identity["unique_chip_id"]), ecid)
+        self.assertEqual((serial, mlb), (plan.identity["board_serial"], plan.identity["mlb"]))
+        self.assertEqual(rom.hex(":"), plan.identity["wifi_mac"])
+        self.assertEqual(assemble.apple_identity_from_ecid(ecid), dict(board_serial=serial, mlb=mlb))
+
+    def test_online_upgrade_migrates_legacy_identity_without_changing_ecid(self):
+        ecid = bytes.fromhex("1122334455667788")
+        old = bytearray(make_valid_adt_template(chip_id_bytes=ecid)[0])
+        assemble._set_adt_property(old, (), "serial-number", b"OPD123456789\0")
+        assemble._set_adt_property(old, ("chosen",), "nvram-proxy-data", bytes(32768))
+        assemble._set_adt_property(old, ("chosen",), "opd2404-a750-gmu-fw", b"firmware")
+        template, _ = make_valid_adt_template()
+        merged = macos_online_update.inherit_adt_from_previous(template, old)
+        self.assertIn(b"firmware", merged)
+        serial, mlb, rom = self.read_identity(merged, ecid)
+        self.assertEqual(rom[0] & 3, 2)
+        direct = pad_adt_identity.apply_board_identity(old)
+        self.assertEqual(direct, dict(board_serial=serial, mlb=mlb))
+        self.assertEqual(self.read_identity(old, ecid), (serial, mlb, rom))
+        again = macos_online_update.inherit_adt_from_previous(template, merged)
+        self.assertEqual(self.read_identity(again, ecid), (serial, mlb, rom))
+
+    def test_reject_missing_zero_or_short_ecid_before_changes(self):
+        for ecid in (b"", bytes(8), b"1234567"):
+            with self.subTest(ecid=ecid):
+                original, _ = make_valid_adt_template(chip_id_bytes=ecid)
+                adt = bytearray(original)
+                with self.assertRaisesRegex(ValueError, "unique-chip-id"):
+                    pad_adt_identity.apply_board_identity(adt)
+                self.assertEqual(adt, original)
+                with self.assertRaisesRegex(ValueError, "unique-chip-id"):
+                    macos_online_update.inherit_adt_from_previous(original, original)
 
 
 if __name__ == "__main__":

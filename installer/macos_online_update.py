@@ -39,12 +39,9 @@ _BOOT_NAMES = {"unixnupad", "unixnu-boot", "unixnu_boot", "opd2404 boot"}
 _OLD_PAYLOADS = tuple("kernel.macho." + kind for kind in ("adt", "gpuaddon", "trustcache", "vroot"))
 Progress = Callable[[int, str], None]
 
-# 从旧版已安装 ADT 无损继承的本机设备树属性（身份、内存布局与本机专有固件）
-_INHERITED_ROOT_PROPS = ("serial-number",)
+# 从旧版已安装 ADT 继承本机设备树属性。序列号和 MLB 由继承后的 ECID 统一生成。
 _INHERITED_CHOSEN_EXACT = (
     "unique-chip-id",
-    "mlb-serial-number",
-    "mlb",
     "system-uuid",
     "system-id",
     "mac-address-wifi0",
@@ -171,9 +168,7 @@ def inherit_adt_from_previous(template_adt_bytes: bytes, previous_adt_bytes: byt
         assemble._set_adt_property(adt, node_path, prop_name, val)
         return True
 
-    # 1. 复制根与蓝牙 MAC 等身份属性
-    for prop in _INHERITED_ROOT_PROPS:
-        _copy_prop((), prop)
+    # 1. 复制蓝牙 MAC
     for prop in _INHERITED_BT_PROPS:
         _copy_prop(("arm-io", "bluetooth"), prop)
 
@@ -185,7 +180,8 @@ def inherit_adt_from_previous(template_adt_bytes: bytes, previous_adt_bytes: byt
         if prop.startswith("opd2404-") and prop != "opd2404-project-version":
             _copy_prop(("chosen",), prop)
 
-    # 3. 核验核心本机身份与必需硬件固件均已完整继承
+    # 3. 以最终 ECID 和已安装的 Wi-Fi 地址构造身份与 V3 NVRAM，再重新获取偏移。
+    assemble.apply_board_identity(adt)
     final_nodes: dict = {}
     if assemble._walk_adt(adt, 0, (), final_nodes)[0] != len(adt):
         raise ValueError("合并后的 kernel.macho.adt 结构校验失败")
