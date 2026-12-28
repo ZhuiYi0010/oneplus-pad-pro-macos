@@ -1,0 +1,505 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""轨道 E 专属单测：Liquid Glass 三形态多点虚拟键盘纯 C++17 核心引擎全覆盖测试 + AppKit 源码契约校验。"""
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CXX = next((shutil.which(name) for name in ("g++", "clang++", "c++") if shutil.which(name)), None)
+
+# Unicode Emoji 区间正则（确保全套 Liquid Glass 键盘零 Emoji，100% 原生 SF Symbols）
+EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F1E6-\U0001F1FF"
+    "]"
+)
+
+ENGINE_CPP_HARNESS = r'''
+#undef NDEBUG
+#include <cassert>
+#include <cmath>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "PadKbdEngine.h"
+#include "PadKbdGeometry.h"
+#include "PadKbdLayout.h"
+#include "PadKbdQuickType.h"
+
+using namespace pad::osk;
+
+static KeyCell findCell(const std::vector<KeyCell> &cells, std::string_view id) {
+    for (const auto &c : cells) {
+        if (c.spec.id == id) return c;
+    }
+    assert(false && "key cell not found");
+    return cells[0];
+}
+
+static bool hasCell(const std::vector<KeyCell> &cells, std::string_view id) {
+    for (const auto &c : cells) {
+        if (c.spec.id == id) return true;
+    }
+    return false;
+}
+
+static void test_three_modes_geometry_and_avoidance() {
+    // OPD2404 横屏逻辑分辨率 1500×1060 pt、竖屏逻辑分辨率 1060×1500 pt
+    const Rect landscape{0, 0, 1500, 1060};
+    const Rect portrait{0, 0, 1060, 1500};
+
+    // 1) 横屏底部停靠：宽 = 1500，高 = min(425, 1060 * 0.50) = 425，贴底 y = 0
+    assert(Geometry::resolveEffectiveMode(PresentationMode::Docked, landscape) == PresentationMode::Docked);
+    const Rect dockL = Geometry::dockedRect(landscape);
+    assert(std::abs(dockL.width - 1500.0) < 0.5);
+    assert(std::abs(dockL.height - 425.0) < 0.5);
+    assert(std::abs(dockL.y - 0.0) < 0.5);
+
+    // 2) 竖屏自动切换全宽停靠：宽 = 1060，高 = min(340, 1500 * 0.38) = 340
+    assert(Geometry::resolveEffectiveMode(PresentationMode::Docked, portrait) == PresentationMode::Portrait);
+    const Rect dockP = Geometry::dockedRect(portrait);
+    assert(std::abs(dockP.width - 1060.0) < 0.5);
+    assert(std::abs(dockP.height - 340.0) < 0.5);
+
+    // 3) 横屏 Comfort vs Pro 与竖屏全宽布局差异
+    const auto comfortRows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Comfort, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto proRows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Pro, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto portRows = LayoutBuilder::buildMainRows(
+        PresentationMode::Portrait, LandscapeStyle::Pro, KeyLayer::Letters, InputContextKind::Normal, false);
+
+    Rect topL, keysL;
+    Geometry::dockedSubRegions({dockL.width, dockL.height}, topL, keysL);
+    const auto comfortCells = LayoutBuilder::layoutKeyCells(comfortRows, keysL, false);
+    const auto proCells = LayoutBuilder::layoutKeyCells(proRows, keysL, false);
+
+    assert(!hasCell(comfortCells, "tab"));
+    assert(!hasCell(comfortCells, "caps"));
+    assert(!hasCell(comfortCells, "arr_l"));
+
+    assert(hasCell(proCells, "tab"));
+    assert(hasCell(proCells, "caps"));
+    assert(hasCell(proCells, "arr_l"));
+    assert(hasCell(proCells, "arr_u"));
+    assert(hasCell(proCells, "arr_d"));
+    assert(hasCell(proCells, "arr_r"));
+
+    Rect topP, keysP;
+    Geometry::dockedSubRegions({dockP.width, dockP.height}, topP, keysP);
+    const auto portCells = LayoutBuilder::layoutKeyCells(portRows, keysP, false);
+    assert(!hasCell(portCells, "tab"));
+    assert(!hasCell(portCells, "caps"));
+    assert(!hasCell(portCells, "arr_l"));
+    const KeyCell &portSpace = findCell(portCells, "space");
+    const double spaceRatio = portSpace.visualRect.width / keysP.width;
+    assert(spaceRatio >= 0.40 && spaceRatio <= 0.50);
+
+    // 4) 悬浮迷你 334×334（56 + 200 + 78 = 334）、左右 <= 15pt 磁吸贴边、底中回坞
+    const Size flSz = Geometry::floatingSize(landscape);
+    assert(std::abs(flSz.width - 334.0) < 0.5 && std::abs(flSz.height - 334.0) < 0.5);
+    const auto sub = Geometry::floatingSubRegions(flSz);
+    assert(std::abs(sub.topBar.height - 56.0) < 0.5);
+    assert(std::abs(sub.keyplane.height - 200.0) < 0.5);
+    assert(std::abs(sub.footer.height - 78.0) < 0.5);
+
+    // 左边 12 pt 自动吸附到 0；右边 10 pt 自动吸附到 1500 - 334 = 1166
+    const Rect snapL = Geometry::clampAndSnapFloating({12, 200, 334, 334}, landscape, true);
+    assert(std::abs(snapL.x - 0.0) < 0.5);
+    const Rect snapR = Geometry::clampAndSnapFloating({1500 - 334 - 10, 200, 334, 334}, landscape, true);
+    assert(std::abs(snapR.x - (1500.0 - 334.0)) < 0.5);
+    // 距离边缘 40 pt 不磁吸
+    const Rect noSnap = Geometry::clampAndSnapFloating({40, 200, 334, 334}, landscape, true);
+    assert(std::abs(noSnap.x - 40.0) < 0.5);
+
+    // 拖入屏幕底部中央（|midX - 750| <= 250 且 y <= 30）触发自动回坞
+    assert(Geometry::inDockingRegion({750 - 167, 22, 334, 334}, landscape) == true);
+    assert(Geometry::inDockingRegion({750 - 167, 80, 334, 334}, landscape) == false);
+    assert(Geometry::inDockingRegion({40, 10, 334, 334}, landscape) == false);
+
+    // 5) 焦点输入框象限避让：当输入框位于右下角时，悬浮框必须避开右下改选左下
+    const Rect focusBottomRight{1100, 40, 360, 120};
+    const Point avoidPt = Geometry::planFloatingOriginAvoidFocus(focusBottomRight, flSz, landscape);
+    const Rect placed{avoidPt.x, avoidPt.y, flSz.width, flSz.height};
+    assert(placed.intersectionArea(focusBottomRight) < 1.0);
+    assert(avoidPt.x < 100.0 && avoidPt.y < 100.0);
+
+    // 6) 双指捏合/张开连续插值与 144Hz 弹簧步进收敛
+    const double p0 = Geometry::pinchProgress(1.0, true, 1500.0);
+    const double p1 = Geometry::pinchProgress(1500.0 / 334.0, true, 1500.0);
+    assert(p0 <= 0.01 && p1 >= 0.99);
+    const Rect midRect = Geometry::interpolateRect({1100, 100, 334, 334}, dockL, 0.5);
+    assert(midRect.width > 334.0 && midRect.width < 1500.0);
+    double val = 0.0, vel = 0.0;
+    bool converged = false;
+    for (int i = 0; i < 120; ++i) {
+        if (Geometry::springStep(val, vel, 1.0, 380.0, 34.0, 1.0 / 144.0)) {
+            converged = true;
+            break;
+        }
+    }
+    assert(converged && std::abs(val - 1.0) < 0.01);
+
+    // 7) WCAG 2.1 对比度保障（深/浅主题标准键文字均 >= 4.5:1）
+    for (bool dark : {true, false}) {
+        const auto pal = KbdPalette::resolve(dark, false);
+        const RGBA plate = pal.backdropTint.over(dark ? RGBA{1, 1, 1, 1} : RGBA{0, 0, 0, 1});
+        const RGBA keyBg = pal.standardKeyBg.over(plate);
+        assert(RGBA::contrastRatio(pal.primaryFg, keyBg) >= 4.5);
+    }
+}
+
+static void test_6kro_rollover_zero_drop() {
+    const Rect keysRect{0, 0, 1500, 370};
+    const auto rows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Comfort, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto cells = LayoutBuilder::layoutKeyCells(rows, keysRect, false);
+
+    KeyStrokeEngine eng;
+    std::string emitted;
+    auto collect = [&](const std::vector<EngineAction> &acts) {
+        for (const auto &a : acts) {
+            if (a.kind == EngineActionKind::EmitHidKey || a.kind == EngineActionKind::EmitUnicode) {
+                emitted += a.text;
+            } else if (a.kind == EngineActionKind::EmitSpace) {
+                emitted.push_back(' ');
+            }
+        }
+    };
+
+    // 连续 6 根手指并发按 "t", "h", "e", " ", "c", "a" 均未抬起，依靠 Rollover 按序抢先提交，零吞字零乱序
+    const std::vector<std::string> seq = {"t", "h", "e", "space", "c", "a"};
+    for (size_t i = 0; i < seq.size(); ++i) {
+        const KeyCell &c = findCell(cells, seq[i]);
+        collect(eng.touchDown(static_cast<int>(i + 1), {c.hitRect.midX(), c.hitRect.midY()}, 1.0 + i * 0.02, cells));
+    }
+    // 前 5 指必须已被抢先按序提交，第 6 指抬起时提交 'a'
+    assert(emitted == "the c");
+    assert(eng.activeTouchCount() == 6);
+    for (size_t i = 0; i < seq.size(); ++i) {
+        const KeyCell &c = findCell(cells, seq[i]);
+        collect(eng.touchUp(static_cast<int>(i + 1), {c.hitRect.midX(), c.hitRect.midY()}, 1.20 + i * 0.01, cells));
+    }
+    assert(emitted == "the ca");
+    assert(eng.activeTouchCount() == 0);
+
+    // 验证 6KRO 报告合成器不因脉冲丢失长按修饰键
+    HidReportComposer composer;
+    composer.setHeld(HidMod::kCmd, {HidKey::kC});
+    composer.beginPulse(HidMod::kShift, HidKey::kV);
+    const auto rep = composer.effectiveReport();
+    assert((rep.mods & HidMod::kCmd) != 0 && (rep.mods & HidMod::kShift) != 0);
+    assert(rep.contains(HidKey::kC) && rep.contains(HidKey::kV));
+    composer.endPulse();
+    const auto repAfter = composer.effectiveReport();
+    assert(repAfter.mods == HidMod::kCmd && repAfter.contains(HidKey::kC) && !repAfter.contains(HidKey::kV));
+}
+
+static void test_key_flicks_and_long_press_variants() {
+    const Rect keysRect{0, 0, 1500, 370};
+    const auto rows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Comfort, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto cells = LayoutBuilder::layoutKeyCells(rows, keysRect, false);
+
+    KeyStrokeEngine eng;
+    const KeyCell &keyQ = findCell(cells, "q");
+    assert(keyQ.spec.flickLabel == "1");
+
+    // 1) 正常下划 16 pt（夹角 ~10° <= ±35°）触发副标 '1'
+    const Point qCenter{keyQ.hitRect.midX(), keyQ.hitRect.midY()};
+    eng.touchDown(1, qCenter, 2.0, cells);
+    auto acts = eng.touchMove(1, {qCenter.x + 3.0, qCenter.y + 16.5}, 2.08, cells);
+    assert(acts.size() == 1 && acts[0].isFlick && acts[0].usage == HidKey::kNum1 && acts[0].text == "1");
+    auto upActs = eng.touchUp(1, {qCenter.x + 3.0, qCenter.y + 16.5}, 2.10, cells);
+    assert(upActs.empty());
+
+    // 2) 横向偏角过大（dx=25, dy=16，角度 > 35°）不触发 Flick
+    const KeyCell &keyA = findCell(cells, "a");
+    assert(keyA.spec.flickLabel == "@");
+    const Point aCenter{keyA.hitRect.midX(), keyA.hitRect.midY()};
+    eng.touchDown(2, aCenter, 3.0, cells);
+    auto badFlick = eng.touchMove(2, {aCenter.x + 25.0, aCenter.y + 16.0}, 3.05, cells);
+    assert(badFlick.empty());
+    eng.touchCancel(2);
+
+    // 3) 长按 440 ms 触发重音变体条，右滑选择 'á' 后松手上屏
+    eng.touchDown(3, aCenter, 4.0, cells);
+    assert(eng.tick(4.30).empty());
+    auto showVar = eng.tick(4.46);
+    assert(showVar.size() == 1 && showVar[0].kind == EngineActionKind::ShowVariants);
+    assert(showVar[0].variants.size() >= 5 && showVar[0].variants[1].display == "á");
+    auto moveVar = eng.touchMove(3, {aCenter.x + 38.0, aCenter.y}, 4.55, cells);
+    assert(moveVar.size() == 1 && moveVar[0].kind == EngineActionKind::UpdateVariantIndex && moveVar[0].variantIndex == 1);
+    auto commitVar = eng.touchUp(3, {aCenter.x + 38.0, aCenter.y}, 4.60, cells);
+    assert(commitVar.size() >= 2 && commitVar[0].kind == EngineActionKind::EmitUnicode && commitVar[0].text == "á");
+    assert(commitVar[1].kind == EngineActionKind::HideVariants);
+
+    // 验证逗号/句号/问号中文全角标点变体表完整
+    assert(LayoutBuilder::variantsForKey(",").size() >= 3);
+    assert(LayoutBuilder::variantsForKey(".").size() >= 3);
+    assert(LayoutBuilder::variantsForKey("?").size() >= 3);
+}
+
+static void test_space_2d_trackpad_and_selection() {
+    const Rect keysRect{0, 0, 1500, 370};
+    const auto rows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Comfort, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto cells = LayoutBuilder::layoutKeyCells(rows, keysRect, false);
+
+    KeyStrokeEngine eng;
+    const KeyCell &sp = findCell(cells, "space");
+    const Point spCenter{sp.hitRect.midX(), sp.hitRect.midY()};
+
+    eng.touchDown(10, spCenter, 5.0, cells);
+    assert(eng.tick(5.15).empty());
+    assert(!eng.isCursorTrackpadActive());
+
+    // 220 ms 激活 2D 光标触控板
+    auto began = eng.tick(5.24);
+    assert(began.size() == 1 && began[0].kind == EngineActionKind::CursorTrackpadBegan);
+    assert(eng.isCursorTrackpadActive());
+
+    // 水平移动 24 pt（stepX=11pt -> 至少右移 2 步），垂直移动 -20 pt（stepY=18pt -> 上移 1 步），无 Shift
+    auto mv1 = eng.touchMove(10, {spCenter.x + 24.0, spCenter.y - 20.0}, 5.34, cells);
+    assert(mv1.size() == 1 && mv1[0].kind == EngineActionKind::EmitCursorStep);
+    assert(mv1[0].cursorDx >= 2 && mv1[0].cursorDy <= -1 && !mv1[0].shiftSelection);
+
+    // 第 2 指按下开启 Shift 选区模式
+    eng.touchDown(11, {200, 100}, 5.40, cells);
+    assert(eng.isTrackpadSelectionActive());
+    auto mv2 = eng.touchMove(10, {spCenter.x + 40.0, spCenter.y - 20.0}, 5.48, cells);
+    assert(mv2.size() == 1 && mv2[0].kind == EngineActionKind::EmitCursorStep);
+    assert(mv2[0].cursorDx >= 1 && mv2[0].shiftSelection);
+
+    // 抬起辅助指退出选区、抬起主指退出触控板
+    eng.touchUp(11, {200, 100}, 5.52, cells);
+    assert(!eng.isTrackpadSelectionActive());
+    auto ended = eng.touchUp(10, {spCenter.x + 40.0, spCenter.y - 20.0}, 5.55, cells);
+    assert(ended.size() == 1 && ended[0].kind == EngineActionKind::CursorTrackpadEnded);
+    assert(!eng.isCursorTrackpadActive());
+}
+
+static void test_modifiers_chord_slide_and_backspace_swipe() {
+    const Rect keysRect{0, 0, 1500, 370};
+    const auto rows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Pro, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto cells = LayoutBuilder::layoutKeyCells(rows, keysRect, false);
+
+    KeyStrokeEngine eng;
+    const KeyCell &shift = findCell(cells, "lshift");
+    const KeyCell &cmd = findCell(cells, "cmd_l");
+    const KeyCell &keyC = findCell(cells, "c");
+    const KeyCell &keyA = findCell(cells, "a");
+    const KeyCell &bs = findCell(cells, "bs");
+
+    // 1) Shift 单击一次有效（One-Shot），输入 'a' 后自动归零
+    eng.touchDown(1, {shift.hitRect.midX(), shift.hitRect.midY()}, 10.0, cells);
+    eng.touchUp(1, {shift.hitRect.midX(), shift.hitRect.midY()}, 10.06, cells);
+    assert(eng.modifiers.state(HidMod::kShift) == ModifierState::OneShot);
+    eng.touchDown(2, {keyA.hitRect.midX(), keyA.hitRect.midY()}, 10.12, cells);
+    auto aUp = eng.touchUp(2, {keyA.hitRect.midX(), keyA.hitRect.midY()}, 10.16, cells);
+    assert(!aUp.empty() && aUp[0].text == "A" && (aUp[0].mods & HidMod::kShift) != 0);
+    assert(eng.modifiers.state(HidMod::kShift) == ModifierState::Off);
+
+    // 2) Shift 双击锁定（Locked），再单击解除
+    eng.touchDown(3, {shift.hitRect.midX(), shift.hitRect.midY()}, 11.0, cells);
+    eng.touchUp(3, {shift.hitRect.midX(), shift.hitRect.midY()}, 11.05, cells);
+    eng.touchDown(4, {shift.hitRect.midX(), shift.hitRect.midY()}, 11.15, cells);
+    eng.touchUp(4, {shift.hitRect.midX(), shift.hitRect.midY()}, 11.20, cells);
+    assert(eng.modifiers.state(HidMod::kShift) == ModifierState::Locked);
+    eng.touchDown(5, {shift.hitRect.midX(), shift.hitRect.midY()}, 11.40, cells);
+    eng.touchUp(5, {shift.hitRect.midX(), shift.hitRect.midY()}, 11.45, cells);
+    assert(eng.modifiers.state(HidMod::kShift) == ModifierState::Off);
+
+    // 3) Chord Slide：按住 Cmd 直接滑向 C 松手触发 Cmd+C
+    eng.touchDown(6, {cmd.hitRect.midX(), cmd.hitRect.midY()}, 12.0, cells);
+    eng.touchMove(6, {keyC.hitRect.midX(), keyC.hitRect.midY()}, 12.10, cells);
+    auto chordUp = eng.touchUp(6, {keyC.hitRect.midX(), keyC.hitRect.midY()}, 12.15, cells);
+    bool foundCmdC = false;
+    for (const auto &a : chordUp) {
+        if (a.kind == EngineActionKind::EmitHidKey && a.usage == HidKey::kC && (a.mods & HidMod::kCmd) != 0) {
+            foundCmdC = true;
+        }
+    }
+    assert(foundCmdC);
+    assert(std::string(ModifierTracker::cmdShortcutHint("c", true)) == "复制");
+
+    // 4) 退格左滑整词删除（Option+Backspace）与密码框安全降级
+    const Point bsPt{bs.hitRect.midX(), bs.hitRect.midY()};
+    auto bsDown = eng.touchDown(7, bsPt, 13.0, cells);
+    assert(bsDown.size() == 1 && bsDown[0].kind == EngineActionKind::EmitBackspace && !bsDown[0].wordLevel);
+    auto bsSwipe = eng.touchMove(7, {bsPt.x - 36.0, bsPt.y}, 13.08, cells);
+    assert(bsSwipe.size() == 1 && bsSwipe[0].kind == EngineActionKind::EmitBackspace &&
+           bsSwipe[0].wordLevel && bsSwipe[0].mods == HidMod::kOpt);
+    eng.touchUp(7, {bsPt.x - 36.0, bsPt.y}, 13.12, cells);
+
+    // 密码框左滑删词安全降级为单字符删除
+    eng.setContextKind(InputContextKind::Password);
+    eng.touchDown(8, bsPt, 14.0, cells);
+    auto pwSwipe = eng.touchMove(8, {bsPt.x - 36.0, bsPt.y}, 14.08, cells);
+    assert(pwSwipe.size() == 1 && pwSwipe[0].kind == EngineActionKind::EmitBackspace && !pwSwipe[0].wordLevel);
+    eng.touchUp(8, {bsPt.x - 36.0, bsPt.y}, 14.12, cells);
+}
+
+static void test_quicktype_and_password_circuit_breaker() {
+    // 1) Normal 模式高频前缀推荐（最多 3 候选，保留首字母大写）
+    const auto c1 = QuickTypeEngine::suggest("hel", InputContextKind::Normal, 3);
+    assert(!c1.empty() && c1.size() <= 3);
+    bool hasHello = false;
+    for (const auto &w : c1) {
+        if (w == "hello") hasHello = true;
+    }
+    assert(hasHello);
+
+    const auto cCap = QuickTypeEngine::suggest("Hel", InputContextKind::Normal, 3);
+    bool hasCapHello = false;
+    for (const auto &w : cCap) {
+        if (w == "Hello") hasCapHello = true;
+    }
+    assert(hasCapHello);
+
+    // 2) Password 模式硬熔断：严格返回 0 候选，且顶栏不出现任何 QuickType 项
+    assert(QuickTypeEngine::suggest("hel", InputContextKind::Password, 3).empty());
+    assert(QuickTypeEngine::suggest("pass", InputContextKind::Password, 3).empty());
+    const auto pwBar = LayoutBuilder::buildTopBarItems(
+        InputContextKind::Password, {"hello", "help"}, PresentationMode::Docked,
+        LandscapeStyle::Comfort, false, "", true);
+    for (const auto &it : pwBar) {
+        assert(it.kind != TopBarActionKind::QuickTypeCandidate);
+    }
+
+    // 3) 6 上下文顶栏与动态回车键标题覆盖
+    const auto urlBar = LayoutBuilder::buildTopBarItems(
+        InputContextKind::URL, {}, PresentationMode::Docked, LandscapeStyle::Comfort, false, "", true);
+    bool hasHttps = false;
+    for (const auto &it : urlBar) if (it.payload == "https://") hasHttps = true;
+    assert(hasHttps);
+    assert(std::string(LayoutBuilder::returnMeta(InputContextKind::URL).enTitle) == "Go");
+
+    const auto termBar = LayoutBuilder::buildTopBarItems(
+        InputContextKind::Terminal, {}, PresentationMode::Docked, LandscapeStyle::Pro, true, "", true);
+    bool hasF12 = false;
+    for (const auto &it : termBar) if (it.title == "F12") hasF12 = true;
+    assert(hasF12);
+
+    // 4) 自动句首大写与双空格句号
+    assert(QuickTypeEngine::shouldAutoCapitalize("", InputContextKind::Normal));
+    assert(QuickTypeEngine::shouldAutoCapitalize("hi. ", InputContextKind::Normal));
+    assert(!QuickTypeEngine::shouldAutoCapitalize("", InputContextKind::Password));
+    assert(QuickTypeEngine::shouldConvertDoubleSpaceToPeriod("hello ", 0.25, true, InputContextKind::Normal));
+    assert(!QuickTypeEngine::shouldConvertDoubleSpaceToPeriod("hello ", 0.25, true, InputContextKind::Password));
+}
+
+int main() {
+    test_three_modes_geometry_and_avoidance();
+    test_6kro_rollover_zero_drop();
+    test_key_flicks_and_long_press_variants();
+    test_space_2d_trackpad_and_selection();
+    test_modifiers_chord_slide_and_backspace_swipe();
+    test_quicktype_and_password_circuit_breaker();
+    std::cout << "ALL_LIQUID_GLASS_ENGINE_TESTS_PASSED\n";
+    return 0;
+}
+'''
+
+
+class LiquidGlassKeyboardTests(unittest.TestCase):
+    @unittest.skipUnless(CXX, "PATH 中没有 C++17 编译器")
+    def test_cpp17_core_engine_full_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "test_engine.cpp"
+            exe = Path(tmp) / "test_engine"
+            src.write_text(ENGINE_CPP_HARNESS, encoding="utf-8")
+            subprocess.run(
+                [
+                    CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-I{ROOT / 'userland/osk/engine'}",
+                    str(src), "-o", str(exe),
+                ],
+                check=True,
+            )
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertIn("ALL_LIQUID_GLASS_ENGINE_TESTS_PASSED", res.stdout)
+
+    def test_zero_emoji_across_all_liquid_glass_sources(self):
+        files = list((ROOT / "userland/osk/engine").glob("*.h")) + \
+                list((ROOT / "userland/osk/app").glob("*.h")) + \
+                list((ROOT / "userland/osk/app").glob("*.mm"))
+        self.assertGreaterEqual(len(files), 15)
+        for path in files:
+            content = path.read_text(encoding="utf-8")
+            match = EMOJI_RE.search(content)
+            self.assertIsNone(match, f"检测到禁止的 Emoji 字符于 {path}: {match.group(0) if match else ''}")
+
+    def test_appkit_liquid_glass_and_multitouch_source_contracts(self):
+        glass = (ROOT / "userland/osk/app/PadLiquidGlass.mm").read_text(encoding="utf-8")
+        for token in (
+            "NSWindowStyleMaskNonactivatingPanel",
+            "NSWindowStyleMaskBorderless",
+            "canBecomeKeyWindow",
+            "canBecomeMainWindow",
+            "kCGAssistiveTechHighWindowLevelKey",
+            'NSClassFromString(@"NSGlassEffectView")',
+            "NSVisualEffectMaterialHUDWindow",
+            "NSVisualEffectBlendingModeBehindWindow",
+            "kCACornerCurveContinuous",
+            "imageWithSystemSymbolName:",
+        ):
+            self.assertIn(token, glass)
+
+        mt = (ROOT / "userland/osk/app/PadMultiTouchView.mm").read_text(encoding="utf-8")
+        for token in (
+            "NSTouchTypeMaskDirect",
+            "touchesBeganWithEvent:",
+            "touchesMovedWithEvent:",
+            "touchesEndedWithEvent:",
+            "touchesCancelledWithEvent:",
+            "contentsRect",
+            "kMinHighlightDwellSec = 0.068",
+            "didPinchScale:",
+            "didDragFloatingDelta:",
+        ):
+            self.assertIn(token, mt)
+
+        focus = (ROOT / "userland/osk/app/PadFocusMonitor.mm").read_text(encoding="utf-8")
+        for token in (
+            "kAxMessagingTimeoutSec = 0.04f",
+            "AXUIElementSetMessagingTimeout",
+            "IsSecureEventInputEnabled",
+            "kBlankTapHideDebounceMs = 160",
+            "org.opd2404.touchkeyboard.axfocus",
+        ):
+            self.assertIn(token, focus)
+
+        hid = (ROOT / "userland/osk/app/PadHidInjector.mm").read_text(encoding="utf-8")
+        for token in (
+            "IOHIDUserDeviceCreateWithProperties",
+            "QOS_CLASS_USER_INTERACTIVE",
+            "CGEventKeyboardSetUnicodeString",
+            "TISCopyCurrentKeyboardInputSource",
+            "IOHIDManagerCreate",
+            "Report ID (1)",
+            "Report ID (2)",
+        ):
+            self.assertIn(token, hid)
+
+        main_mm = (ROOT / "userland/osk/app/TouchKeyboardMain.mm").read_text(encoding="utf-8")
+        for token in (
+            "TouchKeyboardController : IMKInputController",
+            "NSApplicationDidChangeScreenParametersNotification",
+            "OPD2404_ROTATED_DID_CHANGE_NOTIFY",
+            "OPD2404_OSK_MODE_NOTIFY",
+            "CADisplayLink",
+        ):
+            self.assertIn(token, main_mm)
+
+
+if __name__ == "__main__":
+    unittest.main()

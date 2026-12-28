@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// 焦点与 6 上下文感知监视器实现：所有 AXUIElement IPC 严格限制在后台串行 axQueue 并设 0.04s 超时。
+#import "PadFocusMonitor.h"
+
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <QuartzCore/QuartzCore.h>
+#include <cmath>
+
+#include "../OskPolicy.h"
+
+using namespace pad::osk;
+
+namespace {
+
+constexpr float kAxMessagingTimeoutSec = 0.04f;
+constexpr int64_t kBlankTapHideDebounceMs = 160;
+constexpr CFTimeInterval kDoubleTapMaxGapSec = 0.38;
+constexpr CGFloat kDoubleTapMaxDistPt = 36.0;
+
+struct AxSnapshot {
+    BOOL ok = NO;
+    BOOL editable = NO;
+    InputContextKind context = InputContextKind::Normal;
+    CGRect topLeftFrame = CGRectZero;
+    NSUInteger elementHash = 0;
+};
+
+static NSString *copyAxStringAttr(AXUIElementRef elem, CFStringRef attr) {
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(elem, attr, &val) != kAXErrorSuccess || !val) {
+        return nil;
+    }
+    NSString *out = nil;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        out = [(__bridge NSString *)val copy];
+    }
+    CFRelease(val);
+    return out;
+}
+
+static BOOL copyAxBoolAttr(AXUIElementRef elem, CFStringRef attr) {
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(elem, attr, &val) != kAXErrorSuccess || !val) {
+        return NO;
+    }
+    BOOL out = NO;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        out = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+    }
+    CFRelease(val);
+    return out;
+}
+
+static CGRect copyAxFrameTopLeft(AXUIElementRef elem) {
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL hasPos = NO, hasSize = NO;
+
+    if (AXUIElementCopyAttributeValue(elem, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef) {
+        if (CFGetTypeID(posRef) == AXValueGetTypeID()) {
+            hasPos = AXValueGetValue((AXValueRef)posRef, (AXValueType)kAXValueCGPointType, &pt) ? YES : NO;
+        }
+        CFRelease(posRef);
+    }
+    if (AXUIElementCopyAttributeValue(elem, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess && sizeRef) {
+        if (CFGetTypeID(sizeRef) == AXValueGetTypeID()) {
+            hasSize = AXValueGetValue((AXValueRef)sizeRef, (AXValueType)kAXValueCGSizeType, &sz) ? YES : NO;
+        }
+        CFRelease(sizeRef);
+    }
+    if (hasPos && hasSize && sz.width > 0 && sz.height > 0) {
+        return CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    }
+    return CGRectZero;
+}
+
+static BOOL isTerminalBundleID(NSString *bundleID) {
+    if (!bundleID.length) return NO;
+    NSString *lower = bundleID.lowercaseString;
+    return [lower containsString:@"terminal"] ||
+           [lower containsString:@"iterm"] ||
+           [lower containsString:@"wezterm"] ||
+           [lower containsString:@"alacritty"] ||
+           [lower containsString:@"kitty"] ||
+           [lower containsString:@"ghostty"] ||
+           [lower containsString:@"warp"] ||
+           [lower containsString:@"vscode"] ||
+           [lower containsString:@"xcode"];
+}
+
+static InputContextKind classifyContext(NSString *role,
+                                        NSString *subrole,
+                                        NSString *title,
+                                        NSString *desc,
+                                        NSString *placeholder,
+                                        NSString *bundleID,
+                                        BOOL secureInput,
+                                        BOOL chineseActive) {
+    if (secureInput ||
+        [role isEqualToString:@"AXSecureTextField"] ||
+        [subrole isEqualToString:@"AXSecureTextField"]) {
+        return InputContextKind::Password;
+    }
+
+    NSString *joined = [[NSString stringWithFormat:@"%@ %@ %@ %@",
+                         subrole ?: @"", title ?: @"", desc ?: @"", placeholder ?: @""] lowercaseString];
+    if ([joined containsString:@"password"] || [joined containsString:@"passcode"] ||
+        [joined containsString:@"密码"] || [joined containsString:@"口令"]) {
+        return InputContextKind::Password;
+    }
+    if ([joined containsString:@"url"] || [joined containsString:@"address"] ||
+        [joined containsString:@"website"] || [joined containsString:@"http"] ||
+        [joined containsString:@"网址"] || [joined containsString:@"地址栏"]) {
+        return InputContextKind::URL;
+    }
+    if ([joined containsString:@"email"] || [joined containsString:@"e-mail"] ||
+        [joined containsString:@"mail"] || [joined containsString:@"邮箱"] ||
+        [joined containsString:@"收件人"]) {
+        return InputContextKind::Email;
+    }
+    if (isTerminalBundleID(bundleID)) {
+        return InputContextKind::Terminal;
+    }
+    if (chineseActive) {
+        return InputContextKind::CJK;
+    }
+    return InputContextKind::Normal;
+}
+
+static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
+    if (CGRectIsEmpty(topLeftRect)) return NSZeroRect;
+    NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+    if (!primary) return NSZeroRect;
+    const CGFloat screenH = primary.frame.size.height;
+    return NSMakeRect(topLeftRect.origin.x,
+                      screenH - topLeftRect.origin.y - topLeftRect.size.height,
+                      topLeftRect.size.width,
+                      topLeftRect.size.height);
+}
+
+}  // namespace
+
+@implementation PadFocusMonitor {
+    dispatch_queue_t _axQueue;
+    dispatch_source_t _secureTimer;
+    dispatch_block_t _hideDebounceBlock;
+    id _globalMouseDownMonitor;
+    id _globalMouseUpMonitor;
+    id _appActivateObserver;
+
+    BOOL _started;
+    BOOL _imkEditable;
+    BOOL _axEditable;
+    BOOL _secureActive;
+    BOOL _manuallyDismissed;
+    NSUInteger _lastElementHash;
+    NSUInteger _suppressedElementHash;
+    InputContextKind _currentContext;
+    NSRect _lastFocusedFrameInScreen;
+
+    // 已聚焦框双击重唤起检测
+    CFTimeInterval _lastTapSec;
+    NSPoint _lastTapPt;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        _axQueue = dispatch_queue_create("org.opd2404.touchkeyboard.axfocus", attr);
+        _currentContext = InputContextKind::Normal;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self stop];
+}
+
+- (BOOL)isSecureInputActive { return _secureActive; }
+- (InputContextKind)currentContext { return _currentContext; }
+- (NSRect)lastFocusedFrameInScreen { return _lastFocusedFrameInScreen; }
+
+- (void)start {
+    if (_started) return;
+    _started = YES;
+    _secureActive = IsSecureEventInputEnabled() ? YES : NO;
+
+    __weak __typeof__(self) weakSelf = self;
+    _secureTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(_secureTimer, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC),
+                              300 * NSEC_PER_MSEC, 80 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(_secureTimer, ^{
+        [weakSelf pollSecureEventInput];
+    });
+    dispatch_activate(_secureTimer);
+
+    _appActivateObserver = [NSWorkspace.sharedWorkspace.notificationCenter
+        addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    [weakSelf probeFocusedElementAsyncForceReopen:NO];
+                }];
+
+    _globalMouseDownMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
+                                                                     handler:^(NSEvent *ev) {
+        const NSPoint loc = NSEvent.mouseLocation;
+        const CFTimeInterval now = CACurrentMediaTime();
+        const NSInteger clicks = ev.clickCount;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf handleExternalPointerDownAt:loc now:now clickCount:clicks];
+        });
+    }];
+
+    _globalMouseUpMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp
+                                                                   handler:^(NSEvent *ev) {
+        (void)ev;
+        const NSPoint loc = NSEvent.mouseLocation;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf handleExternalPointerUpAt:loc];
+        });
+    }];
+}
+
+- (void)stop {
+    if (!_started) return;
+    _started = NO;
+    [self cancelHideDebounce];
+    if (_secureTimer) {
+        dispatch_source_cancel(_secureTimer);
+        _secureTimer = nil;
+    }
+    if (_appActivateObserver) {
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_appActivateObserver];
+        _appActivateObserver = nil;
+    }
+    if (_globalMouseDownMonitor) {
+        [NSEvent removeMonitor:_globalMouseDownMonitor];
+        _globalMouseDownMonitor = nil;
+    }
+    if (_globalMouseUpMonitor) {
+        [NSEvent removeMonitor:_globalMouseUpMonitor];
+        _globalMouseUpMonitor = nil;
+    }
+}
+
+#pragma mark - IMK 零 TCC 回调
+
+- (void)notifyIMKActivatedTakesText:(BOOL)takesText caretRect:(NSRect)caretRect {
+    [self cancelHideDebounce];
+    _imkEditable = takesText;
+    if (!NSEqualRects(caretRect, NSZeroRect)) {
+        _lastFocusedFrameInScreen = caretRect;
+    }
+    if (takesText) {
+        _manuallyDismissed = NO;
+        _suppressedElementHash = 0;
+        const BOOL zh = [self.delegate focusMonitorIsChineseInputActive:self];
+        if (_secureActive) {
+            _currentContext = InputContextKind::Password;
+        } else if (zh) {
+            _currentContext = InputContextKind::CJK;
+        }
+        [self.delegate focusMonitor:self
+                  didUpdateEditable:YES
+                            context:_currentContext
+                       focusedFrame:_lastFocusedFrameInScreen
+                        forceReopen:NO];
+    }
+    [self probeFocusedElementAsyncForceReopen:NO];
+}
+
+- (void)notifyIMKDeactivated {
+    _imkEditable = NO;
+    // 结合 IsSecureEventInputEnabled 防止密码框误收起
+    if (IsSecureEventInputEnabled()) {
+        _secureActive = YES;
+        _currentContext = InputContextKind::Password;
+        return;
+    }
+    [self scheduleBlankHideDebounce];
+}
+
+- (void)notifyManualDismiss {
+    _manuallyDismissed = YES;
+    _suppressedElementHash = _lastElementHash;
+}
+
+- (void)refreshContextAsync {
+    [self probeFocusedElementAsyncForceReopen:NO];
+}
+
+#pragma mark - SecureEventInput 与空白点击防抖 / 双击重唤起
+
+- (void)pollSecureEventInput {
+    const BOOL nowSecure = IsSecureEventInputEnabled() ? YES : NO;
+    if (nowSecure == _secureActive) return;
+    _secureActive = nowSecure;
+    if (nowSecure) {
+        [self cancelHideDebounce];
+        _manuallyDismissed = NO;
+        _currentContext = InputContextKind::Password;
+        [self.delegate focusMonitor:self
+                  didUpdateEditable:YES
+                            context:InputContextKind::Password
+                       focusedFrame:_lastFocusedFrameInScreen
+                        forceReopen:YES];
+    } else if (!_imkEditable && !_axEditable) {
+        [self scheduleBlankHideDebounce];
+    } else {
+        [self probeFocusedElementAsyncForceReopen:NO];
+    }
+}
+
+- (void)handleExternalPointerDownAt:(NSPoint)loc now:(CFTimeInterval)now clickCount:(NSInteger)clickCount {
+    if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
+
+    const BOOL isDoubleTap = (clickCount >= 2) ||
+                             ((now - _lastTapSec) <= kDoubleTapMaxGapSec &&
+                              std::hypot(loc.x - _lastTapPt.x, loc.y - _lastTapPt.y) <= kDoubleTapMaxDistPt);
+    _lastTapSec = now;
+    _lastTapPt = loc;
+
+    if (isDoubleTap) {
+        // 已聚焦文本框双击重唤起：解除手动收起抑制
+        _manuallyDismissed = NO;
+        _suppressedElementHash = 0;
+        [self probeFocusedElementAsyncForceReopen:YES];
+    }
+}
+
+- (void)handleExternalPointerUpAt:(NSPoint)loc {
+    if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
+    [self probeFocusedElementAsyncForceReopen:NO];
+}
+
+- (void)cancelHideDebounce {
+    if (_hideDebounceBlock) {
+        dispatch_block_cancel(_hideDebounceBlock);
+        _hideDebounceBlock = nil;
+    }
+}
+
+- (void)scheduleBlankHideDebounce {
+    [self cancelHideDebounce];
+    __weak __typeof__(self) weakSelf = self;
+    _hideDebounceBlock = dispatch_block_create(static_cast<dispatch_block_flags_t>(0), ^{
+        __strong __typeof__(weakSelf) strong = weakSelf;
+        if (!strong) return;
+        if (IsSecureEventInputEnabled()) {
+            strong->_secureActive = YES;
+            return;
+        }
+        if (!strong->_imkEditable && !strong->_axEditable) {
+            [strong.delegate focusMonitor:strong
+                        didUpdateEditable:NO
+                                  context:strong->_currentContext
+                             focusedFrame:NSZeroRect
+                              forceReopen:NO];
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kBlankTapHideDebounceMs * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), _hideDebounceBlock);
+}
+
+#pragma mark - 后台串行 axQueue 焦点与 6 上下文分类（0.04s 超时，零主线程阻塞）
+
+- (void)probeFocusedElementAsyncForceReopen:(BOOL)forceReopen {
+    NSString *frontBundleID = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
+    const BOOL zhActive = [self.delegate focusMonitorIsChineseInputActive:self];
+    const BOOL secureNow = IsSecureEventInputEnabled() ? YES : NO;
+
+    if (!AXIsProcessTrusted()) {
+        // 无辅助功能权限时降级依靠 IMK + SecureEventInput + 前台应用类型，绝不弹窗扰民
+        const InputContextKind fallbackCtx = secureNow
+            ? InputContextKind::Password
+            : (isTerminalBundleID(frontBundleID) ? InputContextKind::Terminal
+                                                 : (zhActive ? InputContextKind::CJK : InputContextKind::Normal));
+        _currentContext = fallbackCtx;
+        if (secureNow || _imkEditable) {
+            [self.delegate focusMonitor:self
+                      didUpdateEditable:YES
+                                context:fallbackCtx
+                           focusedFrame:_lastFocusedFrameInScreen
+                            forceReopen:forceReopen];
+        }
+        return;
+    }
+
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(_axQueue, ^{
+        AxSnapshot snap;
+        AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+        if (sysWide) {
+            AXUIElementSetMessagingTimeout(sysWide, kAxMessagingTimeoutSec);
+            CFTypeRef focusedRef = NULL;
+            const AXError err = AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute, &focusedRef);
+            if (err == kAXErrorSuccess && focusedRef && CFGetTypeID(focusedRef) == AXUIElementGetTypeID()) {
+                AXUIElementRef elem = (AXUIElementRef)focusedRef;
+                AXUIElementSetMessagingTimeout(elem, kAxMessagingTimeoutSec);
+
+                NSString *role = copyAxStringAttr(elem, kAXRoleAttribute);
+                NSString *subrole = copyAxStringAttr(elem, kAXSubroleAttribute);
+                NSString *title = copyAxStringAttr(elem, kAXTitleAttribute);
+                NSString *desc = copyAxStringAttr(elem, kAXDescriptionAttribute);
+                NSString *placeholder = copyAxStringAttr(elem, CFSTR("AXPlaceholderValue"));
+                const BOOL axEditableAttr = copyAxBoolAttr(elem, CFSTR("AXEditable"));
+
+                snap.ok = YES;
+                snap.editable = opd2404_osk_is_text_input_role(
+                    role.UTF8String, subrole.UTF8String, axEditableAttr ? true : false) ? YES : NO;
+                snap.context = classifyContext(role, subrole, title, desc, placeholder,
+                                               frontBundleID, secureNow, zhActive);
+                snap.topLeftFrame = copyAxFrameTopLeft(elem);
+                snap.elementHash = (NSUInteger)CFHash(elem);
+            }
+            if (focusedRef) CFRelease(focusedRef);
+            CFRelease(sysWide);
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) strong = weakSelf;
+            if (!strong || !strong->_started) return;
+            [strong applyAxSnapshot:snap forceReopen:forceReopen];
+        });
+    });
+}
+
+- (void)applyAxSnapshot:(const AxSnapshot &)snap forceReopen:(BOOL)forceReopen {
+    if (!snap.ok) {
+        // AX 查询临时超时保持现状，不误判为失焦
+        return;
+    }
+
+    _axEditable = snap.editable;
+    _currentContext = _secureActive ? InputContextKind::Password : snap.context;
+    const NSRect appKitRect = convertTopLeftToAppKitScreen(snap.topLeftFrame);
+    if (!NSEqualRects(appKitRect, NSZeroRect)) {
+        _lastFocusedFrameInScreen = appKitRect;
+    }
+
+    const BOOL focusElementChanged = (snap.elementHash != 0 && snap.elementHash != _lastElementHash);
+    if (focusElementChanged) {
+        _lastElementHash = snap.elementHash;
+        if (snap.elementHash != _suppressedElementHash) {
+            _manuallyDismissed = NO;
+        }
+    }
+
+    const BOOL wantVisible = (_imkEditable || _axEditable || _secureActive);
+    if (wantVisible) {
+        [self cancelHideDebounce];
+        if (!_manuallyDismissed || forceReopen) {
+            [self.delegate focusMonitor:self
+                      didUpdateEditable:YES
+                                context:_currentContext
+                           focusedFrame:_lastFocusedFrameInScreen
+                            forceReopen:forceReopen];
+        }
+    } else {
+        // 点击屏幕空白 160 ms 防抖收起
+        [self scheduleBlankHideDebounce];
+    }
+}
+
+@end
