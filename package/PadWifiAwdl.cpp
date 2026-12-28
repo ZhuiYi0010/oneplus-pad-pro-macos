@@ -7,6 +7,7 @@
 //   - Quiesces on the same worker that tears down en0 before PCIe suspend
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
@@ -132,7 +133,7 @@ uint64_t counterTicks() {
     return ticks;
 }
 
-int enqueue(FrameKind kind, const uint8_t *bytes, size_t len, const uint8_t *dst, uint32_t freq) {
+int awdlEnqueue(FrameKind kind, const uint8_t *bytes, size_t len, const uint8_t *dst, uint32_t freq) {
     if (!gRadio || !dst || !bytes || !len || len > kFrameBytes - 24u) return -EINVAL;
     Frame *f = gRadio->tx.reserve();
     if (!f) return -ENOBUFS;
@@ -171,7 +172,7 @@ void opsSetLink(void *, int) {
 void opsWakeWorker(void *) { sheng_wifi_wake(); }
 int opsTxAction(void *, const uint8_t *dst, uint32_t freq, const uint8_t *body, size_t len) {
     if (len < 16u) return -EINVAL;
-    return enqueue(FrameKind::Action, body, len, dst, freq);
+    return awdlEnqueue(FrameKind::Action, body, len, dst, freq);
 }
 int opsSetServiceTlvs(void *, const uint8_t *tlvs, size_t len) {
     if (len > sizeof(gRadio->queuedTlvs) || (!tlvs && len)) return -EINVAL;
@@ -185,7 +186,7 @@ void opsPresenceDone(void *, const uint8_t mac[6]) {
     IOLockLock(gAwdlNodeLock);
     sheng_awdl_nodes_ppp_done(gAwdlNodes, mac);
     IOLockUnlock(gAwdlNodeLock);
-    (void)enqueue(FrameKind::Presence, mac, 6, mac, 0);
+    (void)awdlEnqueue(FrameKind::Presence, mac, 6, mac, 0);
     sheng_wifi_wake();
 }
 
@@ -349,7 +350,7 @@ int awdlOutput(void *mbufPtr) {
                     }
                 }
                 IOLockLock(gAwdlLock);
-                int rc = radioWanted() ? enqueue(FrameKind::Ethernet, flat, len, flat, 0) : -ENETDOWN;
+                int rc = radioWanted() ? awdlEnqueue(FrameKind::Ethernet, flat, len, flat, 0) : -ENETDOWN;
                 IOLockUnlock(gAwdlLock);
                 if (!rc) sheng_wifi_wake();
                 if (rc == 0) {
