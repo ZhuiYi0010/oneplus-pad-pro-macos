@@ -1026,7 +1026,7 @@ def build_direct(ctx, base, checkpoint, panic_bounds=None, graphics_console=Fals
     bluetooth_ready = board_defaults.get("opd2404-wifi-pcie") == 4 and any(
         line.endswith(" _opd2404_bluetooth_start") for line in symbols.splitlines())
     if bluetooth_ready and bluetooth_encoding is None:
-        bluetooth_encoding = 1
+        bluetooth_encoding = 3
     stock_bt_address = any(line.endswith(" _opd2404_bluetooth_read_public_address") for line in symbols.splitlines())
 
     def direct_adt(*args, **kwargs):

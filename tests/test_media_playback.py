@@ -98,8 +98,8 @@ class PlaybackTests(unittest.TestCase):
             typedef uint64_t UInt64;
             typedef double Float64;
             typedef int OSStatus;
-            enum { PadAudioClkSpeaker, PadAudioClkDp, PadAudioClkHph, PadAudioClkCount };
-            enum { kDevice=2, kDpDevice, kHphDevice, kAudioHardwareBadObjectError,
+            enum { PadAudioClkSpeaker, PadAudioClkDp, PadAudioClkHph, PadAudioClkMic, PadAudioClkCount };
+            enum { kDevice=2, kDpDevice=6, kHphDevice=9, kMicDevice=19, kAudioHardwareBadObjectError,
                    kAudioHardwareNotRunningError, kZeroPeriod=PAD_AUDIO_ZTS_PERIOD_FRAMES };
             enum { KERN_SUCCESS, ShengAudioStartOutput, ShengAudioStopOutput, ShengAudioStartInput,
                    ShengAudioStopInput, PadAudioStartDpOutput, PadAudioStopDpOutput,
@@ -108,11 +108,12 @@ class PlaybackTests(unittest.TestCase):
             static _Atomic(struct Control *) gControl;
             static int16_t *gIn;
             static uint64_t now;
-            static _Atomic uint64_t gLocalAnchor[3];
-            static PadAudioClockEntry gClk[3];
-            static PadAudioClkSnapshot gLastValidClk[3];
+            static _Atomic uint64_t gLocalAnchor[PadAudioClkCount];
+            static PadAudioClockEntry gClk[PadAudioClkCount];
+            static PadAudioClkSnapshot gLastValidClk[PadAudioClkCount];
             static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
-            static atomic_uint gIoUsers, gDpIoUsers, gHphIoUsers;
+            static _Atomic uint64_t gMicOffset = UINT64_MAX;
+            static atomic_uint gIoUsers, gMicIoUsers, gDpIoUsers, gHphIoUsers;
             enum { kInStream, kOutStream, kDpOutStream, kHphOutStream, kAudioStreamPropertyIsActive,
                    kAudioHardwareBadPropertySizeError, kAudioHardwareUnknownPropertyError };
             typedef struct { unsigned mSelector; } Address;
@@ -126,7 +127,8 @@ class PlaybackTests(unittest.TestCase):
             static uint64_t mach_absolute_time(void) { return now; }
             static int call(unsigned op) {
                 ++calls[op];
-                if (op == ShengAudioStartOutput) gClk[0].anchor_host = now;
+                if (op == ShengAudioStartOutput) gClk[PadAudioClkSpeaker].anchor_host = now;
+                if (op == ShengAudioStartInput) gClk[PadAudioClkMic].anchor_host = now;
                 return fail;
             }
             static int connectService(void) { assert(0); return -1; }
@@ -167,36 +169,47 @@ class PlaybackTests(unittest.TestCase):
                 assert(!setActive(kInStream,4,0));
                 assert(!StopIO(NULL,kDevice,1) && !calls[ShengAudioStopOutput]);
                 now += 4096*500;
-                gClk[0] = (PadAudioClockEntry){2,1,2,now-4096*500,4096,now,1};
+                gClk[PadAudioClkSpeaker] = (PadAudioClockEntry){2,1,2,now-4096*500,4096,now,1};
                 assert(!GetZeroTimeStamp(NULL,kDevice,2,&sample,&host,&seed));
                 assert(sample == 12*4096 && seed == 1000 && host == 1000+12*4096*500);
                 assert(!StopIO(NULL,kDevice,2) && calls[ShengAudioStopOutput] == 1);
                 assert(GetZeroTimeStamp(NULL,kDevice,2,&sample,&host,&seed) == kAudioHardwareNotRunningError);
+
+                // 独立麦克风设备 kMicDevice 启动绝不触发 ShengAudioStartOutput
                 int16_t input[2];
                 gIn = input;
                 assert(!isActive(kInStream) && isActive(kOutStream));
-                assert(!StartIO(NULL,kDevice,3) && !calls[ShengAudioStartInput]);
-                assert(!GetZeroTimeStamp(NULL,kDevice,3,&sample,&host,&seed));
-                assert(sample == 0 && seed == now && host == now);
                 assert(setActive(kInStream,1,1) == kAudioHardwareBadPropertySizeError);
                 assert(!setActive(kOutStream,4,1) && !isActive(kInStream));
+                const int spkBeforeMic = calls[ShengAudioStartOutput];
+                assert(!StartIO(NULL,kMicDevice,10));
+                assert(calls[ShengAudioStartOutput] == spkBeforeMic);
+                assert(!calls[ShengAudioStartInput]); // kInStream 尚未激活
                 control.state = 0;
-                gInputWanted = true;
                 assert(!setActive(kInStream,4,1) && isActive(kInStream));
                 assert(!calls[ShengAudioStartInput]);
                 control.state = ShengAudioInputReady;
-                attachSpeaker();
+                attachMic();
                 assert(gInputStarted && calls[ShengAudioStartInput] == 1);
-                assert(!setActive(kInStream,4,1) && calls[ShengAudioStartInput] == 1);
+                assert(calls[ShengAudioStartOutput] == spkBeforeMic);
+
+                // 扬声器中途启停不得影响独立麦克风时钟槽 PadAudioClkMic
+                uint64_t micSeed0 = 0, micHost0 = 0, micHost1 = 0;
+                double micSample0 = 0, micSample1 = 0;
+                now += 4096*500;
+                assert(!GetZeroTimeStamp(NULL,kMicDevice,10,&micSample0,&micHost0,&micSeed0));
+                assert(micSample0 == 4096);
+                assert(!StartIO(NULL,kDevice,11));
+                assert(!StopIO(NULL,kDevice,11));
+                now += 4096*500;
+                assert(!GetZeroTimeStamp(NULL,kMicDevice,10,&micSample1,&micHost1,&seed));
+                assert(seed == micSeed0 && micSample1 == 8192 && micHost1 > micHost0);
+
                 assert(!setActive(kInStream,4,0) && !isActive(kInStream) && !gInputStarted);
-                assert(!StopIO(NULL,kDevice,3) && calls[ShengAudioStopInput] == 1 && !gInputWanted);
-                assert(!setActive(kInStream,4,1) && calls[ShengAudioStartInput] == 1);
-                // 仅扬声器播放（无 ReadInput 置位 gInputWanted）不启动麦克风
-                assert(!StartIO(NULL,kDevice,4) && calls[ShengAudioStartInput] == 1);
-                gInputWanted = true;
-                attachSpeaker();
-                assert(gInputStarted && calls[ShengAudioStartInput] == 2);
-                assert(!StopIO(NULL,kDevice,4) && calls[ShengAudioStopInput] == 2 && !gInputWanted);
+                assert(calls[ShengAudioStopInput] == 1);
+                assert(!setActive(kInStream,4,1) && gInputStarted && calls[ShengAudioStartInput] == 2);
+                assert(!StopIO(NULL,kMicDevice,10) && calls[ShengAudioStopInput] == 2 && !gInputStarted);
+                assert(GetZeroTimeStamp(NULL,kMicDevice,10,&micSample1,&micHost1,&seed) == kAudioHardwareNotRunningError);
                 return 0;
             }
         """, *flags)

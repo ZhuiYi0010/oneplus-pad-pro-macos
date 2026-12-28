@@ -119,8 +119,8 @@ class Wave2KernelPowerAudioPogoTests(unittest.TestCase):
         shim = (ROOT / "package/PadBluetoothHciShim.inc").read_text(encoding="utf-8")
         bt = (ROOT / "package/PadBluetooth.cpp").read_text(encoding="utf-8")
         self.assertIn("kBtLargeDescMtu = 512u", shim)
-        self.assertIn("uint8_t txBuf[2048];", shim)
-        self.assertIn("uint8_t rxBuf[2048];", shim)
+        self.assertIn("uint8_t txBuf[PAD_BT_PKT_MAX];", shim)
+        self.assertIn("uint8_t rxBuf[kRxBufCap];", shim)
         self.assertIn("opcode == 0x2022u", shim)
         for op in ("case 0xfc2e:", "case 0xfc4c:", "case 0xfc4e:"):
             self.assertIn(op, shim)

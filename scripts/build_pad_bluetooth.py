@@ -54,6 +54,43 @@ def stock_address():
     return address
 
 
+MIN_TTY_FIFO_BYTES = 32768
+MIN_H4_PACKET_BYTES = 4400
+
+
+def ensure_tty_fifo_capacity(source_text: str, min_bytes: int = MIN_TTY_FIFO_BYTES) -> str:
+    """确保 qbt_tty.c 的 BT_TTY_FIFO 至少为 32KB，避免高吞吐 A2DP AAC 触发背压。"""
+    pattern = re.compile(r"(#\s*define\s+BT_TTY_FIFO\s+)(0x[0-9a-fA-F]+|\d+)([uUlL]*)")
+
+    def _replace(match: re.Match[str]) -> str:
+        current = int(match.group(2), 0)
+        if current >= min_bytes:
+            return match.group(0)
+        return f"{match.group(1)}{min_bytes}u"
+
+    updated, count = pattern.subn(_replace, source_text, count=1)
+    if count == 0:
+        raise ValueError("qbt_tty.c missing BT_TTY_FIFO macro definition")
+    return updated
+
+
+def ensure_qbt_core_capacity(source_text: str, min_packet_bytes: int = MIN_H4_PACKET_BYTES) -> tuple[str, dict[str, int]]:
+    """静态检查并必要时抬升 qbt_core.c 的 H4 包长上限，确保容纳 4400B ACL 大包。"""
+    info: dict[str, int] = {"upgraded_macros": 0, "has_sco_h4_type": int(("case 3:" in source_text) or ("case 0x03" in source_text))}
+    pattern = re.compile(
+        r"(#\s*define\s+QBT_[A-Z0-9_]*(?:MAX|PKT|FRAME|BUF|TX|RX)[A-Z0-9_]*\s+)(0x[0-9a-fA-F]+|\d+)([uUlL]*)"
+    )
+
+    def _replace(match: re.Match[str]) -> str:
+        val = int(match.group(2), 0)
+        if 1024 <= val < min_packet_bytes:
+            info["upgraded_macros"] += 1
+            return f"{match.group(1)}{min_packet_bytes}u"
+        return match.group(0)
+
+    return pattern.sub(_replace, source_text), info
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -109,9 +146,16 @@ def main():
     tty_source = COMPONENT / "src/qbt_tty.c"
     tty_patch = ROOT / "patches/bluetooth/qbt_tty.patch"
     board_tty = objects / "qbt_tty.c"
-    board_tty.write_bytes(subprocess.check_output(
-        ["patch", "--silent", "--batch", "--fuzz=0", "--output=-", tty_source, tty_patch]))
-    sources = [COMPONENT / "src" / name for name in ("qbt_core.c", "qbt_geni.c", "qbt_linux.c")]
+    patched_tty = subprocess.check_output(
+        ["patch", "--silent", "--batch", "--fuzz=0", "--output=-", tty_source, tty_patch]
+    ).decode("utf-8")
+    board_tty.write_text(ensure_tty_fifo_capacity(patched_tty, MIN_TTY_FIFO_BYTES), encoding="utf-8", newline="\n")
+
+    core_source = COMPONENT / "src/qbt_core.c"
+    core_text, core_cap_info = ensure_qbt_core_capacity(core_source.read_text(encoding="utf-8"), MIN_H4_PACKET_BYTES)
+    board_core = objects / "qbt_core.c"
+    board_core.write_text(core_text, encoding="utf-8", newline="\n")
+    sources = [board_core, COMPONENT / "src/qbt_geni.c", COMPONENT / "src/qbt_linux.c"]
     rows = []
     for source in [*sources, board_tty, linux / "btqca.c"]:
         obj = objects / (source.stem + ".o")
@@ -136,6 +180,8 @@ def main():
     report = dict(device="OPD2404", qca_revision=revision, linux_revision=lock["commit"], toolchain=flags[0],
                   kernel_inputs=os.path.relpath(command, ROOT), frontend="/dev/cu.BLTH", target="arm64e",
                   objects=rows, tty_upstream_sha256=digest(tty_source), tty_patch_sha256=digest(tty_patch),
+                  tty_fifo_min_bytes=MIN_TTY_FIFO_BYTES, h4_packet_min_bytes=MIN_H4_PACKET_BYTES,
+                  core_capacity_check=core_cap_info,
                   board_transport_linked=False, hardware_verified=False)
     (output / "portable-build.json").write_text(json.dumps(report, indent=2) + "\n")
 

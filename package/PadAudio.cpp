@@ -830,6 +830,14 @@ uint64_t framesNow()
     return framesSinceAt(anchor, mach_absolute_time());
 }
 
+uint64_t micFramesNow()
+{
+    const uint64_t anchor = (gAudio.clk && gAudio.clk[PadAudioClkMic].anchor_host)
+                                ? gAudio.clk[PadAudioClkMic].anchor_host
+                                : (gAudio.ctl ? gAudio.ctl->in_anchor_host : 0);
+    return framesSinceAt(anchor, mach_absolute_time());
+}
+
 // Both the request thread and DMA worker publish under gAudio.lock.
 void clkStartSession(unsigned idx)
 {
@@ -1265,7 +1273,7 @@ void updateAdspActive()
 
 void syncCapture()
 {
-    const int64_t gap = static_cast<int64_t>(framesNow()) - static_cast<int64_t>(gAudio.capPos);
+    const int64_t gap = static_cast<int64_t>(micFramesNow()) - static_cast<int64_t>(gAudio.capPos);
     if (gAudio.capDone < 2u * kInFlight) return;
     if (gAudio.capDone == 2u * kInFlight) { gAudio.baseCapture = gap; return; }
     constexpr int64_t kDriftLimit = 3 * static_cast<int64_t>(kPeriodFrames);
@@ -1306,7 +1314,9 @@ void startInput()
     }
     ShengAudioControl *c = gAudio.ctl;
     pad_audio_dsp_reset_mic(&gAudio.dsp);
-    gAudio.capPos = framesNow();
+    resetOutStreamSync(PadAudioClkMic, false);
+    if (gAudio.clk) c->in_anchor_host = gAudio.clk[PadAudioClkMic].anchor_host;
+    gAudio.capPos = micFramesNow();
     c->in_written = gAudio.capPos;
     c->in_frames = 0;
     memset(gAudio.in, 0, kRingFrames * PAD_AUDIO_IN_CHANNELS * 2u);
@@ -1331,7 +1341,7 @@ void stopInput()
     updateAdspActive();
 }
 
-void handleCaptured(const PadArAnswer &a)
+void handleCaptured(const PadArAnswer &a, uint64_t rxHost)
 {
     if (gAudio.capInFlight) gAudio.capInFlight--;
     gAudio.capLastStatus = static_cast<int32_t>(a.status);
@@ -1367,6 +1377,7 @@ void handleCaptured(const PadArAnswer &a)
     gAudio.capDone++;
     gAudio.capBack = gAudio.capBack + 1;
     gAudio.ctl->in_frames = gAudio.ctl->in_frames + n;
+    onOutputDmaTick(PadAudioClkMic, gAudio.capPos, rxHost);
     if (gAudio.capturing) {
         while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
     }
@@ -2004,7 +2015,7 @@ void handleAnswer(const PadArAnswer &a, uint64_t rxHost)
             }
         }
     } else if (a.opcode == PAD_AR_OP_READ_DONE) {
-        handleCaptured(a);
+        handleCaptured(a, rxHost);
     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
         gAudio.lastStatus = static_cast<int32_t>(a.status);
     }
@@ -2650,7 +2661,7 @@ extern "C" int opd2404_audio_request(uint32_t selector)
     switch (selector) {
     case ShengAudioStartOutput:  audioRefStart(0u, ShengAudioOutputRunning, true, PadAudioClkSpeaker); break;
     case ShengAudioStopOutput:   audioRefStop(0u, ShengAudioOutputRunning); break;
-    case ShengAudioStartInput:   audioRefStart(1u, ShengAudioInputRunning, false, 0u); break;
+    case ShengAudioStartInput:   audioRefStart(1u, ShengAudioInputRunning, true, PadAudioClkMic); break;
     case ShengAudioStopInput:    audioRefStop(1u, ShengAudioInputRunning); break;
     case PadAudioStartDpOutput:  audioRefStart(2u, PadAudioDpRunning, true, PadAudioClkDp); break;
     case PadAudioStopDpOutput:   audioRefStop(2u, PadAudioDpRunning); break;

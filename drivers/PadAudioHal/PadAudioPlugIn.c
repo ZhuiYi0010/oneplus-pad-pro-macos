@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OPD2404 CoreAudio HAL AudioServerPlugIn:
-//   - Device 2 ("Speaker"): stereo 48 kHz onboard 6-speaker output + stereo 48 kHz dual-mic (AMIC1+AMIC3) WCD939x input
+//   - Device 2 ("OnePlus Pad Pro Speakers"): stereo 48 kHz onboard 6-speaker output (AW88261)
+//   - Device 19 ("OnePlus Pad Pro Microphone"): stereo 48 kHz dual-mic (AMIC1+AMIC3) WCD939x input
 //   - Device 6 ("DisplayPort Audio" / EDID monitor name): dynamic stereo 48 kHz DisplayPort external audio output
 //   - Device 9 ("External Headphones"): dynamic stereo 48 kHz USB-C analog headset (WCD939x RX + WCD-USBSS) output
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -26,6 +27,7 @@
 #include <unistd.h>
 #include <os/log.h>
 #include "PadAudioAbi.h"
+#include "PadAudioVolume.h"
 
 enum {
     kPlugIn       = kAudioObjectPlugInObject,
@@ -46,11 +48,14 @@ enum {
     kInMute       = 16,
     kDpMute       = 17,
     kHphMute      = 18,
-    kMaxObject    = 18,
+    kMicDevice    = 19,
+    kMaxObject    = 19,
 };
 
 #define kDeviceUID "ShengAudioDevice"
 #define kModelUID "ShengAudioModel"
+#define kMicDeviceUID "OPD2404BuiltInMicDevice"
+#define kMicModelUID "OPD2404BuiltInMicModel"
 #define kDpDeviceUID "OPD2404DisplayPortAudio"
 #define kDpModelUID "OPD2404DisplayPortModel"
 #define kHphDeviceUID "OPD2404ExternalHeadphones"
@@ -64,9 +69,8 @@ _Static_assert(__atomic_always_lock_free(sizeof(PadAudioClkSnapshot), 0),
 static PadAudioClkSnapshot gLastValidClk[PadAudioClkCount];
 /* UINT64_MAX means that the built-in device is clocking silence. */
 static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
+static _Atomic uint64_t gMicOffset = UINT64_MAX;
 static atomic_bool gInputActive = true;
-static atomic_bool gInputWanted = false;
-static _Atomic uint64_t gLastInputReadHost __attribute__((unused)) = 0;
 static atomic_bool gInputStarted;
 
 static AudioServerPlugInHostRef gHost;
@@ -80,7 +84,7 @@ static PadAudioClockEntry *gClk;
 static PadAudioDspControl *gDspCtl;
 static int16_t *gOut, *gIn, *gDpOut, *gHphOut;
 static int32_t *gOutQ28;
-static atomic_uint gIoUsers, gDpIoUsers, gHphIoUsers;
+static atomic_uint gIoUsers, gMicIoUsers, gDpIoUsers, gHphIoUsers;
 static Float32 gVolume = 1.0f;
 static Float32 gVolumeL = 1.0f;
 static Float32 gVolumeR = 1.0f;
@@ -172,12 +176,19 @@ static kern_return_t call(uint32_t selector) {
 }
 
 /* gLock serializes stream activation, client changes and service discovery.
- * A speaker client alone never requests capture; ReadInput raises gInputWanted. */
+ * 内置麦克风（kMicDevice）与内置扬声器（kDevice）完全解耦：启动麦克风绝不唤醒扬声器功放。 */
 static void syncInput(void) {
-    if (gInputActive && gInputWanted && gIoUsers && gSpeakerOffset != UINT64_MAX && gIn &&
-        gControl && (gControl->state & ShengAudioInputReady)) {
-        if (!gInputStarted) gInputStarted = call(ShengAudioStartInput) == KERN_SUCCESS;
+    if (gInputActive && gMicIoUsers && gIn && gControl && (gControl->state & ShengAudioInputReady)) {
+        if (!gInputStarted) {
+            if (call(ShengAudioStartInput) == KERN_SUCCESS) {
+                const uint64_t origin = gLocalAnchor[PadAudioClkMic];
+                const uint64_t start = gClk[PadAudioClkMic].anchor_host;
+                gMicOffset = start > origin ? (uint64_t)((start - origin) / gHostTicksPerFrame) : 0;
+                gInputStarted = true;
+            }
+        }
     } else if (atomic_exchange(&gInputStarted, false)) {
+        gMicOffset = UINT64_MAX;
         call(ShengAudioStopInput);
     }
 }
@@ -190,6 +201,10 @@ static void attachSpeaker(void) {
         const uint64_t start = gClk[PadAudioClkSpeaker].anchor_host;
         gSpeakerOffset = start > origin ? (uint64_t)((start - origin) / gHostTicksPerFrame) : 0;
     }
+}
+
+static void attachMic(void) {
+    if (!gMicIoUsers || !gControl) return;
     syncInput();
 }
 
@@ -207,15 +222,8 @@ static void *dpWatchThread(void *arg) {
         usleep(500000);
         pthread_mutex_lock(&gLock);
         if (!gControl) (void)connectService();
-        if (atomic_load_explicit(&gInputWanted, memory_order_relaxed)) {
-            const uint64_t lastRead = atomic_load_explicit(&gLastInputReadHost, memory_order_relaxed);
-            const uint64_t nowHost = mach_absolute_time();
-            const uint64_t idleLimit = (uint64_t)(1.5 * kRate * gHostTicksPerFrame);
-            if (!lastRead || (nowHost > lastRead && nowHost - lastRead >= idleLimit)) {
-                atomic_store_explicit(&gInputWanted, false, memory_order_relaxed);
-            }
-        }
         attachSpeaker();
+        attachMic();
         const int nowAvail = (gControl && gDpOut && (gControl->state & PadAudioDpAvailable)) ? 1 : 0;
         const int nowHph = (gControl && gHphOut && (gControl->state & PadAudioHphAvailable)) ? 1 : 0;
         const uint32_t seq = gDpCtl ? gDpCtl->dp_name_seq : 0;
@@ -350,15 +358,15 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
            (isMuteObj(o) && a->mSelector == kAudioBooleanControlPropertyValue) ||
            ((o == kOutStream || o == kInStream || o == kDpOutStream || o == kHphOutStream) &&
             (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat || a->mSelector == kAudioStreamPropertyIsActive)) ||
-           ((o == kDevice || o == kDpDevice || o == kHphDevice) &&
+           ((o == kDevice || o == kMicDevice || o == kDpDevice || o == kHphDevice) &&
             (a->mSelector == kAudioDevicePropertyNominalSampleRate || a->mSelector == kPadPropBufferFrameSize || a->mSelector == kPadPropHogMode));
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
 static const Float32 kMinDb = PAD_AUDIO_MIN_DB;
-static Float32 toDb(Float32 scalar) { const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r; }
-static Float32 toScalar(Float32 db) { return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb); }
-static Float32 gainFor(Float32 vol) { return vol <= 0.0f ? 0.0f : powf(10.0f, toDb(vol) / 20.0f); }
+static Float32 toDb(Float32 scalar) { return pad_audio_vol_scalar_to_db(scalar); }
+static Float32 toScalar(Float32 db) { return pad_audio_vol_db_to_scalar(db); }
+static Float32 gainFor(Float32 vol) { return pad_audio_vol_scalar_to_gain(vol); }
 
 static Float32 inToDb(Float32 s) {
     s = s < 0.0f ? 0.0f : s > 1.0f ? 1.0f : s;
@@ -455,15 +463,15 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
         const UInt32 wantCh = (o == kInStream) ? inChannels() : 2u;
         return size >= sizeof *f && f->mSampleRate == kRate && f->mChannelsPerFrame == wantCh ? 0 : kAudioDeviceUnsupportedFormatError;
     }
-    if ((o == kDevice || o == kDpDevice || o == kHphDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate)
+    if ((o == kDevice || o == kMicDevice || o == kDpDevice || o == kHphDevice) && a->mSelector == kAudioDevicePropertyNominalSampleRate)
         return size >= sizeof(Float64) && *(const Float64 *)data == kRate ? 0 : kAudioDeviceUnsupportedFormatError;
-    if ((o == kDevice || o == kDpDevice || o == kHphDevice) && a->mSelector == kPadPropBufferFrameSize && size >= sizeof(UInt32)) {
+    if ((o == kDevice || o == kMicDevice || o == kDpDevice || o == kHphDevice) && a->mSelector == kPadPropBufferFrameSize && size >= sizeof(UInt32)) {
         UInt32 bf = *(const UInt32 *)data;
         if (bf < 64u || bf > 4096u) return kAudioDeviceUnsupportedFormatError;
         gBufferFrames = bf;
         return 0;
     }
-    if ((o == kDevice || o == kDpDevice || o == kHphDevice) && a->mSelector == kPadPropHogMode)
+    if ((o == kDevice || o == kMicDevice || o == kDpDevice || o == kHphDevice) && a->mSelector == kPadPropHogMode)
         return size >= sizeof(pid_t) ? 0 : kAudioHardwareBadPropertySizeError;
     if ((o == kOutStream || o == kInStream || o == kDpOutStream || o == kHphOutStream) && a->mSelector == kAudioStreamPropertyIsActive) {
         if (size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
@@ -471,7 +479,6 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
             const bool active = *(const UInt32 *)data != 0;
             pthread_mutex_lock(&gLock);
             const bool changed = atomic_exchange(&gInputActive, active) != active;
-            if (!active) atomic_store_explicit(&gInputWanted, false, memory_order_relaxed);
             syncInput();
             pthread_mutex_unlock(&gLock);
             if (changed && gHost) gHost->PropertiesChanged(gHost, o, 1, a);
@@ -508,6 +515,7 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
     UInt32 n = 0;
     if (o == kPlugIn) {
         list[n++] = kDevice;
+        list[n++] = kMicDevice;
         if (dpAvailable()) list[n++] = kDpDevice;
         if (hphAvailable()) list[n++] = kHphDevice;
     } else if (o == kDevice) {
@@ -518,6 +526,7 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
             list[n++] = kVolumeL;
             list[n++] = kVolumeR;
         }
+    } else if (o == kMicDevice) {
         if (scope != kAudioObjectPropertyScopeOutput) {
             list[n++] = kInStream;
             list[n++] = kInVolume;
@@ -566,7 +575,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList: {
-            AudioObjectID list[3];
+            AudioObjectID list[4];
             UInt32 n = objects(kPlugIn, kAudioObjectPropertyScopeGlobal, list);
             UInt32 out = 0;
             for (UInt32 i = 0; i < n && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i)
@@ -578,6 +587,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             CFStringRef uid = (q && qs >= sizeof(CFStringRef)) ? *(const CFStringRef *)q : NULL;
             AudioObjectID id = kAudioObjectUnknown;
             if (uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo) id = kDevice;
+            else if (uid && CFStringCompare(uid, CFSTR(kMicDeviceUID), 0) == kCFCompareEqualTo) id = kMicDevice;
             else if (uid && dpAvailable() && CFStringCompare(uid, CFSTR(kDpDeviceUID), 0) == kCFCompareEqualTo) id = kDpDevice;
             else if (uid && hphAvailable() && CFStringCompare(uid, CFSTR(kHphDeviceUID), 0) == kCFCompareEqualTo) id = kHphDevice;
             REPLY(AudioObjectID, id);
@@ -586,33 +596,40 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         default: return kAudioHardwareUnknownPropertyError;
         }
     case kDevice:
+    case kMicDevice:
     case kDpDevice:
     case kHphDevice: {
+        const int isMic = (o == kMicDevice);
         const int isDp = (o == kDpDevice);
         const int isHph = (o == kHphDevice);
-        const int isOutOnly = (isDp || isHph);
+        const int isOutOnly = !isMic;
         switch (s) {
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: REPLY(AudioObjectID, kPlugIn);
         case kAudioObjectPropertyName:
+            if (isMic) REPLY_STR("OnePlus Pad Pro Microphone");
             if (isDp) REPLY(CFStringRef, dpDeviceName());
             if (isHph) REPLY_STR("External Headphones");
-            REPLY_STR("Speaker");
+            REPLY_STR("OnePlus Pad Pro Speakers");
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
         case kAudioDevicePropertyDeviceUID:
+            if (isMic) REPLY_STR(kMicDeviceUID);
             if (isDp) REPLY_STR(kDpDeviceUID);
             if (isHph) REPLY_STR(kHphDeviceUID);
             REPLY_STR(kDeviceUID);
         case kAudioDevicePropertyModelUID:
+            if (isMic) REPLY_STR(kMicModelUID);
             if (isDp) REPLY_STR(kDpModelUID);
             if (isHph) REPLY_STR(kHphModelUID);
             REPLY_STR(kModelUID);
         case kAudioObjectPropertyModelName:
+            if (isMic) REPLY_STR("OnePlus Pad Pro Microphone");
             if (isDp) REPLY_STR("DisplayPort Audio");
             if (isHph) REPLY_STR("External Headphones");
-            REPLY_STR("Speaker");
+            REPLY_STR("OnePlus Pad Pro Speakers");
         case kAudioObjectPropertySerialNumber:
+            if (isMic) REPLY_STR("0004");
             if (isDp) REPLY_STR("0002");
             if (isHph) REPLY_STR("0003");
             REPLY_STR("0001");
@@ -628,19 +645,30 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
                           kAudioDeviceTransportTypeBuiltIn);
         case kPadPropHogMode:
             REPLY(pid_t, -1);
-        case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, o);
+        case kAudioDevicePropertyRelatedDevices:
+            if (o == kDevice || o == kMicDevice) {
+                const AudioObjectID rel[2] = { kDevice, kMicDevice };
+                UInt32 out = 0;
+                for (UInt32 i = 0; i < 2 && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i)
+                    ((AudioObjectID *)outData)[out++] = rel[i];
+                *outDataSize = out * (UInt32)sizeof(AudioObjectID);
+                return 0;
+            }
+            REPLY(AudioObjectID, o);
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
         case kAudioDevicePropertyDeviceIsAlive:
             REPLY(UInt32, isDp ? (UInt32)dpAvailable() : isHph ? (UInt32)hphAvailable() : 1u);
         case kAudioDevicePropertyDeviceIsRunning:
-            REPLY(UInt32, (isDp ? gDpIoUsers : isHph ? gHphIoUsers : gIoUsers) > 0);
+            REPLY(UInt32, (isMic ? gMicIoUsers : isDp ? gDpIoUsers : isHph ? gHphIoUsers : gIoUsers) > 0);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+            if (isMic && a->mScope == kAudioObjectPropertyScopeOutput) REPLY(UInt32, 0);
             if (isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) REPLY(UInt32, 0);
             REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+            if (isMic && a->mScope == kAudioObjectPropertyScopeOutput) REPLY(UInt32, 0);
             if (isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) REPLY(UInt32, 0);
             REPLY(UInt32, 1);
-        case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames(a->mScope));
+        case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames(isMic ? kAudioObjectPropertyScopeInput : a->mScope));
         case kAudioDevicePropertySafetyOffset: REPLY(UInt32, PAD_AUDIO_SAFETY_OFFSET_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
@@ -652,14 +680,14 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
         case kAudioDevicePropertyPreferredChannelsForStereo: {
             if (inDataSize < 2 * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-            const UInt32 ch = (!isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) ? inChannels() : 2u;
+            const UInt32 ch = isMic ? inChannels() : 2u;
             ((UInt32 *)outData)[0] = 1;
             ((UInt32 *)outData)[1] = ch >= 2 ? 2 : 1;
             *outDataSize = 2 * sizeof(UInt32);
             return 0;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
-            const UInt32 channels = (!isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) ? inChannels() : 2u;
+            const UInt32 channels = isMic ? inChannels() : 2u;
             const UInt32 bytes = (UInt32)(offsetof(AudioChannelLayout, mChannelDescriptions) + channels * sizeof(AudioChannelDescription));
             if (inDataSize < bytes) return kAudioHardwareBadPropertySizeError;
             AudioChannelLayout *l = outData;
@@ -699,7 +727,9 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioStreamClassID);
         case kAudioObjectPropertyOwner:
-            REPLY(AudioObjectID, o == kDpOutStream ? kDpDevice : o == kHphOutStream ? kHphDevice : kDevice);
+            REPLY(AudioObjectID, o == kInStream ? kMicDevice :
+                                 o == kDpOutStream ? kDpDevice :
+                                 o == kHphOutStream ? kHphDevice : kDevice);
         case kAudioObjectPropertyName:
             if (o == kOutStream) REPLY_STR("Speaker");
             if (o == kDpOutStream) REPLY_STR("DisplayPort Output");
@@ -743,7 +773,9 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioLevelControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioVolumeControlClassID);
         case kAudioObjectPropertyOwner:
-            REPLY(AudioObjectID, o == kDpVolume ? kDpDevice : o == kHphVolume ? kHphDevice : kDevice);
+            REPLY(AudioObjectID, o == kInVolume ? kMicDevice :
+                                 o == kDpVolume ? kDpDevice :
+                                 o == kHphVolume ? kHphDevice : kDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope:
             REPLY(AudioObjectPropertyScope, isIn ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
@@ -776,7 +808,9 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioBooleanControlClassID);
         case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioMuteControlClassID);
         case kAudioObjectPropertyOwner:
-            REPLY(AudioObjectID, o == kDpMute ? kDpDevice : o == kHphMute ? kHphDevice : kDevice);
+            REPLY(AudioObjectID, o == kInMute ? kMicDevice :
+                                 o == kDpMute ? kDpDevice :
+                                 o == kHphMute ? kHphDevice : kDevice);
         case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
         case kAudioControlPropertyScope:
             REPLY(AudioObjectPropertyScope, (o == kInMute) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
@@ -807,7 +841,7 @@ static void setClock(unsigned idx, uint64_t anchor) {
 
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
-    if (o != kDevice && o != kDpDevice && o != kHphDevice) return kAudioHardwareBadObjectError;
+    if (o != kDevice && o != kMicDevice && o != kDpDevice && o != kHphDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     OSStatus r = 0;
     if (o == kDevice) {
@@ -817,6 +851,12 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             setClock(PadAudioClkSpeaker, mach_absolute_time());
             if (!gControl && !gWatchStarted) (void)connectService();
             attachSpeaker();
+        }
+    } else if (o == kMicDevice) {
+        if (gMicIoUsers++ == 0) {
+            setClock(PadAudioClkMic, mach_absolute_time());
+            if (!gControl && !gWatchStarted) (void)connectService();
+            attachMic();
         }
     } else {
         const bool dp = o == kDpDevice;
@@ -839,11 +879,12 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     (void)d; (void)client;
     pthread_mutex_lock(&gLock);
     if (o == kDevice && gIoUsers && --gIoUsers == 0) {
-        gInputWanted = false;
         if (atomic_exchange(&gSpeakerOffset, UINT64_MAX) != UINT64_MAX)
             call(ShengAudioStopOutput);
-        syncInput();
         setClock(PadAudioClkSpeaker, 0);
+    } else if (o == kMicDevice && gMicIoUsers && --gMicIoUsers == 0) {
+        syncInput();
+        setClock(PadAudioClkMic, 0);
     } else if (o == kDpDevice && gDpIoUsers && --gDpIoUsers == 0) {
         call(PadAudioStopDpOutput);
         setClock(PadAudioClkDp, 0);
@@ -858,11 +899,11 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
     if (!sampleTime || !hostTime || !seed) return kAudioHardwareBadObjectError;
-    if (o != kDevice && o != kDpDevice && o != kHphDevice) return kAudioHardwareBadObjectError;
-    const unsigned idx = (o == kDpDevice) ? PadAudioClkDp : (o == kHphDevice) ? PadAudioClkHph : PadAudioClkSpeaker;
+    if (o != kDevice && o != kMicDevice && o != kDpDevice && o != kHphDevice) return kAudioHardwareBadObjectError;
+    const unsigned idx = (o == kMicDevice) ? PadAudioClkMic : (o == kDpDevice) ? PadAudioClkDp : (o == kHphDevice) ? PadAudioClkHph : PadAudioClkSpeaker;
     const uint64_t anchor = gLocalAnchor[idx];
     if (!anchor) return kAudioHardwareNotRunningError;
-    const uint64_t offset = o == kDevice ? gSpeakerOffset : 0;
+    const uint64_t offset = (o == kDevice) ? gSpeakerOffset : (o == kMicDevice) ? gMicOffset : 0;
     const PadAudioClockEntry *entry = offset != UINT64_MAX && gControl ? &gClk[idx] : NULL;
     const PadAudioClkSnapshot dma = padAudioDmaStamp(entry, anchor);
     const uint64_t period = (uint64_t)(gHostTicksPerFrame * kZeroPeriod + 0.5);
@@ -885,8 +926,8 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
     (void)d; (void)client;
     if (!will || !inPlace) return kAudioHardwareBadObjectError;
-    if (o == kDpDevice || o == kHphDevice) *will = (op == kAudioServerPlugInIOOperationWriteMix);
-    else *will = (op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput);
+    if (o == kMicDevice) *will = (op == kAudioServerPlugInIOOperationReadInput);
+    else *will = (op == kAudioServerPlugInIOOperationWriteMix);
     *inPlace = true;
     return 0;
 }
@@ -954,11 +995,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)client; (void)secondary;
     if (!info || !main) return 0;
-    if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && gInputActive) {
-        atomic_store_explicit(&gLastInputReadHost, mach_absolute_time(), memory_order_relaxed);
-        atomic_store_explicit(&gInputWanted, true, memory_order_relaxed);
-    }
-    const uint64_t offset = o == kDevice ? gSpeakerOffset : 0;
+    const uint64_t offset = (o == kDevice) ? gSpeakerOffset : (o == kMicDevice) ? gMicOffset : 0;
     if (!gControl || offset == UINT64_MAX ||
         (op == kAudioServerPlugInIOOperationReadInput && (!gInputActive || !gInputStarted))) {
         if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream)
@@ -966,9 +1003,9 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         return 0;
     }
     const uint64_t host = mach_absolute_time();
-    const uint64_t anchor = (gClk && gClk[PadAudioClkSpeaker].anchor_host)
-                                ? gClk[PadAudioClkSpeaker].anchor_host
-                                : gControl->out_anchor_host;
+    const uint64_t anchor = (o == kMicDevice)
+        ? ((gClk && gClk[PadAudioClkMic].anchor_host) ? gClk[PadAudioClkMic].anchor_host : gControl->in_anchor_host)
+        : ((gClk && gClk[PadAudioClkSpeaker].anchor_host) ? gClk[PadAudioClkSpeaker].anchor_host : gControl->out_anchor_host);
     const int64_t nowFrames = host > anchor ? (int64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
     ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
