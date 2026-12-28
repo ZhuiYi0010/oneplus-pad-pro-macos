@@ -238,8 +238,17 @@ def _extract_macho_cdhash(path: Path) -> str:
     raise ComplianceError(f"发布用户态归档中的 {path.name} 缺少 CodeDirectory")
 
 
+def _say(message):
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(message.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def _audit_userland_archive(archive_path, *, require_all_packages=False,
-                            require_audio_hal=False, require_video_service=False):
+                            require_audio_hal=False, require_video_service=False,
+                            kernel_path=None):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
@@ -287,6 +296,11 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
             report = validate(verified, hashes, folder, required=True)
             if report["cdhash"].lower() not in hash_set:
                 raise ComplianceError(f"发布用户态可选组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
+        if kernel_path is not None and (dest / "addon" / stage.video.BUNDLE_REL).is_dir():
+            try:
+                stage.video.require_iris_host(kernel_path)
+            except ValueError as exc:
+                raise ComplianceError(str(exc)) from exc
 
 
 def verify_release(directory, *, require_audio_hal=False, require_video_service=False):
@@ -304,16 +318,19 @@ def verify_release(directory, *, require_audio_hal=False, require_video_service=
         prebuilt.extract_archive(directory / manifest["archives"]["kernel"]["filename"],
                                  stage_root / "kernel", kind="kernel")
         validate_prelink_inputs(stage_root)
+        mach_files = sorted((stage_root / "kernel").glob("mach.*"))
+        kernel_mach = mach_files[0] if mach_files else None
+        _audit_userland_archive(
+            directory / manifest["archives"]["userland"]["filename"],
+            require_all_packages=True,
+            require_audio_hal=require_audio_hal, require_video_service=require_video_service,
+            kernel_path=kernel_mach,
+        )
     with prebuilt._audited(directory / manifest["archives"]["boot"]["filename"], "boot") as (_, members):
         names = {m.name for m in members if m.isfile()}
         if not {"kernel.macho.adt", "identity-offsets.json"} <= names:
             raise ComplianceError("发布目录启动包缺少 kernel.macho.adt 或 identity-offsets.json")
     has_installer = "installer" in manifest
-    _audit_userland_archive(
-        directory / manifest["archives"]["userland"]["filename"],
-        require_all_packages=True,
-        require_audio_hal=require_audio_hal, require_video_service=require_video_service,
-    )
     if has_installer:
         _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])
     return manifest
@@ -411,7 +428,7 @@ def main(argv=None):
             if not options[name.replace("-", "_")]:
                 parser.error("缺少 --" + name)
         manifest = build_release(**options)
-    print(f"发布审计通过 v{manifest['version']}，共 {len(manifest['archives'])} 个归档")
+    _say(f"发布审计通过 v{manifest['version']}，共 {len(manifest['archives'])} 个归档")
 
 
 if __name__ == "__main__":

@@ -66,6 +66,7 @@ static PadAudioClkSnapshot gLastValidClk[PadAudioClkCount];
 static _Atomic uint64_t gSpeakerOffset = UINT64_MAX;
 static atomic_bool gInputActive = true;
 static atomic_bool gInputWanted = false;
+static _Atomic uint64_t gLastInputReadHost __attribute__((unused)) = 0;
 static atomic_bool gInputStarted;
 
 static AudioServerPlugInHostRef gHost;
@@ -112,6 +113,8 @@ static int mapType(uint32_t type, void **out) {
     return 0;
 }
 
+static void syncSpeakerDspControls(void);
+
 static int connectService(void) {
     if (gControl) return 0;
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SHENG_AUDIO_CLASS));
@@ -148,12 +151,8 @@ static int connectService(void) {
     gDpCtl->dp_volume_milli = (UInt32)(gDpVolume * 1000.0f);
     gHphCtl->hph_volume_milli = (UInt32)(gHphVolume * 1000.0f);
     if (gDspCtl) {
-        __atomic_store_n(&gDspCtl->volume_milli, (uint32_t)(gVolume * 1000.0f), __ATOMIC_RELAXED);
-        __atomic_store_n(&gDspCtl->balance_milli, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&gDspCtl->mute, gMute ? 1u : 0u, __ATOMIC_RELAXED);
-        __atomic_store_n(&gDspCtl->in_gain_milli, (uint32_t)(gInVolume * 1000.0f), __ATOMIC_RELAXED);
-        __atomic_store_n(&gDspCtl->in_mute, gInMute ? 1u : 0u, __ATOMIC_RELAXED);
-        if (gOutQ28) __atomic_store_n(&gDspCtl->q28_active, 1u, __ATOMIC_RELEASE);
+        syncSpeakerDspControls();
+        __atomic_store_n(&gDspCtl->q28_active, gOutQ28 ? 1u : 0u, __ATOMIC_RELEASE);
     }
     /* Publish the mappings together. The clock rate comes from Mach and
      * must not change halfway through a software-clocked session. */
@@ -208,6 +207,14 @@ static void *dpWatchThread(void *arg) {
         usleep(500000);
         pthread_mutex_lock(&gLock);
         if (!gControl) (void)connectService();
+        if (atomic_load_explicit(&gInputWanted, memory_order_relaxed)) {
+            const uint64_t lastRead = atomic_load_explicit(&gLastInputReadHost, memory_order_relaxed);
+            const uint64_t nowHost = mach_absolute_time();
+            const uint64_t idleLimit = (uint64_t)(1.5 * kRate * gHostTicksPerFrame);
+            if (!lastRead || (nowHost > lastRead && nowHost - lastRead >= idleLimit)) {
+                atomic_store_explicit(&gInputWanted, false, memory_order_relaxed);
+            }
+        }
         attachSpeaker();
         const int nowAvail = (gControl && gDpOut && (gControl->state & PadAudioDpAvailable)) ? 1 : 0;
         const int nowHph = (gControl && gHphOut && (gControl->state & PadAudioHphAvailable)) ? 1 : 0;
@@ -367,14 +374,22 @@ static void syncSpeakerDspControls(void) {
     if (!gDspCtl) return;
     const Float32 gl = gainFor(gVolumeL);
     const Float32 gr = gainFor(gVolumeR);
+    const Float32 mx = gl > gr ? gl : gr;
+    const Float32 effGain = gainFor(gVolume) * mx;
+    uint32_t effVolMilli = 0u;
     int32_t bal = 0;
-    if (gl > 0.0f || gr > 0.0f) {
-        const Float32 mx = gl > gr ? gl : gr;
+    if (gVolume > 0.0f && mx > 0.0f && effGain > 0.0f) {
+        const Float32 effDb = 20.0f * log10f(effGain);
+        if (effDb > kMinDb) {
+            effVolMilli = (uint32_t)lroundf(toScalar(effDb) * 1000.0f);
+            if (effVolMilli == 0u) effVolMilli = 1u;
+            if (effVolMilli > 1000u) effVolMilli = 1000u;
+        }
         bal = (int32_t)lroundf(((gr - gl) / mx) * 1000.0f);
         if (bal < -1000) bal = -1000;
         if (bal >  1000) bal =  1000;
     }
-    __atomic_store_n(&gDspCtl->volume_milli, (uint32_t)lroundf(gVolume * 1000.0f), __ATOMIC_RELAXED);
+    __atomic_store_n(&gDspCtl->volume_milli, effVolMilli, __ATOMIC_RELAXED);
     __atomic_store_n(&gDspCtl->balance_milli, bal, __ATOMIC_RELAXED);
     __atomic_store_n(&gDspCtl->mute, gMute ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&gDspCtl->in_gain_milli, (uint32_t)lroundf(gInVolume * 1000.0f), __ATOMIC_RELAXED);
@@ -456,6 +471,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
             const bool active = *(const UInt32 *)data != 0;
             pthread_mutex_lock(&gLock);
             const bool changed = atomic_exchange(&gInputActive, active) != active;
+            if (!active) atomic_store_explicit(&gInputWanted, false, memory_order_relaxed);
             syncInput();
             pthread_mutex_unlock(&gLock);
             if (changed && gHost) gHost->PropertiesChanged(gHost, o, 1, a);
@@ -938,8 +954,10 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)client; (void)secondary;
     if (!info || !main) return 0;
-    if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && gInputActive)
+    if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && gInputActive) {
+        atomic_store_explicit(&gLastInputReadHost, mach_absolute_time(), memory_order_relaxed);
         atomic_store_explicit(&gInputWanted, true, memory_order_relaxed);
+    }
     const uint64_t offset = o == kDevice ? gSpeakerOffset : 0;
     if (!gControl || offset == UINT64_MAX ||
         (op == kAudioServerPlugInIOOperationReadInput && (!gInputActive || !gInputStarted))) {

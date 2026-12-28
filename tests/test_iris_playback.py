@@ -254,9 +254,9 @@ class VideoServiceTests(unittest.TestCase):
         binding = ROOT / "patches/xnu/opd2404-iris-video-service.patch"
         for path in (VT_PATCH, binding):
             _verify_unified_diff_hunks(path)
-        self.assertIn(binding.name, (binding.parent / "series").read_text().splitlines())
-        self.assertIn('/private/var/ngpu/video-plugins', binding.read_text())
-        self.assertIn('/System/Library/Video/Plug-Ins', binding.read_text())
+        self.assertIn(binding.name, (binding.parent / "series").read_text(encoding="utf-8").splitlines())
+        self.assertIn('/private/var/ngpu/video-plugins', binding.read_text(encoding="utf-8"))
+        self.assertIn('/System/Library/Video/Plug-Ins', binding.read_text(encoding="utf-8"))
         self.assertEqual(host.count("pad_iris::AccessUnit unit;"), 2)
         entries = video.info_plist()["CMClassImplementations"]
         codecs = {"avc1": "avc", "hvc1": "hevc", "vp09": "vp9", "av01": "av1"}

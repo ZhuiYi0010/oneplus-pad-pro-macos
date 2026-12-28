@@ -532,6 +532,11 @@ def main() -> None:
         rotated = stage_rotated_into_addon(files, extra_cdhashes, args.rotated, args.require_rotated)
         if rotated:
             payload.update(rotated_sha256=rotated["sha256"], rotated_cdhash=rotated["cdhash"])
+        if any(k.startswith(video.BUNDLE_REL + "/") for k in files):
+            if not build.get("iris33_linked"):
+                raise ValueError("VideoToolbox service requires a kernel built with --iris33")
+            from build_pad_video_service import require_iris_host
+            require_iris_host(kernel)
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")

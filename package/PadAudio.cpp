@@ -1049,13 +1049,26 @@ void latchOutput(AudioState::OutStreamSync &st, int16_t *ring, uint64_t elapsed,
 
 // Expands 480 stereo Q28 (or legacy S16) frames through the 6-speaker integer DSP
 // with automatic screen-rotation channel remapping into 8-slot S32 TDM frames.
+static volatile uint32_t gDspParamSpin = 0u;
+static inline void lockDspParams() {
+    while (__atomic_exchange_n(&gDspParamSpin, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+static inline void unlockDspParams() {
+    __atomic_store_n(&gDspParamSpin, 0u, __ATOMIC_RELEASE);
+}
+
 static void syncPendingDspParams()
 {
     const uint32_t gen = __atomic_load_n(&gAudio.dspParamsGen, __ATOMIC_ACQUIRE);
     if (gen != gAudio.appliedDspGen) {
+        lockDspParams();
         const PadAudioDspParams next = gAudio.pendingDspParams;
+        const uint32_t curGen = __atomic_load_n(&gAudio.dspParamsGen, __ATOMIC_ACQUIRE);
+        unlockDspParams();
         pad_audio_dsp_set_params(&gAudio.dsp, &next);
-        gAudio.appliedDspGen = gen;
+        gAudio.appliedDspGen = curGen;
         if (gAudio.dspCtl) {
             __atomic_store_n(&gAudio.dspCtl->dsp_preset, static_cast<uint32_t>(gAudio.dsp.params.preset), __ATOMIC_RELEASE);
         }
@@ -1084,6 +1097,7 @@ bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool
 
     syncPendingDspParams();
     if (silence) {
+        gAudio.dsp.gain_primed = 0u;
         memset(dst, 0, kTdmPeriodBytes);
     } else {
         const bool useQ28 = !gAudio.tone && gAudio.outQ28 && gAudio.dspCtl &&
@@ -2678,19 +2692,31 @@ extern "C" unsigned opd2404_audio_dsp_get(char *out, size_t room)
     return pad_audio_dsp_format_status(&gAudio.dsp, &rt, out, room);
 }
 
+extern "C" void opd2404_audio_session_released()
+{
+    if (gAudio.dspCtl) {
+        __atomic_store_n(&gAudio.dspCtl->q28_active, 0u, __ATOMIC_RELEASE);
+    }
+}
+
 extern "C" int opd2404_audio_dsp_set(const char *cmd)
 {
     if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) || !cmd) return -1;
+    lockDspParams();
     PadAudioDspParams next = gAudio.pendingDspParams;
-    if (pad_audio_dsp_parse_cmd(&next, cmd) != 0) return -1;
-    gAudio.pendingDspParams = next;
-    __atomic_fetch_add(&gAudio.dspParamsGen, 1u, __ATOMIC_RELEASE);
-    if (!gAudio.running) {
-        pad_audio_dsp_set_params(&gAudio.dsp, &next);
-        gAudio.appliedDspGen = __atomic_load_n(&gAudio.dspParamsGen, __ATOMIC_ACQUIRE);
-        if (gAudio.dspCtl) {
-            __atomic_store_n(&gAudio.dspCtl->dsp_preset, static_cast<uint32_t>(gAudio.dsp.params.preset), __ATOMIC_RELEASE);
+    const int rc = pad_audio_dsp_parse_cmd(&next, cmd);
+    if (rc == 0) {
+        gAudio.pendingDspParams = next;
+        __atomic_fetch_add(&gAudio.dspParamsGen, 1u, __ATOMIC_RELEASE);
+    }
+    unlockDspParams();
+    if (rc != 0) return -1;
+    if (gAudio.lock) {
+        IOLockLock(gAudio.lock);
+        if (!gAudio.running) {
+            syncPendingDspParams();
         }
+        IOLockUnlock(gAudio.lock);
     }
     return 0;
 }

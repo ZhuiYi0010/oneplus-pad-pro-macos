@@ -129,6 +129,31 @@ static int32_t db_q8_to_gain_q30(int32_t db_q8)
     return (int32_t)g;
 }
 
+/* Convert signed dB in Q8 (1 dB = 256) to Q24 linear gain without Q30 +6 dB saturation. */
+static int32_t db_q8_to_gain_q24(int32_t db_q8)
+{
+    if (db_q8 <= -96 * 256) return 0;
+    if (db_q8 > 24 * 256) db_q8 = 24 * 256;
+    const int64_t exp_q24 = ((int64_t)db_q8 * 2786635LL) >> 8;
+    int32_t whole = (int32_t)(exp_q24 >> 24);
+    int64_t frac = exp_q24 - ((int64_t)whole << 24);
+    if (frac < 0) {
+        frac += Q24_ONE;
+        whole -= 1;
+    }
+    int64_t g = pow2_frac_q30(frac) >> 6; /* Q24 */
+    if (whole >= 0) {
+        if (whole >= 6) return 0x7fffffff;
+        g <<= whole;
+    } else {
+        int32_t sh = -whole;
+        if (sh >= 31) return 0;
+        g >>= sh;
+    }
+    if (g > 0x7fffffffLL) g = 0x7fffffffLL;
+    return (int32_t)g;
+}
+
 int32_t pad_audio_dsp_volume_gain_q30(uint32_t volume_milli)
 {
     if (volume_milli == 0u) return 0;
@@ -296,6 +321,8 @@ void pad_audio_dsp_reset_filters(PadAudioDsp *dsp)
     dsp->mic_dc_y[0] = dsp->mic_dc_y[1] = 0;
     dsp->mic_env = 0;
     dsp->mic_gate_q30 = (int32_t)Q30_ONE;
+    dsp->gain_primed = 0u;
+    dsp->in_gain_primed = 0u;
 }
 
 void pad_audio_dsp_init(PadAudioDsp *dsp)
@@ -321,7 +348,7 @@ void pad_audio_dsp_set_params(PadAudioDsp *dsp, const PadAudioDspParams *p)
     if (n.bass < -1) n.bass = -1; else if (n.bass > 100) n.bass = 100;
     n.loudness = n.loudness ? 1 : 0;
     n.mbdrc = n.mbdrc ? 1 : 0;
-    if (n.spin_deg != 0 && n.spin_deg != 90 && n.spin_deg != 180 && n.spin_deg != 270) n.spin_deg = 0;
+    if (n.spin_deg != -1 && n.spin_deg != 0 && n.spin_deg != 90 && n.spin_deg != 180 && n.spin_deg != 270) n.spin_deg = -1;
     if (n.woofer_trim_q4 < -96) n.woofer_trim_q4 = -96; else if (n.woofer_trim_q4 > 96) n.woofer_trim_q4 = 96;
     if (n.tweeter_trim_q4 < -96) n.tweeter_trim_q4 = -96; else if (n.tweeter_trim_q4 > 96) n.tweeter_trim_q4 = 96;
     if (n.solo_mask < 0 || n.solo_mask > PAD_DSP_SOLO_RIGHT) n.solo_mask = PAD_DSP_SOLO_ALL;
@@ -432,6 +459,22 @@ void pad_audio_dsp_process_speaker(PadAudioDsp *dsp,
         } else if (vol_milli < 920u) {
             tgt_loud = (int32_t)(((int64_t)(920u - vol_milli) * 32768LL) / 620LL);
         }
+    }
+
+    if (!dsp->gain_primed) {
+        dsp->gain_l_q30 = tgt_l;
+        dsp->gain_r_q30 = tgt_r;
+        dsp->loud_q15 = tgt_loud;
+        dsp->gain_primed = 1u;
+    }
+    if ((muted || (tgt_l == 0 && tgt_r == 0)) && dsp->gain_l_q30 == 0 && dsp->gain_r_q30 == 0) {
+        memset(out_tdm8_q31, 0, (size_t)frames * 8u * sizeof(int32_t));
+        dsp->stats.frames_processed += frames;
+        dsp->stats.peak_woo_q15 = 0u;
+        dsp->stats.peak_twt_q15 = 0u;
+        dsp->stats.gr_woo_q8 = 0u;
+        dsp->stats.gr_twt_q8 = 0u;
+        return;
     }
 
     /* Effective preset parameters */
@@ -705,7 +748,19 @@ void pad_audio_dsp_process_mic(PadAudioDsp *dsp,
             const int64_t r = (int64_t)in_vol - 500LL;
             db_q8 = (int32_t)((12LL * 256LL * r) / 500LL);
         }
-        tgt_gain_q24 = db_q8_to_gain_q30(db_q8) >> 6; /* Q30 -> Q24 */
+        tgt_gain_q24 = db_q8_to_gain_q24(db_q8);
+    }
+    if (!dsp->in_gain_primed) {
+        dsp->in_gain_q24 = tgt_gain_q24;
+        dsp->in_gain_primed = 1u;
+    }
+    if ((muted || tgt_gain_q24 == 0) && dsp->in_gain_q24 == 0) {
+        memset(io_stereo_s16, 0, (size_t)frames * 2u * sizeof(int16_t));
+        dsp->stats.mic_rms_l = 0u;
+        dsp->stats.mic_rms_r = 0u;
+        dsp->stats.mic_pk_l = 0u;
+        dsp->stats.mic_pk_r = 0u;
+        return;
     }
 
     /* Gentle downward expander threshold: -52 dBFS in Q27 (~337,000) */

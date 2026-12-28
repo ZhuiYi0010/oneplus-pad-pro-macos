@@ -147,7 +147,7 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 +	uint32_t dm_size = args->dirmap_size;
 +	bool has_enoent = false;
 +	bool modified_user = false;
-+	mount_t next_mp;
++	mount_t cur_mp;
 +
 +	if (count == 0 || count > OPD_APFS_BULK_ACCESS_MAX_COUNT ||
 +	    args->oids == 0 || args->results == 0) {
@@ -176,64 +176,64 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 +		goto out;
 +	}
 +
-+	if (args->dirmap != 0 && dm_size > 0 && dm_size <= OPD_APFS_BULK_ACCESS_MAX_DIRMAP) {
++	if (args->dirmap != 0 && dm_size > 0) {
++		if (dm_size > OPD_APFS_BULK_ACCESS_MAX_DIRMAP) {
++			goto out;
++		}
 +		upper_dm = kalloc_data(dm_size, Z_WAITOK);
 +		lower_dm = kalloc_data(dm_size, Z_WAITOK);
 +		if (upper_dm == NULL || lower_dm == NULL ||
 +		    copyin(args->dirmap, upper_dm, dm_size) != 0) {
-+			if (upper_dm != NULL) {
-+				kfree_data(upper_dm, dm_size);
-+				upper_dm = NULL;
-+			}
-+			if (lower_dm != NULL) {
-+				kfree_data(lower_dm, dm_size);
-+				lower_dm = NULL;
-+			}
++			goto out;
 +		}
 +	}
 +
-+	next_mp = (vp->v_mount != NULL && (vp->v_mount->mnt_flag & MNT_UNION) &&
++	cur_mp = (vp->v_mount != NULL && (vp->v_mount->mnt_flag & MNT_UNION) &&
 +	    vp->v_mount->mnt_vnodecovered != NULLVP) ?
 +	    vnode_mount(vp->v_mount->mnt_vnodecovered) : NULL;
++	if (cur_mp == vp->v_mount || (cur_mp != NULL && vfs_busy(cur_mp, LK_NOWAIT) != 0)) {
++		cur_mp = NULL;
++	}
 +
-+	while (has_enoent && next_mp != NULL && next_mp != vp->v_mount) {
-+		if (vfs_busy(next_mp, LK_NOWAIT) != 0) {
-+			break;
-+		}
-+		mount_t following_mp = ((next_mp->mnt_flag & MNT_UNION) &&
-+		    next_mp->mnt_vnodecovered != NULLVP) ?
-+		    vnode_mount(next_mp->mnt_vnodecovered) : NULL;
-+		if (following_mp == next_mp) {
-+			following_mp = NULL;
-+		}
-+
-+		vnode_t lower_rvp = NULLVP;
-+		int lerr = VFS_ROOT(next_mp, &lower_rvp, ctx);
-+		if (lerr == 0 && lower_rvp != NULLVP) {
-+			struct opd_apfs_bulk_access_args largs = *args;
-+			modified_user = true;
-+			lerr = VNOP_IOCTL(lower_rvp, cmd, (caddr_t)&largs, options, ctx);
-+			vnode_put(lower_rvp);
-+			if (lerr == 0 && copyin(args->results, lower_res, count) == 0) {
-+				has_enoent = false;
-+				for (uint32_t i = 0; i < count; i++) {
-+					if (upper_res[i] == ENOENT && lower_res[i] != ENOENT) {
-+						upper_res[i] = lower_res[i];
++	while (cur_mp != NULL) {
++		mount_t following_mp = NULL;
++		if (has_enoent) {
++			vnode_t lower_rvp = NULLVP;
++			int lerr = VFS_ROOT(cur_mp, &lower_rvp, ctx);
++			if (lerr == 0 && lower_rvp != NULLVP) {
++				struct opd_apfs_bulk_access_args largs = *args;
++				modified_user = true;
++				lerr = VNOP_IOCTL(lower_rvp, cmd, (caddr_t)&largs, options, ctx);
++				vnode_put(lower_rvp);
++				if (lerr == 0 && copyin(args->results, lower_res, count) == 0) {
++					has_enoent = false;
++					for (uint32_t i = 0; i < count; i++) {
++						if (upper_res[i] == ENOENT && lower_res[i] != ENOENT) {
++							upper_res[i] = lower_res[i];
++						}
++						if (upper_res[i] == ENOENT) {
++							has_enoent = true;
++						}
 +					}
-+					if (upper_res[i] == ENOENT) {
-+						has_enoent = true;
-+					}
-+				}
-+				if (upper_dm != NULL && lower_dm != NULL &&
-+				    copyin(args->dirmap, lower_dm, dm_size) == 0) {
-+					for (uint32_t j = 0; j < dm_size; j++) {
-+						upper_dm[j] |= lower_dm[j];
++					if (upper_dm != NULL && lower_dm != NULL &&
++					    copyin(args->dirmap, lower_dm, dm_size) == 0) {
++						for (uint32_t j = 0; j < dm_size; j++) {
++							upper_dm[j] |= lower_dm[j];
++						}
 +					}
 +				}
 +			}
 +		}
-+		vfs_unbusy(next_mp);
-+		next_mp = following_mp;
++		if (has_enoent && (cur_mp->mnt_flag & MNT_UNION) &&
++		    cur_mp->mnt_vnodecovered != NULLVP) {
++			mount_t cand = vnode_mount(cur_mp->mnt_vnodecovered);
++			if (cand != NULL && cand != cur_mp && cand != vp->v_mount &&
++			    vfs_busy(cand, LK_NOWAIT) == 0) {
++				following_mp = cand;
++			}
++		}
++		vfs_unbusy(cur_mp);
++		cur_mp = following_mp;
 +	}
 +
 +	if (modified_user) {

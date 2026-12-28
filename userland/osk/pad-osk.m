@@ -442,21 +442,44 @@ static bool watchKeyboards(void) {
     return true;
 }
 
+static bool hasSimplifiedChineseScimInputSource(void) {
+    CFPreferencesAppSynchronize(CFSTR("com.apple.HIToolbox"));
+    id sources = CFBridgingRelease(
+        CFPreferencesCopyAppValue(CFSTR("AppleEnabledInputSources"), CFSTR("com.apple.HIToolbox")));
+    if (![sources isKindOfClass:[NSArray class]]) return false;
+    for (id item in (NSArray *)sources) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        id bundleId = ((NSDictionary *)item)[@"Bundle ID"];
+        if ([bundleId isKindOfClass:[NSString class]] &&
+            [(NSString *)bundleId isEqualToString:@"com.apple.inputmethod.SCIM"]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void migrateCapsLockSwitchPreferenceOnce(void) {
     if (atLoginWindow()) return;
     CFPreferencesAppSynchronize(CFSTR(APP_ID));
     id done = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("CapsLockSwitchMigratedV1"), CFSTR(APP_ID)));
     if ([done isKindOfClass:[NSNumber class]] && [(NSNumber *)done boolValue]) return;
+    if (!hasSimplifiedChineseScimInputSource()) return;
+    bool ok = true;
     if (!CFPreferencesAppValueIsForced(CFSTR("TISRomanSwitchState"), kCFPreferencesAnyApplication)) {
         CFPreferencesSetValue(CFSTR("TISRomanSwitchState"), (__bridge CFNumberRef)@0,
                               kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        if (!CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)) {
+            ok = false;
+        }
     }
     if (!CFPreferencesAppValueIsForced(CFSTR("UseCapsLockSwitchToRomanMode"), CFSTR("com.apple.inputmethod.SCIM"))) {
         CFPreferencesSetAppValue(CFSTR("UseCapsLockSwitchToRomanMode"), kCFBooleanFalse,
                                  CFSTR("com.apple.inputmethod.SCIM"));
-        CFPreferencesAppSynchronize(CFSTR("com.apple.inputmethod.SCIM"));
+        if (!CFPreferencesAppSynchronize(CFSTR("com.apple.inputmethod.SCIM"))) {
+            ok = false;
+        }
     }
+    if (!ok) return;
     CFPreferencesSetAppValue(CFSTR("CapsLockSwitchMigratedV1"), kCFBooleanTrue, CFSTR(APP_ID));
     CFPreferencesAppSynchronize(CFSTR(APP_ID));
     CFNotificationCenterPostNotification(CFNotificationCenterGetDistributedCenter(),
@@ -503,10 +526,24 @@ int main(int argc, char **argv) {
                     NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
                     how.activates = NO;
                     how.addsToRecentItems = NO;
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                     [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]
                                                         configuration:how
-                                                    completionHandler:nil];
-                    usleep(350000);
+                                                    completionHandler:^(NSRunningApplication *app, NSError *err) {
+                                                        (void)app;
+                                                        (void)err;
+                                                        dispatch_semaphore_signal(sem);
+                                                    }];
+                    (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)));
+                    for (int attempt = 0; attempt < 10; ++attempt) {
+                        NSArray<NSRunningApplication *> *launched =
+                            [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
+                        if (launched.count && launched.firstObject.finishedLaunching) {
+                            usleep(120000);
+                            break;
+                        }
+                        usleep(50000);
+                    }
                 }
                 /* 仅通过单一 Darwin notify 通道发送，避免与分布式通知双重投递导致“刚弹出瞬间又关闭” */
                 notify_post(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY);

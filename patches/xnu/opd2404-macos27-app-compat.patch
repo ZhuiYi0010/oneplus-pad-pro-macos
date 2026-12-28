@@ -9,7 +9,7 @@ macOS 27.3 third-party app and addon unpacking compatibility:
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8524,13 +8524,24 @@ static int
+@@ -8524,13 +8524,33 @@ static int
  native_gpu_addon_parents(proc_t p, user_addr_t scratch, const char *path)
  {
  	char parent[192];
@@ -21,6 +21,15 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  			continue;
  		}
  		parent[i] = 0;
++		vnode_t resolved = NULLVP;
++		if (vnode_lookup(parent, 0, &resolved, kctx) == 0) {
++			bool is_dir = (vnode_vtype(resolved) == VDIR);
++			vnode_put(resolved);
++			if (is_dir) {
++				parent[i] = '/';
++				continue;
++			}
++		}
 +		vnode_t existing = NULLVP;
 +		if (vnode_lookup(parent, VNODE_LOOKUP_NOFOLLOW, &existing, kctx) == 0) {
 +			bool is_link = (vnode_vtype(existing) == VLNK);

@@ -165,7 +165,7 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
         "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10000000+0x418000,":
             "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10600000,",
         "GpuSqeBytes=0x13000,":
-            "GpuSqeBytes=0x15000,",
+            "GpuSqeBytes=0x20000,",
         "GpuPreemptRecordBytes=4192*1024,":
             "GpuPreemptRecordBytes=4208*1024,",
     })

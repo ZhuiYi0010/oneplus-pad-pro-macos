@@ -100,6 +100,8 @@ typedef struct {
     int32_t loud_q15; /* 0..32768 smoothed equal-loudness intensity */
     int32_t in_gain_q24; /* Q24 smoothed mic input gain (1.0 = 1<<24) */
     uint32_t initialized;
+    uint8_t gain_primed;
+    uint8_t in_gain_primed;
 
     /* 5-band parametric EQ (L/R) */
     PadDspBqState eq[2][5];

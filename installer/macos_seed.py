@@ -530,7 +530,8 @@ def seed_mounted_data(data_mount, os_mount, settings=None, *, apply_ownership=No
 
     # 链接替换前只读取需要合并的记录，避免在 Linux 上解析指向 macOS 的绝对链接。
     paths = [STAFF, ADMIN, DISABLED, DISABLED_USER, LOGIN, KEYBOARD_TYPE, SETUP, UPDATE, GLOBAL, SYSTEM_PREFS]
-    paths.extend(f"Users/{settings['user']}/{name}" for name in (GLOBAL, HITOOLBOX, ACCESS))
+    scim_pref = "Library/Preferences/com.apple.inputmethod.SCIM.plist"
+    paths.extend(f"Users/{settings['user']}/{name}" for name in (GLOBAL, HITOOLBOX, ACCESS, scim_pref))
     paths.extend(p.relative_to(data).as_posix() for p in _checked_path(data, USERS).glob("*.plist"))
     originals = {}
     for relative in paths:

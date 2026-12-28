@@ -343,6 +343,87 @@ class PlaybackTests(unittest.TestCase):
             }
         """)
 
+    @unittest.skipUnless(shutil.which("cc"), "C compiler required")
+    def test_audio_dsp_auto_spin_premute_silence_and_mic_12db_gain(self):
+        harness = r"""
+            #include <assert.h>
+            #include <stdint.h>
+            #include <stdlib.h>
+            #include <string.h>
+            #include "PadAudioDsp.h"
+            int main(void) {
+                PadAudioDsp dsp;
+                pad_audio_dsp_init(&dsp);
+                assert(dsp.params.spin_deg == -1);
+                PadAudioDspParams p = dsp.params;
+                p.preset = PAD_DSP_PRESET_CINEMA;
+                pad_audio_dsp_set_params(&dsp, &p);
+                assert(dsp.params.spin_deg == -1);
+
+                int32_t in_q28[480 * 2];
+                int32_t out_tdm[480 * 8];
+                for (int i = 0; i < 480; ++i) {
+                    in_q28[2 * i] = (1 << 26);
+                    in_q28[2 * i + 1] = -(1 << 26);
+                }
+                /* 预静音状态下首次播放不得漏出任何非零采样 */
+                PadAudioDspRuntime rt = { 1000u, 0, 1u, 500u, 1u, 90 };
+                pad_audio_dsp_process_speaker(&dsp, in_q28, out_tdm, 480u, &rt, 1, 0);
+                for (int i = 0; i < 480 * 8; ++i) {
+                    assert(out_tdm[i] == 0);
+                }
+                /* 音量归零（如左右声道同时归零折算）首次播放同样保持全零 */
+                pad_audio_dsp_reset_filters(&dsp);
+                rt.mute = 0u;
+                rt.volume_milli = 0u;
+                pad_audio_dsp_process_speaker(&dsp, in_q28, out_tdm, 480u, &rt, 1, 0);
+                for (int i = 0; i < 480 * 8; ++i) {
+                    assert(out_tdm[i] == 0);
+                }
+                /* 麦克风预静音首帧全零；+12 dB (in_gain_milli=1000) 相对 0 dB (500) 接近 4x 不饱和在 +6 dB */
+                int16_t mic[480 * 2];
+                for (int i = 0; i < 480; ++i) {
+                    mic[2 * i] = 1000;
+                    mic[2 * i + 1] = -1000;
+                }
+                pad_audio_dsp_process_mic(&dsp, mic, 480u, &rt);
+                for (int i = 0; i < 480 * 2; ++i) {
+                    assert(mic[i] == 0);
+                }
+                p.mic_hpf = 0;
+                p.mic_ns = 0;
+                pad_audio_dsp_set_params(&dsp, &p);
+                pad_audio_dsp_reset_filters(&dsp);
+                for (int i = 0; i < 480; ++i) {
+                    mic[2 * i] = 2000;
+                    mic[2 * i + 1] = 2000;
+                }
+                rt.in_mute = 0u;
+                rt.in_gain_milli = 500u;
+                pad_audio_dsp_process_mic(&dsp, mic, 480u, &rt);
+                int32_t ref_0db = abs((int)mic[200]);
+                pad_audio_dsp_reset_filters(&dsp);
+                for (int i = 0; i < 480; ++i) {
+                    mic[2 * i] = 2000;
+                    mic[2 * i + 1] = 2000;
+                }
+                rt.in_gain_milli = 1000u;
+                pad_audio_dsp_process_mic(&dsp, mic, 480u, &rt);
+                int32_t boost_12db = abs((int)mic[200]);
+                assert(ref_0db >= 1900 && ref_0db <= 2100);
+                assert(boost_12db >= 7500 && boost_12db <= 8200);
+                return 0;
+            }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "dsp_test"
+            src = Path(tmp) / "dsp_test.c"
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
+                            "-I", ROOT / "package", src, ROOT / "package/PadAudioDsp.c", "-o", exe],
+                           check=True)
+            subprocess.run([exe], check=True, timeout=5)
+
     def run_cpp(self, code):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "publisher"

@@ -138,6 +138,7 @@ struct Session {
     uint32_t altmodeAckTxCount;
     uint32_t altmodeOtherRxCount;
     uint32_t altmodeLastOp;
+    uint32_t altmodeLastTxSubcmd;
     bool altmodeNeedAck;
     uint32_t altmodeAckPort;
     uint64_t nextUcsiTick;
@@ -676,10 +677,12 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
         const uint16_t svid = static_cast<uint16_t>(header[2] >> 16);
         s->altmodeLastOp = header[2];
         if (op == 0x15u) { // USBC_CMD_WRITE_REQ response (ALTMODE_PAN_EN / ALTMODE_PAN_ACK)
-            s->altmodeEnableAcked = true;
             ++s->altmodeAckRxCount;
             if (bytes >= 16) {
                 memcpy(&s->altmodeLastAckRc, data + 12, sizeof(s->altmodeLastAckRc));
+                if (s->altmodeLastTxSubcmd == 0x10u && s->altmodeLastAckRc == 0) {
+                    s->altmodeEnableAcked = true;
+                }
             }
             return;
         }
@@ -1048,6 +1051,7 @@ int run(Session *s) {
                 uint32_t req[6] = {kAltmodeOwner, 1u, 0x15u, 0x10u, 0u, 0u}; // ALTMODE_PAN_EN
                 if (qcom_glink_send(&s->link, channel, req, sizeof(req)) == QcomGlinkOk) {
                     s->altmodeNeedEnable = false;
+                    s->altmodeLastTxSubcmd = 0x10u;
                     ++s->altmodeEnTxCount;
                     ++s->altmodeEnableRetries;
                     clock_interval_to_deadline(500, kMillisecondScale, &s->nextAltmodeEnable);
@@ -1067,6 +1071,7 @@ int run(Session *s) {
                 uint32_t req[6] = {kAltmodeOwner, 1u, 0x15u, 0x11u, s->altmodeAckPort, 0u}; // ALTMODE_PAN_ACK
                 if (qcom_glink_send(&s->link, channel, req, sizeof(req)) == QcomGlinkOk) {
                     s->altmodeNeedAck = false;
+                    s->altmodeLastTxSubcmd = 0x11u;
                     ++s->altmodeAckTxCount;
                 }
             }
