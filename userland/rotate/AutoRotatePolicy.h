@@ -125,11 +125,13 @@ static inline bool opd2404_rot_valid_deg(int deg) {
 
 static inline void opd2404_rotate_default_config(PadRotateConfig *cfg) {
     if (!cfg) return;
-    /* OPD2404 实测 CGDisplayRotation：90° 时菜单栏位于物理右边缘（USB-C 侧），270° 位于物理左边缘 */
+    /* 依据 CoreGraphics CGDisplayRotation() 顺时针语义（与 PadTouchRotation.h 一致）：
+     *   - 90°  时桌面顶栏位于物理左边缘（无 USB-C 侧），对应 PAD_EDGE_LEFT（接口朝下）；
+     *   - 270° 时桌面顶栏位于物理右边缘（USB-C 侧），对应 PAD_EDGE_RIGHT（接口朝上）。 */
     cfg->edge_degrees[PAD_EDGE_TOP]    = 0u;
-    cfg->edge_degrees[PAD_EDGE_RIGHT]  = 90u;
+    cfg->edge_degrees[PAD_EDGE_LEFT]   = 90u;
     cfg->edge_degrees[PAD_EDGE_BOTTOM] = 180u;
-    cfg->edge_degrees[PAD_EDGE_LEFT]   = 270u;
+    cfg->edge_degrees[PAD_EDGE_RIGHT]  = 270u;
     cfg->settle_ms = OPD2404_ROTATE_SETTLE_MS;
     cfg->min_interval_ms = OPD2404_ROTATE_INTERVAL_MS;
     cfg->detach_hold_ms = OPD2404_ROTATE_DETACH_MS;

@@ -1152,7 +1152,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     lock0.representedObject = @(0);
     [self.menu addItem:lock0];
 
-    NSMenuItem *lock90 = [self toggleItem:PadL(@"切换并锁定竖屏 (90° · 接口朝上)", @"Lock Portrait (90° · Port Up)")
+    NSMenuItem *lock90 = [self toggleItem:PadL(@"切换并锁定竖屏 (90° · 接口朝下)", @"Lock Portrait (90° · Port Down)")
                                    symbol:@"rectangle.portrait"
                                    action:@selector(actionSetRotateLockedDegrees:)
                                   checked:(rotLocked && effectiveLockedDeg == 90)];
@@ -1171,7 +1171,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     lock180.representedObject = @(180);
     [moreOrientSub addItem:lock180];
 
-    NSMenuItem *lock270 = [self toggleItem:PadL(@"反向竖屏 (270° · 接口朝下)", @"Reverse Portrait (270° · Port Down)")
+    NSMenuItem *lock270 = [self toggleItem:PadL(@"反向竖屏 (270° · 接口朝上)", @"Reverse Portrait (270° · Port Up)")
                                     symbol:@"rectangle.portrait"
                                     action:@selector(actionSetRotateLockedDegrees:)
                                    checked:(rotLocked && effectiveLockedDeg == 270)];

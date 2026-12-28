@@ -116,12 +116,12 @@ int main(void) {
     PadRotateConfig cfg;
     opd2404_rotate_default_config(&cfg);
     assert(cfg.settle_ms == 380ULL);
-    /* 原始竖屏传感器读数四向 -> 0° TOP, 90° RIGHT, 180° BOTTOM, 270° LEFT */
+    /* 原始竖屏传感器读数四向 -> 0° TOP, 90° LEFT（接口朝下）, 180° BOTTOM, 270° RIGHT（接口朝上） */
     const int raw_axes[][3] = {
         {9700, -100, PAD_EDGE_TOP},
-        {100, -9700, PAD_EDGE_RIGHT},
+        {-100, 9700, PAD_EDGE_LEFT},
         {-9700, 100, PAD_EDGE_BOTTOM},
-        {-100, 9700, PAD_EDGE_LEFT}
+        {100, -9700, PAD_EDGE_RIGHT}
     };
     for (int a = 0; a < 4; ++a) {
         int edge = opd2404_classify_gravity_edge(raw_axes[a][0], raw_axes[a][1], 200);
@@ -152,17 +152,17 @@ int main(void) {
     opd2404_rotate_note_shown(&st, 0);
     opd2404_rotate_set_locked(&st, false);
 
-    /* 380ms 驻留防抖（LEFT=270°, RIGHT=90°） */
+    /* 380ms 驻留防抖（LEFT=90°, RIGHT=270°） */
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1000ULL) == -1);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1370ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1380ULL) == 270);
-    opd2404_rotate_note_shown(&st, 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1380ULL) == 90);
+    opd2404_rotate_note_shown(&st, 90);
 
     /* 1000ms 冷却期内不立刻反转 */
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 1500ULL) == -1);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2200ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2380ULL) == 90);
-    opd2404_rotate_note_shown(&st, 90);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2380ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
 
     /* 吸上键盘强制归 0° */
     opd2404_rotate_set_cover(&st, true, &cfg, 3000ULL);
@@ -176,24 +176,24 @@ int main(void) {
     assert(upright == PAD_EDGE_TOP);
     assert(opd2404_rotate_step(&st, &cfg, upright, 5600ULL) == -1);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6000ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6380ULL) == 270);
-    opd2404_rotate_note_shown(&st, 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6380ULL) == 90);
+    opd2404_rotate_note_shown(&st, 90);
 
     /* 锁定至指定角度（90° / 180° / 270°），且磁吸键盘吸合仍最高优先归 0° */
-    opd2404_rotate_set_locked_degrees(&st, true, 90);
-    assert(st.locked && st.locked_degrees == 90);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 7000ULL) == 90);
-    opd2404_rotate_note_shown(&st, 90);
+    opd2404_rotate_set_locked_degrees(&st, true, 270);
+    assert(st.locked && st.locked_degrees == 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 7000ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 8000ULL) == -1);
     /* 吸合键盘覆盖指定竖屏锁定，强制回到 0° */
     opd2404_rotate_set_cover(&st, true, &cfg, 9000ULL);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 9000ULL) == 0);
     opd2404_rotate_note_shown(&st, 0);
-    /* 拆下键盘并过 1500ms 防抖后恢复用户锁定的 90° */
+    /* 拆下键盘并过 1500ms 防抖后恢复用户锁定的 270° */
     opd2404_rotate_set_cover(&st, false, &cfg, 10000ULL);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_TOP, 11400ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_TOP, 11600ULL) == 90);
-    opd2404_rotate_note_shown(&st, 90);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_TOP, 11600ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
 
     /* 旋转锁开启（未指定角度）后忽略重力变化 */
     opd2404_rotate_set_locked(&st, true);
@@ -308,8 +308,8 @@ static void post_rotation_did_change(int deg) {
 }
 static bool read_sensors_status_text(char *s, size_t size) {
     assert(size > 100);
-    /* 原始竖屏轴 +Y≈+9600 -> 逆时针转 90° 到面板 -X -> PAD_EDGE_LEFT (270°) */
-    strcpy(s, "accel(icm4x607): suid=1 ev=88 m_s2_milli=(-120,9600,450) st=0\n");
+    /* 原始竖屏轴 -Y≈-9600 -> 逆时针转 90° 到面板 +X -> PAD_EDGE_RIGHT (270°) */
+    strcpy(s, "accel(icm4x607): suid=1 ev=88 m_s2_milli=(120,-9600,450) st=0\n");
     return true;
 }
 static bool apply_display_rotation(unsigned d, int target, char *err, size_t cap) {
