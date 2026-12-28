@@ -22,6 +22,7 @@ V2_DTB_ADDR = 0x04000000
 # 匹配 ColorOS 16 / Android 16 (2026-08)，防止 ABL 因 os_version 为 0 拒绝引导。
 V2_OS_VERSION = (16 << 25) | ((2026 - 2000) << 4) | 8
 SUMS = "PREBUILT-SHA256SUMS"
+UPSTREAM_LOCK = "pins/upstream-sources.lock.toml"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
     "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "boot_slot", "device_firmware",
@@ -131,9 +132,9 @@ def _newc(files):
 def build_overlay(root=ROOT, *, sums=None, extra_bin=(), version=None):
     root = Path(root).resolve()
 
-    def read(name):
-        path = root / name
-        if path.is_symlink() or not path.resolve().is_relative_to(root):
+    def read(name, base=root):
+        path = base / name
+        if path.is_symlink() or not path.resolve().is_relative_to(base):
             raise ValueError(f"覆盖层禁止外部链接 {name}")
         return path.read_bytes()
 
@@ -153,11 +154,14 @@ def build_overlay(root=ROOT, *, sums=None, extra_bin=(), version=None):
         if not clean_ver or any(c in clean_ver for c in "\0\r\n "):
             raise ValueError(f"安装器版本号无效 {version!r}")
         version_bytes = (clean_ver + "\n").encode("utf-8")
+    # 精简的外部运行时树可能只带模块和板级配置，仍须嵌入构建器随附的源码锁。
+    pin_root = root if (root / "pins").exists() else ROOT
     files = {"init": (0o755, init),
              "etc/udhcpc.script": (0o755, dhcp),
              "usr/share/udhcpc/default.script": (0o755, dhcp),
              "etc/installer-board": (0o644, BOARD_ENV),
              "opt/caihong/board.toml": (0o644, board),
+             "opt/caihong/" + UPSTREAM_LOCK: (0o644, read(UPSTREAM_LOCK, pin_root)),
              "opt/caihong/VERSION": (0o644, version_bytes)}
     for folder, modules in RUNTIME.items():
         for module in modules:
@@ -292,7 +296,9 @@ def _inspect_members(data, *, action=None, expected_version=None):
     scripts = {"init": "init", "etc/udhcpc.script": "udhcpc.script",
                "usr/share/udhcpc/default.script": "udhcpc.script"}
     files, contents, links = {}, {}, {}
-    configs = {"opt/caihong/board.toml": (ROOT / "board.toml").read_bytes(), "etc/installer-board": BOARD_ENV}
+    configs = {"opt/caihong/board.toml": (ROOT / "board.toml").read_bytes(),
+               "opt/caihong/" + UPSTREAM_LOCK: (ROOT / UPSTREAM_LOCK).read_bytes(),
+               "etc/installer-board": BOARD_ENV}
     ui = "bin/pad-installer-ui"
     for name, (mode, value) in _members(data, extract=modules | scripts.keys() | configs.keys() | {ui, "opt/caihong/VERSION"}, links=True):
         if stat.S_ISLNK(mode):
