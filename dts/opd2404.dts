@@ -14,10 +14,11 @@
         status = "okay";
     };
 
-    // Primary contiguous window. DarwinBoot also lists the free ranges outside it.
+    // Primary contiguous window (6 GiB template floor for 8 GB SKUs; live assembler scales to 10/14/22 GiB).
+    // DarwinBoot also lists the free ranges outside it.
     memory@a00000000 {
         device_type = "memory";
-        reg = <0xa 0x0 0x2 0x0>;
+        reg = <0xa 0x0 0x1 0x80000000>;
     };
 };
 

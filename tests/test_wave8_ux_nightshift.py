@@ -144,10 +144,11 @@ class Wave8UxNightShiftTests(unittest.TestCase):
         ):
             self.assertIn(token, (ROOT / rel).read_text(encoding="utf-8"))
 
-        # Codex-R3-D10：确认中英文 README 推荐内核构建命令均包含配套 --a750-scoped-imports
+        # 确认中英文 README 推荐内核构建命令使用源码锁定的 --a750-upstream 参数，不裸连 --a750-cp-timestamps
         for rel in ("README.md", "README.en.md"):
             doc = (ROOT / rel).read_text(encoding="utf-8")
-            self.assertIn("--a750-graphics --a750-scoped-imports", doc)
+            self.assertIn("--a750-graphics", doc)
+            self.assertIn("--a750-upstream sources/UniXNU/drivers/Adreno740", doc)
             self.assertNotIn("--a750-graphics --a750-cp-timestamps", doc)
 
 

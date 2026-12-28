@@ -7,16 +7,14 @@ Architecture (zero metal2vulkan, zero Vulkan/Turnip runtime, zero libLLVM, zero 
   - rust/native-metal-v2-ffi : Checked C ABI bridge + metal-plan + backend-xnu-adreno
                                (PAC-authenticated via toolchain/pad_rust_arm64e.cpp)
   - cpp/pm4-a740             : Adreno 750 (a7xx_gen3) PM4 command-stream emitter (GMEM + UBWC4 + Sysmem)
-  - Mesa 85fda3b36405        : Compiler-only static archives (libfreedreno_ir3.a + libnir.a + util; NO Vulkan ICD)
+  - Mesa                     : Compiler-only static archives (libfreedreno_ir3.a + libnir.a + util; NO Vulkan ICD)
 """
 import argparse
 import concurrent.futures
 from contextlib import contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
-import plistlib
 import re
 import shutil
 import subprocess
@@ -24,9 +22,11 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from build_pad_boot_switch import write_bundle_code_resources
 from build_pad_guarded_metal import sha, signed_plugin, write_json
 from build_pad_turnip_tiles import BUNDLE, ROOT, WORK, tool_environment
 from pad_recorded_bridge import machine_authentication
+from upstream_pins import DEFAULT_LOCKFILE, verify_locked_checkout
 
 DRV = Path(os.environ.get("UNIXNU_NATIVE_METAL", str(ROOT.parent / "NativeMetal"))).resolve()
 NATIVE_PATCH_DIR = ROOT / "patches/native-metal"
@@ -158,7 +158,9 @@ def ensure_pac_tool(env: dict) -> Path:
     return compiler
 
 
-def build_rust_authenticated(env: dict, driver: Path, cross_lto: bool = True) -> tuple[Path, dict]:
+def build_rust_authenticated(env: dict, cross_lto: bool = True, *, cargo_locked: bool = True, driver: Path | None = None) -> tuple[Path, dict]:
+    """锁定 Rust 依赖图，并记录实际参与构建的 Cargo.lock。"""
+    source_root = Path(driver) if driver is not None else DRV
     llvm = Path(env["PAD_METAL_LLVM"])
     rust_env = dict(
         env,
@@ -175,12 +177,18 @@ def build_rust_authenticated(env: dict, driver: Path, cross_lto: bool = True) ->
     )
     cargo = shutil.which("cargo", path=rust_env["PATH"]) or "/root/.cargo/bin/cargo"
     target_dir = STAGE / "rust-target"
-    manifest = driver / "rust/native-metal-v2-ffi/Cargo.toml"
+    manifest = source_root / "rust/native-metal-v2-ffi/Cargo.toml"
+    candidates = (manifest.parent / "Cargo.lock", source_root / "Cargo.lock", source_root / "rust/Cargo.lock")
+    lock = next((path for path in candidates if path.is_file()), None)
+    if cargo_locked and lock is None:
+        raise ValueError("NativeMetal 缺少 Cargo.lock，无法执行 --locked 构建")
+    lock_sha = sha(lock) if lock else None
 
     print("[1/5] Building Rust native-metal-v2-ffi (arm64e-apple-darwin, llvm-bc)...", flush=True)
     subprocess.run(
         [
             cargo, "+1.98.0", "-Z", "build-std=std,panic_unwind", "rustc", "--release",
+            *(["--locked"] if cargo_locked else []),
             "--manifest-path", str(manifest),
             "--target", "arm64e-apple-darwin",
             "--target-dir", str(target_dir),
@@ -190,6 +198,10 @@ def build_rust_authenticated(env: dict, driver: Path, cross_lto: bool = True) ->
         env=rust_env,
     )
 
+    if cargo_locked and sha(lock) != lock_sha:
+        raise ValueError("构建期间 Cargo.lock 发生变化")
+    if not cargo_locked:
+        lock_sha = next((sha(path) for path in candidates if path.is_file()), None)
     raw_archive = target_dir / "arm64e-apple-darwin/release/libnative_metal_v2_ffi.a"
     if not raw_archive.is_file():
         raise FileNotFoundError(f"Missing Rust staticlib: {raw_archive}")
@@ -292,6 +304,7 @@ def build_rust_authenticated(env: dict, driver: Path, cross_lto: bool = True) ->
     staged.replace(final_archive)
     return final_archive, dict(
         mode="cross-lang-lto" if cross_lto else "native-obj",
+        cargo_lock_sha256=lock_sha,
         raw_archive_sha256=sha(raw_archive),
         authenticated_archive_sha256=sha(final_archive),
         modules=rows,
@@ -397,8 +410,32 @@ def build_cpp_libs(env: dict, driver: Path, cross_lto: bool = True) -> tuple[Pat
     return pm4_lib, air_lib
 
 
-def link_and_audit(env: dict, driver: Path, source: Path, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust_rec: dict,
-                   seed_cache: Path | None = None, cross_lto: bool = True) -> None:
+def gpu_build_metadata(nm_pin, mesa_revision, cargo_lock_sha256, bin_uuid, seed_count, cross_lto):
+    """只向签名资源写入可跨主机复核的源码身份和构建参数。"""
+    return dict(
+        architecture="Route 3 NativeMetal (Zero m2v, Zero Vulkan/Turnip)",
+        target="macos27", chip_id="0x43051401", board="opd2404",
+        compiler=f"air-to-nir-v40-a750+ir3quirks+f16subnorm+mesa-{mesa_revision[:12] if mesa_revision else 'unknown'}",
+        mesa_revision=mesa_revision,
+        native_metal_repository=nm_pin["repository"],
+        native_metal_commit=nm_pin["commit"],
+        native_metal_tree=nm_pin["tree"],
+        native_metal_dirty=bool(nm_pin["dirty"]),
+        native_metal_pinned=bool(nm_pin["pinned"]),
+        cargo_lock_sha256=cargo_lock_sha256,
+        cross_lto=bool(cross_lto),
+        patches={p.name: sha(p) for p in [*list_native_metal_patches(), MESA_QUIRKS]},
+        binary_uuid=bin_uuid,
+        cache_build=f"r3-a750-{nm_pin['commit'][:12]}-{bin_uuid[:16]}",
+        precompiled_seed_entries=seed_count,
+    )
+
+
+def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust_rec: dict,
+                   *, nm_pin: dict, mesa_revision: str | None,
+                   seed_cache: Path | None = None, cross_lto: bool = True,
+                   driver: Path | None = None) -> None:
+    source_root = Path(driver) if driver is not None else DRV
     cxx = str(Path(env["PAD_METAL_BIN"]) / "clang++")
     sdk = Path(env["PAD_METAL_SDK"])
     llvm = Path(env["PAD_METAL_LLVM"])
@@ -426,15 +463,15 @@ def link_and_audit(env: dict, driver: Path, source: Path, rust_lib: Path, pm4_li
         "-Wno-deprecated-declarations",
         "-Wno-unused-parameter",
         "-Wno-missing-field-initializers",
-        "-I", str(driver / "schema/include"),
-        "-I", str(driver / "cpp/pm4-a740/include"),
-        "-I", str(driver / "cpp/air-to-nir/include"),
-        "-I", str(driver / "objc/NativeAdrenoMetalV2"),
+        "-I", str(source_root / "schema/include"),
+        "-I", str(source_root / "cpp/pm4-a740/include"),
+        "-I", str(source_root / "cpp/air-to-nir/include"),
+        "-I", str(source_root / "objc/NativeAdrenoMetalV2"),
     ]
     if cross_lto:
         objc_cmd.append("-flto")
     objc_cmd += [
-        "-c", str(driver / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"),
+        "-c", str(source_root / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"),
         "-o", str(objc_obj),
     ]
     subprocess.run(objc_cmd, env=env, check=True)
@@ -508,7 +545,7 @@ def link_and_audit(env: dict, driver: Path, source: Path, rust_lib: Path, pm4_li
     subprocess.run([str(llvm / "llvm-strip"), "-x", str(binary)], check=True, env=env)
     binary.chmod(0o755)
 
-    (contents / "Info.plist").write_text(INFO_PLIST)
+    (contents / "Info.plist").write_bytes(INFO_PLIST.encode("utf-8"))
     uuid_text = subprocess.check_output([str(llvm / "llvm-dwarfdump"), "--uuid", str(binary)], text=True, env=env)
     bin_uuid = re.search(r"UUID:\s+([0-9A-Fa-f-]{36})", uuid_text)[1].replace("-", "").lower()
 
@@ -518,63 +555,10 @@ def link_and_audit(env: dict, driver: Path, source: Path, rust_lib: Path, pm4_li
         shutil.copytree(seed_cache, dst_seed)
         seed_count = sum(1 for p in dst_seed.rglob("*") if p.is_file())
 
-    build_meta = dict(
-        architecture="Route 3 NativeMetal (Zero m2v, Zero Vulkan/Turnip)",
-        target="macos27",
-        chip_id="0x43051401",
-        board="opd2404",
-        compiler="air-to-nir-v40-a750+ir3quirks+f16subnorm+mesa-85fda3b36405",
-        mesa_revision="85fda3b36405bcaea8bffc64aa4f2651dc90770d",
-        native_metal_source=str(source),
-        native_metal_upstream=source_revision(source),
-        patches={p.name: sha(p) for p in [*list_native_metal_patches(), MESA_QUIRKS]},
-        binary_uuid=bin_uuid,
-        cache_build=f"r3-a750-{bin_uuid[:16]}",
-        precompiled_seed_entries=seed_count,
-    )
+    build_meta = gpu_build_metadata(nm_pin, mesa_revision, rust_rec["cargo_lock_sha256"],
+                                    bin_uuid, seed_count, cross_lto)
     write_json(res_dir / "gpu-build.json", build_meta)
-
-    code_sig = contents / "_CodeSignature"
-    code_sig.mkdir(parents=True, exist_ok=True)
-    files_v1 = {}
-    files_v2 = {}
-    for res_file in sorted(res_dir.rglob("*")):
-        if res_file.is_file():
-            rel = res_file.relative_to(contents).as_posix()
-            body = res_file.read_bytes()
-            h1 = hashlib.sha1(body).digest()
-            h2 = hashlib.sha256(body).digest()
-            files_v1[rel] = h1
-            files_v2[rel] = {"hash": h1, "hash2": h2}
-    code_resources = {
-        "files": files_v1,
-        "files2": files_v2,
-        "rules": {
-            "^Resources/": True,
-            "^Resources/.*\\.lproj/": {"optional": True, "weight": 1000.0},
-            "^Resources/.*\\.lproj/locversion.plist$": {"omit": True, "weight": 1100.0},
-            "^Resources/Base\\.lproj/": {"weight": 1010.0},
-            "^version.plist$": True,
-        },
-        "rules2": {
-            ".*\\.dSYM($|/)": {"weight": 11.0},
-            "^(.*/)?\\.DS_Store$": {"omit": True, "weight": 2000.0},
-            "^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/": {
-                "nested": True,
-                "weight": 10.0,
-            },
-            "^.*": True,
-            "^Info\\.plist$": {"omit": True, "weight": 20.0},
-            "^PkgInfo$": {"omit": True, "weight": 20.0},
-            "^Resources/": {"weight": 20.0},
-            "^Resources/.*\\.lproj/": {"optional": True, "weight": 1000.0},
-            "^Resources/.*\\.lproj/locversion.plist$": {"omit": True, "weight": 1100.0},
-            "^Resources/Base\\.lproj/": {"weight": 1010.0},
-            "^_CodeSignature/": {"omit": True, "weight": 2000.0},
-        },
-    }
-    seal = code_sig / "CodeResources"
-    seal.write_bytes(plistlib.dumps(code_resources))
+    seal = write_bundle_code_resources(contents)
     subprocess.run(
         [signer, "-S", "-Hsha256", "-Iorg.blu-sharky.NativeAdrenoMetal",
          f"-E1:{contents / 'Info.plist'}", f"-E3:{seal}", str(binary)],
@@ -585,16 +569,21 @@ def link_and_audit(env: dict, driver: Path, source: Path, rust_lib: Path, pm4_li
     publish_marker.write_bytes(b"1\n")
     publish_marker.chmod(0o644)
 
+    files = {path.relative_to(bundle).as_posix(): sha(path)
+             for path in sorted(bundle.rglob("*")) if path.is_file()}
     record = dict(
+        build_meta,
         architecture="route3-native-metal-a750",
         zero_vulkan=True,
         zero_m2v=True,
-        chip_id="0x43051401",
         pac_counts=pac_counts,
         rust_authenticated=rust_rec,
         plugin=plugin_info,
         turnip=None,
-        cache_build=build_meta["cache_build"],
+        gpu_build_sha256=files["Contents/Resources/gpu-build.json"],
+        info_plist_sha256=files["Contents/Info.plist"],
+        code_resources_sha256=files["Contents/_CodeSignature/CodeResources"],
+        files=files,
     )
     write_json(OUT / "plugin-build.json", record)
     print(f"SUCCESS: Route 3 NativeAdrenoMetal built at {OUT}", flush=True)
@@ -602,9 +591,12 @@ def link_and_audit(env: dict, driver: Path, source: Path, rust_lib: Path, pm4_li
     print(f"  Zero Vulkan / Zero m2v / Zero blr / Zero xpaci verified!", flush=True)
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    global DRV
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", type=Path, default=DRV,
+    ap.add_argument("--lockfile", type=Path, default=DEFAULT_LOCKFILE)
+    ap.add_argument("--allow-unpinned", action="store_true", help="仅供本地实验，保留实际源码身份")
+    ap.add_argument("--source", type=Path, default=None,
                     help="Path to shared NativeMetal source tree (default: UNIXNU_NATIVE_METAL or ../NativeMetal)")
     ap.add_argument("--verify-patches", action="store_true",
                     help="Check the ordered stack on a temporary copy and inspect Mesa if present, without building")
@@ -612,33 +604,47 @@ def main() -> None:
                     help="Optional precompiled A750 Format-v3 air-cache directory to embed in Resources/air-cache")
     ap.add_argument("--no-cross-lto", action="store_true",
                     help="Disable cross-language LLVM LTO across ObjC++/Rust/pm4-a740")
-    args = ap.parse_args()
-    source = args.source.resolve()
-    if not (source / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").is_file():
+    args = ap.parse_args(argv)
+    if args.source is not None:
+        DRV = args.source.resolve()
+    nm_pin = verify_locked_checkout("nativemetal", DRV, lock_path=args.lockfile,
+                                    allow_unpinned=args.allow_unpinned)
+    if not (DRV / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").is_file():
         raise FileNotFoundError(
-            f"Shared NativeMetal source not found at {source}; set --source or UNIXNU_NATIVE_METAL"
+            f"Shared NativeMetal source not found at {DRV}; set --source or UNIXNU_NATIVE_METAL"
         )
-    print(f"NativeMetal source: {source} ({source_revision(source)})", flush=True)
-    with staged_native_metal(source) as driver:
-        if args.verify_patches:
+    if args.verify_patches:
+        with staged_native_metal(DRV):
             if MESA_SRC.is_dir():
                 apply_patch_once(MESA_SRC, MESA_QUIRKS, check_only=True)
             else:
                 print(f"Mesa source absent, skipped IR3 check: {MESA_SRC}")
-            print("NativeMetal patch verification passed.")
-            return
-        for path in (STAGE, OUT, MESA_SRC, MESA_MAC):
-            resolved = path.resolve()
-            if resolved.is_relative_to(source) or source.is_relative_to(resolved):
-                raise ValueError(f"Build path {resolved} overlaps NativeMetal source {source}")
+        print("NativeMetal patch verification passed.")
+        return
+    # C++ 编译直接引用 Mesa 源码头文件。实验用无 Git 快照不能冒充锁定提交。
+    mesa_revision = None
+    if (MESA_SRC / ".git").exists() or not args.allow_unpinned:
+        mesa_pin = verify_locked_checkout("mesa", MESA_SRC, lock_path=args.lockfile,
+                                          allow_unpinned=args.allow_unpinned)
+        mesa_revision = mesa_pin["commit"]
+    for path in (STAGE, OUT, MESA_SRC, MESA_MAC):
+        resolved = path.resolve()
+        if resolved.is_relative_to(DRV) or DRV.is_relative_to(resolved):
+            raise ValueError(f"Build path {resolved} overlaps NativeMetal source {DRV}")
+    cross_lto = not args.no_cross_lto
+    print(f"Using shared NativeMetal source: {DRV} (cross_lto={cross_lto})", flush=True)
+    with staged_native_metal(DRV) as driver:
         env = tool_environment()
         prepare_mesa(env)
         STAGE.mkdir(parents=True, exist_ok=True)
-        cross_lto = not args.no_cross_lto
-        rust_lib, rust_rec = build_rust_authenticated(env, driver, cross_lto=cross_lto)
+        rust_lib, rust_rec = build_rust_authenticated(env, cross_lto=cross_lto,
+                                                      cargo_locked=nm_pin["cargo_locked"],
+                                                      driver=driver)
         pm4_lib, air_lib = build_cpp_libs(env, driver, cross_lto=cross_lto)
-        link_and_audit(env, driver, source, rust_lib, pm4_lib, air_lib, rust_rec,
-                       seed_cache=args.seed_cache, cross_lto=cross_lto)
+        link_and_audit(env, rust_lib, pm4_lib, air_lib, rust_rec,
+                       nm_pin=nm_pin, mesa_revision=mesa_revision,
+                       seed_cache=args.seed_cache, cross_lto=cross_lto,
+                       driver=driver)
 
 
 if __name__ == "__main__":

@@ -17,10 +17,12 @@ from xml.parsers.expat import ExpatError
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_pad_audio_hal as audio
 import build_pad_video_service as video
+from installer import prebuilt
 
 LEGACY_COMPANION_APP = "Applications/PadCompanion.app"
 # NGPUADD2 has no directory entries. The kernel fills this directory from
@@ -179,6 +181,70 @@ def stage_media_into_addon(files, hashes, audio_hal=None, video_service=None, *,
             payload.pop(label + "_cdhash", None)
             payload.pop(label + "_sha256", None)
         payload.update(metadata)
+
+
+def _native_metal_input(directory):
+    """兼容构建输出目录、独立 bundle 和已展开的 addon。构建目录必须随附报告。"""
+    root = Path(directory)
+    if root.name == "NativeAdrenoMetal.bundle":
+        bundle = root
+    elif (root / "GPUBundles").is_dir():
+        bundle = root / prebuilt.METAL_BUNDLE
+    elif (root / "NativeAdrenoMetal.bundle").is_dir():
+        bundle = root / "NativeAdrenoMetal.bundle"
+    else:
+        bundle = root / "staging/NativeAdrenoMetal.bundle"
+        return bundle, root / "plugin-build.json"
+    report = bundle.parent.parent / "plugin-build.json" if bundle.parent.name == "staging" else None
+    return bundle, report
+
+
+def stage_native_metal_into_addon(files, hashes, gpu_bundle=None):
+    """校验显式或继承的插件，只在签名、资源和源码锁全部通过后更新信任项。"""
+    prefix, marker = prebuilt.METAL_BUNDLE, prebuilt.METAL_MARKER
+    old = [key for key in files if key in (marker, prefix) or key.startswith(prefix + "/")]
+    if not gpu_bundle and not old:
+        return None
+    expected = prebuilt.native_metal_expectations()
+    if gpu_bundle:
+        bundle, report = _native_metal_input(gpu_bundle)
+        publish = bundle.with_name("NativeAdrenoMetal.publish")
+        component = prebuilt.verify_native_metal_bundle(
+            bundle, publish_marker=publish, plugin_report=report, **expected)
+        staged = {}
+        digests = {}
+        for path in sorted(bundle.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(bundle).as_posix()
+                name = f"{prefix}/{rel}"
+                prebuilt.audit_member_name(name)
+                body = path.read_bytes()
+                staged[name] = (0o755 if rel == prebuilt.METAL_BINARY else 0o644, body)
+                digests[rel] = hashlib.sha256(body).hexdigest()
+        marker_data = publish.read_bytes()
+        if not marker_data or prebuilt.native_metal_files_sha256(digests) != component["bundle_files_sha256"]:
+            raise prebuilt.ComplianceError("暂存过程中 NativeMetal 插件内容发生变化")
+        staged[marker] = (0o644, marker_data)
+        for key in old:
+            del files[key]
+        files.update(staged)
+    else:
+        # 继承路径只有 NGPUADD2 内的字节，不能信任父版本 runtime.json 中的报告。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in old:
+                prebuilt.audit_member_name(name)
+                mode, data = files[name]
+                if name == f"{prefix}/{prebuilt.METAL_BINARY}" and mode != 0o755:
+                    raise prebuilt.ComplianceError("继承的 NativeMetal 主程序权限错误")
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as output:
+                    output.write(data)
+            component = prebuilt.verify_native_metal_bundle(root, publish_marker=root / marker, **expected)
+    if component["cdhash"] not in {h.lower() for h in hashes}:
+        hashes.append(component["cdhash"])
+    return component
 
 
 def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
@@ -442,26 +508,14 @@ def main() -> None:
                 mode = 0o755 if rel.startswith("lib/") else 0o644
                 files[rel] = (mode, src_file.read_bytes())
             extra_cdhashes.append(music_report["cdhash"])
+        native_metal = stage_native_metal_into_addon(files, extra_cdhashes, args.gpu_bundle)
+        if native_metal:
+            runtime["native_metal"] = payload["native_metal"] = native_metal
         if args.gpu_bundle:
-            gpu_meta = read(args.gpu_bundle / "plugin-build.json")
-            gpu_src = args.gpu_bundle / "staging/NativeAdrenoMetal.bundle"
-            prefix = "GPUBundles/NativeAdrenoMetal.bundle"
-            for key in [k for k in list(files.keys()) if k == prefix or k.startswith(prefix + "/")]:
-                del files[key]
-            for path in sorted(gpu_src.rglob("*")):
-                if path.is_file():
-                    rel = f"{prefix}/{path.relative_to(gpu_src).as_posix()}"
-                    mode = 0o755 if "/Contents/MacOS/" in rel else 0o644
-                    files[rel] = (mode, path.read_bytes())
-            publish_src = args.gpu_bundle / "staging/NativeAdrenoMetal.publish"
-            files["GPUBundles/NativeAdrenoMetal.publish"] = (
-                0o644,
-                publish_src.read_bytes() if publish_src.is_file() and publish_src.stat().st_size > 0 else b"1\n",
-            )
-            extra_cdhashes.append(gpu_meta["plugin"]["cdhash"])
-            if gpu_meta.get("turnip"):
-                extra_cdhashes.append(gpu_meta["turnip"]["cdhash"])
-            runtime["plugin_metadata"] = str((args.gpu_bundle / "plugin-build.json").resolve().relative_to(ROOT))
+            _, report = _native_metal_input(args.gpu_bundle)
+            runtime.pop("plugin_metadata", None)
+            if report and report.resolve().is_relative_to(ROOT):
+                runtime["plugin_metadata"] = report.resolve().relative_to(ROOT).as_posix()
         boot_switch = stage_boot_switch_into_addon(files, extra_cdhashes, args.boot_switch, args.require_boot_switch)
         if boot_switch:
             payload.update(boot_switch_sha256=boot_switch["sha256"], boot_switch_cdhash=boot_switch["cdhash"])
@@ -717,6 +771,8 @@ def main() -> None:
     write_json(out / "payload-build.json", previous)
 
     kb = dict(build)
+    if native_metal:
+        kb["native_metal"] = native_metal
     kb["kernel"] = str((out / "kernel.macho").relative_to(ROOT))
     write_json(out / "kernel-build.json", kb)
 

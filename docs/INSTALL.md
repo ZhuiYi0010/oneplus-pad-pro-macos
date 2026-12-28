@@ -25,8 +25,8 @@
 | 项目 | 要求 |
 | --- | --- |
 | 机型 | 一加平板 Pro 国行版（`OPD2404` / 骁龙 8 Gen 3）已实机验证；海外同板 OnePlus Pad 2（`OPD2403`）已接入型号识别，尚未经维护者实机验证 |
-| 内存 | **12 GB 或 16 GB**（8 GB 内存机型在原生 16 KiB 页与桌面图形常驻下余量不足，安装器会拒绝写入） |
-| 存储 | **256 GB 或 512 GB** UFS 4.0（要求总可用空间不低于 200 GiB） |
+| 内存 | **8 GB / 12 GB / 16 GB**（及第三方 **24 GB** 硬件扩容版；XNU 内存压缩池与 Adreno 750 显存池按物理可用内存自动分级） |
+| 存储 | **128 GB / 256 GB / 512 GB**（及第三方 **1 TB** 扩容版）UFS 4.0（要求总可用空间不低于 100 GiB） |
 | Bootloader | 已解锁（`fastboot getvar unlocked` 显示 `yes`） |
 | 活动槽位 | 自动识别并跟随当前活动槽位（**A 槽或 B 槽均可**，且要求无未合并完成的系统 OTA 动态快照） |
 | 原厂系统基线 | 推荐使用 **ColorOS 16（Android 16，GKI v4 引导镜像）**，兼容 ColorOS 15（Android 15） |
@@ -175,13 +175,13 @@ pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -WifiSsid "你的
 
 安装器会保留 `userdata` 之前的全部原厂系统与校准分区逐字节不变，按分区名动态定位 `userdata`（国行标准原厂布局通常为第 14 号分区 `N=14`）并在其后以 8 MiB 对齐依次创建 4 个 macOS 分区：
 
-| 序号（示例 `N=14`） | 分区名 | 用途 | 512 GB 默认分配 | 256 GB 默认分配 |
-| :---: | --- | --- | --- | --- |
-| `N` (14) | `userdata` | 原厂 Android 用户数据 | 128 GiB（可 `--android-gib` 自定义，最低 24 GiB） | 64 GiB（最低 24 GiB） |
-| `N+1` (15) | `unixnu-boot` | 1 GiB FAT32 启动分区（内核、设备树、驱动与 `EFI/PREV/` 回退备份） | 1 GiB | 1 GiB |
-| `N+2` (16) | `macos_nvram` | 8 MiB 启动守卫双槽计数与实时时钟校准分区 | 8 MiB | 8 MiB |
-| `N+3` (17) | `unixnu-root` | macOS 27.3 系统卷容器 | 17 GiB | 17 GiB |
-| `N+4` (18) | `unixnu-data` | macOS 可写 APFS 用户数据分区（最低 32 GiB） | 约 311 GiB | 约 135 GiB |
+| 序号（示例 `N=14`） | 分区名 | 用途 | 512 GB / 1 TB 默认分配 | 256 GB 默认分配 | 128 GB 默认分配 |
+| :---: | --- | --- | --- | --- | --- |
+| `N` (14) | `userdata` | 原厂 Android 用户数据 | 128 GiB（可 `--android-gib` 自定义，最低 24 GiB） | 64 GiB（最低 24 GiB） | 32 GiB（最低 24 GiB） |
+| `N+1` (15) | `unixnu-boot` | 1 GiB FAT32 启动分区（内核、设备树、驱动与 `EFI/PREV/` 回退备份） | 1 GiB | 1 GiB | 1 GiB |
+| `N+2` (16) | `macos_nvram` | 8 MiB 启动守卫双槽计数与实时时钟校准分区 | 8 MiB | 8 MiB | 8 MiB |
+| `N+3` (17) | `unixnu-root` | macOS 27.3 系统卷容器 | 17 GiB | 17 GiB | 17 GiB |
+| `N+4` (18) | `unixnu-data` | macOS 可写 APFS 用户数据分区（最低 32 GiB） | 约 311 GiB（1 TB 约 790+ GiB） | 约 135 GiB | 约 48~53 GiB |
 
 > 已有旧版三分区（无 `macos_nvram`）的平板仍可正常启动与识别，无需强制重分区。
 
