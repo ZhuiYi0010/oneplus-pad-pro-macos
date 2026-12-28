@@ -11,3 +11,5 @@ opd2404-platform-sleep.patch
 opd2404-repair-roleaccount-staging.patch
 opd2404-pmap-batch-wimg-flush.patch
 opd2404-builtin-boot-args.patch
+opd2404-no-cpu-frequency.patch
+opd2404-exec-firmlink-path.patch

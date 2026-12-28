@@ -1,0 +1,17 @@
+OPD2404: mask an unhandled level interrupt before EOI in Mu_Basecore.
+
+An XBL driver can leave a source enabled without registering a DXE handler.
+EOI alone immediately retriggers the uncleared source during MMU handoff.
+Leave special interrupts and the registered-handler path unchanged.
+
+--- a/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c
++++ b/ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c
+@@ -505,6 +505,8 @@ GicV3IrqInterruptHandler (
+     (*InterruptHandlerPtr)(GicInterrupt, SystemContext);
+   } else {
+     DEBUG ((DEBUG_ERROR, "Spurious GIC interrupt: 0x%x\n", (UINT32)GicInterrupt));
++    // No DXE handler can deassert this source before EOI.
++    GicV3DisableInterruptSource (&gHardwareInterruptV3Protocol, GicInterrupt);
+     GicV3EndOfInterrupt (&gHardwareInterruptV3Protocol, GicInterrupt);
+   }
+ }

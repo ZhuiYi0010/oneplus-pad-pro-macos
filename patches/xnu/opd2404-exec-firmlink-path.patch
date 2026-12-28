@@ -1,0 +1,30 @@
+OPD2404: expose the firmlink spelling of an installed application's executable.
+
+Use the long path for namei, audit and permission checks. Only shorten the
+saved executable_path for dyld and sandbox profiles when the short lookup
+resolves to the vnode already held by exec. Do not reselect the executable.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -3128,7 +3128,21 @@ exec_activate_image(struct image_params *imgp)
+ 	/* Copy; avoid invocation of an interpreter overwriting the original */
+ 	if (once) {
+ 		once = 0;
+ 		*imgp->ip_origvattr = *imgp->ip_vattr;
++
++		static const char prefix[] = "/System/Volumes/Data/Applications/";
++		const size_t skip = sizeof("/System/Volumes/Data") - 1;
++		char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		vnode_t short_vp = NULLVP;
++		if (strncmp(path, prefix, sizeof(prefix) - 1) == 0 &&
++		    vnode_lookup(path + skip, 0, &short_vp, imgp->ip_vfs_context) == 0) {
++			if (short_vp == imgp->ip_vp) {
++				memmove(path, path + skip, strlen(path + skip) + 1);
++				imgp->ip_strendp -= skip;
++				imgp->ip_strspace += skip;
++			}
++			vnode_put(short_vp);
++		}
+ 	}
+ 
+ 	error = vn_rdwr(UIO_READ, imgp->ip_vp, imgp->ip_vdata, PAGE_SIZE, 0,
