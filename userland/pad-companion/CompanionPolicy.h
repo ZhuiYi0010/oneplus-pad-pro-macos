@@ -33,6 +33,7 @@
 #define OPD2404_COMPANION_PREF_REV_MOUSE       "ReverseMouseScroll"
 #define OPD2404_COMPANION_PREF_REV_TRACKPAD    "ReverseTrackpadScroll"
 #define OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT  "ShowMenuBarTelemetry"
+#define OPD2404_COMPANION_PREF_BETA_CHANNEL    "AllowPrereleaseUpdates"
 
 typedef struct {
     int percent;          /* 0..100, <0 表示未知 */
@@ -347,16 +348,66 @@ static inline bool opd2404_parse_release_tag(const char *s, int out[3], const ch
     ++s;
     if (*s == '\0') return false;
     const char *pre = s;
-    for (const char *p = pre; *p; ++p) {
+    const char *seg_start = pre;
+    for (const char *p = pre; ; ++p) {
+        if (*p == '.' || *p == '\0') {
+            if (p == seg_start) return false;
+            if (*p == '\0') break;
+            seg_start = p + 1;
+            continue;
+        }
         bool ok = (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') ||
-                  (*p >= 'A' && *p <= 'Z') || *p == '.' || *p == '-';
+                  (*p >= 'A' && *p <= 'Z') || *p == '-';
         if (!ok) return false;
     }
     if (out_pre) *out_pre = pre;
     return true;
 }
 
-/* 比较发布标签：兼容 vX.Y.Z 与 vX.Y.Z-<pre>；同三段号时正式版高于预发布版 */
+static inline int opd2404_compare_prerelease_str(const char *pa, const char *pb) {
+    while (*pa && *pb) {
+        const char *ea = pa;
+        bool na = true;
+        while (*ea && *ea != '.') {
+            if (*ea < '0' || *ea > '9') na = false;
+            ++ea;
+        }
+        const char *eb = pb;
+        bool nb = true;
+        while (*eb && *eb != '.') {
+            if (*eb < '0' || *eb > '9') nb = false;
+            ++eb;
+        }
+        size_t la = (size_t)(ea - pa);
+        size_t lb = (size_t)(eb - pb);
+        if (na && nb) {
+            const char *za = pa;
+            while (za + 1 < ea && *za == '0') ++za;
+            const char *zb = pb;
+            while (zb + 1 < eb && *zb == '0') ++zb;
+            size_t nla = (size_t)(ea - za);
+            size_t nlb = (size_t)(eb - zb);
+            if (nla != nlb) return nla < nlb ? -1 : 1;
+            int cmp = memcmp(za, zb, nla);
+            if (cmp != 0) return cmp < 0 ? -1 : 1;
+        } else if (na != nb) {
+            return na ? -1 : 1;
+        } else {
+            size_t minl = la < lb ? la : lb;
+            int cmp = memcmp(pa, pb, minl);
+            if (cmp != 0) return cmp < 0 ? -1 : 1;
+            if (la != lb) return la < lb ? -1 : 1;
+        }
+        if (*ea == '\0' && *eb == '\0') return 0;
+        if (*ea == '\0') return -1;
+        if (*eb == '\0') return 1;
+        pa = ea + 1;
+        pb = eb + 1;
+    }
+    return 0;
+}
+
+/* 比较发布标签：兼容 vX.Y.Z 与 vX.Y.Z-<pre>；按 SemVer 2.0 分段比较，同三段号时正式版高于预发布版 */
 static inline int opd2404_compare_release_tag(const char *a, const char *b) {
     int va[3], vb[3];
     const char *pa = NULL, *pb = NULL;
@@ -370,8 +421,7 @@ static inline int opd2404_compare_release_tag(const char *a, const char *b) {
     if (!pa && !pb) return 0;
     if (!pa && pb) return 1;
     if (pa && !pb) return -1;
-    int c = strcmp(pa, pb);
-    return (c < 0) ? -1 : (c > 0 ? 1 : 0);
+    return opd2404_compare_prerelease_str(pa, pb);
 }
 
 /* 当 GitHub /releases/latest 返回 404（例如仓库仅有 Pre-release 时）需要回退请求 /releases 列表 */
@@ -399,6 +449,29 @@ static inline int opd2404_select_latest_release(const PadReleaseCandidate *items
         }
         int cmp = opd2404_compare_release_tag(items[i].tag_name, items[best].tag_name);
         if (cmp > 0) {
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
+/* 按渠道挑选最新有效非草稿版本：关闭预览版渠道时严格排除 prerelease 及含预发布后缀的标签 */
+static inline int opd2404_select_latest_release_for_channel(const PadReleaseCandidate *items,
+                                                            size_t count,
+                                                            bool allow_prerelease) {
+    if (!items || count == 0) return -1;
+    int best = -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].draft || !items[i].tag_name) continue;
+        int parsed[3];
+        const char *pre = NULL;
+        if (!opd2404_parse_release_tag(items[i].tag_name, parsed, &pre)) continue;
+        if (!allow_prerelease && (items[i].prerelease || pre != NULL)) continue;
+        if (best < 0) {
+            best = (int)i;
+            continue;
+        }
+        if (opd2404_compare_release_tag(items[i].tag_name, items[best].tag_name) > 0) {
             best = (int)i;
         }
     }

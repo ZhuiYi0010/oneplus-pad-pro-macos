@@ -378,8 +378,9 @@ static inline PadGithubStatus PadGithubEnsurePython(const char *proxy, const cha
     return result;
 }
 
-static inline PadGithubStatus PadGithubRunUpdate(const char *version, const char *proxy,
-                                                PadGithubProgress progress, void *context)
+static inline PadGithubStatus PadGithubRunUpdateForChannel(const char *version, bool allow_prerelease,
+                                                           const char *proxy, PadGithubProgress progress,
+                                                           void *context)
 {
     PadGhPart core[3];
     const char *pre;
@@ -388,11 +389,13 @@ static inline PadGithubStatus PadGithubRunUpdate(const char *version, const char
     const char *python;
     PadGithubStatus status = PadGithubEnsurePython(proxy, &python, progress, context);
     if (status != PadGhOK) return status;
-    const char *args[12] = {python, "-I", "-S", "-B", "-u", PAD_GH_UPDATE, "--yes"};
+    const char *args[14] = {python, "-I", "-S", "-B", "-u", PAD_GH_UPDATE, "--yes"};
     int i = 7;
     if (version && *version) {
         args[i++] = "--version";
         args[i++] = version;
+    } else if (allow_prerelease) {
+        args[i++] = "--prerelease";
     }
     if (proxy && *proxy) {
         args[i++] = "--proxy";
@@ -400,6 +403,12 @@ static inline PadGithubStatus PadGithubRunUpdate(const char *version, const char
     }
     const char *runtime = !strcmp(python, PAD_GH_PYTHON) ? PAD_GH_RUNTIME : NULL;
     return padGhRun(args, runtime, NULL, 0, progress, context) ? PadGhUpdateFailed : PadGhOK;
+}
+
+static inline PadGithubStatus PadGithubRunUpdate(const char *version, const char *proxy,
+                                                PadGithubProgress progress, void *context)
+{
+    return PadGithubRunUpdateForChannel(version, false, proxy, progress, context);
 }
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
@@ -417,7 +426,7 @@ static inline bool padGhString(NSString *value)
            strlen(value.UTF8String) == [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
 }
 
-static inline NSDictionary *padGhResult(NSString *current, NSString *tag, NSString *error)
+static inline NSDictionary *padGhResultEx(NSString *current, NSString *tag, BOOL isPrerelease, NSString *error)
 {
     int order = 0;
     if (!error) {
@@ -425,36 +434,65 @@ static inline NSDictionary *padGhResult(NSString *current, NSString *tag, NSStri
             !PadGithubCompareVersions(current.UTF8String, tag.UTF8String, &order))
             error = @"invalid_version";
     }
-    if (error) tag = @"";
+    if (error) {
+        tag = @"";
+        isPrerelease = NO;
+    }
     if (![current isKindOfClass:[NSString class]]) current = @"";
     /* Never hand an arbitrary URL from the response to a UI opener. */
     NSString *url = error ? @"" : [@PAD_GH_TAG stringByAppendingString:tag];
     return @{@"has_update": @(!error && order < 0),
              @"current_version": [current hasPrefix:@"v"] ? [current substringFromIndex:1] : (current ?: @""),
              @"latest_version": [tag hasPrefix:@"v"] ? [tag substringFromIndex:1] : tag,
+             @"is_prerelease": @(!error && isPrerelease),
              @"release_url": url, @"error_code": error ?: @""};
 }
 
-static inline NSDictionary *PadGithubParseRelease(NSString *current, NSData *json, BOOL list)
+static inline NSDictionary *padGhResult(NSString *current, NSString *tag, NSString *error)
+{
+    return padGhResultEx(current, tag, NO, error);
+}
+
+static inline NSDictionary *PadGithubParseReleaseForChannel(NSString *current, NSData *json,
+                                                            BOOL list, BOOL allowPrerelease)
 {
     id value = json.length && json.length <= PAD_GH_MAX_JSON
         ? [NSJSONSerialization JSONObjectWithData:json options:0 error:NULL] : nil;
     if (![value isKindOfClass:(list ? [NSArray class] : [NSDictionary class])])
         return padGhResult(current, nil, @"invalid_response");
     NSArray *items = list ? value : @[value];
+    NSString *bestTag = nil;
+    BOOL bestPre = NO;
     for (id item in items) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
         id draft = [item objectForKey:@"draft"];
         if (draft && (![draft isKindOfClass:[NSNumber class]] || [draft boolValue])) continue;
         id prerelease = [item objectForKey:@"prerelease"];
-        if (prerelease && (![prerelease isKindOfClass:[NSNumber class]] || [prerelease boolValue])) continue;
+        if (prerelease && ![prerelease isKindOfClass:[NSNumber class]]) continue;
+        BOOL preFlag = prerelease ? [prerelease boolValue] : NO;
+        if (!allowPrerelease && preFlag) continue;
         NSString *tag = [item objectForKey:@"tag_name"];
         PadGhPart core[3];
         const char *pre = NULL;
-        if (!padGhString(tag) || !padGhVersion(tag.UTF8String, core, &pre) || pre != NULL) continue;
-        return padGhResult(current, tag, nil);
+        if (!padGhString(tag) || !padGhVersion(tag.UTF8String, core, &pre)) continue;
+        if (!allowPrerelease && pre != NULL) continue;
+        BOOL itemPre = preFlag || (pre != NULL);
+        if (!allowPrerelease) {
+            return padGhResultEx(current, tag, NO, nil);
+        }
+        int order = 0;
+        if (!bestTag || (PadGithubCompareVersions(bestTag.UTF8String, tag.UTF8String, &order) && order < 0)) {
+            bestTag = tag;
+            bestPre = itemPre;
+        }
     }
+    if (bestTag) return padGhResultEx(current, bestTag, bestPre, nil);
     return padGhResult(current, nil, @"no_release");
+}
+
+static inline NSDictionary *PadGithubParseRelease(NSString *current, NSData *json, BOOL list)
+{
+    return PadGithubParseReleaseForChannel(current, json, list, NO);
 }
 
 static inline NSData *padGhFetch(NSString *url, NSString *proxy, NSInteger *status)
@@ -504,7 +542,8 @@ static inline NSData *padGhFetch(NSString *url, NSString *proxy, NSInteger *stat
 
 /* Use off the main queue. Both versions are normalized without a leading v.
  * An empty error_code means success, even when has_update is false. */
-static inline NSDictionary *PadGithubCheckLatest(NSString *current, NSString *proxy)
+static inline NSDictionary *PadGithubCheckLatestForChannel(NSString *current, NSString *proxy,
+                                                           BOOL allowPrerelease)
 {
     PadGhPart core[3];
     const char *pre;
@@ -513,13 +552,24 @@ static inline NSDictionary *PadGithubCheckLatest(NSString *current, NSString *pr
     if (proxy && (!padGhString(proxy) || !padGhProxyValid(proxy.UTF8String)))
         return padGhResult(current, nil, @"invalid_proxy");
     NSInteger status;
-    NSData *json = padGhFetch(@PAD_GH_API "/latest", proxy, &status);
-    BOOL list = status == 404;
-    if (list) json = padGhFetch(@PAD_GH_API "?per_page=10", proxy, &status);
+    BOOL list = allowPrerelease;
+    NSData *json = nil;
+    if (allowPrerelease) {
+        json = padGhFetch(@PAD_GH_API "?per_page=20", proxy, &status);
+    } else {
+        json = padGhFetch(@PAD_GH_API "/latest", proxy, &status);
+        list = status == 404;
+        if (list) json = padGhFetch(@PAD_GH_API "?per_page=10", proxy, &status);
+    }
     if (!status) return padGhResult(current, nil, @"network");
     if (status != 200)
         return padGhResult(current, nil, [NSString stringWithFormat:@"http_%ld", (long)status]);
-    return PadGithubParseRelease(current, json, list);
+    return PadGithubParseReleaseForChannel(current, json, list, allowPrerelease);
+}
+
+static inline NSDictionary *PadGithubCheckLatest(NSString *current, NSString *proxy)
+{
+    return PadGithubCheckLatestForChannel(current, proxy, NO);
 }
 #endif /* __OBJC__ */
 #endif /* macOS or Linux host harness */

@@ -342,9 +342,12 @@ def _publish(directory, version, manifest):
         names.append(prebuilt.INSTALLER_NAME)
     assets = [str((directory / name).resolve()) for name in sorted(names)]
     gh = ["gh", "release"]
+    is_prerelease = "-" in version.split("+", 1)[0]
     if subprocess.run([*gh, "view", tag], cwd=ROOT, stdout=subprocess.DEVNULL).returncode:
-        subprocess.run([*gh, "create", tag, "--title", tag, "--generate-notes", *assets],
-                       cwd=ROOT, check=True)
+        cmd = [*gh, "create", tag, "--title", tag, "--generate-notes"]
+        if is_prerelease:
+            cmd.append("--prerelease")
+        subprocess.run([*cmd, *assets], cwd=ROOT, check=True)
     else:
         subprocess.run([*gh, "upload", tag, *assets, "--clobber"], cwd=ROOT, check=True)
 

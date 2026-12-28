@@ -142,6 +142,10 @@ class PadCompanionPanelTests(unittest.TestCase):
             "hw.opd2404_torch",
             "actionExportDiagnostics:",
             "actionCheckUpdates:",
+            "actionToggleBetaChannel:",
+            "OPD2404_COMPANION_PREF_BETA_CHANNEL",
+            "PadGithubCheckLatestForChannel",
+            "ota-start --prerelease",
             "opd2404_compare_semver",
         ):
             self.assertIn(token, src)

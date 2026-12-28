@@ -657,6 +657,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, copy) NSString *lastCheckedTag;
 @property (nonatomic, copy) NSString *lastCheckedUrl;
 @property (nonatomic, assign) BOOL lastCheckedPrerelease;
+@property (nonatomic, assign) BOOL allowPrereleaseUpdates;
 @end
 
 @implementation PadCompanionController {
@@ -684,6 +685,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [self setKeepAwakeEnabled:YES persist:NO];
     }
     self.showLiveTelemetry = [defaults boolForKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
+    self.allowPrereleaseUpdates = [defaults boolForKey:@OPD2404_COMPANION_PREF_BETA_CHANNEL];
     _scrollCtx.reverseMouse = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
     _scrollCtx.reverseTrackpad = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
     if ((_scrollCtx.reverseMouse || _scrollCtx.reverseTrackpad) && ![self syncScrollTapWithPrompt:NO]) {
@@ -1236,6 +1238,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
         ver.length > 0 ? ver : @"unknown"];
     [maintSub addItem:[self disabledInfoItem:curVerLabel]];
 
+    NSString *channelLabel = self.allowPrereleaseUpdates
+        ? PadL(@"当前更新渠道：预览版（含 -beta.x Pre-release）",
+               @"Update Channel: Pre-release (includes -beta.x)")
+        : PadL(@"当前更新渠道：正式版（仅稳定版）",
+               @"Update Channel: Stable Only");
+    [maintSub addItem:[self disabledInfoItem:channelLabel]];
+
     NSString *remoteStatusLabel = nil;
     if (self.checkingUpdate) {
         remoteStatusLabel = PadL(@"版本预检：正在查询 GitHub Releases…", @"Update Preflight: Checking GitHub Releases…");
@@ -1275,6 +1284,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
     maintCheck.enabled = !self.checkingUpdate;
     [maintSub addItem:maintCheck];
 
+    [maintSub addItem:[self toggleItem:PadL(@"接收预览版更新（Beta 渠道）", @"Receive Pre-release Updates (Beta)")
+                                action:@selector(actionToggleBetaChannel:)
+                               checked:self.allowPrereleaseUpdates]];
+
     NSMenuItem *maintReleases = [[NSMenuItem alloc] initWithTitle:PadL(@"打开项目 Releases 下载页面…", @"Open Project Releases Page…")
                                                            action:@selector(actionOpenReleasesPage:)
                                                     keyEquivalent:@""];
@@ -1305,6 +1318,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
     updItem.target = self;
     updItem.enabled = !self.checkingUpdate;
     [self.menu addItem:updItem];
+
+    [self.menu addItem:[self toggleItem:PadL(@"接收预览版更新（Beta 渠道）", @"Receive Pre-release Updates (Beta)")
+                                 action:@selector(actionToggleBetaChannel:)
+                                checked:self.allowPrereleaseUpdates]];
 
     [self.menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:PadL(@"退出状态栏工具", @"Quit PadCompanion")
@@ -1786,8 +1803,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [out appendFormat:@"Wi-Fi Ready: %@ (airportd_pid=%@)\n",
                       hasWifiReady ? (wifiReady ? @"yes" : @"no") : @"unavailable",
                       hasAirportdPid ? [NSString stringWithFormat:@"%d", airportdPid] : @"unavailable"];
-    [out appendFormat:@"Update Preflight: state=%s remote=%@ prerelease=%@\n\n",
-                      updStateStr, self.lastCheckedTag ?: @"none", self.lastCheckedPrerelease ? @"yes" : @"no"];
+    [out appendFormat:@"Update Preflight: state=%s channel=%s remote=%@ prerelease=%@\n\n",
+                      updStateStr, self.allowPrereleaseUpdates ? "beta" : "stable",
+                      self.lastCheckedTag ?: @"none", self.lastCheckedPrerelease ? @"yes" : @"no"];
 
     static const char *const kDiagKeys[] = {
         "hw.opd2404_wifi_status",
@@ -1941,7 +1959,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
     confirm.alertStyle = NSAlertStyleInformational;
     confirm.messageText = cleanTag
         ? [NSString stringWithFormat:PadL(@"从 GitHub 直接更新至 %@？", @"Update from GitHub to %@?"), cleanTag]
-        : PadL(@"从 GitHub 拉取并在线更新系统？", @"Update Directly from GitHub?");
+        : (self.allowPrereleaseUpdates
+           ? PadL(@"从 GitHub 预览版渠道拉取并在线更新系统？", @"Update from GitHub Pre-release Channel?")
+           : PadL(@"从 GitHub 拉取并在线更新系统？", @"Update Directly from GitHub?"));
     confirm.informativeText = PadL(
         @"全程在平板 macOS 本机完成，无需退回 Android，也无需连接另一台电脑。系统会自动从 GitHub 下载并校验新版驱动与内核，完整保留所有个人数据，并将旧版引导备份至 EFI/PREV 回退槽。\n\n首次更新会自动准备官方签名运行环境，整个过程约需 1~3 分钟。",
         @"Runs directly on this tablet in macOS—no Android reboot or second computer needed. Downloads and verifies the latest GitHub Release, preserves all personal data, and backs up the current boot slot to EFI/PREV.\n\nTypically takes 1-3 minutes.");
@@ -1953,7 +1973,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
     NSString *cmd = cleanTag
         ? [NSString stringWithFormat:@"ota-start %@", cleanTag]
-        : @"ota-start";
+        : (self.allowPrereleaseUpdates ? @"ota-start --prerelease" : @"ota-start");
     NSString *err = nil;
     NSString *reply = PadBootdRequest(cmd, &err);
     if (!reply) {
@@ -2167,9 +2187,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (!silent) [self rebuildMenu];
 
     NSString *currentVer = PadCurrentProjectVersion();
+    BOOL allowPre = self.allowPrereleaseUpdates;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSDictionary *res = PadGithubCheckLatest(currentVer, nil);
+        NSDictionary *res = PadGithubCheckLatestForChannel(currentVer, nil, allowPre);
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
@@ -2186,7 +2207,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
             NSString *latest = [res[@"latest_version"] isKindOfClass:[NSString class]] ? res[@"latest_version"] : @"";
             NSString *tag = latest.length > 0 ? [@"v" stringByAppendingString:latest] : nil;
             NSString *url = [res[@"release_url"] isKindOfClass:[NSString class]] ? res[@"release_url"] : nil;
-            BOOL pre = [latest containsString:@"-"];
+            BOOL pre = [res[@"is_prerelease"] respondsToSelector:@selector(boolValue)]
+                ? [res[@"is_prerelease"] boolValue]
+                : [latest containsString:@"-"];
             if (silent) {
                 strongSelf.checkingUpdate = NO;
                 strongSelf.lastCheckedTag = tag;
@@ -2205,6 +2228,21 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)actionCheckUpdates:(id)sender {
     (void)sender;
     [self checkUpdatesSilently:NO];
+}
+
+- (void)actionToggleBetaChannel:(id)sender {
+    (void)sender;
+    self.allowPrereleaseUpdates = !self.allowPrereleaseUpdates;
+    [[NSUserDefaults standardUserDefaults] setBool:self.allowPrereleaseUpdates
+                                            forKey:@OPD2404_COMPANION_PREF_BETA_CHANNEL];
+    self.lastCheckedTag = nil;
+    self.lastCheckedUrl = nil;
+    self.lastCheckedPrerelease = NO;
+    self.lastUpdateState = PAD_UPDATE_STATE_UNKNOWN;
+    [self rebuildMenu];
+    if (!self.checkingUpdate) {
+        [self checkUpdatesSilently:YES];
+    }
 }
 
 - (void)actionClearNext:(id)sender {

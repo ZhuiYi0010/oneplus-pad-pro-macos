@@ -456,14 +456,23 @@ static void ota_progress_cb(void *ctx, int percent, const char *stage)
     pthread_mutex_unlock(&g_ota_lock);
 }
 
+typedef struct {
+    char ver[48];
+    int allow_prerelease;
+} OtaJobArg;
+
 static void *ota_worker(void *arg)
 {
     char ver[48] = {0};
+    int allow_prerelease = 0;
     if (arg) {
-        strlcpy(ver, (const char *)arg, sizeof(ver));
-        free(arg);
+        OtaJobArg *job = (OtaJobArg *)arg;
+        strlcpy(ver, job->ver, sizeof(ver));
+        allow_prerelease = job->allow_prerelease;
+        free(job);
     }
-    PadGithubStatus st = PadGithubRunUpdate(ver[0] ? ver : NULL, NULL, ota_progress_cb, NULL);
+    PadGithubStatus st = PadGithubRunUpdateForChannel(
+        ver[0] ? ver : NULL, allow_prerelease != 0, NULL, ota_progress_cb, NULL);
     pthread_mutex_lock(&g_ota_lock);
     g_ota_code = (int)st;
     if (st == PadGhOK) {
@@ -478,7 +487,7 @@ static void *ota_worker(void *arg)
     return NULL;
 }
 
-static int start_ota_job(const char *version)
+static int start_ota_job(const char *version, int allow_prerelease)
 {
     PadGhPart core[3];
     const char *pre = NULL;
@@ -492,11 +501,11 @@ static int start_ota_job(const char *version)
     g_ota_percent = 0;
     g_ota_code = 0;
     strlcpy(g_ota_stage, "starting", sizeof(g_ota_stage));
-    strlcpy(g_ota_version, version ? version : "", sizeof(g_ota_version));
+    strlcpy(g_ota_version, version ? version : (allow_prerelease ? "--prerelease" : ""), sizeof(g_ota_version));
     pthread_mutex_unlock(&g_ota_lock);
 
-    char *arg = (version && *version) ? strdup(version) : NULL;
-    if (version && *version && !arg) {
+    OtaJobArg *arg = (OtaJobArg *)calloc(1, sizeof(OtaJobArg));
+    if (!arg) {
         pthread_mutex_lock(&g_ota_lock);
         g_ota_state = 3;
         g_ota_code = (int)PadGhCacheError;
@@ -504,6 +513,8 @@ static int start_ota_job(const char *version)
         pthread_mutex_unlock(&g_ota_lock);
         return -3;
     }
+    if (version && *version) strlcpy(arg->ver, version, sizeof(arg->ver));
+    arg->allow_prerelease = allow_prerelease ? 1 : 0;
     pthread_t th;
     if (pthread_create(&th, NULL, ota_worker, arg) != 0) {
         free(arg);
@@ -563,8 +574,13 @@ static void serve_client(int fd)
         pthread_mutex_unlock(&g_ota_lock);
         response = reply;
     } else if (!strcmp(line, "ota-start") || !strncmp(line, "ota-start ", 10)) {
-        const char *ver = line[9] == ' ' ? line + 10 : NULL;
-        int rc = start_ota_job(ver);
+        const char *arg = line[9] == ' ' ? line + 10 : NULL;
+        int rc;
+        if (arg && !strcmp(arg, "--prerelease")) {
+            rc = start_ota_job(NULL, 1);
+        } else {
+            rc = start_ota_job(arg, 0);
+        }
         if (rc == 0) response = "OK\n";
         else if (rc == -1) response = "ERR busy\n";
         else if (rc == -2) response = "ERR invalid version\n";
