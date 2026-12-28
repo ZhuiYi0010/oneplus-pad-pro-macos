@@ -71,15 +71,31 @@ static uint32_t &hall = pins[kHallGpio][kRegIo / 4];
 static bool charger, latched, mayPark;
 static unsigned swallows, parks, unparks, votes, clears;
 static int commands;
+static constexpr uint32_t kIpccIntid = 32U + 229U;
+static int opd2404_sleep_ready = 0;
+static bool gPrepared = false, gParked = false, gRtcArmed = false, gClientsReady = false, gRtcAvailable = false;
+static uint32_t gAlarmTicks = 0, gAborted = 0, gDiskFailures = 0;
+static void drainDoorbells() {}
 static volatile uint32_t *tlmmReg(uint32_t pin, uint32_t offset) { return &pins[pin][offset / 4]; }
 static uint32_t readHallRaw() { return *tlmmReg(kHallGpio, kRegIo) & 1u; }
 static bool readChargerOnline() { return charger; }
 static bool opd2404_power_button_irq_clear() { bool press = latched; latched = false; return press; }
 static int opd2404_power_button_pressed_raw() { return 0; }
 static void opd2404_power_button_swallow() { ++swallows; }
-static bool opd2404_usb_active() { return false; }
+static bool opd2404_usb_device_enumerated() { return false; }
+static bool opd2404_sleep_usbin_online_raw(int *out) { if (out) *out = charger ? 1 : 0; return true; }
+static bool opd2404_gop_asleep() { return true; }
+static bool opd2404_gpu_sleep_ready() { return true; }
+static bool opd2404_ufs_sleep_park() { ++parks; return mayPark; }
+static bool opd2404_ufs_sleep_unpark() { ++unparks; return true; }
+static bool opd2404_ufs_sleep_ready() { return true; }
+static bool opd2404_sleep_rtc_arm() { return true; }
+static bool opd2404_sleep_rtc_fired() { return false; }
+static void opd2404_sleep_rtc_disarm() {}
 static void opd2404_bcast_sleep_disarm() {}
 static void opd2404_wdt_sleep_prepare() {}
+static void opd2404_wdt_sleep_tick() {}
+static void opd2404_wdt_restore_guard() {}
 static void opd2404_wdt_sleep_resume() {}
 static bool opd2404_ufs_park() { ++parks; return mayPark; }
 static bool opd2404_ufs_unpark() { ++unparks; return true; }
@@ -142,10 +158,17 @@ class PowerWatchdog(unittest.TestCase):
 
     def test_sleep_defaults(self):
         armcpu = (ROOT / "patches/armcpu/opd2404-spi-ipi-routes.patch").read_text(encoding="utf-8")
-        self.assertIn("+    unsigned deepSleep = 0;", armcpu)
-        self.assertIn("gDeepSleepEnabled = (deepSleep == 1)", armcpu)
-        self.assertIn("gDeepSleepEnabled && &opd2404_deep_sleep_ready && opd2404_deep_sleep_ready ()", armcpu)
-        self.assertNotIn("opd2404_rpmh_program_sleep_wake(true)", SLEEP[SLEEP.index("void sleepPrepare()"):SLEEP.index("int sleepShouldWake(")])
+        self.assertIn("+    unsigned deepSleep = 1;", armcpu)
+        self.assertIn("gDeepSleepEnabled = (deepSleep != 0)", armcpu)
+        self.assertIn(
+            "gDeepSleepEnabled && !abortSleep && &opd2404_sleep_can_collapse && opd2404_sleep_can_collapse ()",
+            armcpu,
+        )
+        prepare_body = SLEEP[SLEEP.index("void sleepPrepare()"):SLEEP.index("int sleepShouldWake(")]
+        self.assertLess(
+            prepare_body.index("opd2404_ufs_sleep_park()"),
+            prepare_body.index("opd2404_rpmh_program_sleep_wake(true)"),
+        )
         self.assertIn("armcpu_spi_mask(kSpmiPeriphIntid, false)", SLEEP)
         self.assertIn("opd2404_wifi_system_will_sleep()", SLEEP)
         self.assertIn("gClamshellActive", SLEEP)
