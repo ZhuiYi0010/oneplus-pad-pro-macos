@@ -2,7 +2,7 @@ diff --git a/ArmCpu.cpp b/ArmCpu.cpp
 index 943bcbf..387c1da 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -38,7 +38,41 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
+@@ -38,7 +38,42 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
  // Boot core's own GIC registers read back once after enabling (own frame, the same one just written): 0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR,
  // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
  volatile uint32_t armcpu_gic_boot[8];
@@ -30,7 +30,8 @@ index 943bcbf..387c1da 100644
 +volatile uint32_t armcpu_deep_sleep_cold = 0;
 +volatile uint32_t armcpu_deep_sleep_warm = 0;
 +volatile int32_t  armcpu_deep_sleep_last_rc = 0;
-+static bool gDeepSleepEnabled = true;
++extern "C" bool opd2404_deep_sleep_ready (void) __attribute__((weak_import));
++static bool gDeepSleepEnabled = false;
 +static volatile uint32_t gSleepInDeepWait = 0;
 +static uint32_t gSleepSavedGicd[32] = {};
 +static unsigned gSleepSavedWords = 0;
@@ -44,7 +45,7 @@ index 943bcbf..387c1da 100644
  static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1004+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
  static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
  volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
-@@ -150,6 +184,7 @@ static volatile uint32_t gPsciParkedMask = 0;
+@@ -150,6 +185,7 @@ static volatile uint32_t gPsciParkedMask = 0;
  static uint64_t gPsciResetEntry = 0;
  static struct armcpu_psci_core *gPsciCore = nullptr;
  static const uint32_t kVirtualTimerPpi = 27;
@@ -52,7 +53,7 @@ index 943bcbf..387c1da 100644
  static bool psciConduit (bool *hvc);
  static void armcpuPlatformSleep (boolean_t bootCpu);
  
-@@ -169,6 +204,8 @@ class ArmCpu : public IOCPU {
+@@ -169,6 +205,8 @@ class ArmCpu : public IOCPU {
    bool secondary = false;
    bool bootInitialized = false;
    uint32_t logicalId = 0;
@@ -61,7 +62,7 @@ index 943bcbf..387c1da 100644
    bool mapGic (void);
    bool initDistributor (void);
    bool wakeRedistributor (bool local);
-@@ -203,7 +240,7 @@ public:
+@@ -203,7 +241,7 @@ public:
  OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
  
  // Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI 27.
@@ -70,7 +71,7 @@ index 943bcbf..387c1da 100644
  
  static const uint32_t kIpiSpiBase = 1004;   // INTIDs 1004..1019 stand for 'IPI to logical core 0..15'
  static_assert (kIpiSpiBase + ARMCPU_SMP_SLOTS <= 1020 && (kIpiSpiBase / 32) == ((kIpiSpiBase + ARMCPU_SMP_SLOTS - 1) / 32),
-@@ -284,6 +321,50 @@ static void configureBootSpiIpis (uintptr_t dist)
+@@ -284,6 +322,50 @@ static void configureBootSpiIpis (uintptr_t dist)
    }
  }
  
@@ -121,7 +122,7 @@ index 943bcbf..387c1da 100644
  static void spiIpiSend (uintptr_t dist, uint32_t core)
  {
    const uint32_t id = kIpiSpiBase + core;
-@@ -620,6 +701,10 @@ bool ArmCpu::wakeRedistributor (bool local)
+@@ -620,6 +702,10 @@ bool ArmCpu::wakeRedistributor (bool local)
    if (!waitClear (redist, 0x14, 4)) { return false; }
    uintptr_t sgi = redist + 0x10000;
    write32 (sgi, 0x180, 0xffffffff);
@@ -132,16 +133,16 @@ index 943bcbf..387c1da 100644
    write32 (sgi, 0x80, 0xffffffff);
    write32 (sgi, 0xd00, 0);
    write32 (sgi, 0x280, 0xffffffff);
-@@ -724,12 +809,15 @@ bool ArmCpu::start (IOService *provider)
+@@ -724,12 +810,15 @@ bool ArmCpu::start (IOService *provider)
      if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }
      // Platform sleep: the hook goes in only with the switch on and a PSCI conduit to turn cores off; otherwise ml_arm_sleep keeps its
      // own path and the system keeps its sleep-disabled default.
 -    unsigned sleep = 0;
 +    unsigned sleep = 1;
      PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));
-+    unsigned deepSleep = 1;
++    unsigned deepSleep = 0;
 +    PE_parse_boot_argn ("deep-sleep", &deepSleep, sizeof (deepSleep));
-+    gDeepSleepEnabled = (deepSleep != 0);
++    gDeepSleepEnabled = (deepSleep == 1);
      unsigned wakeAfter = 0;
      PE_parse_boot_argn ("platform-sleep-wake-after", &wakeAfter, sizeof (wakeAfter));
      gSleepWakeAfterS = wakeAfter;
@@ -150,7 +151,7 @@ index 943bcbf..387c1da 100644
        gSleepEnabled = true;
        arm64_platform_sleep_hook = &armcpuPlatformSleep;
        unsigned sleepPsci = 0;
-@@ -797,8 +885,7 @@ bool ArmCpu::start (IOService *provider)
+@@ -797,8 +886,7 @@ bool ArmCpu::start (IOService *provider)
    gController = controller;
    // Newer kernels boot the processor from ml_processor_register, which calls initCPU and enables the GIC and
    // timer; the handler above must already be installed. Older kernels leave initCPU to the driver.
@@ -160,7 +161,7 @@ index 943bcbf..387c1da 100644
    if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
    armcpu_registered = 1;
    if (!bootInitialized) { initCPU (true); }
-@@ -833,8 +920,7 @@ bool ArmCpu::finishSecondary (void)
+@@ -833,8 +921,7 @@ bool ArmCpu::finishSecondary (void)
    gCoreAffinity[logicalId & ARMCPU_SMP_SLOT_MASK] = affinity & 0xff00ffffffULL;
    gCoreClusterType[logicalId & ARMCPU_SMP_SLOT_MASK] = static_cast<uint8_t> (info.cluster_type);
    __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_SLOT_MASK), __ATOMIC_RELEASE);
@@ -170,7 +171,7 @@ index 943bcbf..387c1da 100644
    if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
    setCPUNumber (info.log_id);
    armcpu_smp_step[logicalId] = 2;
-@@ -1010,6 +1096,27 @@ void ArmCpu::initCPU (bool boot)
+@@ -1010,6 +1097,27 @@ void ArmCpu::initCPU (bool boot)
      // The boot core back from platform sleep (arm_init_cpu's wake path): its CPU interface and timer on again. The distributor kept its
      // configuration; sleepBootWait put its enables back before returning, or, when its deep wait powered the core down and it came
      // back through the reset vector, sleepDeepFinish does that here first.
@@ -198,7 +199,7 @@ index 943bcbf..387c1da 100644
      if (__atomic_exchange_n (&gSleepDeepPending, 0U, __ATOMIC_ACQ_REL) != 0U) { sleepDeepFinish (); }
      if (!skipGic) {
        enableGic ();
-@@ -1320,6 +1427,44 @@ void ArmCpu::interrupt (void)
+@@ -1320,6 +1428,44 @@ void ArmCpu::interrupt (void)
               static_cast<unsigned long long> (__atomic_load_n (&armcpu_spi_storm_count, __ATOMIC_RELAXED)),
               __atomic_load_n (&armcpu_spi_storm_id, __ATOMIC_RELAXED));
      }
@@ -243,7 +244,7 @@ index 943bcbf..387c1da 100644
      if (intid == 27) {
        armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
        armcpu_core_timer[slot] = armcpu_core_timer[slot] + 1;
-@@ -1328,7 +1473,16 @@ void ArmCpu::interrupt (void)
+@@ -1328,7 +1474,16 @@ void ArmCpu::interrupt (void)
        armcpu_irq_phase = 2;
        rtclock_intr (0);
        armcpu_irq_phase = 3;
@@ -260,7 +261,7 @@ index 943bcbf..387c1da 100644
        armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
        armcpu_core_sgi[slot] = armcpu_core_sgi[slot] + 1;
        wokenBy (core, 1);
-@@ -1406,7 +1560,7 @@ void ArmCpu::signalCPU (IOCPU *target)
+@@ -1406,7 +1561,7 @@ void ArmCpu::signalCPU (IOCPU *target)
      uint64_t none = 0;
      __atomic_compare_exchange_n (&gCore[peer->logicalId & ARMCPU_SMP_SLOT_MASK].sentAt, &none, before, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
    }
@@ -269,11 +270,11 @@ index 943bcbf..387c1da 100644
      spiIpiSend (gDist, peer->logicalId & ARMCPU_SMP_SLOT_MASK);
    } else {
      __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
-@@ -1692,6 +1846,32 @@ static void sleepBootWait (void)
+@@ -1692,6 +1847,32 @@ static void sleepBootWait (void)
    uint64_t value = 1;
    __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
    st.phase = 3;
-+  if (gDeepSleepEnabled) {
++  if (gDeepSleepEnabled && &opd2404_deep_sleep_ready && opd2404_deep_sleep_ready ()) {
 +    for (unsigned w = 0; w < ARMCPU_SLEEP_SPI_WORDS; ++w) { gSleepSavedGicd[w] = saved[w]; }
 +    gSleepSavedWords = words;
 +    gSleepDeepStart = start;
@@ -302,7 +303,7 @@ index 943bcbf..387c1da 100644
    struct armcpu_sleep_storm storm = {};
    uint32_t intid = ARMCPU_SLEEP_SPURIOUS;
    enum armcpu_wake_reason reason = ArmcpuWakeNone;
-@@ -1993,6 +2173,227 @@ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+@@ -1993,6 +2174,227 @@ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
    return kIOReturnSuccess;
  }
  

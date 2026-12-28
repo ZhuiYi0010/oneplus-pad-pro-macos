@@ -5,7 +5,7 @@
 //   - Strictly skips SM8650 TZ-reserved TLMM GPIOs {36, 37, 38, 39, 74} so EL1 never
 //     triggers an XPU/TZ bus fault while saving/masking TLMM interrupts.
 //   - Coordinates all 3 watchdog layers (PMK8550 PMIC WDT, Gunyah 28s WDT, Layer 1 timer WDT)
-//     via 10-second sleepBootWait() ticks so the tablet can sleep indefinitely without tripping.
+//     by pausing them before the wait and resuming them immediately on wake.
 //   - Pauses Stage A/B C4/OSI deep idle cleanly across system sleep and resumes on wake.
 
 #include <IOKit/IOLib.h>
@@ -68,6 +68,14 @@ extern "C" void opd2404_bcast_sleep_disarm(void) __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_deep_sleep_cold __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_deep_sleep_warm __attribute__((weak_import));
 extern "C" volatile int32_t  armcpu_deep_sleep_last_rc __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+extern "C" int opd2404_power_button_irq_arm(void) __attribute__((weak_import));
+extern "C" bool opd2404_power_button_irq_clear(void) __attribute__((weak_import));
+extern "C" void opd2404_power_button_swallow(void) __attribute__((weak_import));
+extern "C" bool opd2404_ufs_park(void) __attribute__((weak_import));
+extern "C" bool opd2404_ufs_unpark(void) __attribute__((weak_import));
+extern "C" unsigned opd2404_ufs_park_report(char *, size_t) __attribute__((weak_import));
 
 namespace {
 
@@ -91,8 +99,9 @@ constexpr uint32_t kIntrPolHigh    = 1U << 1;
 constexpr uint32_t kIntrDetectMask = 3U << 2;
 constexpr uint32_t kIntrDetectDual = 3U << 2; // dual-edge (triggers on both lid open and close)
 constexpr uint32_t kIntrRawStatus  = 1U << 4;
-constexpr uint32_t kIntrTargetMask = 7U << 5;
-constexpr uint32_t kIntrTargetApps = 3U << 5; // APSS summary
+// From bit 8 on this chip (Linux pinctrl-sm8650.c; bits 6 and 7 are the wake-up bits). With bit 5 the cover never interrupted here.
+constexpr uint32_t kIntrTargetMask = 7U << 8;
+constexpr uint32_t kIntrTargetApps = 3U << 8; // APSS summary
 
 constexpr IOOptionBits kWakeEventSource = 0x1U; // kIOPMWakeEventSource
 
@@ -132,6 +141,12 @@ volatile uint32_t gTickCount = 0;
 volatile uint32_t gSystemSleeping = 0;
 volatile bool     gDisplayWasAwake = false;
 volatile int32_t  gLastRpmhTcsCmds = 0;
+volatile int32_t  gButtonIrqRc = 1;    // 0: the power key raises INTID 513
+volatile uint32_t gButtonIrqs = 0;
+// ArmCpu calls the readiness hook only for an explicit deep-sleep=1.
+unsigned gDeepSleepMode = 0U;
+bool gUfsParked = false;
+volatile uint32_t gDeepRefused = 0;
 uint32_t gPdcVer = 0;
 uint32_t gPdcEn0 = 0;
 
@@ -170,12 +185,12 @@ void sleepPrepare()
 {
     __atomic_store_n(&gWakeSource, kWakeNone, __ATOMIC_RELEASE);
     __atomic_store_n(&gChargerOnlineAtSleep, readChargerOnline() ? 1U : 0U, __ATOMIC_RELEASE);
+    if (gButtonIrqRc == 0) (void)opd2404_power_button_irq_clear();
     if (&opd2404_wdt_sleep_prepare) {
         opd2404_wdt_sleep_prepare();
     }
-    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gLastRpmhTcsCmds, opd2404_rpmh_program_sleep_wake(true), __ATOMIC_RELEASE);
-    }
+    // S2idle must leave CX powered. Only the deep wait may program SLEEP TCS.
+    __atomic_store_n(&gLastRpmhTcsCmds, 0, __ATOMIC_RELEASE);
     if (gTlmm) {
         const uint32_t curHall = readHallRaw();
         __atomic_store_n(&gHallRawAtSleep, curHall, __ATOMIC_RELEASE);
@@ -184,7 +199,7 @@ void sleepPrepare()
             const uint32_t cfg = *tlmmReg(i, kRegIntrCfg);
             gSavedIntrCfg[i] = cfg;
             if (i == kHallGpio) {
-                // Arm Hall GPIO 66 on dual-edge -> APSS summary so opening or closing lid wakes.
+                // Arm Hall GPIO 66 on dual-edge -> APSS summary to track both edges and wake on open.
                 const uint32_t wakeCfg = (cfg & ~(kIntrDetectMask | kIntrTargetMask | kIntrPolHigh)) |
                                          kIntrEnable | kIntrDetectDual | kIntrRawStatus | kIntrTargetApps;
                 gAsleepIntrCfg[i] = wakeCfg;
@@ -204,14 +219,14 @@ void sleepPrepare()
 
 int sleepShouldWake(uint32_t intid)
 {
-    // Accept the next wake interrupt instead of filtering it back to sleep.
-    if (__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) return 1;
     if (intid == kTlmmSummaryIntid && gTlmm) {
         const uint32_t curHall = readHallRaw();
         const uint32_t st = *tlmmReg(kHallGpio, kRegIntrStatus);
         *tlmmReg(kHallGpio, kRegIntrStatus) = 0U;
         __asm__ volatile("dsb sy" ::: "memory");
-        if (curHall != __atomic_load_n(&gHallRawAtSleep, __ATOMIC_ACQUIRE) || (st & 1U)) {
+        // Closing the cover (0) over a sleeping tablet must not wake it, only opening it.
+        const uint32_t before = __atomic_exchange_n(&gHallRawAtSleep, curHall, __ATOMIC_ACQ_REL);
+        if (curHall != 0U && (before == 0U || (st & 1U))) {
             __atomic_store_n(&gWakeSource, kWakeHall, __ATOMIC_RELEASE);
             return 1;
         }
@@ -219,7 +234,9 @@ int sleepShouldWake(uint32_t intid)
         return 0;
     }
     if (intid == kSpmiPeriphIntid) {
-        if (&opd2404_power_button_pressed_raw && opd2404_power_button_pressed_raw() != 0) {
+        __atomic_fetch_add(&gButtonIrqs, 1U, __ATOMIC_RELAXED);
+        const bool latched = gButtonIrqRc == 0 && opd2404_power_button_irq_clear();
+        if (latched || (&opd2404_power_button_pressed_raw && opd2404_power_button_pressed_raw() != 0)) {
             __atomic_store_n(&gWakeSource, kWakePower, __ATOMIC_RELEASE);
             return 1;
         }
@@ -234,8 +251,10 @@ int sleepShouldWake(uint32_t intid)
         if (!chgNow && !usbBusy) {
             __atomic_fetch_add(&gSpuriousUsb, 1U, __ATOMIC_RELAXED);
         }
-        return 0;
     }
+    // A failed wireless suspend must not strand us in the wait loop. Always
+    // acknowledge and classify button edges first, and never wake on lid close.
+    if (__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) return 1;
     if (intid == kBcastVirtIntid) {
         if (&opd2404_bcast_sleep_disarm) opd2404_bcast_sleep_disarm();
         return 1;
@@ -248,8 +267,16 @@ void sleepRestore()
     if (&opd2404_bcast_sleep_disarm) {
         opd2404_bcast_sleep_disarm();
     }
-    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
+    if (gUfsParked) {
+        // A cold PSCI return goes straight to restore(), bypassing sleepShouldWake.
+        // Consume a latched press here too, before the polling thread can see it.
+        if (__atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE) == kWakeNone &&
+            gButtonIrqRc == 0 && opd2404_power_button_irq_clear()) {
+            __atomic_store_n(&gWakeSource, kWakePower, __ATOMIC_RELEASE);
+        }
         (void)opd2404_rpmh_program_sleep_wake(false);
+        (void)opd2404_ufs_unpark();
+        gUfsParked = false;
     }
     if (gTlmm) {
         for (uint32_t i = 0; i < kGpioCount; ++i) {
@@ -267,6 +294,9 @@ void sleepRestore()
     if (src == kWakeHall) __atomic_fetch_add(&gHallWakes, 1U, __ATOMIC_RELAXED);
     if (src == kWakePower) __atomic_fetch_add(&gPowerWakes, 1U, __ATOMIC_RELAXED);
     if (src == kWakeCharger) __atomic_fetch_add(&gChargerWakes, 1U, __ATOMIC_RELAXED);
+    if ((src == kWakePower || src == kWakeHall) && &opd2404_power_button_swallow) {
+        opd2404_power_button_swallow();
+    }
 }
 
 void sleepTick()
@@ -275,7 +305,7 @@ void sleepTick()
     if (&opd2404_wdt_sleep_tick) {
         opd2404_wdt_sleep_tick();
     }
-    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
+    if (gUfsParked) {
         __atomic_store_n(&gLastRpmhTcsCmds, opd2404_rpmh_program_sleep_wake(true), __ATOMIC_RELEASE);
     }
 }
@@ -316,6 +346,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (gDisplayWasAwake && &opd2404_display_sleep_request) {
             opd2404_display_sleep_request(true);
         }
+        if (gButtonIrqRc == 0) (void)armcpu_spi_mask(kSpmiPeriphIntid, false);
         break;
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
@@ -372,10 +403,39 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
     return kIOReturnSuccess;
 }
 
+// ArmCpu keeps only those wake lines on during the sleep that were on before, and nothing else uses the power key's. Awake it is not
+// expected: the handler turns it off, and the next sleep turns it on again. A press while the system is going to sleep only counts.
+void buttonAwake(void *)
+{
+    static uint32_t taken;
+    opd2404_power_button_irq_clear();
+    if (!__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) || ++taken > 1000U) {
+        taken = 0;
+        (void)armcpu_spi_mask(kSpmiPeriphIntid, true);
+    }
+}
+
+void armButtonInterrupt()
+{
+    if (!&armcpu_spi_attach || !&armcpu_spi_mask || !&opd2404_power_button_irq_arm || !&opd2404_power_button_irq_clear) return;
+    int rc = -1;
+    for (unsigned i = 0; i < 120 && rc == -1; ++i) {
+        rc = opd2404_power_button_irq_arm(); // -1: the button driver is not up yet
+        if (rc == -1) IOSleep(250);
+    }
+    if (rc == 0) {
+        opd2404_power_button_irq_clear();
+        const IOReturn attached = armcpu_spi_attach(kSpmiPeriphIntid, false, &buttonAwake, nullptr, nullptr, nullptr);
+        if (attached != kIOReturnSuccess) rc = -100;
+    }
+    __atomic_store_n(&gButtonIrqRc, rc, __ATOMIC_RELEASE);
+}
+
 void initWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "caihong-sleep");
 
+    PE_parse_boot_argn("deep-sleep", &gDeepSleepMode, sizeof(gDeepSleepMode));
     unsigned enabled = 1U;
     PE_parse_boot_argn("platform-sleep", &enabled, sizeof(enabled));
     if (enabled == 0U) {
@@ -416,6 +476,8 @@ void initWorker(void *, wait_result_t)
         thread_terminate(current_thread());
         return;
     }
+
+    armButtonInterrupt();
 
     IONotifier *notifier = nullptr;
     for (unsigned i = 0; i <= 240 && !notifier; ++i) {
@@ -463,6 +525,25 @@ void initWorker(void *, wait_result_t)
 }
 
 } // namespace
+
+// Called on the boot core after the other CPUs stop, immediately before PSCI.
+// Never drop CX with a live link, a failed Wi-Fi suspend or missing restore hooks.
+extern "C" bool opd2404_deep_sleep_ready(void)
+{
+    if (gDeepSleepMode == 1U && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
+        &opd2404_rpmh_program_sleep_wake && &opd2404_ufs_park && &opd2404_ufs_unpark && opd2404_ufs_park()) {
+        const int commands = opd2404_rpmh_program_sleep_wake(true);
+        __atomic_store_n(&gLastRpmhTcsCmds, commands, __ATOMIC_RELEASE);
+        if (commands > 0) {
+            gUfsParked = true;
+            return true;
+        }
+        (void)opd2404_rpmh_program_sleep_wake(false);
+        (void)opd2404_ufs_unpark();
+    }
+    __atomic_fetch_add(&gDeepRefused, 1U, __ATOMIC_RELAXED);
+    return false;
+}
 
 extern "C" bool opd2404_clamshell_eligible(void)
 {
@@ -577,10 +658,10 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
         "OPD2404 sleep: stage=%d reg_rc=%d armcpu_en=%u pmrd_disabled=%u wake_after_s=%u "
         "will_sleep=%u has_woken=%u prep=%u hall_wakes=%u pwr_wakes=%u chg_wakes=%u "
         "spur_hall=%u spur_usb=%u clamshell=%u(%u) ticks=%u "
-        "wifi_suspend=%d rpmh_tcs=%d pdc=(ver=0x%x,en0=0x%x)\n"
+        "wifi_suspend=%d rpmh_tcs=%d button_irq=%d/%u pdc=(ver=0x%x,en0=0x%x)\n"
         "  armcpu: phase=%u entries=%u asleep_ms=%llu last_intid=%u last_reason=%u "
         "spurious=%u masked=%u ticks=%u unarmed=%u cpu_off_fail=%u "
-        "deep=(cold=%u,warm=%u,rc=%d)\n"
+        "deep=(mode=%u,cold=%u,warm=%u,refused=%u,rc=%d)\n"
         "  rpmh_sleep: aosd(cnt=%u,acc_ms=%llu) cxsd(cnt=%u,acc_ms=%llu)\n",
         __atomic_load_n(&gStage, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gRegRc, __ATOMIC_ACQUIRE),
@@ -600,13 +681,17 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
         __atomic_load_n(&gTickCount, __ATOMIC_RELAXED),
         __atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gLastRpmhTcsCmds, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gButtonIrqRc, __ATOMIC_ACQUIRE), __atomic_load_n(&gButtonIrqs, __ATOMIC_RELAXED),
         gPdcVer, gPdcEn0,
         phase, entries, static_cast<unsigned long long>(asleepMs),
         lastInt, lastReason, spurious, masked, ticks, unarmed, cpuOffFail,
+        gDeepSleepMode,
         (&armcpu_deep_sleep_cold ? __atomic_load_n(&armcpu_deep_sleep_cold, __ATOMIC_RELAXED) : 0U),
         (&armcpu_deep_sleep_warm ? __atomic_load_n(&armcpu_deep_sleep_warm, __ATOMIC_RELAXED) : 0U),
+        __atomic_load_n(&gDeepRefused, __ATOMIC_RELAXED),
         (&armcpu_deep_sleep_last_rc ? __atomic_load_n(&armcpu_deep_sleep_last_rc, __ATOMIC_RELAXED) : 0),
         aosdCnt, static_cast<unsigned long long>(aosdMs),
         cxsdCnt, static_cast<unsigned long long>(cxsdMs));
-    return n > 0 && static_cast<size_t>(n) < size ? static_cast<unsigned>(n) : 0;
+    if (n <= 0 || static_cast<size_t>(n) >= size) return 0;
+    return static_cast<unsigned>(n) + (&opd2404_ufs_park_report ? opd2404_ufs_park_report(out + n, size - static_cast<size_t>(n)) : 0U);
 }

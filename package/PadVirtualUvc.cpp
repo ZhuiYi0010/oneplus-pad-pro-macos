@@ -401,6 +401,7 @@ public:
                 thread_deallocate(thr);
             } else {
                 ctrlThreadRunning = false;
+                return false;
             }
         }
         if (!portsCreatedFlag) {
@@ -410,8 +411,15 @@ public:
     }
 
     void free() override {
-        streamerStop = true;
-        ctrlThreadStop = true;
+        if (qLock) {
+            IOLockLock(qLock);
+            ctrlThreadStop = streamerStop = true;
+            IOLockWakeup(qLock, &ctrlDoneCnt, false);
+            IOLockWakeup(qLock, &qCount, false);
+            while (ctrlThreadRunning) IOLockSleep(qLock, &ctrlThreadRunning, THREAD_UNINT);
+            while (streamerRunning) IOLockSleep(qLock, &streamerRunning, THREAD_UNINT);
+            IOLockUnlock(qLock);
+        }
         if (yuy2Buf) { IOFreeData(yuy2Buf, kUvcFrameBytes); yuy2Buf = nullptr; }
         if (qLock) { IOLockFree(qLock); qLock = nullptr; }
         super::free();
@@ -439,22 +447,21 @@ public:
     }
 
     void ctrlCompleterLoop() {
+        // OPD2404: sleep until a request is queued. Asking every millisecond woke a core all the time.
+        IOLockLock(qLock);
         while (!ctrlThreadStop) {
-            void *req = nullptr;
-            IOLockLock(qLock);
-            if (ctrlDoneCnt > 0) {
-                req = ctrlDoneQ[0];
-                for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
-                --ctrlDoneCnt;
-            }
+            if (!ctrlDoneCnt) { IOLockSleep(qLock, &ctrlDoneCnt, THREAD_UNINT); continue; }
+            void *req = ctrlDoneQ[0];
+            for (size_t i = 1; i < ctrlDoneCnt; ++i) ctrlDoneQ[i - 1] = ctrlDoneQ[i];
+            --ctrlDoneCnt;
             IOLockUnlock(qLock);
-            if (req) {
-                completeReqOnWorkLoop(req);
-                gUvcStats.ctrlDone++;
-            } else {
-                IOSleep(1);
-            }
+            completeReqOnWorkLoop(req);
+            gUvcStats.ctrlDone++;
+            IOLockLock(qLock);
         }
+        ctrlThreadRunning = false;
+        IOLockWakeup(qLock, &ctrlThreadRunning, false);
+        IOLockUnlock(qLock);
     }
 
     IOReturn HC_CREATE_PORTS() override {
@@ -715,6 +722,7 @@ public:
         IOLockLock(qLock);
         if (ctrlDoneCnt < kMaxQueue) {
             ctrlDoneQ[ctrlDoneCnt++] = req;
+            IOLockWakeup(qLock, &ctrlDoneCnt, false);
             IOLockUnlock(qLock);
         } else {
             IOLockUnlock(qLock);
@@ -750,7 +758,10 @@ public:
             return kIOReturnSuccess;
         }
         queue[qCount++] = QueuedReq{req, pipe, camIdx, isBulk};
-        if (isBulk) gUvcStats.bulkReqs++;
+        if (isBulk) {
+            gUvcStats.bulkReqs++;
+            IOLockWakeup(qLock, &qCount, false);
+        }
         bool needStartThread = isBulk && !streamerRunning;
         if (needStartThread) {
             streamerRunning = true;
@@ -765,6 +776,7 @@ public:
             } else {
                 IOLockLock(qLock);
                 streamerRunning = false;
+                IOLockWakeup(qLock, &streamerRunning, false);
                 IOLockUnlock(qLock);
             }
         }
@@ -797,6 +809,7 @@ public:
                 IOLockLock(qLock);
                 if (ctrlDoneCnt < kMaxQueue) {
                     ctrlDoneQ[ctrlDoneCnt++] = toAbort[i];
+                    IOLockWakeup(qLock, &ctrlDoneCnt, false);
                     IOLockUnlock(qLock);
                     continue;
                 }
@@ -833,18 +846,15 @@ public:
         return kIOReturnSuccess;
     }
 
-    bool popBulkReq(QueuedReq &out) {
-        IOLockLock(qLock);
+    bool popBulkReqLocked(QueuedReq &out) {
         for (size_t i = 0; i < qCount; ++i) {
             if (queue[i].isBulk) {
                 out = queue[i];
                 for (size_t j = i + 1; j < qCount; ++j) queue[j - 1] = queue[j];
                 --qCount;
-                IOLockUnlock(qLock);
                 return true;
             }
         }
-        IOLockUnlock(qLock);
         return false;
     }
 
@@ -858,6 +868,7 @@ public:
         if (!yuy2Buf) {
             IOLockLock(qLock);
             streamerRunning = false;
+            IOLockWakeup(qLock, &streamerRunning, false);
             IOLockUnlock(qLock);
             return;
         }
@@ -867,18 +878,28 @@ public:
         uint32_t lastSeq = 0;
         uint8_t  fid = 0;
         uint32_t framePts = 0;
-        uint32_t idleTicks = 0;
 
-        while (!streamerStop) {
+        for (;;) {
             QueuedReq qr{};
-            if (!popBulkReq(qr)) {
-                if (++idleTicks > 250) { // 500 ms with no Bulk-IN requests -> power off camera hardware!
-                    break;
+            IOLockLock(qLock);
+            // One idle deadline per frame chunk. After the camera powers down
+            // the next bulk request wakes us, even if it arrived during close.
+            uint64_t deadline = 0;
+            if (openCam < kOpdCamCount) clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+            while (!streamerStop && !popBulkReqLocked(qr)) {
+                if (openCam >= kOpdCamCount) {
+                    IOLockSleep(qLock, &qCount, THREAD_UNINT);
+                } else if (IOLockSleepDeadline(qLock, &qCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                    IOLockUnlock(qLock);
+                    opd2404_camera_stream_close(openCam);
+                    gUvcStats.streamCloses++;
+                    openCam = UINT32_MAX;
+                    IOLockLock(qLock);
                 }
-                IOSleep(2);
-                continue;
             }
-            idleTicks = 0;
+            const bool stopping = streamerStop;
+            IOLockUnlock(qLock);
+            if (stopping) break;
 
             if (openCam != qr.camIdx) {
                 if (openCam < kOpdCamCount) {
@@ -954,6 +975,7 @@ public:
 
         IOLockLock(qLock);
         streamerRunning = false;
+        IOLockWakeup(qLock, &streamerRunning, false);
         IOLockUnlock(qLock);
     }
 };

@@ -25,6 +25,9 @@ char PE_builtin_boot_args[] =
 #include <sys/proc_internal.h>
 #include <sys/proc_private.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
+#include "PadClockOffset.h"
+extern boolean_t IOCurrentTaskHasEntitlement(const char *entitlement);
 #endif
 
 // The stock OPD2404 FDT selects the SMC conduit. SYSTEM_RESET only returns
@@ -131,6 +134,8 @@ extern int opd2404_pogo_set_power(int32_t) __attribute__((weak_import));
 extern unsigned opd2404_bluetooth_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_wifi_power_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_wifi_sysctl_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_wifi_ps_get(void) __attribute__((weak_import));
+extern int opd2404_wifi_ps_set(int) __attribute__((weak_import));
 extern int opd2404_wifi_get_power_explicit(void) __attribute__((weak_import));
 extern int opd2404_wifi_set_power_explicit(int) __attribute__((weak_import));
 extern int opd2404_wifi_get_ready(void) __attribute__((weak_import));
@@ -158,6 +163,9 @@ extern unsigned opd2404_ufs_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_ufs_wb_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_ufs_mcq_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_ufs_mcq_trigger(int) __attribute__((weak_import));
+extern unsigned opd2404_ufs_reset_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_ufs_reset_trigger(int) __attribute__((weak_import));
+extern int opd2404_ufs_reset_enabled(void) __attribute__((weak_import));
 extern unsigned opd2404_ufs_ice_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_ufs_ice_trigger(int) __attribute__((weak_import));
 
@@ -251,6 +259,17 @@ pad_pogo_mac_mods SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_mac_mods, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_pogo_mac_mods, "I", "OPD2404 magnetic keyboard Mac modifier remap (1=Cmd beside Space/Opt outside, 0=raw)");
+
+static int
+pad_wifi_ps SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_wifi_ps_get || !opd2404_wifi_ps_set) return ENODEV;
+    int on = opd2404_wifi_ps_get();
+    int error = sysctl_handle_int(oidp, &on, 0, req);
+    return error || !req->newptr ? error : opd2404_wifi_ps_set(on);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_wifi_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_ps, "I", "OPD2404 power saving of the Wi-Fi radio: 0 off, 1 on, 2 given up after lost links (root)");
 
 static int
 pad_wifi_power_explicit SYSCTL_HANDLER_ARGS
@@ -997,6 +1016,30 @@ pad_ufs_mcq_enable SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_mcq_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_ufs_mcq_enable, "I", "OPD2404 UFS 4.0 MCQ live activation trigger (root only)");
+
+static int
+pad_ufs_reset SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_ufs_reset_report) return ENODEV;
+    char buf[1280];
+    unsigned len = opd2404_ufs_reset_report(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, len + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_reset, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_ufs_reset, "A", "OPD2404 UFS controller reset: state, last reset and the saved link settings");
+
+static int
+pad_ufs_reset_control SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_ufs_reset_trigger || !opd2404_ufs_reset_enabled) return ENODEV;
+    int mode = opd2404_ufs_reset_enabled();
+    int error = sysctl_handle_int(oidp, &mode, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    return opd2404_ufs_reset_trigger(mode);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_reset_control, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_ufs_reset_control, "I", "OPD2404 UFS controller reset (root only): 0/1 = off/on, 2 = now, 3 = now with the storage device");
 
 static int
 pad_ufs_ice_test SYSCTL_HANDLER_ARGS
@@ -2202,6 +2245,31 @@ SYSCTL_OID_MANUAL(_kern, OID_AUTO, monotonicclock_rate_usecs, CTLTYPE_QUAD | CTL
 SYSCTL_OID_MANUAL(_kern, OID_AUTO, monotonicclock_usecs, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_KERN,
     NULL, 0, pad_monotonic_clock, "Q", "PMK8550 elapsed microseconds with optional Mach time sample");
 
+// The other half of the time service's clock (PadClockOffset.h). Set by whoever may set the time, as settimeofday() decides it.
+static long long pad_clock_offset_us;
+static int
+pad_clock_offset SYSCTL_HANDLER_ARGS
+{
+    uint64_t sample[2] = { 0 };
+    const long long stored = __atomic_load_n(&pad_clock_offset_us, __ATOMIC_RELAXED);
+    long long value = pad_clock_offset_answer(stored, !stored && opd2404_read_monotonic_rtc(sample) == 0);
+    if (req->newptr && !IOCurrentTaskHasEntitlement(SETTIME_ENTITLEMENT) && proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    const int error = sysctl_handle_quad(oidp, &value, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (!pad_clock_offset_valid(value)) {
+        return EINVAL;
+    }
+    __atomic_store_n(&pad_clock_offset_us, value, __ATOMIC_RELAXED);
+    return 0;
+}
+SYSCTL_OID_MANUAL(_kern, OID_AUTO, monotoniclock_offset_usecs,
+    CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    NULL, 0, pad_clock_offset, "Q", "Time of day less the PMK8550 counter in microseconds; 0: the counter cannot be read");
+
 void opd2404_publish_monotonic_clock(void);
 void
 opd2404_publish_monotonic_clock(void)
@@ -2210,6 +2278,7 @@ opd2404_publish_monotonic_clock(void)
     if (opd2404_read_monotonic_rtc && !__atomic_exchange_n(&published, true, __ATOMIC_ACQ_REL)) {
         sysctl_register_oid(&sysctl__kern_monotonicclock_rate_usecs);
         sysctl_register_oid(&sysctl__kern_monotonicclock_usecs);
+        sysctl_register_oid(&sysctl__kern_monotoniclock_offset_usecs);
     }
 }
 

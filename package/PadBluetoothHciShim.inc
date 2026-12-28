@@ -40,6 +40,8 @@ struct PadBtVscShim {
     uint16_t vscOpcodes[24];
     uint32_t stdErrors;
     uint32_t lastStdError;
+    // Set by the controller's answer, not by the command: it refuses 0x2005 (0x0C) while it scans or a connection request is pending
+    // (Core Spec 7.8.4). Taken as set, the next scan kept its random address, failed with 0x12 and bluetoothd exited at a wake.
     bool hasRandomAddress;
     uint32_t leSanitizeLogs;
     uint32_t leSanitizedCount;
@@ -89,8 +91,6 @@ struct PadBtVscShim {
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
         if (opcode == 0x0c03u) {
             hasRandomAddress = false;
-        } else if (opcode == 0x2005u && plen == 6u) {
-            hasRandomAddress = true;
         } else if (opcode == 0x200bu && plen == 7u) {
             // HCI_LE_Set_Scan_Parameters: Core Spec 7.8.11 forbids enabling
             // scanning with Own_Address_Type 0x01/0x03 (Random/RPA-Random)
@@ -242,6 +242,12 @@ struct PadBtVscShim {
         }
         ++f.pos;
         if (f.pos >= f.total) {
+            // Only the committed RX pass can update state. A partial delivery
+            // must not make the trial parser's Command Complete visible.
+            if (logPatch && f.pos == 7 && f.hdr[0] == 0x04 && f.hdr[1] == 0x0e &&
+                f.hdr[4] == 0x05 && f.hdr[5] == 0x20 && f.hdr[6] == 0x00) {
+                hasRandomAddress = true;
+            }
             f.pos = 0;
             f.total = 0;
             f.patchCmdMask = false;

@@ -125,6 +125,8 @@ static volatile uint64_t gPmicWdtPausePetUntil = 0;
 static volatile uint32_t gPmicWdtRestoreDefault = 0;
 static volatile uint32_t gPmicWdtPets = 0;
 static volatile uint32_t gPmicWdtErrors = 0;
+static volatile uint32_t gPmicWdtLate = 0;      // answers that were there although the 5 ms had passed: this thread had not been running
+static unsigned gPmicWdtTries = 0;              // how often the set-up was written at the start
 
 static constexpr uint32_t kPmicPonPbsPpid     = 0x008u; // PMK8550 SID 0, base 0x0800
 static constexpr uint8_t  kPmicRegPerphType   = 0x04u;
@@ -184,7 +186,19 @@ static bool padPmicSpmiWait(volatile uint32_t *ch)
         }
         __asm__ volatile("yield" ::: "memory");
     }
-    return false;
+    // A thread that was off its core for 5 ms sees the time gone before it sees the answer: look once more.
+    const uint32_t last = ch[2];
+    if (!(last & 1u)) return false;
+    __atomic_add_fetch(&gPmicWdtLate, 1u, __ATOMIC_RELAXED);
+    return (last & 0xeu) == 0u;
+}
+
+// Whether the watchdog may be running: also after a set-up that could not be verified (-9). It must be refreshed then too, or it resets the
+// tablet 40 s later. Stock refreshes in any case (oplus_bsp_dfr_pmic_watchdog.ko, pmicwd_kthread).
+static bool padPmicWdtUsable()
+{
+    const int32_t stage = __atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE);
+    return stage == 1 || stage == -9;
 }
 
 static bool padPmicSpmiRead8Raw(uint8_t reg, uint8_t *out)
@@ -426,34 +440,27 @@ static void padPmicWdtInit(uint8_t timeoutSec)
 
     const uint8_t wantS1 = static_cast<uint8_t>(timeoutSec / 2u);
     const uint8_t wantS2 = static_cast<uint8_t>(timeoutSec - wantS1);
-    const bool progOk = padPmicWdtProgramSplitRaw(wantS1, wantS2, kPmicWdResetHard, true);
-    if (!progOk || (gPmicWdtCurS1 & 0x7fu) != wantS1 || (gPmicWdtCurS2 & 0x7fu) != wantS2 ||
-        (gPmicWdtCurCtl & 0x0fu) != kPmicWdResetHard || (gPmicWdtCurEn & 0x80u) != 0x80u) {
-        // 校验失败时显式尝试关闭硬件 ENABLE，避免硬件持续倒计时而软件拒喂狗；若无法关闭则仍保持喂狗态。
-        (void)padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x00u);
-        padPmicDelayUs(1000ULL);
-        padPmicReadStateRaw();
-        const bool stillEnabled = (gPmicWdtCurEn & 0x80u) != 0u;
-        if (stillEnabled) {
-            (void)padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u);
-        }
-        padPmicSpmiRelease();
-        if (stillEnabled) {
-            __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&gPmicWdtStage, 1, __ATOMIC_RELEASE);
-        } else {
-            __atomic_store_n(&gPmicWdtStage, -9, __ATOMIC_RELEASE);
-        }
-        return;
+    bool progOk = false;
+    while (!progOk && gPmicWdtTries < 3u) {
+        ++gPmicWdtTries;
+        progOk = padPmicWdtProgramSplitRaw(wantS1, wantS2, kPmicWdResetHard, true) &&
+            (gPmicWdtCurS1 & 0x7fu) == wantS1 && (gPmicWdtCurS2 & 0x7fu) == wantS2 &&
+            (gPmicWdtCurCtl & 0x0fu) == kPmicWdResetHard && (gPmicWdtCurEn & 0x80u) == 0x80u;
     }
     padPmicSpmiRelease();
+    IOLog("OPD2404 power chip watchdog: %s, tries %u, late answers %u, now %u/%u/%02x/%02x\n", progOk ? "ready" : "NOT VERIFIED",
+        gPmicWdtTries, __atomic_load_n(&gPmicWdtLate, __ATOMIC_RELAXED), gPmicWdtCurS1, gPmicWdtCurS2, gPmicWdtCurCtl, gPmicWdtCurEn);
+    if (!progOk) {
+        __atomic_store_n(&gPmicWdtStage, -9, __ATOMIC_RELEASE);
+        return;
+    }
     __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&gPmicWdtStage, 1, __ATOMIC_RELEASE);
 }
 
 static bool padPmicWdtPet()
 {
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return false;
+    if (!padPmicWdtUsable()) return false;
     if (!padPmicSpmiAcquire(false)) {
         __atomic_add_fetch(&gPmicWdtErrors, 1u, __ATOMIC_RELAXED);
         return false;
@@ -470,7 +477,7 @@ static bool padPmicWdtPet()
 
 extern "C" void opd2404_pmic_wdt_arm_emergency(uint8_t seconds)
 {
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return;
+    if (!padPmicWdtUsable()) return;
     if (seconds < 2u) seconds = 2u;
     const bool locked = padPmicSpmiAcquire(true);
     (void)padPmicSetPsHoldTypeRaw(kPmicWdResetHard);
@@ -480,7 +487,7 @@ extern "C" void opd2404_pmic_wdt_arm_emergency(uint8_t seconds)
 
 extern "C" void opd2404_pmic_sw_hard_reset(void)
 {
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return;
+    if (!padPmicWdtUsable()) return;
     const bool locked = padPmicSpmiAcquire(true);
     // Match stock qpnp-power-on.c qpnp_pon_modem_pwr_off() SW_RST_GO sequence (0x62..0x64).
     (void)padPmicSpmiWrite8Raw(kPmicRegSwRstCtl2, 0x00u);
@@ -494,7 +501,7 @@ extern "C" void opd2404_pmic_sw_hard_reset(void)
 
 extern "C" void opd2404_pmic_wdt_disable(void)
 {
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return;
+    if (!padPmicWdtUsable()) return;
     const bool locked = padPmicSpmiAcquire(true);
     (void)padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u);
     (void)padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x00u);
@@ -2037,7 +2044,7 @@ extern "C" void opd2404_wdt_sleep_tick(void)
     if (&armcpu_wdt_last_pet_cnt) {
         __atomic_store_n(&armcpu_wdt_last_pet_cnt, PadGunyahWatchdog::counter(), __ATOMIC_RELEASE);
     }
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
+    if (padPmicWdtUsable()) {
         if (padPmicSpmiAcquire(true)) {
             if (padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u)) {
                 __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
@@ -2050,6 +2057,22 @@ extern "C" void opd2404_wdt_sleep_tick(void)
     }
 }
 
+// A missed disable leaves a 40 s deadline in a sleep with no periodic tick.
+// Check the actual enable bit, even when the bus timed out during the write.
+static void padPmicWdtSleepEnable(bool enable)
+{
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        if (!padPmicSpmiAcquire(true)) continue;
+        const bool programmed = padPmicWdtProgramSplitRaw(20u, 20u, kPmicWdResetHard, enable);
+        uint8_t control = 0;
+        const bool verified = padPmicSpmiRead8Raw(kPmicRegWdS2Ctl2, &control) &&
+                              ((control & 0x80u) != 0) == enable;
+        padPmicSpmiRelease();
+        if (verified && (!enable || programmed)) return;
+    }
+    __atomic_add_fetch(&gPmicWdtErrors, 1u, __ATOMIC_RELAXED);
+}
+
 extern "C" void opd2404_wdt_sleep_prepare(void)
 {
     if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, 0u, __ATOMIC_RELEASE);
@@ -2057,12 +2080,7 @@ extern "C" void opd2404_wdt_sleep_prepare(void)
     // Pause Gunyah 28s hypervisor WDT and PMK8550 40s PMIC hardware WDT across deep sleep
     // so the SoC can stay in true zero-wakeup CXSD/AOSD sleep indefinitely.
     (void)PadGunyahWatchdog::call(0x86000005, 2); // disable Gunyah WDT during sleep
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
-        if (padPmicSpmiAcquire(true)) {
-            (void)padPmicWdtProgramSplitRaw(20u, 20u, kPmicWdResetHard, false);
-            padPmicSpmiRelease();
-        }
-    }
+    if (padPmicWdtUsable()) padPmicWdtSleepEnable(false);
 }
 
 extern "C" void opd2404_wdt_sleep_resume(void)
@@ -2071,12 +2089,7 @@ extern "C" void opd2404_wdt_sleep_resume(void)
     (void)PadGunyahWatchdog::call(0x86000008, 28000, 32000);
     (void)PadGunyahWatchdog::call(0x86000005, 3);
     (void)PadGunyahWatchdog::refresh();
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
-        if (padPmicSpmiAcquire(true)) {
-            (void)padPmicWdtProgramSplitRaw(20u, 20u, kPmicWdResetHard, true);
-            padPmicSpmiRelease();
-        }
-    }
+    if (padPmicWdtUsable()) padPmicWdtSleepEnable(true);
     const uint64_t now = PadGunyahWatchdog::counter();
     if (&armcpu_wdt_last_pet_cnt) __atomic_store_n(&armcpu_wdt_last_pet_cnt, now, __ATOMIC_RELEASE);
     if (&armcpu_wdt_cpu0_cnt) __atomic_store_n(&armcpu_wdt_cpu0_cnt, now, __ATOMIC_RELEASE);
@@ -2147,7 +2160,7 @@ extern "C" int opd2404_watchdog_trigger_test(int mode)
 extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
 {
     if (!out || cap < 64) return 0;
-    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1 && padPmicSpmiAcquire(false)) {
+    if (padPmicWdtUsable() && padPmicSpmiAcquire(false)) {
         padPmicReadStateRaw();
         padPmicSpmiRelease();
     }
@@ -2170,7 +2183,7 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
     }
 #endif
     return static_cast<unsigned>(snprintf(out, cap,
-        "enabled=%u pmic_wdt=%d(apid=%d,own=%d,ts=%02x:%02x,init=%u/%u/%02x/%02x/%02x/%02x:%02x,cur=%u/%u/%02x/%02x,ie=%02x,rt=%02x,lat=%02x,psh=%02x:%02x,pets=%u,err=%u) "
+        "enabled=%u pmic_wdt=%d(apid=%d,own=%d,ts=%02x:%02x,init=%u/%u/%02x/%02x/%02x/%02x:%02x,cur=%u/%u/%02x/%02x,ie=%02x,rt=%02x,lat=%02x,psh=%02x:%02x,pets=%u,err=%u,late=%u,tries=%u) "
         "sdi=%d(fn=%llx,res=%llx) bark_irq=%u bark_core=%u bark_router=%llx timer_wdt=%u cpu0_chk=%u cpu0_age_ms=%llu "
         "dload_scm=%d imem=%x->%x tcsr=%x->%x(rc=%d) refreshes=%u wdtd_ext=%u wdtd_dis=%u wdtd_age_ms=%llu "
         "gpu_fence=%u:%u gpu_source=%s gpu_stall_ticks=%u gpu_lock_ticks=%u gpu_busy_samples=%u gpu_checks=%u arm_left_ms=%llu force=%d boot_stage=%d\n",
@@ -2184,6 +2197,7 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
         gPmicWdtCurPsHoldCtl, gPmicWdtCurPsHoldEn,
         __atomic_load_n(&gPmicWdtPets, __ATOMIC_RELAXED),
         __atomic_load_n(&gPmicWdtErrors, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPmicWdtLate, __ATOMIC_RELAXED), gPmicWdtTries,
         padWatchdogSdiRc,
         static_cast<unsigned long long>(padWatchdogSdiFn),
         static_cast<unsigned long long>(padWatchdogSdiRes),
