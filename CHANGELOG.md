@@ -5,6 +5,13 @@
 
 ---
 
+## v0.6.65
+
+- **在线更新优化**：优化 macOS 端在线更新网络抗波动自动重连与跨次断点续传机制；增强在线系统更新写入临界区保护、提交后回读校验与异常自动回滚保障。
+- **原生蓝牙与音频**：原生蓝牙音频（蓝牙耳机）已实测可用，并同步适配音频独立内置麦克风（实现思路借鉴自 `GuangYiDing/OPPO-Pad-Mini-macOS-Release`）。
+- **无线与隔空投送**：WCN7850 满血 Wi-Fi 与原生 AirDrop 隔空投送初步适配，待实测（实现思路借鉴自 `GuangYiDing/OPPO-Pad-Mini-macOS-Release`）。
+- **状态栏与更新看板预览界面**：新增 `CaihongStatus` 状态栏控制面板与独立原生「系统更新看板」预览界面（界面设计借鉴自 `yzddmr6/onepluspad-2pro-macos` 的 `ErhaiStatus`）。
+
 ## v0.6.60
 
 - **修复 WCN7850 Wi-Fi 板级数据加载超时（`-110`）与 `en0` 接口注册问题（#3）**：补齐上游 `WCN7850 hw2.0` 配套 `board-2.bin` 多板校准数据校验注入与原生内置 `en0` 接口单元发布，解决 `OPD2404`（`board_id 0xff`）进入 macOS 桌面后 Wi-Fi 开关无法开启的问题。
