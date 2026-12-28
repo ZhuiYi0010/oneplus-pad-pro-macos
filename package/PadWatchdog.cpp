@@ -287,13 +287,13 @@ extern "C" bool opd2404_sleep_usbin_online_raw(int *outOnline) {
     uint32_t val = 0;
     if (usbinReadCh && rtcIo(usbinReadCh, 0x10, &val, 1)) {
         haveAny = true;
-        // SCHG USBIN INT_RT_STS: bit 4 = USBIN_PLUGIN_RT_STS
+        // SCHG USBIN INT_RT_STS (0x10): bit 4 = USBIN_PLUGIN_RT_STS
         if (val & 0x10u) online = true;
     }
-    if (typecReadCh && rtcIo(typecReadCh, 0x06, &val, 1)) {
+    if (typecReadCh && rtcIo(typecReadCh, 0x0b, &val, 1)) {
         haveAny = true;
-        // SCHG TYPEC SNK_STATUS: bit 7 = SNK_ATTACHED
-        if (val & 0x80u) online = true;
+        // Linux qcom_pmic_typec_port.c TYPEC_MISC_STATUS (0x0B): bit 5 = VBUS_DETECTED (0x20)
+        if (val & 0x20u) online = true;
     }
     if (!haveAny) return false;
     *outOnline = online ? 1 : 0;

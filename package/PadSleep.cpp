@@ -286,12 +286,6 @@ int sleepShouldWake(uint32_t intid)
             __atomic_store_n(&gWakeSource, kWakePower, __ATOMIC_RELEASE);
             return 1;
         }
-        const bool chgNow = readChargerOnline();
-        const uint32_t chgBefore = __atomic_load_n(&gChargerOnlineAtSleep, __ATOMIC_ACQUIRE);
-        if (!chgBefore && chgNow) {
-            __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
-            return 1;
-        }
         if (gRtcArmed && opd2404_sleep_rtc_fired()) {
             ++gAlarmTicks;
             opd2404_wdt_sleep_tick();
@@ -299,10 +293,27 @@ int sleepShouldWake(uint32_t intid)
             gRtcArmed = opd2404_sleep_rtc_arm();
             return gRtcArmed ? 0 : 1;
         }
-        /* 空 USB-C 口双角色（DRP）翻转引起的无负载误唤醒过滤 */
-        const bool usbBusy = (&opd2404_usb_device_enumerated != nullptr) && opd2404_usb_device_enumerated();
-        if (!chgNow && !usbBusy) {
-            __atomic_fetch_add(&gSpuriousUsb, 1U, __ATOMIC_RELAXED);
+        const uint32_t chgBefore = __atomic_load_n(&gChargerOnlineAtSleep, __ATOMIC_ACQUIRE);
+        int rawOnline = 0;
+        const bool haveRaw = (&opd2404_sleep_usbin_online_raw != nullptr) &&
+                             opd2404_sleep_usbin_online_raw(&rawOnline);
+        if (haveRaw) {
+            const bool chgNow = (rawOnline != 0);
+            if (!chgBefore && chgNow) {
+                __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
+                return 1;
+            }
+            /* 空 USB-C 口双角色（DRP）翻转引起的无负载误唤醒过滤 */
+            const bool usbBusy = (&opd2404_usb_device_enumerated != nullptr) && opd2404_usb_device_enumerated();
+            if (!chgNow && !usbBusy) {
+                __atomic_fetch_add(&gSpuriousUsb, 1U, __ATOMIC_RELAXED);
+            }
+            return 0;
+        }
+        /* 若 SPMI 只读观察通道不可用，绝不依赖深睡期冻结的 GLINK 缓存吞掉未知插电中断 */
+        if (!chgBefore) {
+            __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
+            return 1;
         }
         return 0;
     }
