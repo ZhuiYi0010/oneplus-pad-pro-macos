@@ -11,6 +11,7 @@ Architecture (zero metal2vulkan, zero Vulkan/Turnip runtime, zero libLLVM, zero 
 """
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -20,13 +21,16 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_pad_guarded_metal import seal_resources, sha, signed_plugin, write_json
+from build_pad_guarded_metal import sha, signed_plugin, write_json
 from build_pad_turnip_tiles import BUNDLE, ROOT, WORK, tool_environment
 from pad_recorded_bridge import machine_authentication
 
 DRV = Path(os.environ.get("UNIXNU_NATIVE_METAL", str(ROOT.parent / "NativeMetal"))).resolve()
+NATIVE_PATCH_DIR = ROOT / "patches/native-metal"
+MESA_QUIRKS = ROOT / "patches/mesa/opd2404-a7xx-ir3-quirks.patch"
 MESA_SRC = WORK / "upstream-20261126-stage/.cache/mesa-work"
 MESA_MAC = WORK / "r3-mesa-macos27"
 STAGE = WORK / "native-metal-r3-build"
@@ -70,6 +74,61 @@ MESA_COMPILER_LIBS = [
 ]
 
 
+def list_native_metal_patches() -> list[Path]:
+    patches = sorted(NATIVE_PATCH_DIR.glob("*.patch"))
+    if not patches:
+        raise FileNotFoundError(f"No NativeMetal patches in {NATIVE_PATCH_DIR}")
+    return patches
+
+
+def apply_patch_once(tree: Path, patch: Path, *, check_only: bool = False) -> bool:
+    """Accept an exact forward or reverse match. Reject partial applications."""
+    # git apply otherwise silently skips paths when tree is below a parent repo.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(tree.resolve().parent))
+    cmd = ["git", "apply"]
+    patch = patch.resolve()
+    check = subprocess.run([*cmd, "--check", patch], cwd=tree, env=env, capture_output=True)
+    if check.returncode:
+        reverse = subprocess.run([*cmd, "--reverse", "--check", patch], cwd=tree, env=env, capture_output=True)
+        if reverse.returncode:
+            raise RuntimeError(f"Cannot apply {patch.name} in {tree}\n{check.stderr.decode(errors='replace')}")
+        print(f"Already applied: {patch.name}", flush=True)
+        return False
+    if not check_only:
+        subprocess.run([*cmd, patch], cwd=tree, env=env, check=True)
+    print(f"{'Checked' if check_only else 'Applied'}: {patch.name}", flush=True)
+    return True
+
+
+@contextmanager
+def staged_native_metal(source: Path):
+    """Compile all three languages from one disposable, patched snapshot."""
+    with tempfile.TemporaryDirectory(prefix="opd2404-native-metal-") as tmp:
+        tree = Path(tmp) / "NativeMetal"
+        if tree.resolve().is_relative_to(source.resolve()):
+            raise ValueError("Choose a temporary directory outside the NativeMetal source")
+        shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git", "target", "__pycache__"))
+        for patch in list_native_metal_patches():
+            apply_patch_once(tree, patch)
+        yield tree
+
+
+def prepare_mesa(env: dict) -> None:
+    """Keep IR3 and the generated device properties in the same Mesa build."""
+    if not (MESA_MAC / "build.ninja").is_file():
+        raise FileNotFoundError(f"Missing configured Mesa build: {MESA_MAC}")
+    apply_patch_once(MESA_SRC, MESA_QUIRKS)
+    # Ninja also handles an interrupted rebuild or an already patched checkout
+    # whose archives predate the quirk flags. Only build the compiler dependencies.
+    subprocess.run(["ninja", "-C", MESA_MAC, *MESA_COMPILER_LIBS], env=env, check=True)
+
+
+def source_revision(source: Path) -> str:
+    if not (source / ".git").exists():
+        return "unknown"
+    return subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+
+
 def compile_parallel(jobs: list[tuple[list[str], Path]], env: dict) -> None:
     def _run(job: tuple[list[str], Path]) -> None:
         cmd, out_obj = job
@@ -99,7 +158,7 @@ def ensure_pac_tool(env: dict) -> Path:
     return compiler
 
 
-def build_rust_authenticated(env: dict, cross_lto: bool = True) -> tuple[Path, dict]:
+def build_rust_authenticated(env: dict, driver: Path, cross_lto: bool = True) -> tuple[Path, dict]:
     llvm = Path(env["PAD_METAL_LLVM"])
     rust_env = dict(
         env,
@@ -116,7 +175,7 @@ def build_rust_authenticated(env: dict, cross_lto: bool = True) -> tuple[Path, d
     )
     cargo = shutil.which("cargo", path=rust_env["PATH"]) or "/root/.cargo/bin/cargo"
     target_dir = STAGE / "rust-target"
-    manifest = DRV / "rust/native-metal-v2-ffi/Cargo.toml"
+    manifest = driver / "rust/native-metal-v2-ffi/Cargo.toml"
 
     print("[1/5] Building Rust native-metal-v2-ffi (arm64e-apple-darwin, llvm-bc)...", flush=True)
     subprocess.run(
@@ -239,7 +298,7 @@ def build_rust_authenticated(env: dict, cross_lto: bool = True) -> tuple[Path, d
     )
 
 
-def build_cpp_libs(env: dict, cross_lto: bool = True) -> tuple[Path, Path]:
+def build_cpp_libs(env: dict, driver: Path, cross_lto: bool = True) -> tuple[Path, Path]:
     cxx = str(Path(env["PAD_METAL_BIN"]) / "clang++")
     ar = str(Path(env["PAD_METAL_LLVM"]) / "llvm-ar")
     sdk = env["PAD_METAL_SDK"]
@@ -256,7 +315,7 @@ def build_cpp_libs(env: dict, cross_lto: bool = True) -> tuple[Path, Path]:
     ]
 
     print("[3/5] Compiling pm4-a740 and air-to-nir (arm64e-apple-macos27.0)...", flush=True)
-    pm4_dir = DRV / "cpp/pm4-a740"
+    pm4_dir = driver / "cpp/pm4-a740"
     pm4_objs = []
     jobs = []
     pm4_lto_flags = ["-flto"] if cross_lto else []
@@ -272,7 +331,7 @@ def build_cpp_libs(env: dict, cross_lto: bool = True) -> tuple[Path, Path]:
         pm4_objs.append(obj)
         cmd = base_flags + pm4_lto_flags + [
             "-O3",
-            "-I", str(DRV / "schema/include"),
+            "-I", str(driver / "schema/include"),
             "-I", str(pm4_dir / "include"),
             "-isystem", str(pm4_dir / "third_party/mesa-registers/generated"),
             "-c", str(pm4_dir / "src" / name),
@@ -280,7 +339,7 @@ def build_cpp_libs(env: dict, cross_lto: bool = True) -> tuple[Path, Path]:
         ]
         jobs.append((cmd, obj))
 
-    air_dir = DRV / "cpp/air-to-nir"
+    air_dir = driver / "cpp/air-to-nir"
     air_objs = []
     air_mesa_flags = [
         "-fno-exceptions",
@@ -338,7 +397,7 @@ def build_cpp_libs(env: dict, cross_lto: bool = True) -> tuple[Path, Path]:
     return pm4_lib, air_lib
 
 
-def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust_rec: dict,
+def link_and_audit(env: dict, driver: Path, source: Path, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust_rec: dict,
                    seed_cache: Path | None = None, cross_lto: bool = True) -> None:
     cxx = str(Path(env["PAD_METAL_BIN"]) / "clang++")
     sdk = Path(env["PAD_METAL_SDK"])
@@ -367,15 +426,15 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
         "-Wno-deprecated-declarations",
         "-Wno-unused-parameter",
         "-Wno-missing-field-initializers",
-        "-I", str(DRV / "schema/include"),
-        "-I", str(DRV / "cpp/pm4-a740/include"),
-        "-I", str(DRV / "cpp/air-to-nir/include"),
-        "-I", str(DRV / "objc/NativeAdrenoMetalV2"),
+        "-I", str(driver / "schema/include"),
+        "-I", str(driver / "cpp/pm4-a740/include"),
+        "-I", str(driver / "cpp/air-to-nir/include"),
+        "-I", str(driver / "objc/NativeAdrenoMetalV2"),
     ]
     if cross_lto:
         objc_cmd.append("-flto")
     objc_cmd += [
-        "-c", str(DRV / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"),
+        "-c", str(driver / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"),
         "-o", str(objc_obj),
     ]
     subprocess.run(objc_cmd, env=env, check=True)
@@ -464,10 +523,11 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
         target="macos27",
         chip_id="0x43051401",
         board="opd2404",
-        compiler="air-to-nir-v9-a750+mesa-85fda3b36405",
+        compiler="air-to-nir-v40-a750+ir3quirks+f16subnorm+mesa-85fda3b36405",
         mesa_revision="85fda3b36405bcaea8bffc64aa4f2651dc90770d",
-        native_metal_source=str(DRV),
-        native_metal_upstream="ed1ac63",
+        native_metal_source=str(source),
+        native_metal_upstream=source_revision(source),
+        patches={p.name: sha(p) for p in [*list_native_metal_patches(), MESA_QUIRKS]},
         binary_uuid=bin_uuid,
         cache_build=f"r3-a750-{bin_uuid[:16]}",
         precompiled_seed_entries=seed_count,
@@ -543,28 +603,42 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
 
 
 def main() -> None:
-    global DRV
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", type=Path, default=None,
+    ap.add_argument("--source", type=Path, default=DRV,
                     help="Path to shared NativeMetal source tree (default: UNIXNU_NATIVE_METAL or ../NativeMetal)")
+    ap.add_argument("--verify-patches", action="store_true",
+                    help="Check the ordered stack on a temporary copy and inspect Mesa if present, without building")
     ap.add_argument("--seed-cache", type=Path, default=None,
                     help="Optional precompiled A750 Format-v3 air-cache directory to embed in Resources/air-cache")
     ap.add_argument("--no-cross-lto", action="store_true",
                     help="Disable cross-language LLVM LTO across ObjC++/Rust/pm4-a740")
     args = ap.parse_args()
-    if args.source is not None:
-        DRV = args.source.resolve()
-    if not (DRV / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").is_file():
+    source = args.source.resolve()
+    if not (source / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").is_file():
         raise FileNotFoundError(
-            f"Shared NativeMetal source not found at {DRV}; set --source or UNIXNU_NATIVE_METAL"
+            f"Shared NativeMetal source not found at {source}; set --source or UNIXNU_NATIVE_METAL"
         )
-    cross_lto = not args.no_cross_lto
-    print(f"Using shared NativeMetal source: {DRV} (cross_lto={cross_lto})", flush=True)
-    env = tool_environment()
-    STAGE.mkdir(parents=True, exist_ok=True)
-    rust_lib, rust_rec = build_rust_authenticated(env, cross_lto=cross_lto)
-    pm4_lib, air_lib = build_cpp_libs(env, cross_lto=cross_lto)
-    link_and_audit(env, rust_lib, pm4_lib, air_lib, rust_rec, seed_cache=args.seed_cache, cross_lto=cross_lto)
+    print(f"NativeMetal source: {source} ({source_revision(source)})", flush=True)
+    with staged_native_metal(source) as driver:
+        if args.verify_patches:
+            if MESA_SRC.is_dir():
+                apply_patch_once(MESA_SRC, MESA_QUIRKS, check_only=True)
+            else:
+                print(f"Mesa source absent, skipped IR3 check: {MESA_SRC}")
+            print("NativeMetal patch verification passed.")
+            return
+        for path in (STAGE, OUT, MESA_SRC, MESA_MAC):
+            resolved = path.resolve()
+            if resolved.is_relative_to(source) or source.is_relative_to(resolved):
+                raise ValueError(f"Build path {resolved} overlaps NativeMetal source {source}")
+        env = tool_environment()
+        prepare_mesa(env)
+        STAGE.mkdir(parents=True, exist_ok=True)
+        cross_lto = not args.no_cross_lto
+        rust_lib, rust_rec = build_rust_authenticated(env, driver, cross_lto=cross_lto)
+        pm4_lib, air_lib = build_cpp_libs(env, driver, cross_lto=cross_lto)
+        link_and_audit(env, driver, source, rust_lib, pm4_lib, air_lib, rust_rec,
+                       seed_cache=args.seed_cache, cross_lto=cross_lto)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,114 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a5bb98b..b5af68d 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6398,6 +6398,31 @@ private:
+                 return true;
+             }
+             case 11: // BitCast
++                // AIR bitcasts preserve the storage width, even when half
++                // arithmetic uses float SSA. Round before packing, and only
++                // promote after unpacking the destination half lanes.
++                if (!opts_.allow_fp16) {
++                    auto half_type = [&](uint32_t id) {
++                        if (id >= cur_mod_->types.size()) return false;
++                        const auto &t = cur_mod_->types[id];
++                        if (t.kind != TypeKind::Vector) return t.kind == TypeKind::Half;
++                        return t.elem_type < cur_mod_->types.size() &&
++                               cur_mod_->types[t.elem_type].kind == TypeKind::Half;
++                    };
++                    const bool from_half = half_type(src.type_id);
++                    const bool to_half = half_type(dst_tid);
++                    if (from_half || to_half) {
++                        const unsigned from_bits = from_half ? 16u : sbs;
++                        const unsigned to_bits = to_half ? 16u : dbs;
++                        if (s->num_components * from_bits != dnc * to_bits ||
++                            (from_half && sbs != 32 && sbs != 16))
++                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "invalid half bitcast width");
++                        if (from_half && sbs == 32) s = nir_f2f16(&b_, s);
++                        if (from_bits != to_bits) s = nir_bitcast_vector(&b_, s, to_bits);
++                        out.ssa = to_half ? nir_f2f32(&b_, s) : s;
++                        return true;
++                    }
++                }
+                 if (s->num_components == dnc && sbs == dbs) {
+                     out.ssa = s;
+                     return true;
+@@ -6406,11 +6431,6 @@ private:
+                     out.ssa = nir_bitcast_vector(&b_, s, dbs);
+                     return true;
+                 }
+-                // Handle promoted half bitcast (e.g. half <-> i16 when allow_fp16=false)
+-                if (!opts_.allow_fp16 && s->num_components == dnc) {
+-                    if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
+-                    if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
+-                }
+                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
+             default:
+                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM cast opcode " + std::to_string(opcode));
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 7aeaf20..6521f2a 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2685,6 +2685,42 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     void *ir3_handle = nullptr;
+     void *ir3_safe_handle = nullptr;
+ #endif
++    // A750 flushes half subnormals to zero. Tiny scalar or packed half
++    // constants can underflow after just one multiply in a coverage shader.
++    if (compiler->chip_id == NM_AIR_CHIP_ADRENO_750 && lopts.allow_fp16) {
++        auto is_near_subnormal_f16 = [](uint64_t raw) -> bool {
++            const uint16_t mag = static_cast<uint16_t>(raw & 0x7FFFu);
++            return mag != 0u && mag < 0x1000u; // 0 < |x| < 2^-10 (~0.000977)
++        };
++        auto scan_consts = [&](const std::vector<nm::air::AirConstant> &cs) -> bool {
++            for (const auto &c : cs) {
++                if (c.type_id >= mod.types.size()) continue;
++                const auto &ty = mod.types[c.type_id];
++                if (c.kind == nm::air::ValueKind::ConstFloat &&
++                    ty.kind == nm::air::TypeKind::Half) {
++                    if (is_near_subnormal_f16(c.int_val)) return true;
++                } else if (c.kind == nm::air::ValueKind::ConstDataSeq &&
++                           ty.elem_type < mod.types.size() &&
++                           mod.types[ty.elem_type].kind == nm::air::TypeKind::Half) {
++                    for (uint64_t elem : c.data) {
++                        if (is_near_subnormal_f16(elem)) return true;
++                    }
++                }
++            }
++            return false;
++        };
++        bool has_tiny_f16 = scan_consts(mod.constants);
++        for (const auto &fn : mod.functions) {
++            if (has_tiny_f16) break;
++            if (scan_consts(fn.local_constants)) {
++                has_tiny_f16 = true;
++            }
++        }
++        if (has_tiny_f16) {
++            lopts.allow_fp16 = false;
++        }
++    }
++
+     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
+         ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+ 
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index af893b9..fc0d62c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -23504,9 +23504,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         memset(&fn->_fsPrefetch, 0, sizeof(fn->_fsPrefetch));
+         // Always populate ij_write_disable & end_of_quad even when num_sampler_prefetch == 0
+         // (Mesa tu_shader.cc:2347; QuartzCore fixed_frag_lph_cph sets eoq=1 with count=0, #337).
+-        // #354 #5: Check the reflected prefetch_bary_type slot (not hardcoded slot 0).
+-        const uint32_t pb = (r.prefetch_bary_type < 7u) ? r.prefetch_bary_type : 0u;
+-        fn->_fsPrefetch.ij_write_disable = (r.fs_ij_regid[pb] == NM_AIR_INVALID_REGID) ? 1u : 0u;
++        // Match Mesa Turnip tu_shader.cc:2345: IJ_WRITE_DISABLE gates writing IJ_PERSP_PIXEL
++        // (slot 0) into GPRs. When a shader uses centroid prefetch (prefetch_bary_type=2) while
++        // the body interpolates varyings via IJ_PERSP_PIXEL (r.fs_ij_regid[0] valid, [2] invalid),
++        // checking slot [pb] wrongly sets IJ_WRITE_DISABLE=1 and leaves r0.x uninitialized!
++        fn->_fsPrefetch.ij_write_disable = (r.fs_ij_regid[0] == NM_AIR_INVALID_REGID) ? 1u : 0u;
+         fn->_fsPrefetch.end_of_quad = r.prefetch_end_of_quad ? 1u : 0u;
+         if (r.num_sampler_prefetch > 0) {
+             const uint32_t cnt = (r.num_sampler_prefetch <= 4u) ? r.num_sampler_prefetch : 4u;
