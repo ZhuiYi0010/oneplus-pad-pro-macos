@@ -236,6 +236,10 @@ static bool padOverlapEnabled() { return false; }
 
 // Only the primary framebuffer gate publishes classified direct latches.
 static uint32_t padScanoutGeneration;
+// 按锁存帧拆分 UntilFenceReady，区分查询跨刷新和确实观察到未完成的生产者。
+enum PadFenceSample : unsigned { PadFirstReady, PadQueryDeferred, PadProducerPending, PadGlobalPending };
+static uint32_t padFenceCrossings[4];
+static uint32_t padFenceArmHits, padFenceVblankRetries, padFenceTimeouts;
 
 // The stock display controller has one level summary (SPI 83). Subscribe to
 // left DSI INTF_1 vblank (bit 27), optional external DP INTF_0 vblank (bit 25),

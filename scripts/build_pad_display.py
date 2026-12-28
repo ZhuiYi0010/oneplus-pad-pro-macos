@@ -531,14 +531,6 @@ def main():
              """            native_legacy_direct[12]=native_legacy_direct[12]+1;
             fenceSlow=true;
         }
-        // Strictly exceed NativeAdrenoSubmit's 8.0s preemption/hang watchdog so legitimate
-        // ~5.7s non-preemptible compute CBs (e.g. llama-bench pp512) never prematurely release
-        // an in-flight Ring 1 WindowServer UBWC4 surface to DPU while GPU is still writing it.
-        if(ns>=10000000000ull) {
-            IOLog("OPD2404 DPU: gpuWrote 10s failsafe (tgt=%u sub=%u ret=%u known=%u)\\n", fenceTarget, submitted, retired, known ? 1u : 0u);
-            padForgetSwapFence(request);
-            return true;
-        }
         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
         if (known && padUseSlots && opd2404_panel_mode[1] == 120 && ns >= 1000000 && ns < 17000000)
             opd2404_display_fence_wait();
@@ -592,6 +584,17 @@ def main():
             }
             return;
         }
+        // 保留超过 GPU 看门狗的宽限期。超时仅撤销队首，禁止锁存未完成的表面。
+        uint64_t elapsed = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - fenceSince, &elapsed);
+        if (elapsed >= 10000000000ull) {
+            const auto *expired = fenceFor;
+            padDpuCount(padFenceTimeouts);
+            padForgetSwapFence(expired);
+            native_legacy_transfer_observed(kIOReturnTimeout, expired, 0);
+            finishTransfer(expired, true);
+            return;
+        }
         transferred=false;
         padUpdateLiveDiag(14u);
         kickSwapQueue();
@@ -608,7 +611,7 @@ def main():
              "        }",
              "        } else {\n"
              "            const int hardware = padQuerySwapFences(request,&submitted,&retired);\n"
-             "            if (hardware < 0) { padForgetSwapFence(request); return true; }\n"
+             "            if (hardware < 0 && !fenceCaptured && !fenceSince) { padForgetSwapFence(request); return true; }\n"
              "            known = hardware == 1;\n"
              "        }"),
             ("        const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;\n"

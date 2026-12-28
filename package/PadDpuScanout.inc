@@ -74,6 +74,8 @@ enum PadMissStage : unsigned { BeforeFenceQuery, WaitingForFence, PreparingSurfa
 const OriginalLegacySwapRequest *padMeasuredSwap = nullptr;
 PadMissStage padMissStage = MissingSample;
 bool padSawReadyFence = false;
+PadFenceSample padFenceSample = PadFirstReady;
+bool padRetryOnVblank = false;
 uint64_t padRetryAt = 0;
 uint32_t *padHalfRow = nullptr;
 struct PadSourceView { IOMemoryDescriptor *descriptor; IOMemoryMap *view; uint64_t lastUse; bool preserveCache; };
@@ -676,7 +678,8 @@ void padArmVblank() {
     if (!padVblankSource) return;
     const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
     if (padVblank.source == padVblankSource && !padVblank.failed)
-        padSetVblankLocked(!padBlanked && (padPending || padTimedRequest != nullptr || (vsyncTimer && vsyncWanted())));
+        padSetVblankLocked(!padBlanked && (padPending || padRetryOnVblank ||
+            padTimedRequest != nullptr || (vsyncTimer && vsyncWanted())));
     IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
 }
 void padHandleVblankWork(uint64_t edge, uint64_t continuous) {
@@ -685,7 +688,14 @@ void padHandleVblankWork(uint64_t edge, uint64_t continuous) {
     padVerifyAsyncHz();
     padObserveVblankPeriod(edge);
     padNoteSwapInfoTime(edge);
-    padLatch();
+    // 仅重查已等待一整周期的队首。中断只唤醒工作循环，不接触 GPU 锁。
+    if (padRetryOnVblank && !padPending && fenceFor && fenceSince && fenceCaptured) {
+        fenceTimer->cancelTimeout();
+        padDpuCount(padFenceVblankRetries);
+        fenceTick();
+    } else {
+        padLatch();
+    }
     if (padTimedRequest) {
         padTimedRequest = nullptr;
         if (padTimedTimer) padTimedTimer->cancelTimeout();
@@ -970,13 +980,26 @@ static void padFenceReady(OSObject *owner, IOInterruptEventSource *sender, int) 
 }
 
 void padWaitForGpu(const OriginalLegacySwapRequest *request, bool captured, uint32_t target) {
+    if (padMeasuredSwap == request) {
+        if (!captured) padFenceSample = PadQueryDeferred;
+        else if (padFenceSample != PadProducerPending) padFenceSample = PadGlobalPending;
+    }
     if (!padVblankSource) {
         fenceTimer->setTimeoutUS(padReady && !padUseSlots ? 1000 : 200);
         return;
     }
-    const unsigned fallbackUs = captured ? 1000 : 200;
+    // 首周期保留短兜底。长等待以 GPU 通知为主，刷新时补查，断流仍有定时器。
+    const bool paced = captured && padUseSlots && padFenceSource && padActivePanelHz >= 60 &&
+        padActivePanelHz <= 144 && padVblankMisses < 2 && fenceSince && padEffectivePeriod() &&
+        mach_absolute_time() - fenceSince >= padEffectivePeriod();
+    if (paced != padRetryOnVblank) {
+        padRetryOnVblank = paced;
+        padArmVblank();
+    }
+    const unsigned fallbackUs = paced ? 1250000u / padActivePanelHz : (captured ? 1000u : 200u);
     // 在进入关中断自旋锁前预置有界超时，避免在锁内调用 setTimeoutUS。
     fenceTimer->setTimeoutUS(fallbackUs);
+    uint64_t ticket = 0;
     bool sameWait = false;
     bool retryReady = false;
     const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
@@ -1000,13 +1023,23 @@ void padWaitForGpu(const OriginalLegacySwapRequest *request, bool captured, uint
         __atomic_add_fetch(&opd2404_gpu_fence_wakeups[0], 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&padVblank.activeWait, padVblank.nextWait, __ATOMIC_RELEASE);
     }
+    if (!sameWait && captured && padVblank.fenceSource) ticket = padVblank.nextWait;
     IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+    // 查询后到发布等待票据之间可能已完成。只尝试一次，沿用原目标和票据校验。
+    if (ticket) {
+        uint32_t issued = 0, retired = 0;
+        if (opd2404_frame_fences(&issued, &retired) == 1 && int32_t(retired - target) >= 0) {
+            padDpuCount(padFenceArmHits);
+            opd2404_display_gpu_completed_irq(ticket, issued, retired);
+        }
+    }
     if (sameWait && retryReady) {
         fenceTimer->setTimeoutUS(1);
     }
 }
 
 void padEndGpuWait() {
+    padRetryOnVblank = false;
     if (!padVblankSource) return;
     const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
     padClearGpuWaitLocked();
@@ -1118,7 +1151,10 @@ bool padProducerFences(const OriginalLegacySwapRequest *request, uint32_t *issue
         return false;
     }
     padDpuCount(padDpuPerf.precise);
-    if (int32_t(*issued-*retired)>0) padDpuCount(padDpuPerf.pendingExact);
+    if (int32_t(*issued-*retired)>0) {
+        padDpuCount(padDpuPerf.pendingExact);
+        if (padMeasuredSwap == request) padFenceSample = PadProducerPending;
+    }
     if (status & 0x100u) padDpuCount(padDpuPerf.unrelated);
     if ((status&0xff) == 2) padDpuCount(padDpuPerf.skipped);
     return true;
@@ -1130,6 +1166,8 @@ int padQuerySwapFences(const OriginalLegacySwapRequest *request, uint32_t *issue
     if (!fenceSince) {
         padMeasuredSwap = padHaveDirectCounter && padUseSlots && !padBlanked ? request : nullptr;
         padSawReadyFence = false;
+        padMissStage = MissingSample;
+        padFenceSample = PadFirstReady;
         if (padMeasuredSwap && padDisplayBusLive()) {
             padMissStage = padRead(0x360ac) != padLastCounter[0] || padRead(0x370ac) != padLastCounter[1]
                 ? BeforeFenceQuery : CleaningToProgram;
@@ -1172,6 +1210,11 @@ int padQuerySwapFences(const OriginalLegacySwapRequest *request, uint32_t *issue
                     *issued=target;
                     *retired=done;
                     return 1;
+                }
+                if (busy) {
+                    // 锁竞争不能证明当前表面依赖整条队列。保留原队首和预约，稍后重查。
+                    padDeferredFence = request;
+                    return 0;
                 }
                 padDpuCount(padDpuPerf.global);
                 padDpuCount(padDpuPerf.pendingGlobal);
@@ -1285,6 +1328,10 @@ static bool padSerializeScanout(void *, void *, OSSerialize *serializer) {
     static const char *const keys[] = {"NextRefresh", "BeforeProgramOnly", "AfterProgramOnly",
         "BeforeAndAfterProgram", "BeforeFenceQuery", "UntilFenceReady", "SurfaceSetup", "CleanToProgram", "Unobserved"};
     static_assert(sizeof(opd2404_display_cadence) / sizeof(uint32_t) == 2 + sizeof(keys) / sizeof(*keys));
+    static const char *const causes[] = {"CrossedReadyFirst", "CrossedQueryOnly",
+        "CrossedPendingProducer", "CrossedPendingGlobal"};
+    static_assert(sizeof(padFenceCrossings) / sizeof(uint32_t) == sizeof(causes) / sizeof(*causes));
+    uint32_t crossings[sizeof(causes) / sizeof(*causes)] = {};
     uint32_t count = 0, cadence[sizeof(keys) / sizeof(*keys)] = {};
     uint64_t ns = 0;
     bool stable = false;
@@ -1295,10 +1342,12 @@ static bool padSerializeScanout(void *, void *, OSSerialize *serializer) {
         if (start & 1) continue;
         for (unsigned i = 0; i < sizeof(keys) / sizeof(*keys); ++i)
             cadence[i] = __atomic_load_n(&opd2404_display_cadence[2 + i], __ATOMIC_RELAXED);
+        for (unsigned i = 0; i < sizeof(causes) / sizeof(*causes); ++i)
+            crossings[i] = __atomic_load_n(&padFenceCrossings[i], __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         stable = __atomic_load_n(&padScanoutGeneration, __ATOMIC_RELAXED) == start;
     }
-    auto *sample = OSDictionary::withCapacity(2 + sizeof(keys) / sizeof(*keys));
+    auto *sample = OSDictionary::withCapacity(5 + sizeof(keys) / sizeof(*keys) + sizeof(causes) / sizeof(*causes));
     if (!sample) return false;
     auto setNumber = [&](const char *key, uint64_t value, unsigned bits) {
         auto *number = OSNumber::withNumber(value, bits);
@@ -1310,6 +1359,11 @@ static bool padSerializeScanout(void *, void *, OSSerialize *serializer) {
     bool ok = setNumber("DirectLatches", count, 32) && setNumber("UptimeNS", ns, 64);
     for (unsigned i = 0; stable && ok && i < sizeof(keys) / sizeof(*keys); ++i)
         ok = setNumber(keys[i], cadence[i], 32);
+    for (unsigned i = 0; stable && ok && i < sizeof(causes) / sizeof(*causes); ++i)
+        ok = setNumber(causes[i], crossings[i], 32);
+    ok = ok && setNumber("FenceReadyOnArm", __atomic_load_n(&padFenceArmHits, __ATOMIC_RELAXED), 32)
+        && setNumber("FenceVblankRetries", __atomic_load_n(&padFenceVblankRetries, __ATOMIC_RELAXED), 32)
+        && setNumber("FenceTimeouts", __atomic_load_n(&padFenceTimeouts, __ATOMIC_RELAXED), 32);
     ok = ok && sample->serialize(serializer);
     sample->release();
     return ok;
@@ -3707,6 +3761,7 @@ void padLatch() {
             if (before) {
                 const auto stage = padMeasuredSwap == padPending && padSawReadyFence ? padMissStage : MissingSample;
                 record(6 + stage);
+                if (stage == WaitingForFence) padDpuCount(padFenceCrossings[padFenceSample]);
             }
             if (before && after) record(5);
             else if (before) record(3);
