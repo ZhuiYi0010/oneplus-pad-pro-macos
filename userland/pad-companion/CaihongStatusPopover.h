@@ -30,6 +30,7 @@ typedef struct {
     BOOL checkingUpdate;
     BOOL updatingOnline;
     int otaPercent;
+    int otaRunState; /* 0=idle, 1=running, 2=done, 3=error, 4=cancelled */
     PadUpdateState updateState;
     BOOL expandDetails;
     double refreshIntervalSec;
@@ -53,6 +54,7 @@ typedef struct {
 - (void)popoverToggleBetaChannel;
 - (void)popoverCheckUpdatesNow;
 - (void)popoverOnlineUpgradeNow;
+- (void)popoverShowUpdateWindow;
 - (void)popoverExportDiagnostics;
 - (void)popoverRestartToTarget:(NSString *)target;
 - (void)popoverClearNextBootTarget;
@@ -1449,8 +1451,12 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     CGFloat cy = 9.0;
 
     NSString *statusTitle = [self L:@"系统更新与维护" en:@"Updates & Maintenance"];
-    if (_ctrl.updatingOnline) {
+    if (_ctrl.updatingOnline || _ctrl.otaRunState == 1) {
         statusTitle = [self L:@"正在从 GitHub 在线更新…" en:@"Updating from GitHub…"];
+    } else if (_ctrl.otaRunState == 2) {
+        statusTitle = [self L:@"更新已完成，待重启生效" en:@"Update Ready to Restart"];
+    } else if (_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4) {
+        statusTitle = [self L:@"更新已暂停（可断点续传）" en:@"Update Paused (Resumable)"];
     } else if (_ctrl.checkingUpdate) {
         statusTitle = [self L:@"正在检查 GitHub Releases…" en:@"Checking GitHub Releases…"];
     } else if (_ctrl.updateState == PAD_UPDATE_STATE_AVAILABLE && _checkedTag.length > 0) {
@@ -1473,11 +1479,14 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     [card addSubview:betaChk];
     cy += 22.0;
 
-    /* GitHub OTA 实时下载/安装进度条 */
-    if (_ctrl.updatingOnline) {
+    /* GitHub OTA 实时下载/安装进度条（运行中、暂停可续传与完成待重启均显示） */
+    if (_ctrl.updatingOnline || _ctrl.otaRunState >= 1) {
         CaihongCapsuleBarView *otaBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 8.0)];
-        otaBar.primaryFraction = fmax(0.04, fmin(1.0, (double)_ctrl.otaPercent / 100.0));
-        otaBar.primaryColor = [NSColor controlAccentColor];
+        otaBar.primaryFraction = (_ctrl.otaRunState == 2) ? 1.0 : fmax(0.04, fmin(1.0, (double)_ctrl.otaPercent / 100.0));
+        otaBar.primaryColor = (_ctrl.otaRunState == 2)
+            ? [NSColor systemGreenColor]
+            : ((_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4)
+               ? [NSColor systemOrangeColor] : [NSColor controlAccentColor]);
         [card addSubview:otaBar];
         cy += 12.0;
 
@@ -1493,16 +1502,28 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
     CGFloat btnW = (fullW - 20.0 - 8.0) * 0.5;
     BOOL canUpgrade = (_ctrl.updateState == PAD_UPDATE_STATE_AVAILABLE && _checkedTag.length > 0);
+    BOOL hasBoardState = (_ctrl.updatingOnline || _ctrl.otaRunState >= 1);
     CaihongActionButton *updBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
     updBtn.bordered = NO;
-    updBtn.emphasizedStyle = canUpgrade;
-    updBtn.enabled = !_ctrl.checkingUpdate && !_ctrl.updatingOnline;
-    updBtn.buttonText = _ctrl.updatingOnline
-        ? [NSString stringWithFormat:[self L:@"更新中 %d%%" en:@"Updating %d%%"], _ctrl.otaPercent]
-        : (canUpgrade ? [self L:@"立即在线升级" en:@"Upgrade Now"]
-                      : [self L:@"检查 GitHub 更新" en:@"Check Updates"]);
+    updBtn.emphasizedStyle = (hasBoardState || canUpgrade);
+    updBtn.enabled = hasBoardState || !_ctrl.checkingUpdate;
+    if (_ctrl.updatingOnline || _ctrl.otaRunState == 1) {
+        updBtn.buttonText = [self L:@"打开更新看板" en:@"Open Progress"];
+        updBtn.action = @selector(onShowUpdateWindow:);
+    } else if (_ctrl.otaRunState == 2) {
+        updBtn.buttonText = [self L:@"查看结果 / 重启" en:@"View & Restart"];
+        updBtn.action = @selector(onShowUpdateWindow:);
+    } else if (_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4) {
+        updBtn.buttonText = [self L:@"查看 / 继续重试" en:@"Resume Update"];
+        updBtn.action = @selector(onShowUpdateWindow:);
+    } else if (canUpgrade) {
+        updBtn.buttonText = [self L:@"立即在线升级" en:@"Upgrade Now"];
+        updBtn.action = @selector(onOnlineUpgrade:);
+    } else {
+        updBtn.buttonText = [self L:@"检查 GitHub 更新" en:@"Check Updates"];
+        updBtn.action = @selector(onCheckUpdates:);
+    }
     updBtn.target = self;
-    updBtn.action = canUpgrade ? @selector(onOnlineUpgrade:) : @selector(onCheckUpdates:);
     [card addSubview:updBtn];
 
     CaihongActionButton *diagBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
@@ -1688,6 +1709,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 - (void)onToggleBetaChannel:(id)sender { (void)sender; [self.delegate popoverToggleBetaChannel]; }
 - (void)onCheckUpdates:(id)sender { (void)sender; [self.delegate popoverCheckUpdatesNow]; }
 - (void)onOnlineUpgrade:(id)sender { (void)sender; [self.delegate popoverOnlineUpgradeNow]; }
+- (void)onShowUpdateWindow:(id)sender { (void)sender; [self.delegate popoverShowUpdateWindow]; }
 - (void)onExportDiagnostics:(id)sender { (void)sender; [self.delegate popoverExportDiagnostics]; }
 - (void)onBootAndroid:(id)sender { (void)sender; [self.delegate popoverRestartToTarget:@"android"]; }
 - (void)onBootMenu:(id)sender { (void)sender; [self.delegate popoverRestartToTarget:@"menu"]; }

@@ -106,6 +106,9 @@ class _NoHttpsDowngradeRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def build_url_opener(proxy=None):
+    if proxy == "direct" or proxy == "":
+        # 强制直连：空字典阻止 urllib 自动回退读取环境变量或系统代理
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoHttpsDowngradeRedirect())
     proxies = {"http": proxy, "https": proxy} if proxy else None
     return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoHttpsDowngradeRedirect())
 
@@ -113,7 +116,7 @@ def build_url_opener(proxy=None):
 class RangeFile(io.RawIOBase):
     """只预取当前成员的压缩数据，目录和局部头精确按需读取；直连场景复用 HTTP/1.1 Keep-Alive。"""
 
-    def __init__(self, url, block=256 << 10, retries=4, *, proxy=None, stats=None, timeout=60):
+    def __init__(self, url, block=256 << 10, retries=6, *, proxy=None, stats=None, timeout=60):
         super().__init__()
         if not 0 < block <= CHUNK or retries < 1:
             raise ValueError("范围块大小或重试次数无效")
@@ -280,14 +283,14 @@ class RangeFile(io.RawIOBase):
                 if len(data) != expected:
                     raise OSError("IPSW 范围响应截断")
                 return data
-            except (OSError, http.client.HTTPException) as exc:
+            except (OSError, http.client.HTTPException, ssl.SSLError, TimeoutError) as exc:
                 if isinstance(exc, urllib.error.HTTPError):
                     exc.close()
                     if exc.code not in (408, 425, 429) and not 500 <= exc.code < 600:
                         raise
                 if attempt + 1 == self.retries:
                     raise
-                time.sleep(0.25 * 2**attempt)
+                time.sleep(min(8.0, 0.5 * (2 ** attempt)))
 
     def readable(self):
         return True
@@ -489,7 +492,7 @@ class IpswFetcher:
             with window:
                 yield stream
 
-    def extract_member(self, component, *, expected_sha256=None):
+    def extract_member(self, component, *, expected_sha256=None, progress_cb=None):
         name = self.member(component)
         info = self.zip.getinfo(name)
         filename = name.rsplit("/", 1)[-1]
@@ -514,12 +517,38 @@ class IpswFetcher:
                 actual = file_sha256(dest)
                 if actual == saved.get("sha256"):
                     _check_digest(actual, expected)
+                    if progress_cb:
+                        progress_cb(info.file_size, info.file_size)
                     return dest
-        with _publish(dest) as partial:
-            with self._source(info) as source, partial.open("wb") as out:
-                digest = _copy(source, out, expected, info.file_size)
-        save_json(record, dict(provenance, sha256=digest))
-        return dest
+        total = max(info.compress_size, 1)
+        prev_progress = getattr(self.stream, "progress", None)
+        if progress_cb and self.remote and hasattr(self.stream, "progress"):
+            self.stream.progress = lambda done: progress_cb(min(done, total), total)
+        try:
+            for attempt in range(3):
+                try:
+                    with _publish(dest) as partial:
+                        with self._source(info) as source, partial.open("wb") as out:
+                            digest = _copy(source, out, expected, info.file_size)
+                    save_json(record, dict(provenance, sha256=digest))
+                    if progress_cb:
+                        progress_cb(total, total)
+                    return dest
+                except (OSError, http.client.HTTPException, ssl.SSLError, TimeoutError, urllib.error.URLError) as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        exc.close()
+                        if exc.code not in (408, 425, 429) and not 500 <= exc.code < 600:
+                            raise
+                    elif isinstance(exc, OSError) and not isinstance(exc, (TimeoutError, ConnectionError, ssl.SSLError)):
+                        import errno as _errno
+                        if exc.errno in (_errno.ENOSPC, _errno.EDQUOT, _errno.EROFS, _errno.EACCES, _errno.EPERM, _errno.EISDIR, _errno.EIO, _errno.EFBIG, _errno.ENAMETOOLONG):
+                            raise
+                    if not self.remote or attempt == 2:
+                        raise
+                    time.sleep(1.0 * (2 ** attempt))
+        finally:
+            if progress_cb and self.remote and hasattr(self.stream, "progress"):
+                self.stream.progress = prev_progress
 
     def extract_to_file_or_window(self, component, target_path, *, offset=0, expected_sha256=None,
                                   decrypt_aea=True, key_file=None):

@@ -31,6 +31,7 @@
 #import "CaihongMetrics.h"
 #import "CaihongMenuBarRenderer.h"
 #import "CaihongStatusPopover.h"
+#import "CaihongUpdateWindow.h"
 
 #ifndef OPD2404_PROJECT_VERSION
 #define OPD2404_PROJECT_VERSION "0.6.60"
@@ -98,24 +99,56 @@ static NSString *PadLocalizedOtaStage(NSString *stage, int percent) {
         return PadL(@"正在准备本机更新环境…", @"Preparing update runtime…");
     }
     if ([stage isEqualToString:@"python_download"]) {
-        return PadL(@"正在首次下载官方 Python 运行时…", @"Downloading official Python runtime…");
+        return PadL(@"正在下载官方更新运行时…", @"Downloading update runtime…");
     }
     if ([stage isEqualToString:@"python_verify"] || [stage isEqualToString:@"python_extract"]) {
-        return PadL(@"正在校验并部署官方运行时…", @"Verifying & unpacking runtime…");
+        return PadL(@"正在校验并部署更新运行时…", @"Verifying & unpacking runtime…");
+    }
+    if ([stage isEqualToString:@"release"]) {
+        return PadL(@"正在查询目标发布版本…", @"Resolving release version…");
     }
     if ([stage isEqualToString:@"download"] || [stage isEqualToString:@"downloading_release"]) {
-        return [NSString stringWithFormat:PadL(@"正在从 GitHub 下载并校验更新 (%d%%)…", @"Downloading from GitHub (%d%%)…"), percent];
+        return [NSString stringWithFormat:PadL(@"正在下载并校验更新包 (%d%%)…", @"Downloading release (%d%%)…"), percent];
     }
-    if ([stage isEqualToString:@"extract"] || [stage isEqualToString:@"prelink"] || [stage isEqualToString:@"prelinking_kernel"]) {
+    if ([stage isEqualToString:@"esp"]) {
+        return PadL(@"正在定位启动分区…", @"Locating boot partition…");
+    }
+    if ([stage isEqualToString:@"kernelcache"]) {
+        return [NSString stringWithFormat:PadL(@"正在准备内核基础缓存 (%d%%)…", @"Preparing kernel cache (%d%%)…"), percent];
+    }
+    if ([stage isEqualToString:@"verify_boot"] || [stage isEqualToString:@"verify_kernel"] ||
+        [stage isEqualToString:@"verify_userland"] || [stage isEqualToString:@"extract"]) {
+        return [NSString stringWithFormat:PadL(@"正在校验并解压更新包 (%d%%)…", @"Verifying & unpacking (%d%%)…"), percent];
+    }
+    if ([stage isEqualToString:@"prelink"] || [stage isEqualToString:@"prelinking_kernel"]) {
         return [NSString stringWithFormat:PadL(@"正在本机预链接新版内核 (%d%%)…", @"Prelinking updated kernel (%d%%)…"), percent];
     }
-    if ([stage isEqualToString:@"commit"] || [stage isEqualToString:@"committing_esp"]) {
+    if ([stage isEqualToString:@"inherit"]) {
+        return PadL(@"正在继承本机硬件身份与固件…", @"Inheriting device identity & firmware…");
+    }
+    if ([stage isEqualToString:@"compose"]) {
+        return PadL(@"正在封装驱动与信任清单…", @"Packaging drivers & trust manifest…");
+    }
+    if ([stage isEqualToString:@"backup"] || [stage isEqualToString:@"switch"] ||
+        [stage isEqualToString:@"commit"] || [stage isEqualToString:@"committing_esp"]) {
         return [NSString stringWithFormat:PadL(@"正在备份旧版并写入启动分区 (%d%%)…", @"Backing up & writing boot files (%d%%)…"), percent];
     }
-    if (percent > 0) {
-        return [NSString stringWithFormat:PadL(@"正在从 GitHub 更新系统 (%d%%)…", @"Updating from GitHub (%d%%)…"), percent];
+    if ([stage isEqualToString:@"verify_commit"]) {
+        return PadL(@"正在回读校验新系统载荷…", @"Verifying committed system…");
     }
-    return PadL(@"正在从 GitHub 更新系统…", @"Updating from GitHub…");
+    if ([stage isEqualToString:@"done"] || [stage isEqualToString:@"complete"]) {
+        return PadL(@"新版本已写入并校验通过，重启后生效", @"Update verified. Restart to apply.");
+    }
+    if ([stage isEqualToString:@"cancelled"]) {
+        return PadL(@"更新已暂停，已下载进度已保存", @"Update paused. Progress saved.");
+    }
+    if ([stage isEqualToString:@"failed"]) {
+        return PadL(@"更新未能完成，可点击重试续传", @"Update stopped. Retry to resume.");
+    }
+    if (percent > 0) {
+        return [NSString stringWithFormat:PadL(@"正在更新系统 (%d%%)…", @"Updating system (%d%%)…"), percent];
+    }
+    return PadL(@"正在更新系统…", @"Updating system…");
 }
 
 static BOOL PadReadSysctlInt(const char *name, int *outVal) {
@@ -210,7 +243,7 @@ static NSString *PadBootdRequest(NSString *command, NSString **errorOut) {
         totalWritten += (size_t)written;
     }
 
-    char buf[512];
+    char buf[2048];
     size_t totalRead = 0;
     while (totalRead < sizeof(buf) - 1) {
         ssize_t n = read(fd, buf + totalRead, sizeof(buf) - 1 - totalRead);
@@ -646,11 +679,15 @@ static NSImage *PadCreateMenuBarIcon(void) {
     return image;
 }
 
-@interface PadCompanionController : NSObject <NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate, CaihongStatusPopoverDelegate>
+@interface PadCompanionController : NSObject <NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate, CaihongStatusPopoverDelegate, CaihongUpdateWindowDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *menu;
 @property (nonatomic, strong) NSPopover *popover;
 @property (nonatomic, strong) CaihongStatusPopoverController *popoverController;
+@property (nonatomic, strong) CaihongUpdateWindowController *updateWindowController;
+@property (nonatomic, strong) CaihongOtaSnapshot *otaSnapshot;
+@property (nonatomic, copy) NSString *otaPendingTag;
+@property (nonatomic, assign) BOOL otaPendingPrerelease;
 @property (nonatomic, strong) CaihongMetricsCollector *metricsCollector;
 @property (nonatomic, strong) CaihongMenuBarRenderer *barRenderer;
 @property (nonatomic, copy) NSString *currentNextTarget;
@@ -669,6 +706,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) int otaPercent;
 @property (nonatomic, copy) NSString *otaStage;
 @property (nonatomic, strong) NSTimer *otaPollTimer;
+@property (nonatomic, strong) dispatch_queue_t otaPollQueue;
+@property (nonatomic, assign) BOOL otaPollInFlight;
 @property (nonatomic, assign) PadUpdateState lastUpdateState;
 @property (nonatomic, copy) NSString *lastCheckedTag;
 @property (nonatomic, copy) NSString *lastCheckedUrl;
@@ -764,6 +803,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
     self.metricsCollector = [[CaihongMetricsCollector alloc] init];
     self.barRenderer = [[CaihongMenuBarRenderer alloc] init];
+    self.otaPollQueue = dispatch_queue_create("org.opd2404.companion.ota-poll", DISPATCH_QUEUE_SERIAL);
 
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton *btn = self.statusItem.button;
@@ -803,6 +843,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
     [self rebuildMenu];
+
+    /* 启动时主动探查后台是否已有进行中或刚完成的更新任务，恢复实时进度显示 */
+    [self pollOtaStatus];
 
     /* 开机静默检测一次 GitHub 最新版本，不弹窗打扰 */
     __weak typeof(self) weakSelf = self;
@@ -1009,6 +1052,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     ctrl.checkingUpdate = self.checkingUpdate;
     ctrl.updatingOnline = self.updatingOnline;
     ctrl.otaPercent = self.otaPercent;
+    ctrl.otaRunState = self.otaSnapshot ? (int)self.otaSnapshot.state : 0;
     ctrl.updateState = self.lastUpdateState;
     ctrl.expandDetails = self.expandDetails;
     ctrl.refreshIntervalSec = self.refreshIntervalSec;
@@ -1019,9 +1063,22 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)pushSnapshotToPopover {
     if (!self.popoverController) return;
     NSString *ver = PadCurrentProjectVersion();
-    NSString *stageText = self.updatingOnline
-        ? PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent)
-        : @"";
+    NSString *stageText = @"";
+    if (self.otaSnapshot && self.otaSnapshot.state != CaihongOtaIdle) {
+        if (self.otaSnapshot.message.length > 0 && self.otaSnapshot.state == CaihongOtaRunning && self.otaSnapshot.retry > 0) {
+            stageText = self.otaSnapshot.message;
+        } else if (self.otaSnapshot.state == CaihongOtaRunning && self.otaSnapshot.bps > 0) {
+            stageText = [NSString stringWithFormat:@"%@ · %@/s",
+                         PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent),
+                         CaihongFormatBytesMB(self.otaSnapshot.bps)];
+        } else {
+            stageText = self.otaSnapshot.message.length > 0
+                ? self.otaSnapshot.message
+                : PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent);
+        }
+    } else if (self.updatingOnline) {
+        stageText = PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent);
+    }
     BOOL pendingBoot = (self.currentNextTarget.length > 0 && ![self.currentNextTarget isEqualToString:@"none"]);
     [self.popoverController updateWithSnapshot:&_latestSnapshot
                                   controlState:[self currentPanelControlState]
@@ -1523,15 +1580,18 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [maintSub addItem:[self disabledInfoItem:remoteStatusLabel]];
     [maintSub addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *maintOnline = [[NSMenuItem alloc] initWithTitle:self.updatingOnline
-                                                                    ? PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent)
+    NSMenuItem *maintOnline = [[NSMenuItem alloc] initWithTitle:(self.updatingOnline || (self.otaSnapshot && self.otaSnapshot.state >= CaihongOtaRunning))
+                                                                    ? PadL(@"打开系统更新看板…", @"Open Update Progress Window…")
                                                                     : (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE && self.lastCheckedTag.length > 0
                                                                        ? [NSString stringWithFormat:PadL(@"立即从 GitHub 更新至 %@…", @"Update from GitHub to %@…"), self.lastCheckedTag]
                                                                        : PadL(@"从 GitHub 拉取并在线更新…", @"Update Directly from GitHub…"))
-                                                         action:self.updatingOnline ? nil : @selector(actionOnlineUpgradeNow:)
+                                                         action:(self.updatingOnline || (self.otaSnapshot && self.otaSnapshot.state >= CaihongOtaRunning))
+                                                                    ? @selector(actionShowUpdateWindow:)
+                                                                    : @selector(actionOnlineUpgradeNow:)
                                                   keyEquivalent:@""];
     maintOnline.target = self;
-    maintOnline.enabled = !self.updatingOnline && (access(PAD_UPDATE_BIN_PATH, X_OK) == 0);
+    maintOnline.enabled = (self.updatingOnline || (self.otaSnapshot && self.otaSnapshot.state >= CaihongOtaRunning))
+        || (access(PAD_UPDATE_BIN_PATH, X_OK) == 0);
     [maintSub addItem:maintOnline];
 
     NSMenuItem *maintCheck = [[NSMenuItem alloc] initWithTitle:self.checkingUpdate
@@ -2165,62 +2225,228 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
-- (void)pollOtaStatus {
-    NSString *err = nil;
-    NSString *reply = PadBootdRequest(@"ota-status", &err);
-    if (!reply) return;
-
-    NSString *state = @"idle";
-    NSString *stage = @"";
-    int percent = self.otaPercent;
-    int code = 0;
-    for (NSString *tok in [reply componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
-        if ([tok hasPrefix:@"state="]) state = [tok substringFromIndex:6];
-        else if ([tok hasPrefix:@"stage="]) stage = [tok substringFromIndex:6];
-        else if ([tok hasPrefix:@"percent="]) percent = [[tok substringFromIndex:8] intValue];
-        else if ([tok hasPrefix:@"code="]) code = [[tok substringFromIndex:5] intValue];
-    }
-
-    self.otaPercent = percent;
-    self.otaStage = stage;
-    if ([state isEqualToString:@"running"]) {
-        [self rebuildMenu];
-        return;
-    }
-
-    [self.otaPollTimer invalidate];
-    self.otaPollTimer = nil;
-    self.updatingOnline = NO;
-    [self rebuildMenu];
-
-    [NSApp activateIgnoringOtherApps:YES];
-    NSAlert *done = [[NSAlert alloc] init];
-    if ([state isEqualToString:@"done"] && code == 0) {
-        done.alertStyle = NSAlertStyleInformational;
-        done.messageText = PadL(@"GitHub 在线更新已完成", @"GitHub Update Complete");
-        done.informativeText = PadL(
-            @"新版本内核与驱动已写入启动分区，旧版本已自动备份至 EFI/PREV 回退槽。重启平板后即可生效。",
-            @"The updated kernel and drivers have been installed with EFI/PREV backup. Restart to apply.");
-        [done addButtonWithTitle:PadL(@"立即重启", @"Restart Now")];
-        [done addButtonWithTitle:PadL(@"稍后重启", @"Restart Later")];
-        if ([done runModal] == NSAlertFirstButtonReturn) {
-            NSString *reErr = nil;
-            PadBootdRequest(@"restart macos", &reErr);
-        }
-    } else {
-        done.alertStyle = NSAlertStyleWarning;
-        done.messageText = PadL(@"GitHub 在线更新未能完成", @"GitHub Update Failed");
-        done.informativeText = [NSString stringWithFormat:
-            PadL(@"更新在阶段“%@”中止（错误码 %d）。旧系统与个人数据未受影响，请检查网络连通性后重试。",
-                 @"Update stopped at stage '%@' (code %d). Your current system and data remain intact. Check network access and retry."),
-            stage.length > 0 ? stage : @"unknown", code];
-        [done addButtonWithTitle:PadL(@"好", @"OK")];
-        [done runModal];
+- (void)ensureUpdateWindowController {
+    if (!self.updateWindowController) {
+        self.updateWindowController = [[CaihongUpdateWindowController alloc] init];
+        self.updateWindowController.delegate = self;
     }
 }
 
+- (void)actionShowUpdateWindow:(id)sender {
+    (void)sender;
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    }
+    [self ensureUpdateWindowController];
+    if (!self.otaSnapshot) {
+        self.otaSnapshot = [[CaihongOtaSnapshot alloc] init];
+    }
+    [self.updateWindowController applySnapshot:self.otaSnapshot currentVersion:PadCurrentProjectVersion()];
+    [self.updateWindowController showAndFocus];
+}
+
+- (CaihongOtaSnapshot *)fetchOtaSnapshotFromDaemon {
+    NSString *err = nil;
+    NSString *detailReply = PadBootdRequest(@"ota-detail", &err);
+    if (detailReply && [detailReply hasPrefix:@"OK {"]) {
+        NSString *jsonStr = [detailReply substringFromIndex:3];
+        NSData *jsonData = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = jsonData ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil] : nil;
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *d = (NSDictionary *)parsed;
+            CaihongOtaSnapshot *snap = [[CaihongOtaSnapshot alloc] init];
+            NSString *st = [d[@"state"] isKindOfClass:[NSString class]] ? d[@"state"] : @"idle";
+            if ([st isEqualToString:@"running"]) snap.state = CaihongOtaRunning;
+            else if ([st isEqualToString:@"done"]) snap.state = CaihongOtaDone;
+            else if ([st isEqualToString:@"cancelled"]) snap.state = CaihongOtaCancelled;
+            else if ([st isEqualToString:@"error"]) snap.state = CaihongOtaError;
+            else snap.state = CaihongOtaIdle;
+            snap.percent = [d[@"percent"] respondsToSelector:@selector(intValue)] ? [d[@"percent"] intValue] : 0;
+            snap.exactPercent = [d[@"exact_percent"] respondsToSelector:@selector(intValue)] ? [d[@"exact_percent"] intValue] : snap.percent;
+            snap.code = [d[@"code"] respondsToSelector:@selector(intValue)] ? [d[@"code"] intValue] : 0;
+            snap.allowPrerelease = [d[@"allow_prerelease"] respondsToSelector:@selector(boolValue)] ? [d[@"allow_prerelease"] boolValue] : self.allowPrereleaseUpdates;
+            snap.stage = [d[@"stage"] isKindOfClass:[NSString class]] ? d[@"stage"] : @"";
+            snap.failedStage = [d[@"failed_stage"] isKindOfClass:[NSString class]] ? d[@"failed_stage"] : @"";
+            snap.version = [d[@"version"] isKindOfClass:[NSString class]] ? d[@"version"] : @"";
+            snap.currentFile = [d[@"file"] isKindOfClass:[NSString class]] ? d[@"file"] : @"";
+            snap.message = [d[@"msg"] isKindOfClass:[NSString class]] ? d[@"msg"] : @"";
+            snap.doneBytes = [d[@"done"] respondsToSelector:@selector(longLongValue)] ? [d[@"done"] longLongValue] : 0;
+            snap.totalBytes = [d[@"total"] respondsToSelector:@selector(longLongValue)] ? [d[@"total"] longLongValue] : 0;
+            snap.resumedBytes = [d[@"resumed"] respondsToSelector:@selector(longLongValue)] ? [d[@"resumed"] longLongValue] : 0;
+            snap.bps = [d[@"bps"] respondsToSelector:@selector(longLongValue)] ? [d[@"bps"] longLongValue] : 0;
+            snap.retry = [d[@"retry"] respondsToSelector:@selector(intValue)] ? [d[@"retry"] intValue] : 0;
+            snap.maxRetry = [d[@"max_retry"] respondsToSelector:@selector(intValue)] ? [d[@"max_retry"] intValue] : 0;
+            return snap;
+        }
+    }
+
+    /* 兼容旧版 boot-switch daemon 的纯文本 ota-status 响应 */
+    NSString *reply = PadBootdRequest(@"ota-status", &err);
+    if (!reply) return nil;
+    CaihongOtaSnapshot *snap = [[CaihongOtaSnapshot alloc] init];
+    NSString *st = @"idle";
+    for (NSString *tok in [reply componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+        if ([tok hasPrefix:@"state="]) st = [tok substringFromIndex:6];
+        else if ([tok hasPrefix:@"stage="]) snap.stage = [tok substringFromIndex:6];
+        else if ([tok hasPrefix:@"percent="]) snap.percent = [[tok substringFromIndex:8] intValue];
+        else if ([tok hasPrefix:@"code="]) snap.code = [[tok substringFromIndex:5] intValue];
+    }
+    snap.exactPercent = snap.percent;
+    snap.allowPrerelease = self.allowPrereleaseUpdates;
+    if ([st isEqualToString:@"running"]) snap.state = CaihongOtaRunning;
+    else if ([st isEqualToString:@"done"]) snap.state = CaihongOtaDone;
+    else if ([st isEqualToString:@"cancelled"]) snap.state = CaihongOtaCancelled;
+    else if ([st isEqualToString:@"error"]) snap.state = CaihongOtaError;
+    else snap.state = CaihongOtaIdle;
+    snap.message = PadLocalizedOtaStage(snap.stage ?: @"", snap.percent);
+    return snap;
+}
+
+- (void)startOtaPolling {
+    [self.otaPollTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.otaPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                        repeats:YES
+                                                          block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        [weakSelf pollOtaStatus];
+    }];
+}
+
+- (void)pollOtaStatus {
+    if (self.otaPollInFlight || !self.otaPollQueue) return;
+    self.otaPollInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.otaPollQueue, ^{
+        CaihongOtaSnapshot *snap = [weakSelf fetchOtaSnapshotFromDaemon];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.otaPollInFlight = NO;
+            if (!snap) {
+                if (strongSelf.updatingOnline && strongSelf.otaSnapshot) {
+                    strongSelf.otaSnapshot.bps = 0;
+                    strongSelf.otaSnapshot.message = PadL(@"正在等待后台更新服务响应…", @"Waiting for update service…");
+                    if (strongSelf.updateWindowController) {
+                        [strongSelf.updateWindowController applySnapshot:strongSelf.otaSnapshot currentVersion:PadCurrentProjectVersion()];
+                    }
+                    [strongSelf pushSnapshotToPopover];
+                }
+                return;
+            }
+
+            CaihongOtaRunState prevState = strongSelf.otaSnapshot ? strongSelf.otaSnapshot.state : CaihongOtaIdle;
+            strongSelf.otaSnapshot = snap;
+            strongSelf.otaPercent = snap.exactPercent > snap.percent ? snap.exactPercent : snap.percent;
+            strongSelf.otaStage = snap.stage ?: @"";
+            if (snap.version.length > 0 && !strongSelf.otaPendingTag) {
+                NSString *bare = [snap.version hasPrefix:@"v"] ? [snap.version substringFromIndex:1] : snap.version;
+                strongSelf.otaPendingTag = [@"v" stringByAppendingString:bare];
+            }
+            if (snap.state != CaihongOtaIdle && prevState == CaihongOtaIdle) {
+                strongSelf.otaPendingPrerelease = snap.allowPrerelease;
+            }
+
+            if (snap.state == CaihongOtaIdle) {
+                if (strongSelf.updatingOnline || prevState != CaihongOtaIdle) {
+                    strongSelf.updatingOnline = NO;
+                    [strongSelf.otaPollTimer invalidate];
+                    strongSelf.otaPollTimer = nil;
+                    [strongSelf rebuildMenu];
+                    [strongSelf pushSnapshotToPopover];
+                    if (strongSelf.updateWindowController) {
+                        [strongSelf.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
+                    }
+                }
+                return;
+            }
+
+            if (snap.state == CaihongOtaRunning) {
+                strongSelf.updatingOnline = YES;
+                if (!strongSelf.otaPollTimer) {
+                    [strongSelf startOtaPolling];
+                }
+                if (strongSelf.updateWindowController) {
+                    [strongSelf.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
+                }
+                [strongSelf pushSnapshotToPopover];
+                return;
+            }
+
+            /* 完成、取消或失败：停止高频轮询，并在独立更新看板中直接呈现结果与一键重启/重试按钮 */
+            [strongSelf.otaPollTimer invalidate];
+            strongSelf.otaPollTimer = nil;
+            strongSelf.updatingOnline = NO;
+            [strongSelf rebuildMenu];
+            [strongSelf pushSnapshotToPopover];
+
+            [strongSelf ensureUpdateWindowController];
+            [strongSelf.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
+            if (prevState == CaihongOtaRunning) {
+                [strongSelf.updateWindowController showAndFocus];
+            }
+        });
+    });
+}
+
+- (void)launchOnlineUpdateCommandWithTag:(NSString *)cleanTag allowPrerelease:(BOOL)allowPre {
+    NSString *normTag = nil;
+    if (cleanTag.length > 0) {
+        NSString *bare = [cleanTag hasPrefix:@"v"] ? [cleanTag substringFromIndex:1] : cleanTag;
+        normTag = [@"v" stringByAppendingString:bare];
+    }
+    /* 先保存待重试参数，即使本次启动请求短暂失败，重试按钮也能精准复用目标版本与渠道 */
+    self.otaPendingTag = normTag;
+    self.otaPendingPrerelease = allowPre;
+
+    NSString *cmd = normTag
+        ? [NSString stringWithFormat:@"ota-start %@", normTag]
+        : (allowPre ? @"ota-start --prerelease" : @"ota-start");
+    NSString *err = nil;
+    NSString *reply = PadBootdRequest(cmd, &err);
+    if (!reply) {
+        CaihongOtaSnapshot *failSnap = [[CaihongOtaSnapshot alloc] init];
+        failSnap.state = CaihongOtaError;
+        failSnap.allowPrerelease = allowPre;
+        failSnap.stage = @"failed";
+        failSnap.failedStage = @"starting";
+        failSnap.version = normTag ? [normTag substringFromIndex:1] : @"";
+        failSnap.message = err ?: PadL(@"后台引导服务未就绪，请稍后重试。", @"Boot switch service is not ready.");
+        self.otaSnapshot = failSnap;
+        self.updatingOnline = NO;
+        [self ensureUpdateWindowController];
+        [self.updateWindowController applySnapshot:failSnap currentVersion:PadCurrentProjectVersion()];
+        [self.updateWindowController showAndFocus];
+        return;
+    }
+
+    self.updatingOnline = YES;
+    self.otaPercent = 0;
+    self.otaStage = @"starting";
+
+    CaihongOtaSnapshot *initSnap = [[CaihongOtaSnapshot alloc] init];
+    initSnap.state = CaihongOtaRunning;
+    initSnap.allowPrerelease = allowPre;
+    initSnap.stage = @"starting";
+    initSnap.version = normTag ? [normTag substringFromIndex:1] : @"";
+    initSnap.message = PadL(@"正在准备本机更新环境…", @"Preparing update runtime…");
+    self.otaSnapshot = initSnap;
+
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    }
+    [self ensureUpdateWindowController];
+    [self.updateWindowController applySnapshot:initSnap currentVersion:PadCurrentProjectVersion()];
+    [self.updateWindowController showAndFocus];
+    [self rebuildMenu];
+    [self startOtaPolling];
+}
+
 - (void)runOnlineUpdateWithTag:(NSString *)tag {
-    if (self.updatingOnline) return;
+    if (self.updatingOnline) {
+        [self actionShowUpdateWindow:nil];
+        return;
+    }
     if (access(PAD_UPDATE_BIN_PATH, X_OK) != 0) {
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
@@ -2254,43 +2480,41 @@ static NSImage *PadCreateMenuBarIcon(void) {
            ? PadL(@"从 GitHub 预览版渠道拉取并在线更新系统？", @"Update from GitHub Pre-release Channel?")
            : PadL(@"从 GitHub 拉取并在线更新系统？", @"Update Directly from GitHub?"));
     confirm.informativeText = PadL(
-        @"全程在平板 macOS 本机完成，无需退回 Android，也无需连接另一台电脑。系统会自动从 GitHub 下载并校验新版驱动与内核，完整保留所有个人数据，并将旧版引导备份至 EFI/PREV 回退槽。\n\n首次更新会自动准备官方签名运行环境，整个过程约需 1~3 分钟。",
-        @"Runs directly on this tablet in macOS—no Android reboot or second computer needed. Downloads and verifies the latest GitHub Release, preserves all personal data, and backs up the current boot slot to EFI/PREV.\n\nTypically takes 1-3 minutes.");
+        @"更新将在本机直接完成并打开可视化进度看板，完整保留个人数据，旧版引导自动备份至回退槽。若网络波动会自动重试并从断点续传。\n\n通常约需 1~3 分钟。",
+        @"Runs directly on this tablet with a live progress dashboard. Personal data is preserved and previous boot files are backed up. Network drops auto-retry and resume.\n\nTypically takes 1-3 minutes.");
     [confirm addButtonWithTitle:PadL(@"开始更新", @"Start Update")];
     [confirm addButtonWithTitle:PadL(@"取消", @"Cancel")];
     if ([confirm runModal] != NSAlertFirstButtonReturn) {
         return;
     }
 
-    NSString *cmd = cleanTag
-        ? [NSString stringWithFormat:@"ota-start %@", cleanTag]
-        : (self.allowPrereleaseUpdates ? @"ota-start --prerelease" : @"ota-start");
+    [self launchOnlineUpdateCommandWithTag:cleanTag allowPrerelease:self.allowPrereleaseUpdates];
+}
+
+#pragma mark - CaihongUpdateWindowDelegate
+
+- (void)updateWindowRequestCancel {
     NSString *err = nil;
-    NSString *reply = PadBootdRequest(cmd, &err);
-    if (!reply) {
-        [NSApp activateIgnoringOtherApps:YES];
-        NSAlert *fail = [[NSAlert alloc] init];
-        fail.alertStyle = NSAlertStyleWarning;
-        fail.messageText = PadL(@"无法启动 GitHub 在线更新", @"Unable to Start GitHub Update");
-        fail.informativeText = err ?: PadL(@"后台引导服务未就绪，请稍后重试。", @"Boot switch service is not ready.");
-        [fail addButtonWithTitle:PadL(@"好", @"OK")];
-        [fail runModal];
-        return;
+    PadBootdRequest(@"ota-cancel", &err);
+    if (self.otaSnapshot && self.otaSnapshot.state == CaihongOtaRunning) {
+        self.otaSnapshot.message = PadL(@"正在暂停并保存已下载进度…", @"Pausing and saving progress…");
+        [self.updateWindowController applySnapshot:self.otaSnapshot currentVersion:PadCurrentProjectVersion()];
     }
+}
 
-    self.updatingOnline = YES;
-    self.otaPercent = 0;
-    self.otaStage = @"starting";
-    [self rebuildMenu];
+- (void)updateWindowRequestRetry {
+    NSString *tag = self.otaPendingTag;
+    BOOL allowPre = self.otaPendingPrerelease;
+    [self launchOnlineUpdateCommandWithTag:tag allowPrerelease:allowPre];
+}
 
-    [self.otaPollTimer invalidate];
-    __weak typeof(self) weakSelf = self;
-    self.otaPollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                        repeats:YES
-                                                          block:^(NSTimer * _Nonnull timer) {
-        (void)timer;
-        [weakSelf pollOtaStatus];
-    }];
+- (void)updateWindowRequestRestartNow {
+    NSString *reErr = nil;
+    PadBootdRequest(@"restart macos", &reErr);
+}
+
+- (void)updateWindowRequestHideToMenuBar {
+    [self pushSnapshotToPopover];
 }
 
 - (void)actionOnlineUpgradeNow:(id)sender {
@@ -2565,6 +2789,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)popoverToggleBetaChannel { [self actionToggleBetaChannel:nil]; }
 - (void)popoverCheckUpdatesNow { [self actionCheckUpdates:nil]; }
 - (void)popoverOnlineUpgradeNow { [self actionOnlineUpgradeNow:nil]; }
+- (void)popoverShowUpdateWindow { [self actionShowUpdateWindow:nil]; }
 - (void)popoverExportDiagnostics { [self actionExportDiagnostics:nil]; }
 - (void)popoverClearNextBootTarget { [self actionClearNext:nil]; }
 - (void)popoverRequestShutdown { [self actionShutdownPad:nil]; }

@@ -165,11 +165,10 @@ static int launchctl(const char *cmd, const char *arg1, const char *arg2, int *l
 {
     int output[2];
     if (legacy && pipe(output)) return -1;
-    void (*prev)(int) = signal(SIGCHLD, SIG_DFL);
+    /* run_daemon 已全局固定 SIGCHLD=SIG_DFL，此处禁止跨线程切换信号处置。 */
     pid_t pid = fork();
     if (pid < 0) {
         if (legacy) { close(output[0]); close(output[1]); }
-        signal(SIGCHLD, prev);
         return -1;
     }
     if (!pid) {
@@ -205,12 +204,8 @@ static int launchctl(const char *cmd, const char *arg1, const char *arg2, int *l
         }
     }
     while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            signal(SIGCHLD, prev);
-            return -1;
-        }
+        if (errno != EINTR) return -1;
     }
-    signal(SIGCHLD, prev);
     return (!failed && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
@@ -441,19 +436,136 @@ static void restart_helper(void)
 }
 
 static pthread_mutex_t g_ota_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_ota_state = 0; /* 0=idle, 1=running, 2=done, 3=error */
+static int g_ota_state = 0; /* 0=idle, 1=running, 2=done, 3=error, 4=cancelled */
 static int g_ota_percent = 0;
+static int g_ota_exact_percent = 0;
 static int g_ota_code = 0;
+static int g_ota_allow_pre = 0;
+static long long g_ota_done = 0;
+static long long g_ota_total = 0;
+static long long g_ota_resumed = 0;
+static long long g_ota_bps = 0;
+static int g_ota_retry = 0;
+static int g_ota_max_retry = 0;
 static char g_ota_stage[64] = "idle";
+static char g_ota_failed_stage[64] = {0};
 static char g_ota_version[48] = {0};
+static char g_ota_target_ver[48] = {0};
+static char g_ota_file[96] = {0};
+static char g_ota_msg[192] = {0};
+static int g_ota_cancel_req = 0;
+static pid_t g_ota_child_pid = -1;
+
+static void json_escape(const char *src, char *dst, size_t cap)
+{
+    size_t o = 0;
+    size_t i = 0;
+    while (src && src[i] && o + 2 < cap) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (o + 3 >= cap) break;
+            dst[o++] = '\\';
+            dst[o++] = (char)c;
+            ++i;
+        } else if (c < 32 || c == 127) {
+            dst[o++] = ' ';
+            ++i;
+        } else if (c < 0x80) {
+            dst[o++] = (char)c;
+            ++i;
+        } else {
+            /* 按完整 UTF-8 码点复制，拒绝截断或非法多字节序列以免破坏 JSON 解析 */
+            size_t seq = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+            bool valid = seq >= 2;
+            for (size_t k = 1; valid && k < seq; ++k) {
+                if (!src[i + k] || ((unsigned char)src[i + k] & 0xC0) != 0x80) valid = false;
+            }
+            if (!valid) {
+                ++i;
+                continue;
+            }
+            if (o + seq + 1 >= cap) break;
+            memcpy(dst + o, src + i, seq);
+            o += seq;
+            i += seq;
+        }
+    }
+    dst[o] = 0;
+}
 
 static void ota_progress_cb(void *ctx, int percent, const char *stage)
 {
     (void)ctx;
     pthread_mutex_lock(&g_ota_lock);
-    if (percent >= 0 && percent <= 100) g_ota_percent = percent;
+    if (percent >= 0 && percent <= 100) {
+        if (percent > g_ota_percent) g_ota_percent = percent;
+        if (percent > g_ota_exact_percent) g_ota_exact_percent = percent;
+    }
+    if (stage && *stage) {
+        if (strcmp(g_ota_stage, stage) != 0) {
+            strlcpy(g_ota_stage, stage, sizeof(g_ota_stage));
+            if (strcmp(stage, "download") != 0 && strcmp(stage, "python_download") != 0 && strcmp(stage, "kernelcache") != 0) {
+                g_ota_done = 0;
+                g_ota_total = 0;
+                g_ota_resumed = 0;
+                g_ota_bps = 0;
+                g_ota_retry = 0;
+                g_ota_file[0] = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_ota_lock);
+}
+
+static void ota_detail_cb(void *ctx, const PadGithubDetail *d)
+{
+    (void)ctx;
+    if (!d) return;
+    pthread_mutex_lock(&g_ota_lock);
+    if (d->phase[0]) {
+        if (strcmp(d->phase, "failed") != 0 && strcmp(d->phase, "cancelled") != 0 && strcmp(g_ota_stage, d->phase) != 0) {
+            strlcpy(g_ota_stage, d->phase, sizeof(g_ota_stage));
+            if (strcmp(d->phase, "download") != 0 && strcmp(d->phase, "python_download") != 0 && strcmp(d->phase, "kernelcache") != 0) {
+                if (d->done_bytes < 0) g_ota_done = 0;
+                if (d->total_bytes < 0) g_ota_total = 0;
+                if (d->resumed_bytes < 0) g_ota_resumed = 0;
+                g_ota_bps = 0;
+                g_ota_retry = 0;
+                if (!d->file[0]) g_ota_file[0] = 0;
+            }
+        } else if (strcmp(d->phase, "failed") == 0 || strcmp(d->phase, "cancelled") == 0) {
+            if (!g_ota_failed_stage[0]) strlcpy(g_ota_failed_stage, g_ota_stage, sizeof(g_ota_failed_stage));
+            strlcpy(g_ota_stage, d->phase, sizeof(g_ota_stage));
+        }
+    }
+    if (d->version[0]) strlcpy(g_ota_target_ver, d->version, sizeof(g_ota_target_ver));
+    if (d->file[0]) strlcpy(g_ota_file, d->file, sizeof(g_ota_file));
+    if (d->msg[0]) strlcpy(g_ota_msg, d->msg, sizeof(g_ota_msg));
+    if (d->done_bytes >= 0) g_ota_done = d->done_bytes;
+    if (d->total_bytes >= 0) g_ota_total = d->total_bytes;
+    if (d->resumed_bytes >= 0) g_ota_resumed = d->resumed_bytes;
+    if (d->bps >= 0) g_ota_bps = d->bps;
+    if (d->retry >= 0) g_ota_retry = d->retry;
+    if (d->max_retry >= 0) g_ota_max_retry = d->max_retry;
+    if (d->exact_percent >= 0 && d->exact_percent <= 100) {
+        if (d->exact_percent > g_ota_exact_percent) g_ota_exact_percent = d->exact_percent;
+        if (d->exact_percent > g_ota_percent) g_ota_percent = d->exact_percent;
+    }
+    pthread_mutex_unlock(&g_ota_lock);
+}
+
+static bool ota_commit_gate(void *ctx, const char *stage)
+{
+    (void)ctx;
+    pthread_mutex_lock(&g_ota_lock);
+    if (__atomic_load_n(&g_ota_cancel_req, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_ota_lock);
+        return false;
+    }
+    /* 与 ota-cancel 共享同一把互斥锁原子地进入提交阶段，彻底消除竞态。 */
     if (stage && *stage) strlcpy(g_ota_stage, stage, sizeof(g_ota_stage));
     pthread_mutex_unlock(&g_ota_lock);
+    return true;
 }
 
 typedef struct {
@@ -471,17 +583,57 @@ static void *ota_worker(void *arg)
         allow_prerelease = job->allow_prerelease;
         free(job);
     }
-    PadGithubStatus st = PadGithubRunUpdateForChannel(
-        ver[0] ? ver : NULL, allow_prerelease != 0, NULL, ota_progress_cb, NULL);
+    PadGhRunOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.progress = ota_progress_cb;
+    opts.detail = ota_detail_cb;
+    opts.commit_gate = ota_commit_gate;
+    opts.cancel_flag = &g_ota_cancel_req;
+    opts.active_pid = &g_ota_child_pid;
+    PadGithubStatus st = PadGithubRunUpdateForChannelEx(
+        ver[0] ? ver : NULL, allow_prerelease != 0, NULL, &opts);
     pthread_mutex_lock(&g_ota_lock);
+    __atomic_store_n(&g_ota_child_pid, -1, __ATOMIC_RELEASE);
     g_ota_code = (int)st;
     if (st == PadGhOK) {
         g_ota_state = 2;
         g_ota_percent = 100;
+        g_ota_exact_percent = 100;
+        g_ota_retry = 0;
+        g_ota_failed_stage[0] = 0;
         strlcpy(g_ota_stage, "done", sizeof(g_ota_stage));
+        strlcpy(g_ota_msg, "新版本已写入并校验通过，重启后生效", sizeof(g_ota_msg));
+    } else if (st == PadGhCancelled || __atomic_load_n(&g_ota_cancel_req, __ATOMIC_ACQUIRE)) {
+        g_ota_state = 4;
+        g_ota_code = (int)PadGhCancelled;
+        g_ota_bps = 0;
+        g_ota_retry = 0;
+        if (!g_ota_failed_stage[0]) strlcpy(g_ota_failed_stage, g_ota_stage, sizeof(g_ota_failed_stage));
+        if (strcmp(g_ota_failed_stage, "download") != 0 && strcmp(g_ota_failed_stage, "python_download") != 0 &&
+            strcmp(g_ota_failed_stage, "kernelcache") != 0) {
+            g_ota_done = 0; g_ota_total = 0; g_ota_resumed = 0;
+        }
+        strlcpy(g_ota_stage, "cancelled", sizeof(g_ota_stage));
+        strlcpy(g_ota_msg, "已取消更新，已下载进度已保存", sizeof(g_ota_msg));
     } else {
         g_ota_state = 3;
+        g_ota_bps = 0;
+        g_ota_retry = 0;
+        if (!g_ota_failed_stage[0]) strlcpy(g_ota_failed_stage, g_ota_stage, sizeof(g_ota_failed_stage));
+        if (strcmp(g_ota_failed_stage, "download") != 0 && strcmp(g_ota_failed_stage, "python_download") != 0 &&
+            strcmp(g_ota_failed_stage, "kernelcache") != 0) {
+            g_ota_done = 0; g_ota_total = 0; g_ota_resumed = 0;
+        }
         strlcpy(g_ota_stage, "failed", sizeof(g_ota_stage));
+        if (!g_ota_msg[0] || !strncmp(g_ota_msg, "正在", 6) || !strncmp(g_ota_msg, "网络波动", 12)) {
+            const char *fallback = "更新过程未能完成，请重试";
+            if (st == PadGhDownloadFailed) fallback = "网络连接中断，已下载进度已保存，可重试续传";
+            else if (st == PadGhDigestMismatch) fallback = "更新包完整性校验未通过，请重试";
+            else if (st == PadGhSignatureFailed) fallback = "运行环境签名校验未通过";
+            else if (st == PadGhCacheError) fallback = "更新缓存目录不可写";
+            else if (st == PadGhBusy) fallback = "已有更新任务正在进行中";
+            strlcpy(g_ota_msg, fallback, sizeof(g_ota_msg));
+        }
     }
     pthread_mutex_unlock(&g_ota_lock);
     return NULL;
@@ -499,9 +651,24 @@ static int start_ota_job(const char *version, int allow_prerelease)
     }
     g_ota_state = 1;
     g_ota_percent = 0;
+    g_ota_exact_percent = 0;
     g_ota_code = 0;
+    g_ota_allow_pre = (allow_prerelease || pre != NULL) ? 1 : 0;
+    g_ota_done = 0;
+    g_ota_total = 0;
+    g_ota_resumed = 0;
+    g_ota_bps = 0;
+    g_ota_retry = 0;
+    g_ota_max_retry = 0;
+    __atomic_store_n(&g_ota_cancel_req, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ota_child_pid, -1, __ATOMIC_RELEASE);
     strlcpy(g_ota_stage, "starting", sizeof(g_ota_stage));
+    g_ota_failed_stage[0] = 0;
+    const char *norm_ver = (version && *version == 'v') ? version + 1 : (version ? version : "");
     strlcpy(g_ota_version, version ? version : (allow_prerelease ? "--prerelease" : ""), sizeof(g_ota_version));
+    strlcpy(g_ota_target_ver, norm_ver, sizeof(g_ota_target_ver));
+    g_ota_file[0] = 0;
+    strlcpy(g_ota_msg, "正在准备更新环境", sizeof(g_ota_msg));
     pthread_mutex_unlock(&g_ota_lock);
 
     OtaJobArg *arg = (OtaJobArg *)calloc(1, sizeof(OtaJobArg));
@@ -509,19 +676,23 @@ static int start_ota_job(const char *version, int allow_prerelease)
         pthread_mutex_lock(&g_ota_lock);
         g_ota_state = 3;
         g_ota_code = (int)PadGhCacheError;
+        strlcpy(g_ota_failed_stage, "starting", sizeof(g_ota_failed_stage));
         strlcpy(g_ota_stage, "failed", sizeof(g_ota_stage));
+        strlcpy(g_ota_msg, "更新缓存目录不可写", sizeof(g_ota_msg));
         pthread_mutex_unlock(&g_ota_lock);
         return -3;
     }
     if (version && *version) strlcpy(arg->ver, version, sizeof(arg->ver));
-    arg->allow_prerelease = allow_prerelease ? 1 : 0;
+    arg->allow_prerelease = (allow_prerelease || pre != NULL) ? 1 : 0;
     pthread_t th;
     if (pthread_create(&th, NULL, ota_worker, arg) != 0) {
         free(arg);
         pthread_mutex_lock(&g_ota_lock);
         g_ota_state = 3;
         g_ota_code = (int)PadGhUpdateFailed;
+        strlcpy(g_ota_failed_stage, "starting", sizeof(g_ota_failed_stage));
         strlcpy(g_ota_stage, "failed", sizeof(g_ota_stage));
+        strlcpy(g_ota_msg, "更新过程未能完成，请重试", sizeof(g_ota_msg));
         pthread_mutex_unlock(&g_ota_lock);
         return -3;
     }
@@ -531,7 +702,7 @@ static int start_ota_job(const char *version, int allow_prerelease)
 
 static void serve_client(int fd)
 {
-    char line[96], reply[224];
+    char line[96], reply[2048];
     size_t used = 0;
     int restart = 0;
     const char *response = "ERR unauthorized\n";
@@ -566,13 +737,53 @@ static void serve_client(int fd)
         snprintf(reply, sizeof(reply), "OK next=%s %s\n", name, counters);
         response = reply;
     } else if (!strcmp(line, "ota-status")) {
-        static const char *const kStates[] = {"idle", "running", "done", "error"};
+        static const char *const kStates[] = {"idle", "running", "done", "error", "cancelled"};
         pthread_mutex_lock(&g_ota_lock);
-        int st = (g_ota_state >= 0 && g_ota_state <= 3) ? g_ota_state : 3;
+        int st = (g_ota_state >= 0 && g_ota_state <= 4) ? g_ota_state : 3;
         snprintf(reply, sizeof(reply), "OK state=%s percent=%d stage=%s code=%d\n",
                  kStates[st], g_ota_percent, g_ota_stage, g_ota_code);
         pthread_mutex_unlock(&g_ota_lock);
         response = reply;
+    } else if (!strcmp(line, "ota-detail")) {
+        static const char *const kStates[] = {"idle", "running", "done", "error", "cancelled"};
+        char esc_stage[128], esc_failed[128], esc_ver[96], esc_file[192], esc_msg[384];
+        pthread_mutex_lock(&g_ota_lock);
+        int st = (g_ota_state >= 0 && g_ota_state <= 4) ? g_ota_state : 3;
+        json_escape(g_ota_stage, esc_stage, sizeof(esc_stage));
+        json_escape(g_ota_failed_stage, esc_failed, sizeof(esc_failed));
+        json_escape(g_ota_target_ver, esc_ver, sizeof(esc_ver));
+        json_escape(g_ota_file, esc_file, sizeof(esc_file));
+        json_escape(g_ota_msg, esc_msg, sizeof(esc_msg));
+        int written = snprintf(reply, sizeof(reply),
+                 "OK {\"state\":\"%s\",\"percent\":%d,\"exact_percent\":%d,\"stage\":\"%s\",\"failed_stage\":\"%s\",\"code\":%d,"
+                 "\"version\":\"%s\",\"allow_prerelease\":%s,\"file\":\"%s\","
+                 "\"done\":%lld,\"total\":%lld,\"resumed\":%lld,\"bps\":%lld,"
+                 "\"retry\":%d,\"max_retry\":%d,\"msg\":\"%s\"}\n",
+                 kStates[st], g_ota_percent, g_ota_exact_percent, esc_stage, esc_failed, g_ota_code,
+                 esc_ver, g_ota_allow_pre ? "true" : "false", esc_file,
+                 g_ota_done, g_ota_total, g_ota_resumed, g_ota_bps,
+                 g_ota_retry, g_ota_max_retry, esc_msg);
+        pthread_mutex_unlock(&g_ota_lock);
+        if (written > 0 && (size_t)written < sizeof(reply)) response = reply;
+        else response = "ERR ota-detail\n";
+    } else if (!strcmp(line, "ota-cancel")) {
+        pthread_mutex_lock(&g_ota_lock);
+        if (g_ota_state == 1) {
+            if (!strcmp(g_ota_stage, "backup") || !strcmp(g_ota_stage, "switch") ||
+                !strcmp(g_ota_stage, "verify_commit") || !strcmp(g_ota_stage, "complete")) {
+                pthread_mutex_unlock(&g_ota_lock);
+                response = "ERR committing\n";
+            } else {
+                /* 仅设置原子取消标志；由持有子进程的工作线程协作发送 SIGTERM，杜绝跨线程误杀复用 PID。 */
+                __atomic_store_n(&g_ota_cancel_req, 1, __ATOMIC_RELEASE);
+                strlcpy(g_ota_msg, "正在安全暂停并保存已下载进度", sizeof(g_ota_msg));
+                pthread_mutex_unlock(&g_ota_lock);
+                response = "OK\n";
+            }
+        } else {
+            pthread_mutex_unlock(&g_ota_lock);
+            response = "OK idle\n";
+        }
     } else if (!strcmp(line, "ota-start") || !strncmp(line, "ota-start ", 10)) {
         const char *arg = line[9] == ' ' ? line + 10 : NULL;
         int rc;
@@ -596,9 +807,17 @@ static void serve_client(int fd)
         restart = request;
     }
 send_reply:
-    if (!write_all(fd, response, strlen(response)) && restart && fork() == 0) {
-        close(fd);
-        restart_helper();
+    if (!write_all(fd, response, strlen(response)) && restart) {
+        pid_t mid = fork();
+        if (mid == 0) {
+            close(fd);
+            if (fork() == 0) restart_helper();
+            _exit(0);
+        }
+        if (mid > 0) {
+            int st = 0;
+            while (waitpid(mid, &st, 0) < 0 && errno == EINTR) {}
+        }
     }
 }
 
@@ -608,7 +827,7 @@ static int run_daemon(void)
     umask(0007);
     remove_legacy_companion();
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_len = sizeof(addr)};
     strlcpy(addr.sun_path, BOOT_SOCKET, sizeof(addr.sun_path));
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
