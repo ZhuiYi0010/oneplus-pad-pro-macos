@@ -20,13 +20,13 @@
 #include "PadMemoryTiers.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <mach/vm_param.h>
 #include <kern/thread_call.h>
 #include <string.h>
 
 extern "C" {
 boolean_t PE_parse_boot_argn(const char *, void *, int);
 vm_offset_t phystokv(uint64_t pa);
-extern uint64_t max_mem;
 extern volatile uint32_t native_adreno_io_coherent;
 extern volatile uint32_t native_adreno_owned_coherent;
 
