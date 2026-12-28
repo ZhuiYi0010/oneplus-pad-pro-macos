@@ -437,6 +437,7 @@ public:
                 actions.push_back(commitBackspace(false));
             } else if (hit->spec.role == KeyRole::Arrow) {
                 t.committed = true;
+                clearContextBuffer();
                 EngineAction a;
                 a.kind = EngineActionKind::EmitHidKey;
                 a.keyId = hit->spec.id;
@@ -603,7 +604,7 @@ public:
             const double heldSec = nowSec - t.downSec;
             const double drift = std::hypot(t.curPt.x - t.downPt.x, t.curPt.y - t.downPt.y);
 
-            // 1. 空格 220 ms 静止长按 -> 激活 2D 光标触控板
+            // 1. 空格 220 ms 静止长按 -> 激活 2D 光标触控板（立即清空旧词缓冲防止移光标后误删）
             if (!trackpadActive_ && !t.committed && t.cell.spec.role == KeyRole::Space &&
                 heldSec >= config.spaceTrackpadDelaySec && drift <= 16.0) {
                 trackpadActive_ = true;
@@ -612,6 +613,7 @@ public:
                 trackpadAccumX_ = 0.0;
                 trackpadAccumY_ = 0.0;
                 t.committed = true;
+                clearContextBuffer();
                 actions.push_back(EngineAction::make(EngineActionKind::CursorTrackpadBegan, t.cell.spec.id));
                 continue;
             }
@@ -712,6 +714,9 @@ public:
                         a.usage = c.spec.usage;
                         a.mods = static_cast<uint8_t>(modifiers.effectiveMask() | bit);
                         a.text = c.spec.label;
+                        if ((a.mods & (HidMod::kCmd | HidMod::kCtrl)) != 0) {
+                            clearContextBuffer();
+                        }
                         actions.push_back(a);
                         break;
                     }
@@ -827,11 +832,31 @@ private:
         return a;
     }
 
+    static bool isBufferInvalidatingUsage(uint8_t usage) {
+        switch (usage) {
+            case HidKey::kEscape:
+            case HidKey::kTab:
+            case HidKey::kHome:
+            case HidKey::kPageUp:
+            case HidKey::kForwardDelete:
+            case HidKey::kEnd:
+            case HidKey::kPageDown:
+            case HidKey::kRightArrow:
+            case HidKey::kLeftArrow:
+            case HidKey::kDownArrow:
+            case HidKey::kUpArrow:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     std::vector<EngineAction> commitCell(const KeyCell &cell, bool isFlick, double nowSec) {
         std::vector<EngineAction> actions;
         const auto &sp = cell.spec;
 
         if (sp.role == KeyRole::Globe) {
+            clearContextBuffer();
             actions.push_back(EngineAction::make(EngineActionKind::ToggleGlobe, sp.id));
             return actions;
         }
@@ -840,6 +865,7 @@ private:
             return actions;
         }
         if (sp.role == KeyRole::Tab) {
+            clearContextBuffer();
             actions.push_back(EngineAction::make(EngineActionKind::EmitHidKey, sp.id, HidKey::kTab, modifiers.effectiveMask()));
             consumeOneShotIfNeeded(actions);
             return actions;
@@ -857,6 +883,7 @@ private:
                     modifiers.setState(HidMod::kShift, ModifierState::OneShot);
                     actions.push_back(EngineAction::make(EngineActionKind::ModifiersChanged, "lshift", 0, modifiers.effectiveMask()));
                 }
+                trimBuffer();
             } else {
                 if (contextKind != InputContextKind::Password) typedBuffer_.push_back(' ');
                 lastSpaceSec_ = nowSec;
@@ -868,9 +895,9 @@ private:
                     sw.targetLayer = KeyLayer::Letters;
                     actions.push_back(sw);
                 }
+                trimBuffer();
+                consumeOneShotIfNeeded(actions);
             }
-            trimBuffer();
-            consumeOneShotIfNeeded(actions);
             return actions;
         }
         if (sp.role == KeyRole::Enter) {
@@ -926,8 +953,10 @@ private:
         a.kind = (sp.usage != 0) ? EngineActionKind::EmitHidKey : EngineActionKind::EmitUnicode;
         actions.push_back(a);
 
-        // 仅非 Cmd/Ctrl 快捷键时计入输入上下文缓冲
-        if ((effMods & (HidMod::kCmd | HidMod::kCtrl)) == 0 && contextKind != InputContextKind::Password) {
+        // 仅非 Cmd/Ctrl 快捷键且非导航定位键时计入输入上下文缓冲；否则立刻清空旧词缓冲防止跨位误删
+        if ((effMods & (HidMod::kCmd | HidMod::kCtrl)) != 0 || isBufferInvalidatingUsage(sp.usage)) {
+            clearContextBuffer();
+        } else if (contextKind != InputContextKind::Password) {
             typedBuffer_ += emittedText;
             trimBuffer();
             lastWasWordChar_ = sp.isLetter() ||

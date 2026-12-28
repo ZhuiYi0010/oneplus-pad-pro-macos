@@ -813,6 +813,67 @@ def perform_online_update(
             _unmount(mounted_dev)
 
 
+def migrate_esp_identity_if_needed(
+    *,
+    esp_dir: Path | None = None,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+) -> dict:
+    """幂等原子迁移当前 ESP 内的旧格式 ADT 至 10 位序列号 / 17 位 MLB / 64 KiB V3 NVRAM。"""
+    Path(cache_dir).resolve().mkdir(parents=True, exist_ok=True)
+    mounted_dev: str | None = None
+    mounted_by_us = False
+    if esp_dir is not None:
+        esp_root = Path(esp_dir).resolve()
+    else:
+        esp_root, mounted_dev, mounted_by_us = locate_macos_esp_mount()
+
+    try:
+        payloads = _payload_dir(esp_root / "EFI/UniXNU")
+        if payloads is None:
+            raise ValueError("当前启动分区缺少完整的 EFI/UniXNU 载荷目录")
+        adt_path = payloads / "kernel.macho.adt"
+        raw_adt = adt_path.read_bytes()
+        prev_nodes: dict = {}
+        if assemble._walk_adt(raw_adt, 0, (), prev_nodes)[0] != len(raw_adt) or ("chosen",) not in prev_nodes:
+            raise ValueError("当前启动分区 kernel.macho.adt 结构无效")
+        old_ecid = prev_nodes[("chosen",)][3].get("unique-chip-id")
+        if not old_ecid or old_ecid[1] != 8 or not any(raw_adt[old_ecid[0]:old_ecid[0] + 8]):
+            raise ValueError("当前启动分区 ADT 缺少有效的 unique-chip-id")
+        expected_ecid = raw_adt[old_ecid[0]:old_ecid[0] + 8]
+
+        candidate = bytearray(raw_adt)
+        assemble.apply_board_identity(candidate)
+        migrated_bytes = bytes(candidate)
+        if migrated_bytes == raw_adt:
+            return {"ok": True, "migrated": False, "esp_dir": str(esp_root)}
+
+        final_nodes: dict = {}
+        if assemble._walk_adt(migrated_bytes, 0, (), final_nodes)[0] != len(migrated_bytes):
+            raise ValueError("迁移后的 kernel.macho.adt 结构校验失败")
+        new_ecid = final_nodes.get(("chosen",), (0, 0, 0, {}))[3].get("unique-chip-id")
+        if not new_ecid or new_ecid[1] != 8 or migrated_bytes[new_ecid[0]:new_ecid[0] + 8] != expected_ecid:
+            raise ValueError("迁移后的 kernel.macho.adt 未保留本机 unique-chip-id")
+
+        tmp_adt = payloads / ".kernel.macho.adt.migrating"
+        try:
+            with tmp_adt.open("wb") as out:
+                out.write(migrated_bytes)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp_adt, adt_path)
+            if sys.platform == "darwin":
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(["/bin/sync"], check=False)
+        finally:
+            with suppress(OSError):
+                if tmp_adt.exists():
+                    tmp_adt.unlink()
+        return {"ok": True, "migrated": True, "esp_dir": str(esp_root)}
+    finally:
+        if mounted_by_us and mounted_dev:
+            _unmount(mounted_dev)
+
+
 def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None) -> int:
     ap = argparse.ArgumentParser(description="一加平板 Pro macOS 免退回 Android 在线无损升级工具")
     ap.add_argument("--version", help="目标版本号（省略则自动查询最新 GitHub Release）")
@@ -827,9 +888,20 @@ def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None) 
     ap.add_argument("--proxy", help="HTTP(S) 代理地址")
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="本地缓存目录")
     ap.add_argument("--dry-run", action="store_true", help="仅检查版本与启动分区，不写入")
+    ap.add_argument("--migrate-esp-identity", action="store_true",
+                    help="幂等检查并将旧格式 ESP ADT 原地原子迁移为新版身份与 64 KiB V3 NVRAM")
     ap.add_argument("--yes", action="store_true", help="跳过交互确认直接执行")
     ap.add_argument("--reboot", action="store_true", help="升级完成后自动重启进入新版本")
     args = ap.parse_args(argv)
+
+    if args.migrate_esp_identity:
+        try:
+            with work_lock(args.cache_dir):
+                migrate_esp_identity_if_needed(esp_dir=args.esp_dir, cache_dir=args.cache_dir)
+        except Exception as exc:
+            print(f"ESP 身份迁移失败: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     if not args.dry_run and not args.yes:
         ans = input("即将在线无损升级当前 macOS 驱动与内核（保留所有数据并备份旧版到 EFI/PREV），继续？[y/N]: ")

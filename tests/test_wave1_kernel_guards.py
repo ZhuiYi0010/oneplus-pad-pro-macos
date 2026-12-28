@@ -471,6 +471,87 @@ class BoardIdentityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unique-chip-id"):
                     macos_online_update.inherit_adt_from_previous(original, original)
 
+    def test_coreos_marker_whitelist_and_legacy_ota_transition_migration(self):
+        # 1) assemble._compose_components 精准放行 coreos/.opd2404-os-name (b"1\n")，拒绝篡改内容与其他 coreos/* 文件
+        from scripts import stage_pad_dualmode as stage
+
+        with tempfile.TemporaryDirectory() as work:
+            stage_dir = Path(work)
+            addon = stage_dir / "userland/addon"
+            vendor = stage_dir / "vendor/addon"
+            addon.mkdir(parents=True)
+            vendor.mkdir(parents=True)
+            (stage_dir / "userland/cdhashes.json").write_text("[]", encoding="utf-8")
+            (addon / "bin").mkdir()
+            (addon / "bin/dummy").write_bytes(b"ok")
+            marker = addon / stage.COREOS_MARKER
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b"1\n")
+            fake_tc = {k: stage_dir / f"{k}.tc" for k in assemble.TRUST}
+            for p in fake_tc.values():
+                p.write_bytes(b"")
+
+            with patch.object(assemble, "merge_compacted_trustcache", return_value=None):
+                assemble._compose_components(fake_tc, stage_dir, install_id=None)
+            parsed = macos_online_update.parse_ngpuadd2_entries(stage_dir / "addon.bin")
+            self.assertEqual(parsed[stage.COREOS_MARKER], (0o644, b"1\n"))
+
+            # 篡改标记内容必须拒绝
+            marker.write_bytes(b"bad\n")
+            with self.assertRaisesRegex(ValueError, "coreos"):
+                with patch.object(assemble, "merge_compacted_trustcache", return_value=None):
+                    assemble._compose_components(fake_tc, stage_dir, install_id=None)
+
+            # 任意其他 coreos/* 文件（例如伪造 SystemVersion.plist）必须拒绝
+            marker.write_bytes(b"1\n")
+            (addon / "coreos/SystemVersion.plist").write_bytes(b"<plist/>")
+            with self.assertRaisesRegex(ValueError, "coreos"):
+                with patch.object(assemble, "merge_compacted_trustcache", return_value=None):
+                    assemble._compose_components(fake_tc, stage_dir, install_id=None)
+
+        # 2) 模拟旧版 v0.6.63-beta.1 (ffb995b) 在线升级遗留的旧格式 ESP ADT：
+        #    首次启动由 boot-healthy 触发 pad-update --migrate-esp-identity 原子幂等迁移至新版身份与 64 KiB V3 NVRAM
+        ecid = bytes.fromhex("2233445566778899")
+        legacy_adt = bytearray(make_valid_adt_template(chip_id_bytes=ecid)[0])
+        assemble._set_adt_property(legacy_adt, (), "serial-number", b"OPD123456789\0")
+        assemble._set_adt_property(legacy_adt, ("chosen",), "nvram-proxy-data", bytes(32768))
+        assemble._set_adt_property(legacy_adt, ("chosen",), "opd2404-a750-gmu-fw", b"keep-fw")
+        with tempfile.TemporaryDirectory() as work:
+            esp = Path(work) / "esp"
+            payloads = esp / "EFI/UniXNU/Payloads"
+            payloads.mkdir(parents=True)
+            (payloads / "kernel.macho.adt").write_bytes(bytes(legacy_adt))
+            for sibling in ("kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
+                (payloads / sibling).write_bytes(b"stub")
+
+            first = macos_online_update.migrate_esp_identity_if_needed(esp_dir=esp, cache_dir=Path(work) / "cache")
+            self.assertTrue(first["ok"])
+            self.assertTrue(first["migrated"])
+            migrated_bytes = (payloads / "kernel.macho.adt").read_bytes()
+            self.assertIn(b"keep-fw", migrated_bytes)
+            serial, mlb, rom = self.read_identity(migrated_bytes, ecid)
+            self.assertEqual(len(serial), 10)
+            self.assertEqual(len(mlb), 17)
+            self.assertEqual(rom[0] & 3, 2)
+
+            # 第二次执行必须幂等零改写
+            second = macos_online_update.migrate_esp_identity_if_needed(esp_dir=esp, cache_dir=Path(work) / "cache")
+            self.assertTrue(second["ok"])
+            self.assertFalse(second["migrated"])
+            self.assertEqual((payloads / "kernel.macho.adt").read_bytes(), migrated_bytes)
+
+            # CLI 入口 --migrate-esp-identity 返回 0
+            rc = macos_online_update.main([
+                "--migrate-esp-identity",
+                "--esp-dir", str(esp),
+                "--cache-dir", str(Path(work) / "cache"),
+            ])
+            self.assertEqual(rc, 0)
+
+        healthy_plist = (ROOT / "userland/boot-switch/org.opd2404.boot-healthy.plist").read_text(encoding="utf-8")
+        self.assertIn("/private/var/ngpu/bin/pad-update --migrate-esp-identity", healthy_plist)
+        self.assertNotIn("/usr/local/bin", healthy_plist)
+
 
 if __name__ == "__main__":
     unittest.main()

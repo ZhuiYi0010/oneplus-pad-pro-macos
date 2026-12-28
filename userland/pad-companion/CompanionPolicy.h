@@ -22,6 +22,24 @@
 #define OPD2404_OSK_NOTIFY_NAME          "org.opd2404.osk.prefs"
 #define OPD2404_OSK_MODE_NOTIFY_NAME     "org.opd2404.osk.mode"
 
+/* 与 userland/osk/OskPolicy.h 中 PadOskPresentationCommand 数值严格保持一致 */
+enum PadCompanionOskPresentationCommand {
+    OPD2404_OSK_CMD_TOGGLE_PRESENTATION = 0,
+    OPD2404_OSK_CMD_DOCKED = 1,
+    OPD2404_OSK_CMD_FLOATING = 2,
+    OPD2404_OSK_CMD_TOGGLE_LAYOUT_STYLE = 3,
+    OPD2404_OSK_CMD_TOGGLE_VISIBILITY = 4
+};
+
+static inline uint64_t opd2404_osk_command_for_mode_key(const char *mode_key) {
+    if (!mode_key || !*mode_key) return OPD2404_OSK_CMD_DOCKED;
+    if (strcmp(mode_key, "floating") == 0) return OPD2404_OSK_CMD_FLOATING;
+    if (strcmp(mode_key, "layout") == 0) return OPD2404_OSK_CMD_TOGGLE_LAYOUT_STYLE;
+    if (strcmp(mode_key, "toggle") == 0) return OPD2404_OSK_CMD_TOGGLE_PRESENTATION;
+    /* "docked" 与 "portrait" 均切回停靠自适应态（竖屏自动底部全宽、横屏底部停靠） */
+    return OPD2404_OSK_CMD_DOCKED;
+}
+
 #define OPD2404_TORCH_BIN_PATH          "/private/var/ngpu/bin/pad-torch"
 #define OPD2404_SYSCTL_POGO_MAC_KEYS    "hw.opd2404_pogo_mac_mods"
 #define OPD2404_SYSCTL_PANEL_AUTO_MIN   "hw.opd2404_panel_auto_min_hz"

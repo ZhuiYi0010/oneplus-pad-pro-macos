@@ -583,11 +583,15 @@ static void PadSetAutoRotateMode(BOOL locked, int lockedDegrees) {
 
 static void PadPostOskLayoutMode(NSString *modeKey) {
     if (!modeKey.length) return;
-    [[NSDistributedNotificationCenter defaultCenter]
-        postNotificationName:@OPD2404_OSK_MODE_NOTIFY_NAME
-                      object:modeKey
-                    userInfo:@{ @"mode": modeKey }
-          deliverImmediately:YES];
+    uint64_t cmd = opd2404_osk_command_for_mode_key(modeKey.UTF8String);
+    int token = -1;
+    if (notify_register_check(OPD2404_OSK_MODE_NOTIFY_NAME, &token) == NOTIFY_STATUS_OK && token >= 0) {
+        notify_set_state(token, cmd);
+        notify_post(OPD2404_OSK_MODE_NOTIFY_NAME);
+        notify_cancel(token);
+    } else {
+        notify_post(OPD2404_OSK_MODE_NOTIFY_NAME);
+    }
 }
 
 /* 滚动事件发送者分类缓存（16 槽环形缓存，避免每次滚轮都遍历 IORegistry） */

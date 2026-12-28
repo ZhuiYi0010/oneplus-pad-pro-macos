@@ -188,7 +188,8 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 - (void)start {
     if (_started) return;
     _started = YES;
-    _secureActive = IsSecureEventInputEnabled() ? YES : NO;
+    _secureActive = NO;
+    [self syncSecureEventInputForceReopen:NO];
 
     __weak __typeof__(self) weakSelf = self;
     _secureTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -254,9 +255,14 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 - (void)notifyIMKActivatedTakesText:(BOOL)takesText caretRect:(NSRect)caretRect {
     [self cancelHideDebounce];
+    [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
     _imkEditable = takesText;
     if (!NSEqualRects(caretRect, NSZeroRect)) {
         _lastFocusedFrameInScreen = caretRect;
+    }
+    if ([self syncSecureEventInputForceReopen:NO]) {
+        [self probeFocusedElementAsyncForceReopen:NO];
+        return;
     }
     if (takesText) {
         _manuallyDismissed = NO;
@@ -278,10 +284,9 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 - (void)notifyIMKDeactivated {
     _imkEditable = NO;
-    // 结合 IsSecureEventInputEnabled 防止密码框误收起
-    if (IsSecureEventInputEnabled()) {
-        _secureActive = YES;
-        _currentContext = InputContextKind::Password;
+    [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
+    // 结合 IsSecureEventInputEnabled 防止密码框误收起，并统一通知键盘切换至密码保护态
+    if ([self syncSecureEventInputForceReopen:YES]) {
         return;
     }
     [self scheduleBlankHideDebounce];
@@ -298,28 +303,45 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 #pragma mark - SecureEventInput 与空白点击防抖 / 双击重唤起
 
-- (void)pollSecureEventInput {
+// 统一密码态切换入口：确保任意路径首次观测到 SecureEventInput 激活时都立即通知键盘清空候选与缓冲
+- (BOOL)syncSecureEventInputForceReopen:(BOOL)forceReopen {
     const BOOL nowSecure = IsSecureEventInputEnabled() ? YES : NO;
-    if (nowSecure == _secureActive) return;
-    _secureActive = nowSecure;
     if (nowSecure) {
-        [self cancelHideDebounce];
-        _manuallyDismissed = NO;
+        const BOOL needNotify = (!_secureActive || _currentContext != InputContextKind::Password);
+        _secureActive = YES;
         _currentContext = InputContextKind::Password;
-        [self.delegate focusMonitor:self
-                  didUpdateEditable:YES
-                            context:InputContextKind::Password
-                       focusedFrame:_lastFocusedFrameInScreen
-                        forceReopen:YES];
-    } else if (!_imkEditable && !_axEditable) {
-        [self scheduleBlankHideDebounce];
-    } else {
-        [self probeFocusedElementAsyncForceReopen:NO];
+        [self cancelHideDebounce];
+        if (needNotify) {
+            _manuallyDismissed = NO;
+            [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
+            [self.delegate focusMonitor:self
+                      didUpdateEditable:YES
+                                context:InputContextKind::Password
+                           focusedFrame:_lastFocusedFrameInScreen
+                            forceReopen:forceReopen];
+        }
+        return YES;
     }
+    if (_secureActive) {
+        _secureActive = NO;
+        [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
+        if (!_imkEditable && !_axEditable) {
+            [self scheduleBlankHideDebounce];
+        } else {
+            [self probeFocusedElementAsyncForceReopen:NO];
+        }
+    }
+    return NO;
+}
+
+- (void)pollSecureEventInput {
+    [self syncSecureEventInputForceReopen:YES];
 }
 
 - (void)handleExternalPointerDownAt:(NSPoint)loc now:(CFTimeInterval)now clickCount:(NSInteger)clickCount {
     if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
+    // 键盘区域外点击可能切换输入框或重定位光标/选区，立即失效历史 QuickType 词缓冲
+    [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
 
     const BOOL isDoubleTap = (clickCount >= 2) ||
                              ((now - _lastTapSec) <= kDoubleTapMaxGapSec &&
@@ -353,8 +375,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     _hideDebounceBlock = dispatch_block_create(static_cast<dispatch_block_flags_t>(0), ^{
         __strong __typeof__(weakSelf) strong = weakSelf;
         if (!strong) return;
-        if (IsSecureEventInputEnabled()) {
-            strong->_secureActive = YES;
+        if ([strong syncSecureEventInputForceReopen:YES]) {
             return;
         }
         if (!strong->_imkEditable && !strong->_axEditable) {
@@ -448,6 +469,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     const BOOL focusElementChanged = (snap.elementHash != 0 && snap.elementHash != _lastElementHash);
     if (focusElementChanged) {
         _lastElementHash = snap.elementHash;
+        [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
         if (snap.elementHash != _suppressedElementHash) {
             _manuallyDismissed = NO;
         }

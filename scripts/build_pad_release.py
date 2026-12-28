@@ -103,6 +103,11 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             continue
         if source.is_file():
             _copy(source, dest / "addon" / name)
+    # 预置固定 coreos 目录标记，确保旧版在线升级器首次升级即可激活系统名称只读视图。
+    coreos_marker_dest = dest / "addon" / stage.COREOS_MARKER
+    coreos_marker_dest.parent.mkdir(parents=True, exist_ok=True)
+    coreos_marker_dest.write_bytes(b"1\n")
+    coreos_marker_dest.chmod(0o644)
     # Account setup is scoped to the new Data volume's seeded user.
     # Do not carry forward the legacy all-users launch daemon from an old addon.
     (dest / "addon" / prebuilt.LEGACY_ACCOUNT_JOB).unlink(missing_ok=True)

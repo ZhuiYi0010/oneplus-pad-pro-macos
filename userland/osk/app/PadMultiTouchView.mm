@@ -761,11 +761,10 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
         const NSPoint p1 = [pair[1] locationInView:self];
         const CGFloat dist = std::hypot(p1.x - p0.x, p1.y - p0.y);
         if (!_pinching) {
-            if (dist >= 44.0) {
+            if (_pinchInitialDist < 44.0 && dist >= 44.0) {
                 _pinchInitialDist = dist;
                 _pinchLastScale = 1.0;
-                // 仅在位移张缩显著超过 26% 时正式接管双指捏合，避免正常双指高速连击误触发
-                // （因此首次记录基准，继续让后续 move 判定）
+                // 仅在双指开始时记录一次初始基准距，后续帧按真实伸缩比判定捏合/张开
             }
         }
         if (_pinchInitialDist >= 44.0) {
@@ -960,19 +959,26 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     [self cancelDismissLongPress];
     const pad::osk::Point p{pt.x, pt.y};
     const KeyCell *hit = KeyStrokeEngine::hitTest(p, _cells);
-    if (hit) [self highlightCell:*hit on:NO];
-    // 确保清除已离开键帽的高亮
-    for (const auto &c : _cells) {
-        const auto pressed = _engine.pressedKeyIds();
-        if (std::find(pressed.begin(), pressed.end(), c.spec.id) != pressed.end()) {
-            [self highlightCell:c on:NO];
-        }
-    }
+    const auto beforePressed = _engine.pressedKeyIds();
     [self.delegate multiTouchView:self didRequestCalloutText:nil isFlick:NO anchorInScreen:NSZeroRect];
 
     const BOOL suppressDismiss = _dismissMenuFired;
     _dismissMenuFired = NO;
     auto actions = _engine.touchUp(tid, p, now, _cells);
+    const auto afterPressed = _engine.pressedKeyIds();
+    auto stillPressed = [&](const std::string &keyId) {
+        return std::find(afterPressed.begin(), afterPressed.end(), keyId) != afterPressed.end();
+    };
+    if (hit && !stillPressed(hit->spec.id)) {
+        [self highlightCell:*hit on:NO];
+    }
+    // 仅对本次抬指后已不在按压集合中的键帽取消高亮，保护 6KRO 并发按住键的高亮状态
+    for (const auto &c : _cells) {
+        if (std::find(beforePressed.begin(), beforePressed.end(), c.spec.id) != beforePressed.end() &&
+            !stillPressed(c.spec.id)) {
+            [self highlightCell:c on:NO];
+        }
+    }
     if (suppressDismiss) {
         actions.erase(std::remove_if(actions.begin(), actions.end(), [](const EngineAction &a) {
             return a.kind == EngineActionKind::RequestDismiss;

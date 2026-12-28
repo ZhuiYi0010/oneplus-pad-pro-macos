@@ -297,6 +297,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
                 name:@OPD2404_ROTATED_DID_CHANGE_NOTIFY
               object:nil
   suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    [dnc addObserver:self selector:@selector(handleDistributedModeNotification:)
+                name:@OPD2404_OSK_MODE_NOTIFY
+              object:nil
+  suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
 
     __weak __typeof__(self) weakSelf = self;
     notify_register_dispatch(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY, &_toggleToken, dispatch_get_main_queue(), ^(int token) {
@@ -329,6 +333,26 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 #pragma mark - 外部通知与形态切换
+
+- (void)handleDistributedModeNotification:(NSNotification *)note {
+    NSString *modeKey = nil;
+    id raw = note.userInfo[@"mode"];
+    if ([raw isKindOfClass:[NSString class]]) {
+        modeKey = (NSString *)raw;
+    } else if ([note.object isKindOfClass:[NSString class]]) {
+        modeKey = (NSString *)note.object;
+    }
+    if (!modeKey.length) return;
+    if ([modeKey isEqualToString:@"floating"]) {
+        [self handleRemoteModeCommand:PAD_OSK_CMD_FLOATING];
+    } else if ([modeKey isEqualToString:@"docked"] || [modeKey isEqualToString:@"portrait"]) {
+        [self handleRemoteModeCommand:PAD_OSK_CMD_DOCKED];
+    } else if ([modeKey isEqualToString:@"layout"]) {
+        [self handleRemoteModeCommand:PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE];
+    } else if ([modeKey isEqualToString:@"toggle"]) {
+        [self handleRemoteModeCommand:PAD_OSK_CMD_TOGGLE_PRESENTATION];
+    }
+}
 
 - (void)handleRemoteModeCommand:(uint64_t)cmd {
     switch (cmd) {
@@ -395,8 +419,14 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)handleInputSourceChanged {
+    [self clearQuickTypeContext];
     [self syncAppearanceAndInputSource];
     [_focus refreshContextAsync];
+}
+
+- (void)clearQuickTypeContext {
+    [_keyView clearEngineBuffer];
+    [_topBar setQuickTypeCandidates:{}];
 }
 
 - (void)syncAppearanceAndInputSource {
@@ -601,6 +631,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     [_variantsPanel hide];
     [_modeMenu hide];
     [_keyView resetAllTouches];
+    [self clearQuickTypeContext];
     [_hid releaseAllKeys];
     if (!_shown) return;
     _shown = NO;
@@ -669,6 +700,11 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     return [_hid isChineseInputSourceActive];
 }
 
+- (void)focusMonitorDidDetectCursorOrFocusInvalidation:(PadFocusMonitor *)monitor {
+    (void)monitor;
+    [self clearQuickTypeContext];
+}
+
 - (void)focusMonitor:(PadFocusMonitor *)monitor
     didUpdateEditable:(BOOL)editable
               context:(InputContextKind)context
@@ -709,11 +745,13 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)topBarView:(PadTopBarView *)bar didTriggerComboMods:(uint8_t)mods usage:(uint8_t)usage {
     (void)bar;
+    [self clearQuickTypeContext];
     [_hid pulseKeyUsage:usage modifiers:mods];
 }
 
 - (void)topBarView:(PadTopBarView *)bar didInsertLiteralText:(NSString *)text {
     (void)bar;
+    [self clearQuickTypeContext];
     [_hid injectUnicodeText:text];
 }
 
@@ -781,6 +819,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
                 [_hid pulseKeyUsage:HidKey::kEnter modifiers:a.mods];
                 break;
             case EngineActionKind::EmitCursorStep: {
+                [self clearQuickTypeContext];
                 const uint8_t mods = a.shiftSelection ? HidMod::kShift : 0;
                 const int dx = a.cursorDx;
                 const int dy = a.cursorDy;
@@ -793,6 +832,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
                 break;
             }
             case EngineActionKind::ToggleGlobe:
+                [self clearQuickTypeContext];
                 [_hid cycleInputSource];
                 [self syncAppearanceAndInputSource];
                 break;
@@ -817,8 +857,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             case EngineActionKind::HideVariants:
                 [_variantsPanel hide];
                 break;
-            case EngineActionKind::SwitchLayer:
             case EngineActionKind::CursorTrackpadBegan:
+                [self clearQuickTypeContext];
+                break;
+            case EngineActionKind::SwitchLayer:
             case EngineActionKind::CursorTrackpadEnded:
                 break;
         }

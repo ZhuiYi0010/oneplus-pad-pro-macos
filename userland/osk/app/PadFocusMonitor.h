@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol PadFocusMonitorDelegate <NSObject>
 - (BOOL)focusMonitor:(PadFocusMonitor *)monitor pointIsInsideKeyboard:(NSPoint)screenPoint;
 - (BOOL)focusMonitorIsChineseInputActive:(PadFocusMonitor *)monitor;
+- (void)focusMonitorDidDetectCursorOrFocusInvalidation:(PadFocusMonitor *)monitor;
 - (void)focusMonitor:(PadFocusMonitor *)monitor
     didUpdateEditable:(BOOL)editable
               context:(pad::osk::InputContextKind)context

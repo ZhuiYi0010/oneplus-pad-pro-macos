@@ -395,6 +395,68 @@ static void test_quicktype_and_password_circuit_breaker() {
     assert(!QuickTypeEngine::shouldAutoCapitalize("", InputContextKind::Password));
     assert(QuickTypeEngine::shouldConvertDoubleSpaceToPeriod("hello ", 0.25, true, InputContextKind::Normal));
     assert(!QuickTypeEngine::shouldConvertDoubleSpaceToPeriod("hello ", 0.25, true, InputContextKind::Password));
+
+    // 5) 双空格转句号后不得立刻吞掉句首 Shift OneShot，下一字母自动大写（Gemini-R1-03）
+    const Rect keysRect{0, 0, 1500, 370};
+    const auto rows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Comfort, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto cells = LayoutBuilder::layoutKeyCells(rows, keysRect, false);
+    KeyStrokeEngine eng;
+    auto tapKey = [&](const std::string &id, double t) {
+        const KeyCell &c = findCell(cells, id);
+        Point p{c.hitRect.midX(), c.hitRect.midY()};
+        eng.touchDown(1, p, t, cells);
+        return eng.touchUp(1, p, t + 0.03, cells);
+    };
+    tapKey("h", 1.0);
+    tapKey("i", 1.1);
+    tapKey("space", 1.2);
+    auto periodActs = tapKey("space", 1.35);
+    bool gotPeriod = false;
+    for (const auto &a : periodActs) {
+        if (a.kind == EngineActionKind::EmitDoubleSpacePeriod) gotPeriod = true;
+    }
+    assert(gotPeriod);
+    assert((eng.modifiers.effectiveMask() & HidMod::kShift) != 0);
+    auto nextActs = tapKey("w", 1.5);
+    assert(!nextActs.empty() && nextActs[0].text == "W");
+
+    // 6) 2D 空格光标触控板 / 方向键 / Cmd 快捷键必须立即清空 QuickType 词缓冲防误删（Codex-R1-02）
+    const auto proRows = LayoutBuilder::buildMainRows(
+        PresentationMode::Docked, LandscapeStyle::Pro, KeyLayer::Letters, InputContextKind::Normal, false);
+    const auto proCells = LayoutBuilder::layoutKeyCells(proRows, keysRect, false);
+    auto tapProKey = [&](const std::string &id, double t) {
+        const KeyCell &c = findCell(proCells, id);
+        Point p{c.hitRect.midX(), c.hitRect.midY()};
+        eng.touchDown(1, p, t, proCells);
+        return eng.touchUp(1, p, t + 0.03, proCells);
+    };
+    eng.clearContextBuffer();
+    tapProKey("h", 2.0);
+    tapProKey("e", 2.1);
+    assert(eng.typedBuffer() == "he");
+    const KeyCell &sp = findCell(proCells, "space");
+    eng.touchDown(2, {sp.hitRect.midX(), sp.hitRect.midY()}, 2.2, proCells);
+    auto tpBegan = eng.tick(2.5);
+    assert(!tpBegan.empty() && tpBegan[0].kind == EngineActionKind::CursorTrackpadBegan);
+    assert(eng.typedBuffer().empty());
+    assert(QuickTypeEngine::trailingWordLength(eng.typedBuffer()) == 0);
+    eng.touchUp(2, {sp.hitRect.midX(), sp.hitRect.midY()}, 2.6, proCells);
+    tapProKey("l", 2.7);
+    assert(eng.typedBuffer() == "l");
+    tapProKey("arr_l", 2.8);
+    assert(eng.typedBuffer().empty());
+
+    // 7) 6KRO 并发按住两键仅抬起一键时，pressedKeyIds 仍保留另一键（Gemini-R1-04）
+    const KeyCell &keyT = findCell(cells, "t");
+    const KeyCell &keyH = findCell(cells, "h");
+    eng.touchDown(31, {keyT.hitRect.midX(), keyT.hitRect.midY()}, 3.0, cells);
+    eng.touchDown(32, {keyH.hitRect.midX(), keyH.hitRect.midY()}, 3.02, cells);
+    eng.touchUp(31, {keyT.hitRect.midX(), keyT.hitRect.midY()}, 3.08, cells);
+    const auto remaining = eng.pressedKeyIds();
+    assert(std::find(remaining.begin(), remaining.end(), "h") != remaining.end());
+    assert(std::find(remaining.begin(), remaining.end(), "t") == remaining.end());
+    eng.touchUp(32, {keyH.hitRect.midX(), keyH.hitRect.midY()}, 3.12, cells);
 }
 
 int main() {
@@ -465,6 +527,9 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "kMinHighlightDwellSec = 0.068",
             "didPinchScale:",
             "didDragFloatingDelta:",
+            "_pinchInitialDist < 44.0",
+            "beforePressed",
+            "afterPressed",
         ):
             self.assertIn(token, mt)
 
@@ -475,6 +540,8 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "IsSecureEventInputEnabled",
             "kBlankTapHideDebounceMs = 160",
             "org.opd2404.touchkeyboard.axfocus",
+            "syncSecureEventInputForceReopen:",
+            "focusMonitorDidDetectCursorOrFocusInvalidation:",
         ):
             self.assertIn(token, focus)
 
@@ -497,8 +564,53 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "OPD2404_ROTATED_DID_CHANGE_NOTIFY",
             "OPD2404_OSK_MODE_NOTIFY",
             "CADisplayLink",
+            "handleDistributedModeNotification:",
+            "focusMonitorDidDetectCursorOrFocusInvalidation:",
+            "clearQuickTypeContext",
         ):
             self.assertIn(token, main_mm)
+
+        companion_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        for token in (
+            "opd2404_osk_command_for_mode_key",
+            "notify_register_check(OPD2404_OSK_MODE_NOTIFY_NAME",
+            "notify_set_state(token, cmd)",
+            "notify_post(OPD2404_OSK_MODE_NOTIFY_NAME)",
+        ):
+            self.assertIn(token, companion_m)
+
+    @unittest.skipUnless(CXX, "PATH 中没有 C++17 编译器")
+    def test_companion_and_osk_ipc_mode_command_contract(self):
+        harness = r'''
+#include <cassert>
+#include <cstring>
+#include "userland/pad-companion/CompanionPolicy.h"
+#include "userland/osk/OskPolicy.h"
+
+int main() {
+    assert(std::strcmp(OPD2404_OSK_MODE_NOTIFY_NAME, OPD2404_OSK_MODE_NOTIFY) == 0);
+    assert(static_cast<uint64_t>(OPD2404_OSK_CMD_TOGGLE_PRESENTATION) == static_cast<uint64_t>(PAD_OSK_CMD_TOGGLE_PRESENTATION));
+    assert(static_cast<uint64_t>(OPD2404_OSK_CMD_DOCKED) == static_cast<uint64_t>(PAD_OSK_CMD_DOCKED));
+    assert(static_cast<uint64_t>(OPD2404_OSK_CMD_FLOATING) == static_cast<uint64_t>(PAD_OSK_CMD_FLOATING));
+    assert(static_cast<uint64_t>(OPD2404_OSK_CMD_TOGGLE_LAYOUT_STYLE) == static_cast<uint64_t>(PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE));
+    assert(static_cast<uint64_t>(OPD2404_OSK_CMD_TOGGLE_VISIBILITY) == static_cast<uint64_t>(PAD_OSK_CMD_TOGGLE_VISIBILITY));
+    assert(opd2404_osk_command_for_mode_key("docked") == PAD_OSK_CMD_DOCKED);
+    assert(opd2404_osk_command_for_mode_key("portrait") == PAD_OSK_CMD_DOCKED);
+    assert(opd2404_osk_command_for_mode_key("floating") == PAD_OSK_CMD_FLOATING);
+    assert(opd2404_osk_command_for_mode_key("layout") == PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE);
+    assert(opd2404_osk_command_for_mode_key("toggle") == PAD_OSK_CMD_TOGGLE_PRESENTATION);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "test_ipc.cpp"
+            exe = Path(tmp) / "test_ipc"
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

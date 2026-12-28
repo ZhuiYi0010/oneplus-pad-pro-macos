@@ -81,7 +81,11 @@ inline constexpr uint8_t kCapsLock = 0x39;
 
 inline constexpr uint8_t kF1 = 0x3A;
 inline constexpr uint8_t kF12 = 0x45;
+inline constexpr uint8_t kHome = 0x4A;
+inline constexpr uint8_t kPageUp = 0x4B;
 inline constexpr uint8_t kForwardDelete = 0x4C;
+inline constexpr uint8_t kEnd = 0x4D;
+inline constexpr uint8_t kPageDown = 0x4E;
 inline constexpr uint8_t kRightArrow = 0x4F;
 inline constexpr uint8_t kLeftArrow = 0x50;
 inline constexpr uint8_t kDownArrow = 0x51;

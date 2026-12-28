@@ -616,8 +616,11 @@ def _compose_components(inputs, stage, *, install_id=None):
     if not entries:
         raise ValueError("缺少插件目录")
     # NGPUADD2 只存放文件。仅建立 coreos 目录，启动时从只读系统卷复制真实版本信息。
-    if any(name.startswith("coreos/") for name in entries):
-        raise ValueError("coreos 视图必须由本机系统卷生成")
+    # 兼容预置固定目录标记文件（供旧版在线升级器首次升级携带），严格拒绝任何其他 coreos/* 条目。
+    for name in list(entries):
+        if name.startswith("coreos/"):
+            if name != COREOS_MARKER or entries[name].read_bytes() != b"1\n":
+                raise ValueError("coreos 视图必须由本机系统卷生成")
     coreos_marker = stage / "os-name-view"
     coreos_marker.write_bytes(b"1\n")
     entries[COREOS_MARKER] = coreos_marker

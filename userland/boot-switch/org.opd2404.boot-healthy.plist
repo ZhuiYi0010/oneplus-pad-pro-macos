@@ -24,6 +24,9 @@ while [ "$i" -lt 60 ]; do
                 r=0
                 while [ "$r" -lt 3 ]; do
                     if /private/var/ngpu/bin/boot-switch clear-attempts; then
+                        if [ -x /private/var/ngpu/bin/pad-update ]; then
+                            /private/var/ngpu/bin/pad-update --migrate-esp-identity &gt;/dev/null 2&gt;&amp;1 || true
+                        fi
                         exit 0
                     fi
                     /bin/sleep 2
