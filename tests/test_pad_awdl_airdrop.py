@@ -663,9 +663,10 @@ class PadAwdlTests(unittest.TestCase):
                                    cwd=tempfile.gettempdir(), stdout=subprocess.PIPE, check=True)
         main = source("patches/xnu/series").splitlines()
         edge = source("patches/xnu/edge-series").splitlines()
-        for name in ("opd2404-builtin-boot-args.patch", "opd2404-awdl-allow-wifip2pd.patch"):
-            self.assertEqual(main.count(name), 1)
-            self.assertNotIn(name, edge)
+        self.assertEqual(main.count("opd2404-awdl-allow-wifip2pd.patch"), 1)
+        self.assertNotIn("opd2404-awdl-allow-wifip2pd.patch", edge)
+        self.assertEqual(edge.count("opd2404-builtin-boot-args.patch"), 1)
+        self.assertNotIn("opd2404-builtin-boot-args.patch", main)
         gate = source("patches/" + PATCHES[-1])
         self.assertIn('opd2404_awdl_enabled == 1 && strcmp(path, "/usr/libexec/wifip2pd") == 0', gate)
         kernel = source("package/KernelSupport.c")
