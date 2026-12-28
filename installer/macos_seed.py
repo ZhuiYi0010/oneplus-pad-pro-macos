@@ -151,7 +151,9 @@ def normalize_settings(raw=None):
     password = settings["password"]
     if not isinstance(password, str) or not password or "\0" in password:
         raise ValueError("账户密码不能为空或含有空字符")
-    password.encode("utf-8")
+    # 与 loginwindow 及软件 AppleKeyStore 的 kMaxSecretBytes 保持一致。
+    if len(password.encode("utf-8")) > 1024:
+        raise ValueError("用户密码的 UTF-8 编码不能超过 1024 字节")
     # 触控向导的 JSON 用 0/1 表示开关。
     for key in ("auto_login", "accessibility_keyboard", "skip_setup"):
         value = settings[key]

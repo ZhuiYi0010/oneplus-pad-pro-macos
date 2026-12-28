@@ -15,7 +15,7 @@ from installer import assemble, device_firmware, prebuilt
 BOOT_TOML = (
     b'[boot]\ndefault = "xnu"\n[[entry]]\nid = "xnu"\ntype = "xnu"\n'
     b'args = "opd2404-a750-clock-observe=1 gpu-addon=1 '
-    b'offline-key-events=1 aks=1 aks-sls=3 acm_fastsim=1"\n'
+    b'offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 acm_fastsim=1"\n'
 )
 
 
@@ -260,7 +260,11 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
         adt.extend(pack_adt_prop(key, val))
         if key == "local-mac-address":
             offsets["bt_mac"].append(val_off)
-    adt.extend(struct.pack("<II", 3, 0))
+    defaults = {"no-effaceable-storage": 1, "offline-key-events": 1, "aks": 1,
+                "aks-sls": 3, "aks-data-identity": 1, "aks-keybag": 1}
+    adt.extend(struct.pack("<II", 3 + len(defaults), 0))
+    for key, value in defaults.items():
+        adt.extend(pack_adt_prop(key, struct.pack("<I", value)))
     adt.extend(pack_adt_prop("sleep-disabled", struct.pack("<I", 1)))
     adt.extend(pack_adt_prop("name", b"defaults\0"))
     adt.extend(pack_adt_prop("opd2404-wifi-pcie", struct.pack("<I", 4)))

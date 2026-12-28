@@ -163,7 +163,7 @@ class CoreAuditRegressionTests(unittest.TestCase):
             'type = "xnu"\n'
             'path = "Payloads/kernel.macho"\n'
             'args = "-v gpu-addon=1 opd2404-a750-clock-observe=1 '
-            'offline-key-events=1 aks=1 aks-sls=3 acm_fastsim=1"\n'
+            'offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 acm_fastsim=1"\n'
             '[[entry]]\n'
             'id = "android"\n'
             'title = "Android"\n'
@@ -199,7 +199,7 @@ class CoreAuditRegressionTests(unittest.TestCase):
             'path = "Payloads/kernel.macho"\n'
             'args = "-v cpus=8 armcpu-self-ipi=1 armcpu-spi-ipi=1 gpu-addon=1 '
             'opd2404-a750-clock-observe=1 opd2404-a750-client-vm=1 '
-            'offline-key-events=1 aks=1 aks-sls=3 acm_fastsim=1"\n'
+            'offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 acm_fastsim=1"\n'
         )
         self.assertEqual(prebuilt.audit_boot_config(valid_smp_toml), valid_smp_toml)
         with self.assertRaisesRegex(prebuilt.ComplianceError, "互斥"):

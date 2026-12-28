@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Mutually exclusive offline probes: unchanged target keystore loading, or
-// ephemeral notification-only service. Neither supplies keys or unlock state.
+// 本板使用每用户软件钥匙包。原生服务与板级服务不可同时注册。
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSKext.h>
@@ -135,11 +134,17 @@ int native_aks_ref_key_enabled(void) {
 int native_aks_keybag_enabled(void) {
     static int cached = -2;
     if (cached == -2) {
-        int mode = 0;
         unsigned value = 0;
-        if (PE_parse_boot_argn("aks-keybag", &value, sizeof(value)))
-            mode = (value != 0) ? 1 : 0;
-        cached = mode;
+        bool found = PE_parse_boot_argn("aks-keybag", &value, sizeof(value));
+#if !defined(NATIVE_AKS_HOST_TEST)
+        if (!found) found = PE_get_default("aks-keybag", &value, sizeof(value));
+#endif
+#if defined(OPD2404_PER_UID_KEYBAGS)
+        // 旧版引导没有此参数，但已经使用每用户钥匙包。
+        cached = (!found || value == 1) ? 1 : 0;
+#else
+        cached = found && value == 1 ? 1 : 0;
+#endif
     }
     return cached;
 }
@@ -154,6 +159,12 @@ int native_aks_passcode_reset(void) {
     }
     return cached;
 }
+#if defined(SHENG_HAVE_AKS_KEYBAG_FILE) || defined(SHENG_HAVE_AKS_IDENTITY_FILE)
+static bool keybag_data_ready(void) {
+    return &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
+           native_owner_data_stage >= 4 && native_owner_data_status == 0 && native_owner_data_device != NODEV;
+}
+#endif
 #ifdef SHENG_HAVE_AKS_KEYBAG_FILE
 static IOLock *volatile gKeybagLock = nullptr;
 static IOLock *volatile gKdfLock = nullptr;
@@ -188,10 +199,6 @@ static IOLock *kdf_lock_get(void) {
         }
     }
     return lk;
-}
-static bool keybag_data_ready(void) {
-    return &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
-           native_owner_data_stage >= 4 && native_owner_data_status == 0 && native_owner_data_device != NODEV;
 }
 void native_aks_keybag_lock(void) {
     if (IOLock *lk = keybag_lock_get()) IOLockLock(lk);
@@ -234,6 +241,8 @@ bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[409
     if (!keybag_data_ready() || !slotData || slotIndex > 1u) return false;
     return unixnu::aks_keybag_file::writeSlot(native_owner_data_device, slotIndex, slotData) == 0;
 }
+// 每用户钥匙包由 applekeystored 装入，不读取旧版双槽文件。
+#if !defined(OPD2404_PER_UID_KEYBAGS)
 static void native_aks_keybag_try_load(void) {
     static volatile uint32_t gKeybagLoaded = 0;
     if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) != 0) return;
@@ -258,6 +267,7 @@ static void native_aks_keybag_try_load(void) {
     }
     native_aks_keybag_free_scratch(buf, kDual);
 }
+#endif
 #endif
 static void aks_publish(void) {
     // Slot 0: counters; slot 1: selector:count tokens ('e' = the last answer was an error). Slots 2-3 belong to the Data store.
@@ -285,29 +295,45 @@ static void aks_publish(void) {
     for (; i < 47; ++i) boot_progress_ext[1][i] = ' ';
     boot_progress_ext[1][47] = 0;
 }
-// The identity that keys software wrapping. Optional persistent /private/var/.unixnu-aks-identity-v1 safeguard
-// (aks-data-identity=1 load read-only, =2 load-or-create on the verified Data device); otherwise /chosen/unique-chip-id.
+// 每用户钥匙包首次使用时固定身份来源，运行中不能因文件变化而切换设备身份。
 size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    if (!out || capacity < 8) return 0;
 #ifdef SHENG_HAVE_AKS_IDENTITY_FILE
     static uint8_t cachedFileId[unixnu::aks_identity::kIdentityBytes];
-    static bool cachedFileValid = false;
+    static int fileStatus = EAGAIN;
     unsigned fileMode = 0;
-    if (capacity >= unixnu::aks_identity::kIdentityBytes &&
-        PE_parse_boot_argn("aks-data-identity", &fileMode, sizeof(fileMode)) && fileMode >= 1u) {
-        if (!cachedFileValid && &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
-            native_owner_data_stage >= 4 && native_owner_data_status == 0 && native_owner_data_device != NODEV) {
-            uint8_t loaded[unixnu::aks_identity::kIdentityBytes] = {};
-            if (unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, fileMode >= 2u) == 0) {
-                memcpy(cachedFileId, loaded, sizeof(cachedFileId));
-                cachedFileValid = true;
+    if (!PE_parse_boot_argn("aks-data-identity", &fileMode, sizeof(fileMode)))
+        PE_get_default("aks-data-identity", &fileMode, sizeof(fileMode));
+    if (fileMode != 0) {
+        if (capacity < sizeof(cachedFileId) || fileMode > 2 || !keybag_data_ready()) return 0;
+#if defined(OPD2404_PER_UID_KEYBAGS)
+        // 本板只支持既有的只读身份。内核在启动用户空间前核实 APFS Data 卷的设备号。
+        if (fileMode != 1) return 0;
+        IOLock *lock = keybag_lock_get();
+        if (!lock) return 0;
+        IOLockLock(lock);
+#endif
+        if (fileStatus == EAGAIN) {
+            uint8_t loaded[sizeof(cachedFileId)] = {};
+            int err = unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, fileMode == 2);
+            if (!err) {
+                uint8_t nonzero = 0;
+                for (size_t i = 0; i < sizeof(loaded); ++i) nonzero |= loaded[i];
+                if (nonzero) memcpy(cachedFileId, loaded, sizeof(loaded));
+                else err = EINVAL;
             }
             volatile uint8_t *vp = loaded;
             for (size_t i = 0; i < sizeof(loaded); ++i) vp[i] = 0;
+            // 仅文件确实不存在时沿用原有 ECID。读取错误不允许换用另一把钥匙。
+            if (!err || err == ENOENT) fileStatus = err;
         }
-        if (cachedFileValid) {
-            memcpy(out, cachedFileId, sizeof(cachedFileId));
-            return sizeof(cachedFileId);
-        }
+        const int status = fileStatus;
+        if (status == 0) memcpy(out, cachedFileId, sizeof(cachedFileId));
+#if defined(OPD2404_PER_UID_KEYBAGS)
+        IOLockUnlock(lock);
+#endif
+        if (status == 0) return sizeof(cachedFileId);
+        if (status != ENOENT) return 0;
     }
 #endif
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -316,7 +342,9 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     if (id && id->getLength() >= 8 && id->getLength() <= capacity) {
         const uint8_t *bytes = static_cast<const uint8_t *>(id->getBytesNoCopy());
         bool nonzero = false;
-        for (unsigned i = 0; i < id->getLength(); ++i) { out[i] = bytes[i]; nonzero |= bytes[i] != 0; }
+        if (bytes) {
+            for (unsigned i = 0; i < id->getLength(); ++i) { out[i] = bytes[i]; nonzero |= bytes[i] != 0; }
+        }
         if (nonzero) n = id->getLength();
     }
     if (chosen) chosen->release();
@@ -324,8 +352,7 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
 }
 void native_aks_opened(void) {
     __atomic_add_fetch(&native_aks_opens, 1u, __ATOMIC_RELAXED);
-#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
-    // Safe outside KeybagLockGuard: loads /private/var/.unixnu-aks-keybag-v1 once Data is mounted.
+#if defined(SHENG_HAVE_AKS_KEYBAG_FILE) && !defined(OPD2404_PER_UID_KEYBAGS)
     native_aks_keybag_try_load();
 #endif
     aks_publish();
@@ -391,6 +418,9 @@ static void native_keyevents_probe(void) {
     OSSafeReleaseNULL(chosen);
     // A persistent Data store (no ephemeral-storage) still has no SEP: aks keeps the owned service for it.
     if ((ephemeral != 1 && !native_aks_state_enabled()) || original) return;
+#if defined(OPD2404_PER_UID_KEYBAGS)
+    if (!native_aks_keybag_enabled()) return;
+#endif
     const OSSymbol *name = OSSymbol::withCString("AppleKeyStore");
     bool absent = name && !OSMetaClass::getMetaClassWithName(name);
     OSSafeReleaseNULL(name);

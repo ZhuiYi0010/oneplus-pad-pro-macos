@@ -98,7 +98,8 @@ title = "UniXNU macOS OPD2404 (16 KiB bring-up)"
 # The 8 GiB compressor VA reservation leaves VA for KMEM ranges with the full DDR map;
 # kern.compressor_pool_multiplier=4 aligns uncompressed input-page capacity (~25.6 GiB)
 # with macOS desktop multitasking so swap activates instead of premature Jetsam kills.
-kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edge=1", "armcpu-diagnostics=1", "opd2404-page-diag=1", "timebase-hz=24000000", "vm_compression_limit=524288", "kern.compressor_pool_multiplier=4", "vm-swapin-io=1", "vmm-hide=corebrightnessd,Weather"]
+kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edge=1", "armcpu-diagnostics=1", "opd2404-page-diag=1", "timebase-hz=24000000", "vm_compression_limit=524288", "kern.compressor_pool_multiplier=4", "vm-swapin-io=1", "vmm-hide=corebrightnessd,Weather",
+    "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1", "acm_fastsim=1"]
 
 [payload.adt]
 chip_id = "6050"
@@ -130,6 +131,14 @@ artwork-display-gamut = "sRGB"
 # Keep system sleep opt-in until suspend and wake are qualified on this board.
 # Let XNU size its vnode cache from actual usable RAM.
 sleep-disabled = 1
+# 本板无硬件可擦除存储。未加密 APFS 的解锁记录使用软件路径。
+no-effaceable-storage = 1
+# 与正式入口同步。PE_get_default 从 /defaults 按四字节读取。
+offline-key-events = 1
+aks = 1
+aks-sls = 3
+aks-data-identity = 1
+aks-keybag = 1
 
 [payload.runtime]
 tool = "scripts/build_pad_boot_runtime.py"

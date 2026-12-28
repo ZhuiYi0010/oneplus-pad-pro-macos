@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.
 //
-// Software AppleKeyStore service adapted from UniXNU/AppleKeyStoreState (pins/keystore.lock.toml).
-// Provides the device/system keybag (handles 0 and -3) for bluetoothd link keys and one deterministic
-// software keybag per user UID (UID >= 500, handles -uid and session alias -2) for secd's Data Protection
-// Keychain and applekeystored's user.kb load/unlock lifecycle. All wrapping uses a software 8-byte truncated
-// SHA-256 MAC and SHA-256 counter-mode XOR stream keyed from /chosen/unique-chip-id (with UID and class
-// domain separation for user bags) — not hardware SEP protection and not RFC 3394 AES Key Wrap.
+// 本板的软件 AppleKeyStore 支持设备钥匙包（0、-3）和 UID >= 500 的独立用户钥匙包（-uid、-2）。
+// 使用经核验的只读 Data 身份或原有 /chosen/unique-chip-id，按 UID 和类别分离用户钥匙包。
+// 保留现有的截断 SHA-256 认证码及计数器模式封装格式，不提供硬件 SEP 保护。
 //
-// Every task may open the service: macOS's AppleSEPKeyStore refuses no task at open and checks entitlements
-// per selector. What needs no entitlement there needs none here: the lock-state queries (selectors 7, 17, 35,
-// allowed for every client in AppleSEPKeyStore's handle check).
-// The device keybag locks with the screen (DeviceLock): loginwindow skips the password on wake when a
-// password-less unlock succeeds. The configuration (30, 31) holds only the screen-lock grace period.
-// Software FileVault / SecureToken operations (selectors 74..78, 84, 85) wrap per-user verifiers and volume
-// access tokens using PBKDF2-HMAC-SHA512 and HMAC-SHA256 keyed from /chosen/unique-chip-id, gated on
-// com.apple.keystore.filevault; verified aks_fv_verify_user_opts calls carrying a 16-byte ACM handle
-// add context-scoped passphrase (type 1) and FileVault/SecureToken (type 10, BootPolicy) credentials to
-// AppleCredentialManager (performCommandV3, callerPid -2); device ownership queries return kIOReturnUnsupportedMode.
+// 服务允许客户端打开，逐项操作按权限表检查。7、17、35 号调用允许查询锁状态。
+// 设备锁跟随屏幕锁，30、31 号调用管理宽限期。34 号只返回暂存可用状态。
+// 软件 FileVault 和 SecureToken 操作（74 至 78、84、85）检查 com.apple.keystore.filevault。
+// 验证通过后才可按上下文向 AppleCredentialManager 提交凭据。设备所有权查询仍返回不支持。
 // Software reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc, P-256/P-384 and Kyber/ML-KEM via
 // com.apple.kec.corecrypto) are gated on kCapRefKey (access-keychain-keys or sik.access) and wrap private keys in
 // stateless HMAC-SHA256 blobs bound to InstallationSecret and to deviceKey or the caller's unlocked userClassKey; hardware
@@ -121,6 +112,7 @@ size_t cckem_privkey_nbytes_info(const struct cckem_info *info);
 
 extern "C" {
 extern uint64_t opd2404_aks_stats[6];
+size_t native_aks_device_id(uint8_t *out, size_t capacity);
 void native_aks_opened(void);
 void native_aks_call(uint32_t selector, int32_t result);
 }
@@ -137,6 +129,7 @@ constexpr uint32_t kSelInternalState = 142;
 constexpr uint32_t kSelSystemCapability = 150;
 constexpr uint32_t kSelRefKey = 43;
 constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelChangeSecret = 15, kSelLockDeviceNow = 32;
+constexpr uint32_t kSelStashCreate = 34;
 constexpr uint32_t kSelFvNewVek = 74, kSelFvVerify = 75, kSelFvNewKek = 76;
 constexpr uint32_t kSelFvRewrap = 77, kSelFvGetSize = 78, kSelFvSetProtection = 84, kSelFvGetBlobState = 85;
 
@@ -165,6 +158,8 @@ constexpr uint32_t kCapInfo = 1u << 8;          // keystore.info internal-state 
 constexpr uint32_t kCapBagUuid = 1u << 9;       // device keybag UUID query (selector 23)
 constexpr uint32_t kCapRefKey = 1u << 7;        // software EC/KEM reference keys (selector 43: oc/osgn/ock/okd/oke/odel/ovk/oskc)
 
+constexpr uint32_t kCapStash = 1u << 10;  // 仅供有双重授权的管理员查询暂存状态
+
 struct ClientRule {
     const char *entitlement;
     const char *requiredAlso;
@@ -192,6 +187,7 @@ constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
     {"com.apple.keystore.device", nullptr, false, kCapDevice},
+    {"com.apple.keystore.stash.access", "com.apple.keystore.device", true, kCapStash},
     {"com.apple.keystore.config.set", nullptr, false, kCapConfig},
     {"com.apple.keystore.filevault", nullptr, false, kCapFileVault},
     {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
@@ -249,32 +245,15 @@ bool isSystemBag(uint64_t raw)
     return normHandle(raw, h) && (h == 0 || h == -3);
 }
 
-size_t readUniqueChipId(uint8_t *out, size_t capacity)
-{
-    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-    OSData *data = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
-    size_t len = data ? data->getLength() : 0;
-    const uint8_t *bytes = len ? static_cast<const uint8_t *>(data->getBytesNoCopy()) : nullptr;
-    uint8_t nonZero = 0;
-    if (bytes && len >= kMinChipIdBytes && len <= capacity) {
-        for (size_t i = 0; i < len; ++i) {
-            out[i] = bytes[i];
-            nonZero |= bytes[i];
-        }
-    } else {
-        len = 0;
-    }
-    if (chosen)
-        chosen->release();
-    return nonZero ? len : 0;
-}
-
 bool deviceKey(uint8_t key[SHA256_DIGEST_LENGTH])
 {
     uint8_t id[32];
-    size_t n = readUniqueChipId(id, sizeof(id));
-    if (!n)
+    // 与探测层共用同一身份来源，保留原有的设备域和按用户分离的派生方式。
+    const size_t n = native_aks_device_id(id, sizeof(id));
+    if (n < kMinChipIdBytes || n > sizeof(id)) {
+        wipe(id, sizeof(id));
         return false;
+    }
     static const char kDomain[] = "UniXNU AppleKeyStore v1";
     SHA256_CTX ctx;
     SHA256_Init(&ctx);
@@ -2619,17 +2598,18 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         const uint64_t len = args->scalarInput[2];
         if (len > kMaxSecretBytes)
             return kIOReturnBadArgument;
-        uint8_t secret[kMaxSecretBytes];
-        if (len && copyin(static_cast<user_addr_t>(args->scalarInput[1]), secret, static_cast<size_t>(len)) != 0)
-            return kIOReturnBadArgument;
         uint32_t uid = 0;
         bool matched = false;
         if (len) {
+            // 复用有界的临时缓冲区，部分复制失败也会在析构时擦除。
+            FvDerBuf secret;
+            const IOReturn rc = secret.copyinFrom(args->scalarInput[1], len);
+            if (rc != kIOReturnSuccess)
+                return rc;
             ShadowHash hash;
             const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
-            matched = found && passwordMatches(secret, static_cast<size_t>(len), hash);
+            matched = found && passwordMatches(secret.data, secret.len, hash);
             wipe(&hash, sizeof(hash));
-            wipe(secret, static_cast<size_t>(len));
             if (!matched) {
                 IOLog("AppleKeyStore: device keybag unlock for uid %u refused: %s\n", uid,
                       found ? "the password does not match" : "no usable password record");
@@ -2656,27 +2636,45 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         const uint64_t oldLen = args->scalarInput[4], newLen = args->scalarInput[6];
         if (!oldLen || !newLen || oldLen > kMaxSecretBytes || newLen > kMaxSecretBytes)
             return kIOReturnBadArgument;
-        uint8_t oldSecret[kMaxSecretBytes], newSecret[kMaxSecretBytes];
-        IOReturn rc = kIOReturnBadArgument;
-        if (copyin(static_cast<user_addr_t>(args->scalarInput[3]), oldSecret, static_cast<size_t>(oldLen)) == 0 &&
-            copyin(static_cast<user_addr_t>(args->scalarInput[5]), newSecret, static_cast<size_t>(newLen)) == 0) {
-            uint32_t uid = 0;
-            ShadowHash hash;
-            const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
-            rc = found && (passwordMatches(newSecret, static_cast<size_t>(newLen), hash) ||
-                           passwordMatches(oldSecret, static_cast<size_t>(oldLen), hash))
-                     ? kIOReturnSuccess
-                     : kIOReturnNotPermitted;
-            wipe(&hash, sizeof(hash));
-            if (rc != kIOReturnSuccess)
-                IOLog("AppleKeyStore: device keybag password change for uid %u refused: %s\n", uid,
-                      found ? "neither password matches" : "no usable password record");
-        }
-        wipe(oldSecret, sizeof(oldSecret));
-        wipe(newSecret, sizeof(newSecret));
+        // 在读取目录记录和校验口令前，把两份有界输入放到堆上，避免消耗内核栈。
+        FvDerBuf oldSecret, newSecret;
+        IOReturn rc = oldSecret.copyinFrom(args->scalarInput[3], oldLen);
         if (rc == kIOReturnSuccess)
-            args->scalarOutput[0] = 0;
-        return rc;
+            rc = newSecret.copyinFrom(args->scalarInput[5], newLen);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        uint32_t uid = 0;
+        ShadowHash hash;
+        const bool found = deviceBagUser(args->scalarInput[0], uid) && readShadowHash(uid, hash);
+        // OpenDirectory 可能在调用前或调用后替换记录，校验必须命中同一 UID 的当前记录。
+        const bool matched = found && (passwordMatches(newSecret.data, newSecret.len, hash) ||
+                                       passwordMatches(oldSecret.data, oldSecret.len, hash));
+        wipe(&hash, sizeof(hash));
+        if (!matched)
+            return kIOReturnNotPermitted;
+        args->scalarOutput[0] = 0;
+        return kIOReturnSuccess;
+    }
+
+    // 沿用本板 34 号调用的两入一出约定，只返回当前解锁状态，不保存口令或授权解锁。
+    IOReturn stashCreate(IOExternalMethodArguments *args) const
+    {
+        if (!hasCap(kCapStash))
+            return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 1 ||
+            !args->scalarOutput || args->structureInputSize || args->structureInputDescriptor)
+            return kIOReturnBadArgument;
+        const uint64_t handle = args->scalarInput[0];
+        bool available = true;
+        if (!isSystemBag(handle)) {
+            uint32_t uid = 0, session = 0;
+            if (!deviceBagUser(handle, uid) || !sessionUser(session) || session != uid ||
+                !fStore || !fStore->queryUser(uid, true, available))
+                return kAksNotFound;
+        }
+        const DeviceLock::State state = fDevice->state();
+        args->scalarOutput[0] = available && state.beenUnlocked && !state.locked && !state.locking ? 1 : 0;
+        return kIOReturnSuccess;
     }
 
     // Resolves a non-system user-bag handle into (uid, canonical handle, unlocked state).
@@ -3597,6 +3595,8 @@ public:
             return unlockDevice(args);
         case kSelChangeSecret:
             return changeDeviceSecret(args);
+        case kSelStashCreate:
+            return stashCreate(args);
         case kSelCreateBag: {
             if (!hasCap(kCapBags))
                 return kIOReturnNotPermitted;
@@ -3917,8 +3917,4 @@ OSDefineMetaClassAndStructors(AppleKeyStore, IOService)
 
 extern "C" IOService *native_keyevents_allocate(void) {
     return OSTypeAlloc(AppleKeyStore);
-}
-
-extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *, const uint8_t *) {
-    return 0;
 }

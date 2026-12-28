@@ -20,9 +20,11 @@ class Boot20RegressionTests(unittest.TestCase):
     def test_boot_config_requires_aks_and_acm_fastsim_args(self):
         base = BOOT_TOML.decode("utf-8")
         self.assertEqual(prebuilt.audit_boot_config(base), base)
-        for token in ("offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1"):
+        for token in ("offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1", "acm_fastsim=1"):
             with self.subTest(missing=token), self.assertRaises(prebuilt.ComplianceError):
                 prebuilt.audit_boot_config(base.replace(token, "").replace("  ", " "))
+            with self.subTest(duplicate=token), self.assertRaises(prebuilt.ComplianceError):
+                prebuilt.audit_boot_config(base.replace(token, f"{token} {token}"))
             key = token.split("=", 1)[0]
             with self.subTest(conflict=key), self.assertRaises(prebuilt.ComplianceError):
                 prebuilt.audit_boot_config(base.replace(token, f"{key}=0"))

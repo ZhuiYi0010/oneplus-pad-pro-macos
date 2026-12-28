@@ -1404,7 +1404,7 @@ def main():
             for hdr in ks_pkg.glob("*.h"):
                 (ks_dir / hdr.name).write_bytes(hdr.read_bytes())
             keystore_probe = namespace["OUT"] / "KeyStoreProbe.o"
-            namespace["compile_cpp"](ks_pkg / "PadKeyStoreProbe.cpp", keystore_probe, ("-I", str(ks_dir)))
+            namespace["compile_cpp"](ks_pkg / "PadKeyStoreProbe.cpp", keystore_probe, ("-I", str(ks_dir), "-DOPD2404_PER_UID_KEYBAGS=1"))
             standin_src = ks_pkg / "PadKeyStoreStandIn.cpp"
             ks_view = ks_dir / "NativeKeyStoreEvents.cpp"
             ks_view.write_bytes(standin_src.read_bytes())

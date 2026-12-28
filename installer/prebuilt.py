@@ -692,12 +692,19 @@ def require_board_userland(directory, *, require_audio_hal=False, require_video_
             raise ComplianceError(f"{spec.BUNDLE_REL} 的 CDHash 未收录在 cdhashes.json 中")
 
 
+_AKS_OPTIONS = {"offline-key-events": 1, "aks": 1, "aks-sls": 3, "aks-data-identity": 1, "aks-keybag": 1}
+_AKS_DEFAULTS = {"no-effaceable-storage": 1, **_AKS_OPTIONS}
+_AUTH_BOOT_OPTIONS = {**_AKS_OPTIONS, "acm_fastsim": 1}
+
+
 def audit_kernel_args(value):
     if isinstance(value, dict):
         for key, entry in value.items():
             if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
                 raise ComplianceError(f"正式启动配置禁止 {key}")
             if key == "kern.maxvnodes" or (key == "sleep-disabled" and entry != 1):
+                raise ComplianceError(f"正式启动配置冲突 {key}")
+            if key in _AKS_DEFAULTS and (type(entry) is not int or entry != _AKS_DEFAULTS[key]):
                 raise ComplianceError(f"正式启动配置冲突 {key}")
             audit_kernel_args(entry)
     elif isinstance(value, list):
@@ -712,8 +719,8 @@ def audit_kernel_args(value):
                 raise ComplianceError("正式启动参数禁止覆盖动态 vnode 缓存大小")
             expected = {"sleep-disabled": "1", "ethernet": "1", "opd2404-wifi-pcie": "4",
                         "opd2404-a750-clock-observe": "1", "gpu-addon": "1", "wifi-fw": "1",
-                        "offline-key-events": "1", "aks": "1", "aks-sls": "3", "acm_fastsim": "1"}
-            if key in expected and option != expected[key]:
+                        **_AKS_DEFAULTS, "acm_fastsim": 1}
+            if key in expected and option != str(expected[key]):
                 raise ComplianceError(f"正式启动参数冲突 {key}")
 
 
@@ -742,7 +749,8 @@ def audit_boot_config(text):
         tokens = args.split()
         if tokens.count("gpu-addon=1") != 1:
             raise ComplianceError("每个 XNU 入口必须且只能启用一次 gpu-addon=1")
-        for req_tok in ("offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1"):
+        for key, value in _AUTH_BOOT_OPTIONS.items():
+            req_tok = f"{key}={value}"
             if tokens.count(req_tok) != 1:
                 raise ComplianceError(f"正式引导入口必须且只能包含一次 {req_tok}")
         if tokens.count("wifi-fw=1") > 1:
@@ -794,6 +802,10 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
     off, size = defaults.get("sleep-disabled", (0, 0))
     if size != 4 or int.from_bytes(data[off:off + size], "little") != 1:
         raise ComplianceError("正式 ADT 必须保持 sleep-disabled=1")
+    for key, required in _AKS_DEFAULTS.items():
+        off, size = defaults.get(key, (0, 0))
+        if size != 4 or int.from_bytes(data[off:off + size], "little") != required:
+            raise ComplianceError(f"正式 ADT 需要 /defaults/{key}={required}（u32）")
     if "kern.maxvnodes" in defaults:
         raise ComplianceError("正式 ADT 禁止覆盖 XNU 动态 vnode 缓存大小")
     off, size = defaults.get("opd2404-wifi-pcie", (0, 0))
