@@ -2049,8 +2049,20 @@ void serveLoop(uint32_t ms)
                 gAudio.stopAsked = 0;
                 stopOutput();
             }
-            if ((want & ShengAudioInputRunning) && !gAudio.capturing) startInput();
-            if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
+            if (want & ShengAudioInputRunning) {
+                auto &micSt = gAudio.outSync[PadAudioClkMic];
+                const uint32_t micReqEp = __atomic_load_n(&micSt.reqEpoch, __ATOMIC_ACQUIRE);
+                if (!gAudio.capturing) {
+                    startInput();
+                } else if (micReqEp != micSt.activeEpoch) {
+                    resetOutStreamSync(PadAudioClkMic, true);
+                    if (gAudio.clk && gAudio.ctl) {
+                        gAudio.ctl->in_anchor_host = gAudio.clk[PadAudioClkMic].anchor_host;
+                    }
+                }
+            } else if (gAudio.capturing) {
+                stopInput();
+            }
             refreshDpAvailability();
             if (want & PadAudioDpRunning) {
                 gAudio.dpStopAsked = 0;

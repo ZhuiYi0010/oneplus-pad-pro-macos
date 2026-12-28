@@ -516,10 +516,9 @@ void worker(void *,wait_result_t) {
             }
             pump(nullptr);
             if (active) {
-                // 驱动 BLE lerdy/lesec、Multi-Adv/IRK/0x2005 串行化以及 500ms IBS 空闲状态机
-                if (vscShim.tick(nowMs)) {
-                    (void)clockControl(nullptr, false);
-                }
+                // 驱动 BLE lerdy/lesec、Multi-Adv/IRK/0x2005 串行化定时器；
+                // 串口硬件时钟门控由 qbt_core 单一持有（避免无信令关闭 GENI Master 时钟造成 TX 挂死）。
+                (void)vscShim.tick(nowMs);
             }
             vscShim.drainRx(deliverShimRx);
             if (active) {
@@ -540,9 +539,6 @@ void worker(void *,wait_result_t) {
                         continue;
                     }
                     if (action == 1) {
-                        // 内部 Multi-Adv/IRK/0x2005 正在执行扫描暂停序列时，延后主机控制命令防 0x0C 冲突；
-                        // ACL (0x02) 与 SCO (0x03) 音频数据流不阻塞，保持实时低延迟。
-                        if (vscShim.txBuf[0] == 0x01u && vscShim.hasDeferredInternalWork()) break;
                         if (qbt_transmit_capacity(controller) < vscShim.txHave) break;
                         int error = qbt_transmit(controller, vscShim.txBuf, vscShim.txHave);
                         if (error) { qbt_fail(controller, error); break; }
@@ -578,8 +574,11 @@ void worker(void *,wait_result_t) {
                 }
             } else {
                 deadline=qbt_deadline(controller);
-                if (active && vscShim.needsTick()) {
-                    const uint64_t tickLimit = now(nullptr) + 50000000ULL; /* 50 ms 协议与 IBS 节拍 */
+                if (active && vscShim.hasPartialFrame()) {
+                    const uint64_t partialLimit = now(nullptr) + 1000000ULL; /* 残帧 1ms 快速重调度 */
+                    if (deadline > partialLimit) deadline = partialLimit;
+                } else if (active && vscShim.needsTick()) {
+                    const uint64_t tickLimit = now(nullptr) + 50000000ULL; /* 50 ms 协议节拍 */
                     if (deadline > tickLimit) deadline = tickLimit;
                 }
                 if (active && __atomic_load_n(&opd2404_bt_tty_drain_waiters, __ATOMIC_ACQUIRE)) {

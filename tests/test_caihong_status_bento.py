@@ -70,6 +70,22 @@ int main(void) {
     PadPowerSummary psHold = opd2404_summarize_power(&batHold, &chgSvooc, &polHold);
     assert(psHold.bypass_active == true);
 
+    /* 普通充电无明确 AdapterRatedWatts 时不将实时 AdapterDetails.Watts 伪装为额定功率；
+     * 外接电源同时电池倒补电（BatteryPower < 0）时整机功耗累加补电功率。 */
+    PadBatteryMetrics batSupp = {60, true, false, false, 4100, -1000, 300};
+    PadChargerDetail chgPdLive;
+    memset(&chgPdLive, 0, sizeof(chgPdLive));
+    chgPdLive.valid = true;
+    chgPdLive.protocol = PAD_CHG_PROTO_PD_9V;
+    chgPdLive.usb_voltage_mv = 9000;
+    chgPdLive.usb_current_ma = 1000;
+    chgPdLive.adapter_watts = 9;
+    PadChargerTelemetryEx extSupp = {0, 0, 0, 9000, 0, -4000, true};
+    PadPowerSummary psSupp = opd2404_summarize_power_ex(&batSupp, &chgPdLive, &extSupp, NULL);
+    assert(psSupp.rated_watts == 0);
+    assert(psSupp.input_deci_w == 90);
+    assert(psSupp.load_deci_w == 130);
+
     /* 3. 内存汇总、压缩与压力分级 */
     uint64_t total12G = 12ULL * 1024ULL * 1024ULL * 1024ULL;
     PadMemoryMetrics mm = opd2404_compute_memory_metrics(

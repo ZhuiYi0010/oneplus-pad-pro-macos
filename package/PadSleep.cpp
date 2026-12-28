@@ -75,7 +75,9 @@ extern "C" void opd2404_internal_panel_sleep_request(bool sleep) __attribute__((
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" bool opd2404_dp_is_ready(void) __attribute__((weak_import));
 extern "C" bool opd2404_external_power_connected(void) __attribute__((weak_import));
+extern "C" bool opd2404_sleep_usbin_online_raw(int *outOnline) __attribute__((weak_import));
 extern "C" bool opd2404_usb_active(void) __attribute__((weak_import));
+extern "C" bool opd2404_usb_device_enumerated(void) __attribute__((weak_import));
 extern "C" int opd2404_usb_get_role(void) __attribute__((weak_import));
 extern "C" int opd2404_camera_set_torch(int pct) __attribute__((weak_import));
 static const char opd2404_sleep_abi[] __attribute__((used)) = "opd2404-wifi-v3-sleep";
@@ -199,6 +201,10 @@ inline uint32_t readHallRaw()
 
 inline bool readChargerOnline()
 {
+    int rawOnline = 0;
+    if (&opd2404_sleep_usbin_online_raw && opd2404_sleep_usbin_online_raw(&rawOnline)) {
+        return rawOnline != 0;
+    }
     if (&opd2404_external_power_connected) {
         return opd2404_external_power_connected();
     }
@@ -294,7 +300,7 @@ int sleepShouldWake(uint32_t intid)
             return gRtcArmed ? 0 : 1;
         }
         /* 空 USB-C 口双角色（DRP）翻转引起的无负载误唤醒过滤 */
-        const bool usbBusy = (&opd2404_usb_active != nullptr) && opd2404_usb_active();
+        const bool usbBusy = (&opd2404_usb_device_enumerated != nullptr) && opd2404_usb_device_enumerated();
         if (!chgNow && !usbBusy) {
             __atomic_fetch_add(&gSpuriousUsb, 1U, __ATOMIC_RELAXED);
         }

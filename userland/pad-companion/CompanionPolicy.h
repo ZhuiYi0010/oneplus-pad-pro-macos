@@ -1205,8 +1205,6 @@ static inline PadPowerSummary opd2404_summarize_power_ex(
 
     if (ext && ext->adapter_rated_watts > 0) {
         out.rated_watts = ext->adapter_rated_watts;
-    } else if (chg && chg->adapter_watts > 0) {
-        out.rated_watts = chg->adapter_watts;
     }
 
     bool ext_power = (bat && bat->external_power);
@@ -1247,7 +1245,13 @@ static inline PadPowerSummary opd2404_summarize_power_ex(
             if (is_charging && out.battery_deci_w > 0 && out.input_deci_w > out.battery_deci_w) {
                 out.load_deci_w = out.input_deci_w - out.battery_deci_w;
             } else if (!is_charging) {
-                out.load_deci_w = out.input_deci_w;
+                int supplement_dw = 0;
+                if (ext && ext->has_telemetry_dict && ext->telemetry_battery_mw < 0) {
+                    supplement_dw = opd2404_mw_to_deci_w(-ext->telemetry_battery_mw);
+                } else if (bat && bat->current_ma < 0 && out.battery_deci_w > 0) {
+                    supplement_dw = out.battery_deci_w;
+                }
+                out.load_deci_w = out.input_deci_w + (supplement_dw > 0 ? supplement_dw : 0);
             }
         }
     } else {

@@ -258,8 +258,11 @@ public:
         const uint32_t usbMa = pump ? chg.pumpIbusMa :
             (online && (valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0 ? uint32_t(v[UsbCurrent]/1000) : 0);
         const uint32_t inMw = pump ? chg.pumpPowerMw : uint32_t(uint64_t(usbMv)*usbMa/1000);
+        const int64_t battPowerMw = -int64_t(v[Voltage])*v[Current]/1000000000LL;
+        int64_t sysLoadMw = online ? (int64_t(inMw) - battPowerMw) : (-battPowerMw);
+        if (sysLoadMw < 0) sysLoadMw = 0;
         // mV, mA, mW. Battery power has the same charging-positive sign as Amperage.
-        if (OSDictionary *t = OSDictionary::withCapacity(4)) {
+        if (OSDictionary *t = OSDictionary::withCapacity(5)) {
             auto put = [&](const char *k, int64_t val) {
                 if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(val),64)) {
                     t->setObject(k,n);
@@ -269,7 +272,8 @@ public:
             put("SystemVoltageIn",usbMv);
             put("SystemCurrentIn",usbMa);
             put("SystemPowerIn",inMw);
-            put("BatteryPower",-int64_t(v[Voltage])*v[Current]/1000000000LL);
+            put("SystemLoad",sysLoadMw);
+            put("BatteryPower",battPowerMw);
             const OSSymbol *key = OSSymbol::withCString("PowerTelemetryData");
             if (key) { setPSProperty(key,t); key->release(); }
             t->release();
@@ -321,7 +325,13 @@ public:
                 putU32("Mode", chg.mode);
                 putU32("PumpVbusMV", pump ? chg.pumpVbusMv : 0u);
                 putU32("PumpIbusMA", pump ? chg.pumpIbusMa : 0u);
-                putU32("AdapterRatedWatts", online ? chg.adapterRatedWatts : 0u);
+                const uint32_t usbMaxMv = (valid & (1u << UsbVoltageMax)) && v[UsbVoltageMax] > 0 ? static_cast<uint32_t>(v[UsbVoltageMax] / 1000) : 0u;
+                const uint32_t usbMaxMa = (valid & (1u << UsbMax)) && v[UsbMax] > 0 ? static_cast<uint32_t>(v[UsbMax] / 1000) : 0u;
+                uint32_t ratedW = online ? chg.adapterRatedWatts : 0u;
+                if (online && ratedW == 0u && usbMaxMv > 0u && usbMaxMa > 0u) {
+                    ratedW = static_cast<uint32_t>((uint64_t(usbMaxMv) * usbMaxMa + 500000ULL) / 1000000ULL);
+                }
+                putU32("AdapterRatedWatts", ratedW);
                 putU32("HvStage", chg.hvStage);
                 putU32("ThermalSuspended", chg.thermalSuspended);
                 putU32("AdapterType", (valid & (1u << AdapterType)) ? static_cast<uint32_t>(v[AdapterType]) : 0u);

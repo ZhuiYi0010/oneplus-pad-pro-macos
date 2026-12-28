@@ -231,7 +231,7 @@ bool opd2404_svooc_update(const PadSvoocInputs *in,PadChargerState *out) {
 @CONTROL@
 int opd2404_charge_limit_pct=80;
 OPTIONAL bool qcom_ucsi_connection(uint32_t *g,uint32_t *st) {*g=generation; *st=partner; return true;}
-OPTIONAL bool opd2404_usb_active() {return data;}
+OPTIONAL bool opd2404_usb_active() {return true;}
 OPTIONAL bool opd2404_usb_device_enumerated() {return data;}
 OPTIONAL bool opd2404_dp_is_active() {return dp;}
 OPTIONAL bool opd2404_sc8547_eval_policy(int,int,uint8_t,uint32_t,uint32_t) {return true;}
@@ -342,7 +342,7 @@ struct Sim {
 } gSc;
 @DRIVER@
 int opd2404_charge_limit_pct=80;
-bool opd2404_usb_active() {return data;}
+bool opd2404_usb_active() {return true;}
 bool opd2404_usb_device_enumerated() {return data;}
 bool opd2404_dp_is_active() {return false;}
 bool qcom_ucsi_power_source() {return false;}

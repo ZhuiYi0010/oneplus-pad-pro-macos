@@ -1326,7 +1326,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
            @"on": @(_ctrl.reverseMouse),
            @"en": @(YES),
            @"sel": @"onTileReverseMouse:" },
-        @{ @"title": [self L:@"触控板反" en:@"Trackpad"],
+        @{ @"title": [self L:@"触控反向" en:@"Trackpad"],
            @"sym": @"rectangle.and.hand.point.up.left",
            @"on": @(_ctrl.reverseTrackpad),
            @"en": @(YES),

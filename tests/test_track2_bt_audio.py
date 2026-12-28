@@ -126,6 +126,7 @@ class Track2BtAudioTests(unittest.TestCase):
         self.assertIn("qbt_boot(controller,3000000,address)", bt)
         self.assertIn("write(pins,17*4096+4,2);", bt)
         self.assertIn("vscShim.tick(nowMs)", bt)
+        self.assertNotIn("clockControl(nullptr, false)", bt)
         self.assertIn("vscShim.popInternalCmd(nowMs", bt)
         self.assertIn("sco_enh=%u sco_wbs=%u madv_tx=%u rlist_ok=%u ibs_slp=%u", bt)
 

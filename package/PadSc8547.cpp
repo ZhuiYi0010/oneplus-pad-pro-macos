@@ -298,7 +298,6 @@ bool portClear()
     uint32_t status = 0, generation = 0;
     return &qcom_ucsi_connection && qcom_ucsi_connection(&generation,&status) &&
         padWallSink(status) && generation == gSc.generation &&
-        &opd2404_usb_active && !opd2404_usb_active() &&
         &opd2404_usb_device_enumerated && !opd2404_usb_device_enumerated() &&
         &opd2404_dp_is_active && !opd2404_dp_is_active() &&
         &qcom_ucsi_power_source && !qcom_ucsi_power_source();

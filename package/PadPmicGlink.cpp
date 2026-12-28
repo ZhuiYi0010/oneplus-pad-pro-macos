@@ -310,7 +310,6 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         (!s->pumpAttempt || s->pumpGeneration == generation);
     const bool wall = online && valid(AdapterType) && valid(AdapterSubtype) &&
         padWallPort(v[AdapterType],v[AdapterSubtype],sink,
-                    !&opd2404_usb_active || opd2404_usb_active() ||
                     !&opd2404_usb_device_enumerated || opd2404_usb_device_enumerated(),
                     !&opd2404_dp_is_active || opd2404_dp_is_active(),source || s->otgOnline);
     const bool fresh = valid(Capacity) && v[Capacity] >= 0 && v[Capacity] < 10000 &&

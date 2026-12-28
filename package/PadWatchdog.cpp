@@ -200,6 +200,7 @@ struct SleepWindow {
 };
 SleepWindow rtcObs, rtcWrite;
 volatile uint32_t *rtcReadCh, *alarmReadCh, *alarmWriteCh;
+volatile uint32_t *usbinReadCh, *typecReadCh;
 bool alarmOwned;
 uint32_t alarmCtrl, alarmEnable, alarmTime, alarmAccess, alarmType, alarmHigh, alarmLow;
 constexpr unsigned kPicEnable = 0x100/4, kPicStatus = 0x104/4, kPicClear = 0x108/4;
@@ -246,7 +247,57 @@ extern "C" bool opd2404_sleep_rtc_init() {
             alarmWriteCh = rtcWrite.open(0x0c500000ULL + i*4096ULL,4096);
         }
     }
+    // 只读扫描 SID 7 (PM8550B) 最低充电外设 (TYPE=0x02)，定位 USBIN (+0x300/+0x600) 与 Type-C (+0x600/+0x900)
+    // 供深睡期间（GLINK 线程暂停时）通过只读 SPMI observer 直接检测真实插电事件。
+    uint32_t bestChgBase = 0xffffu;
+    uint32_t bestChgSubtype = 0u;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t map = core[0x800 + i];
+        const unsigned ppid = (map >> 8) & 0xfffu;
+        if (!map || (ppid >> 8) != 7u) continue;
+        const uint32_t base = (ppid & 0xffu) << 8;
+        if (base >= bestChgBase) continue;
+        uint32_t kind = 0;
+        if (rtcIo(obs + i * 8, 0x04, &kind, 2)) {
+            const uint8_t ptype = uint8_t(kind & 0xffu);
+            const uint8_t psub = uint8_t((kind >> 8) & 0xffu);
+            if (ptype == 0x02u && (psub == 0x7fu || psub == 0xa8u || psub == 0xbau || (psub >= 0xbau && psub <= 0xc4u))) {
+                bestChgBase = base;
+                bestChgSubtype = psub;
+            }
+        }
+    }
+    if (bestChgBase < 0xffffu) {
+        const uint32_t shift = (bestChgSubtype >= 0xbau && bestChgSubtype <= 0xc4u) ? 0x300u : 0u;
+        const unsigned usbinPpid = (7u << 8) | (((bestChgBase + shift + 0x300u) >> 8) & 0xffu);
+        const unsigned typecPpid = (7u << 8) | (((bestChgBase + shift + 0x600u) >> 8) & 0xffu);
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned ppid = (core[0x800 + i] >> 8) & 0xfffu;
+            if (ppid == usbinPpid) usbinReadCh = obs + i * 8;
+            if (ppid == typecPpid) typecReadCh = obs + i * 8;
+        }
+    }
     return rtcReadCh && alarmReadCh && alarmWriteCh;
+}
+
+extern "C" bool opd2404_sleep_usbin_online_raw(int *outOnline) {
+    if (!outOnline || (!usbinReadCh && !typecReadCh)) return false;
+    bool haveAny = false;
+    bool online = false;
+    uint32_t val = 0;
+    if (usbinReadCh && rtcIo(usbinReadCh, 0x10, &val, 1)) {
+        haveAny = true;
+        // SCHG USBIN INT_RT_STS: bit 4 = USBIN_PLUGIN_RT_STS
+        if (val & 0x10u) online = true;
+    }
+    if (typecReadCh && rtcIo(typecReadCh, 0x06, &val, 1)) {
+        haveAny = true;
+        // SCHG TYPEC SNK_STATUS: bit 7 = SNK_ATTACHED
+        if (val & 0x80u) online = true;
+    }
+    if (!haveAny) return false;
+    *outOnline = online ? 1 : 0;
+    return true;
 }
 
 extern "C" void opd2404_sleep_rtc_disarm() {

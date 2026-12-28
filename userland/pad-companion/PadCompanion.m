@@ -414,7 +414,7 @@ static PadChargerDetail PadReadChargerDetail(void) {
             NSNumber *watts = [ad[@"Watts"] isKindOfClass:[NSNumber class]] ? ad[@"Watts"] : nil;
             NSNumber *adMv = [ad[@"AdapterVoltage"] isKindOfClass:[NSNumber class]] ? ad[@"AdapterVoltage"] : nil;
             NSNumber *adMa = [ad[@"Current"] isKindOfClass:[NSNumber class]] ? ad[@"Current"] : nil;
-            if (watts && watts.intValue > 0) out.adapter_watts = watts.intValue;
+            if (watts && watts.intValue > 0 && out.adapter_watts <= 0) out.adapter_watts = watts.intValue;
             if (out.usb_voltage_mv <= 0 && adMv && adMv.intValue > 0) out.usb_voltage_mv = adMv.intValue;
             if (out.usb_current_ma <= 0 && adMa && adMa.intValue > 0) out.usb_current_ma = adMa.intValue;
             if (out.adapter_watts > 0 || out.usb_voltage_mv > 0) out.valid = true;

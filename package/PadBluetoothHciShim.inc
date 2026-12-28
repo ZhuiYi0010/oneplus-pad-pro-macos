@@ -23,6 +23,8 @@ struct PadBtVscShim {
     size_t txHave;
     size_t txNeed;
     bool txReady;
+    bool txDeferred;
+    uint32_t txDeferredLen;
 
     // 16KB 合成/过滤后入站事件 FIFO（shim -> /dev/cu.BLTH）
     uint8_t rxBuf[kRxBufCap];
@@ -71,6 +73,8 @@ struct PadBtVscShim {
         txHave = 0;
         txNeed = 0;
         txReady = false;
+        txDeferred = false;
+        txDeferredLen = 0u;
         rxHead = 0;
         rxLen = 0;
         scoSliceHead = 0;
@@ -297,7 +301,51 @@ struct PadBtVscShim {
     }
 
     bool needsTick() const {
-        return pad_bt_engine_needs_tick(&engine) || (ibs.on && ibs.tx == 2u);
+        return pad_bt_engine_needs_tick(&engine) || txDeferred;
+    }
+
+    bool hasPartialFrame() const {
+        return txFramer.len > 0u || txFramer.skip > 0u || txDeferred;
+    }
+
+    int processCompletedHostFrame(uint32_t pktLen, uint32_t nowMs) {
+        if (txBuf[0] == 0x01u && pktLen >= 4u) {
+            const uint16_t opcode = pad_bt_rd16(txBuf + 1u);
+            if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
+                recordVsc(opcode, txBuf[3]);
+                (void)isBlockedBlueToolFlashVsc(opcode);
+            } else {
+                sanitizeStandardCmd(opcode, txBuf + 4u, txBuf[3]);
+                recordTx(opcode, txBuf + 4u, txBuf[3]);
+            }
+        }
+
+        const bool sendToChip = pad_bt_process_host_pkt(
+            &engine, txBuf, &pktLen, uint32_t(sizeof(txBuf)), nowMs, emitToRxCb, this);
+        if (!sendToChip) {
+            txHave = 0;
+            txNeed = 0;
+            txReady = false;
+            return 2;
+        }
+
+        // 若启用 60B SCO 切片保护且出站 SCO 帧超出 60B，切分为多片依次发送
+        if (txBuf[0] == 0x03u && engine.sco_mode == 3u && pktLen >= 4u && txBuf[3] > PAD_BT_SCO_SLICE_MAX) {
+            uint8_t rawSco[4u + 255u];
+            const uint32_t copyLen = pktLen <= sizeof(rawSco) ? pktLen : uint32_t(sizeof(rawSco));
+            memcpy(rawSco, txBuf, copyLen);
+            (void)pad_bt_split_sco_tx(rawSco, copyLen, PAD_BT_SCO_SLICE_MAX, pushScoSliceCb, this);
+            if (loadNextScoSlice()) {
+                pad_bt_ibs_note_tx(&ibs, nowMs);
+                return 1;
+            }
+        }
+
+        txHave = pktLen;
+        txNeed = pktLen;
+        txReady = true;
+        pad_bt_ibs_note_tx(&ibs, nowMs);
+        return 1;
     }
 
     // 从 tty TX FIFO 拉取并重组完整 H4 帧（支持 4400B A2DP 大包、HFP mSBC、Multi-Adv/IRK）。
@@ -308,7 +356,15 @@ struct PadBtVscShim {
         // 至少预留 64B 响应空间，避免本地 VSC/Multi-Adv 应答丢弃
         if (rxFreeSpace() < 64u) return 0;
 
-        for (unsigned iter = 0; iter < 16u; ++iter) {
+        if (txDeferred) {
+            if (hasDeferredInternalWork()) return 0;
+            const uint32_t deferredLen = txDeferredLen;
+            txDeferred = false;
+            txDeferredLen = 0u;
+            return processCompletedHostFrame(deferredLen, nowMs);
+        }
+
+        for (unsigned iter = 0; iter < 24u; ++iter) {
             uint8_t chunk[256];
             // 按当前缺口精确读取，避免跨帧超读遗失下一帧字节
             uint32_t want = 1u;
@@ -326,44 +382,15 @@ struct PadBtVscShim {
                 pad_bt_host_feed_byte(&txFramer, chunk[i], onHostFrameCb, this);
                 if (!hostFrameComplete) continue;
 
-                uint32_t pktLen = hostFrameLen;
-                if (txBuf[0] == 0x01u && pktLen >= 4u) {
-                    const uint16_t opcode = pad_bt_rd16(txBuf + 1u);
-                    if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
-                        recordVsc(opcode, txBuf[3]);
-                        (void)isBlockedBlueToolFlashVsc(opcode);
-                    } else {
-                        sanitizeStandardCmd(opcode, txBuf + 4u, txBuf[3]);
-                        recordTx(opcode, txBuf + 4u, txBuf[3]);
-                    }
+                const uint32_t pktLen = hostFrameLen;
+                // 内部 Multi-Adv/IRK/0x2005 正在执行扫描暂停序列时，延后主机控制命令推进协议状态
+                // 防止提前递增 host_cmd_inflight_cnt 导致与内部队列互等；ACL/SCO 音频流不阻塞。
+                if (txBuf[0] == 0x01u && hasDeferredInternalWork()) {
+                    txDeferred = true;
+                    txDeferredLen = pktLen;
+                    return 0;
                 }
-
-                const bool sendToChip = pad_bt_process_host_pkt(
-                    &engine, txBuf, &pktLen, uint32_t(sizeof(txBuf)), nowMs, emitToRxCb, this);
-                if (!sendToChip) {
-                    txHave = 0;
-                    txNeed = 0;
-                    txReady = false;
-                    return 2;
-                }
-
-                // 若启用 60B SCO 切片保护且出站 SCO 帧超出 60B，切分为多片依次发送
-                if (txBuf[0] == 0x03u && engine.sco_mode == 3u && pktLen >= 4u && txBuf[3] > PAD_BT_SCO_SLICE_MAX) {
-                    uint8_t rawSco[4u + 255u];
-                    const uint32_t copyLen = pktLen <= sizeof(rawSco) ? pktLen : uint32_t(sizeof(rawSco));
-                    memcpy(rawSco, txBuf, copyLen);
-                    (void)pad_bt_split_sco_tx(rawSco, copyLen, PAD_BT_SCO_SLICE_MAX, pushScoSliceCb, this);
-                    if (loadNextScoSlice()) {
-                        pad_bt_ibs_note_tx(&ibs, nowMs);
-                        return 1;
-                    }
-                }
-
-                txHave = pktLen;
-                txNeed = pktLen;
-                txReady = true;
-                pad_bt_ibs_note_tx(&ibs, nowMs);
-                return 1;
+                return processCompletedHostFrame(pktLen, nowMs);
             }
         }
         return 0;
@@ -373,5 +400,7 @@ struct PadBtVscShim {
         txHave = 0;
         txNeed = 0;
         txReady = false;
+        txDeferred = false;
+        txDeferredLen = 0u;
     }
 };

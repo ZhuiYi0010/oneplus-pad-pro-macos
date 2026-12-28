@@ -1460,12 +1460,12 @@ static inline void pad_bt_madv_program_slot(PadBtEngine *e, int slot_idx) {
     if (ad[4] > 0u) memcpy(ad + 5u, s->data, ad[4]);
     (void)pad_bt_push_chip_cmd(e, ad, (uint32_t)sizeof(ad));
 
-    if (s->sr_len > 0u) {
+    {
         uint8_t sr[36];
         memset(sr, 0, sizeof(sr));
         sr[0] = 0x01u; sr[1] = 0x09u; sr[2] = 0x20u; sr[3] = 0x20u;
         sr[4] = (s->sr_len <= 31u) ? s->sr_len : 31u;
-        memcpy(sr + 5u, s->sr, sr[4]);
+        if (sr[4] > 0u) memcpy(sr + 5u, s->sr, sr[4]);
         (void)pad_bt_push_chip_cmd(e, sr, (uint32_t)sizeof(sr));
     }
 
