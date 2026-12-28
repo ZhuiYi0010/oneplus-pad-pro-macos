@@ -28,7 +28,7 @@ if __name__ == "__main__":
 
 from installer.prebuilt import _zstd
 from installer.state import file_sha256
-from tools.build_installer_img import build_installer_img
+from tools.build_installer_img import build_installer_img, installer_cmdline
 from tools.patch_installer_dtb import patch_installer_dtb
 
 REQUIRED = set("busybox-static python3.12-minimal f2fs-tools dmsetup dosfstools mtools e2fsprogs "
@@ -545,7 +545,7 @@ def main(argv=None):
                 patched_dtb.write_bytes(patch_installer_dtb(Path(dtb_input).read_bytes()))
                 dtb_input = patched_dtb
             build_installer_img(args.kernel, image, dtb=dtb_input, base_ramdisk=dest,
-                                gzip_overlay=True, cmdline=args.cmdline,
+                                gzip_overlay=True, cmdline=installer_cmdline(args.cmdline),
                                 header_version=header_version)
             print(f"已生成 {image}")
 

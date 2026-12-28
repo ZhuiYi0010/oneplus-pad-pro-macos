@@ -2276,7 +2276,8 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
     plan.pop("extra_files", None)
     plan.pop("root_uploads", None)
     plan.pop("apple_paths", None)
-    extra = " ".join(filter(None, (extra, _version_args(info)))) or None
+    mode_arg = "pad.host_usb=1" if args.mode == "host-usb" else None
+    extra = " ".join(filter(None, (extra, _version_args(info), mode_arg))) or None
     if args.action == "install" and (args.mode == "tablet-wizard" or plan["wifi"]) and not plan.get("android_backup"):
         _log("本次没有电脑端原厂备份。继续前请确认另有独立备份，平板临时日志重启后失效。")
     _boot(args, plan, digest, adb, fastboot, extra_cmdline=extra, extra_files=extra_files)

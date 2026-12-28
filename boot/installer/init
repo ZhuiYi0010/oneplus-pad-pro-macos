@@ -20,6 +20,14 @@ mount -t tmpfs tmpfs /dev/shm
 mount -t configfs configfs /sys/kernel/config
 mkdir -p /run/caihong
 . /etc/installer-board
+# 内核自带字体不一定有中文字形，始终提供可读的英文提示。严禁写入数据串口。
+installer_status() {
+    if [ -c /dev/tty0 ]; then
+        printf '\n  OnePlus Pad Pro | RAM Installer\n  %s\n\n' "$1" >/dev/tty0 2>/dev/null && return 0
+    fi
+    printf '\n  OnePlus Pad Pro | RAM Installer\n  %s\n\n' "$1" >/dev/console 2>/dev/null || :
+}
+installer_status 'Starting the in-memory installer. Preparing storage and display...'
 DISK=/dev/sda
 reboot_blocked() {
     [ -e /run/installer-hold ] && return 0
@@ -162,6 +170,13 @@ wake_display_backlight() {
         fi
     done
 }
+usb_status() {
+    if [ -f /run/installer-host ]; then
+        installer_status 'USB connected. Follow the instructions on your computer. Keep the cable connected.'
+    else
+        installer_status 'Waiting for USB. Connect a data cable and start the installer on your computer.'
+    fi
+}
 load_modules storage
 PYTHONPATH=/opt/caihong python3 -m installer.device_firmware --stage-linux /run/fw --upstream-dir /opt/caihong/upstream-ath12k >/run/caihong/firmware.log 2>&1 || :
 load_modules all
@@ -185,7 +200,25 @@ if grep -qw 'pad\.wifi_setup=1' /proc/cmdline ||
     fi
     touch /run/caihong/wifi
     python3 /opt/caihong/installer/tablet_setup.py </dev/null >/run/caihong/setup.log 2>&1 &
+elif grep -qw 'pad\.host_usb=1' /proc/cmdline || [ ! -x /bin/pad-installer-ui ]; then
+    # 后台等待显示驱动，不能拖延 USB 枚举。面板接管后再重绘一次。
+    usb_status
+    (
+        i=0
+        until [ -e /dev/fb0 ] || [ "$i" -ge 30 ]; do
+            i=$((i+1))
+            sleep 1
+        done
+        wake_display_backlight
+        usb_status
+        sleep 2
+        wake_display_backlight
+        usb_status
+        while [ ! -f /run/installer-host ]; do sleep 2; done
+        usb_status
+    ) &
 elif [ -x /bin/pad-installer-ui ]; then
+    installer_status 'Starting the touch wizard. You can also connect a computer via USB.'
     (
         i=0
         until [ -e /dev/fb0 ] || [ "$i" -ge 30 ]; do
@@ -195,8 +228,11 @@ elif [ -x /bin/pad-installer-ui ]; then
         if [ -e /dev/fb0 ]; then
             wake_display_backlight
             ( sleep 1; wake_display_backlight; sleep 2; wake_display_backlight ) &
-            exec python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1
+            python3 /opt/caihong/installer/wizard_controller.py --ui /bin/pad-installer-ui </dev/null >/run/caihong/wizard.log 2>&1
         fi
+        # 显示设备未就绪或向导提前退出时，保留电脑安装提示。
+        wake_display_backlight
+        usb_status
     ) &
 fi
 g=/sys/kernel/config/usb_gadget/caihong

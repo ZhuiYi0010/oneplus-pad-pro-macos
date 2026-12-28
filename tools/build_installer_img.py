@@ -521,12 +521,26 @@ def clone_with_extra_cmdline(image_path: Path, output_path: Path, extra_cmdline:
     return output
 
 
+def installer_cmdline(text: str) -> str:
+    """保留串口和其他内核参数，统一平板控制台的接管和熄屏设置。"""
+    if any(c in text for c in "\0\r\n"):
+        raise ValueError("安装器启动参数无效")
+    args = text.split()
+    end = args.index("--") if "--" in args else len(args)
+    keep = [arg for arg in args[:end] if not (
+        arg.startswith("consoleblank=") or arg in ("fbcon=defer", "fbcon=nodefer", "console=null") or
+        (arg.startswith("console=tty") and arg[11:].partition(",")[0].isdigit()))]
+    return " ".join([*keep, "console=tty0", "fbcon=nodefer", "consoleblank=0", *args[end:]])
+
+
 def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROOT,
-                        gzip_overlay=False, sums=None, cmdline="", extra_bin=(),
+                        gzip_overlay=False, sums=None, cmdline=None, extra_bin=(),
                         header_version=4, version=None):
     if header_version not in (2, 4):
         raise ValueError("仅支持生成 Android v2 或 v4 镜像")
     image = Path(kernel).read_bytes()
+    if cmdline is None:
+        cmdline = installer_cmdline("")
     if not image or b"\0" in cmdline.encode() or len(cmdline.encode()) >= 1536:
         raise ValueError("内核为空或启动参数无效")
     ramdisk = Path(base_ramdisk).read_bytes() if base_ramdisk else b""
@@ -580,6 +594,7 @@ def main():
     parser.add_argument("--header-version", type=int, choices=(2, 4), default=4,
                         help="Android 启动镜像头版本（默认 4，真机主线安装器请使用 2）")
     args = parser.parse_args()
+    args.cmdline = installer_cmdline(args.cmdline)
     build_installer_img(**vars(args))
     print(f"已生成 {args.output}")
 
