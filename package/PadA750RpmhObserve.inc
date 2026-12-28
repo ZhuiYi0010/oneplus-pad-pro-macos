@@ -6,18 +6,13 @@ static unsigned padA750RpmhReady;
 static char padA750CxReport[300];
 static unsigned padA750CxReady;
 static constexpr unsigned kPadA750RscTcs = 0xd00;
-static constexpr uint32_t kPadA750CxProxyLevel = 0x180;
+extern "C" bool opd2404_rpmh_gpu_vote(unsigned);
+static constexpr uint32_t kPadA750CxProxyLevel = 0x80; // SVS during GMU startup
 
-struct PadA750CxActivation {
-    uint32_t control, enabled, priorIrq, doneIrq, commandStatus, mxCommandStatus, cx, hardware;
-};
+struct PadA750CxActivation { uint32_t cx, hardware; };
 
-static int padActivateA750Cx(const uint32_t *addresses, const uint32_t *levels, unsigned count, uintptr_t tcsBase,
-    const QcomRscLayout &layout, PadA750CxActivation &state)
+static int padActivateA750Cx(PadA750CxActivation &state)
 {
-    constexpr uint32_t kSlot = 1;
-    constexpr unsigned kCommandStatus = 0x40;
-    constexpr uint32_t kResponseComplete = (1u << 16) | (1u << 8);
     constexpr uint32_t kSwCollapse = 1u;
     constexpr uint32_t kPowerOn = 1u << 31;
 
@@ -31,54 +26,8 @@ static int padActivateA750Cx(const uint32_t *addresses, const uint32_t *levels, 
     if (state.cx == UINT32_MAX || state.hardware == UINT32_MAX)
         return -2;
 
-    state.priorIrq = read32(tcsBase, layout.irq_status);
-    state.control = read32(tcsBase, layout.control);
-    state.enabled = read32(tcsBase, layout.cmd_enable);
-    const uint32_t waitMask = read32(tcsBase, layout.wait_for_cmpl);
-    // Slot 0 belongs to the GPU. The other active TCSs on this DRV can
-    // independently service the radio and other board resources.
-    if (!(read32(tcsBase, 0) & kSlot) || (state.priorIrq & kSlot) ||
-        state.control || state.enabled || waitMask == UINT32_MAX || read32(tcsBase, layout.status) != 1)
-        return -3;
-
-    QcomRpmhWrite writes[12];
-    const unsigned request = qcom_rpmh_active_request(&layout, 0, addresses, levels, count,
-        writes, sizeof(writes) / sizeof(writes[0]));
-    if (!request)
-        return -4;
-    for (unsigned i = 0; i < request; ++i) {
-        write32(tcsBase, writes[i].offset, writes[i].value);
-        if (writes[i].offset == layout.control && i + 1 < request &&
-            read32(tcsBase, layout.control) != writes[i].value)
-            return -4;
-    }
-    for (unsigned elapsed = 0; elapsed < 20000; elapsed += 10) {
-        state.doneIrq = read32(tcsBase, layout.irq_status);
-        if (state.doneIrq & kSlot)
-            break;
-        IODelay(10);
-    }
-    state.commandStatus = read32(tcsBase, kCommandStatus);
-    if (count == 2)
-        state.mxCommandStatus = read32(tcsBase, kCommandStatus + layout.cmd_stride);
-    if (state.doneIrq == UINT32_MAX || !(state.doneIrq & kSlot) ||
-        read32(tcsBase, layout.status) != 1)
-        return -5;
-
-    // Clear the trigger before changing AMC mode. These writes only touch our slot.
-    constexpr uint32_t kAmcMode = 1u << 16;
-    write32(tcsBase, layout.control, kAmcMode);
-    if (read32(tcsBase, layout.control) != kAmcMode)
-        return -4;
-    const unsigned finish = qcom_rpmh_finish(&layout, 0, writes, sizeof(writes) / sizeof(writes[0]));
-    for (unsigned i = 0; i < finish; ++i)
-        write32(tcsBase, writes[i].offset, writes[i].value);
-    write32(tcsBase, layout.wait_for_cmpl, waitMask);
-    if (state.commandStatus == UINT32_MAX || (state.commandStatus & kResponseComplete) != kResponseComplete)
-        return -6;
-    if (count == 2 && (state.mxCommandStatus == UINT32_MAX ||
-        (state.mxCommandStatus & kResponseComplete) != kResponseComplete))
-        return -6;
+    // PadRpmhVote serializes the ACTIVE channel and merges CPU / DPU votes.
+    if (!opd2404_rpmh_gpu_vote(kPadA750CxProxyLevel)) return -3;
 
     write32(ccBase, kPadA750CxControl, state.cx & ~kSwCollapse);
     state.cx = read32(ccBase, kPadA750CxControl);
@@ -118,7 +67,7 @@ static void padReadA750Rpmh(bool activateCx, bool observeSmmu, bool startGmuCloc
     uint32_t proxyIndex = 0;
     const int proxyStatus = dbStatus ? dbStatus : qcom_rpmh_level_index(&cx, kPadA750CxProxyLevel, &proxyIndex);
     uint32_t drvId = 0, config = 0, interrupts = 0, tcs[3]{};
-    const auto rsc = padMapA750Mmio(0x17a20000, 0x10000, activateCx);
+    const auto rsc = padMapA750Mmio(0x17a20000, 0x10000, false);
     if (rsc) {
         const uintptr_t rscBase = rsc->getVirtualAddress();
         drvId = read32(rscBase, 0);
@@ -150,16 +99,11 @@ static void padReadA750Rpmh(bool activateCx, bool observeSmmu, bool startGmuCloc
             mx.levels[mxIndex] == kPadA750CxProxyLevel;
         if (rsc && drvId == 0x00030200 && config == 0x800c8104 &&
             !proxyStatus && cx.address == 0x00030000 && cx.levels[proxyIndex] == kPadA750CxProxyLevel) {
-            const uint32_t addresses[] = {cx.address, mx.address};
-            const uint32_t levels[] = {proxyIndex, mxIndex};
-            result = padActivateA750Cx(addresses, levels, startGmuClocks && mxValid ? 2 : 1,
-                rsc->getVirtualAddress() + kPadA750RscTcs, qcom_rsc_layout(drvId), state);
+            if (!startGmuClocks || mxValid) result = padActivateA750Cx(state);
         }
         snprintf(padA750CxReport, sizeof(padA750CxReport),
-            "OPD2404 A750 CX: result=%d control=%08x enabled=%08x irq_before=%08x irq_done=%08x "
-            "command=%08x cx=%08x cx_hw=%08x mx_addr=%08x mx_index=%u mx_command=%08x\n",
-            result, state.control, state.enabled, state.priorIrq, state.doneIrq, state.commandStatus,
-            state.cx, state.hardware, mx.address, mxIndex, state.mxCommandStatus);
+            "OPD2404 A750 CX: result=%d cx=%08x cx_hw=%08x mx_addr=%08x mx_index=%u\n",
+            result, state.cx, state.hardware, mx.address, mxIndex);
         __atomic_store_n(&padA750CxReady, 1, __ATOMIC_RELEASE);
         const int smmuResult = observeSmmu ? padObserveA750Smmu(result) : 0;
         [[maybe_unused]] const int clocks = startGmuClocks ? padStartA750GmuClocks(mxValid ? result : -1, smmuResult) : 0;

@@ -169,6 +169,7 @@ uint32_t gBootMdpKhz = 0;
 
 int gCurOpp = -1;
 int gRpmhOpp = -1;
+bool gIdleBw, gIdleEligible;
 uint32_t gLastOppKhz = 0;
 uint64_t gDownSinceNs = 0;
 uint32_t gDvfsStats[4] = {};  // switches, fails, rpmhOk, rpmhFail
@@ -440,7 +441,8 @@ static bool voteRpmhLocked(int oppIdx) {
     uint32_t addrs[4] = {gRpmh.mmcx.address, gRpmh.mx.address, gRpmh.mm0.address, gRpmh.mm1.address};
     uint32_t vals[4] = {};
     if (oppIdx >= 0 && oppIdx < static_cast<int>(kOppCount)) {
-        const MdpOpp &o = kOpps[oppIdx];
+        MdpOpp o = kOpps[oppIdx];
+        if (gIdleBw) o.mmKbps /= 4u;
         vals[0] = opd2404_rpmh_arc_index(&gRpmh.mmcx, o.corner);
         vals[1] = opd2404_rpmh_arc_index(&gRpmh.mx, o.corner);
         // MM0 and MM1 share VCD 4; commit on MM1.
@@ -457,11 +459,11 @@ static bool voteRpmhLocked(int oppIdx) {
         uint32_t dAddrs[2] = {gRpmh.mc0.address, gRpmh.sh0.address};
         uint32_t dVals[2] = {1u << 30, 1u << 30};
         if (oppIdx >= 0 && oppIdx < static_cast<int>(kOppCount)) {
-            const uint32_t ddr = kOpps[oppIdx].ddrKbps;
+            const uint32_t ddr = kOpps[oppIdx].ddrKbps / (gIdleBw ? 4u : 1u);
             dVals[0] = opd2404_rpmh_encode_bcm(&gRpmh.mc0, 0u, ddr, 4u, true);
             dVals[1] = opd2404_rpmh_encode_bcm(&gRpmh.sh0, 0u, ddr, 16u, true);
         }
-        (void)opd2404_rpmh_send(OPD2404_RPMH_CLIENT_DPU, dAddrs, dVals, 2u);
+        ok = opd2404_rpmh_send(OPD2404_RPMH_CLIENT_DPU, dAddrs, dVals, 2u);
     }
     if (ok) {
         __atomic_store_n(&gRpmhOpp, oppIdx, __ATOMIC_RELEASE);
@@ -612,6 +614,7 @@ static bool collapseMdssLocked() {
     }
     (void)cbcrSet(gGcc.va, kGccDispHfAxi, false, true);
     gCollapsed = true;
+    gIdleBw = gIdleEligible = false;
     __atomic_store_n(&gCurOpp, -1, __ATOMIC_RELEASE);
     gLastOppKhz = 0u;
     gDownSinceNs = 0u;
@@ -901,6 +904,11 @@ extern "C" bool opd2404_dpu_power_init(void) {
     return ok;
 }
 
+extern "C" bool opd2404_dpu_collapsed(void) {
+    return __atomic_load_n(&gCollapsed, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gRefMask, __ATOMIC_ACQUIRE);
+}
+
 extern "C" bool opd2404_dpu_bus_live(void) {
     return busLiveUnlocked();
 }
@@ -1029,6 +1037,10 @@ extern "C" bool opd2404_dpu_power_ref(uint32_t clientMask, bool on) {
         __atomic_store_n(&gRefMask, gRefMask, __ATOMIC_RELEASE);
         ++gRefEvents[0];
         if (gCollapsed || !busLiveUnlocked()) ok = liftMdssLocked();
+        if (ok && gIdleBw && (clientMask & OPD2404_DPU_CLIENT_DP)) {
+            __atomic_store_n(&gIdleBw,false,__ATOMIC_RELEASE);
+            if (!voteRpmhLocked(gCurOpp)) { gRpmhOpp = -1; ok = false; }
+        }
     } else {
         gRefMask &= ~clientMask;
         __atomic_store_n(&gRefMask, gRefMask, __ATOMIC_RELEASE);
@@ -1062,11 +1074,35 @@ extern "C" bool opd2404_dpu_set_mdp_khz(uint32_t targetKhz) {
     return ok;
 }
 
+extern "C" void opd2404_dpu_idle_bandwidth(bool idle) {
+    if (!gLock || !__atomic_load_n(&gInited, __ATOMIC_ACQUIRE) ||
+        (!idle && !__atomic_load_n(&gIdleBw, __ATOMIC_ACQUIRE)) || !IOLockTryLock(gLock)) return;
+    // The idle tick verifies 30 Hz and UBWC after the panel's autonomous
+    // rate switch. Preserve the active MDP clock floor and change BW only.
+    const bool want = idle && __atomic_load_n(&gIdleEligible, __ATOMIC_ACQUIRE) && !(gRefMask & OPD2404_DPU_CLIENT_DP);
+    if (gIdleBw != want && gCurOpp >= 0 && gRefMask && !gCollapsed && busLiveUnlocked()) {
+        __atomic_store_n(&gIdleBw, want, __ATOMIC_RELEASE);
+        if (!voteRpmhLocked(gCurOpp)) {
+            __atomic_store_n(&gIdleBw, false, __ATOMIC_RELEASE);
+            if (!voteRpmhLocked(gCurOpp)) gRpmhOpp = -1;
+        }
+    }
+    IOLockUnlock(gLock);
+}
+
 extern "C" void opd2404_dpu_update_perf(unsigned hz, unsigned layers, bool scaled,
                                         bool cwb, bool dpActive, bool anyUnderrun) {
     if (!__atomic_load_n(&gInited, __ATOMIC_ACQUIRE) || !gLock) return;
     if (!__atomic_load_n(&gRefMask, __ATOMIC_RELAXED)) return;
     const int ov = __atomic_load_n(&opd2404_dpu_mdp_override_khz, __ATOMIC_RELAXED);
+    const bool eligible = layers == 1u && !scaled && !cwb && !dpActive && !anyUnderrun && ov <= 0;
+    __atomic_store_n(&gIdleEligible, eligible, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gIdleBw, __ATOMIC_ACQUIRE)) {
+        IOLockLock(gLock);
+        __atomic_store_n(&gIdleBw, false, __ATOMIC_RELEASE);
+        if (!gCollapsed && gCurOpp >= 0 && !voteRpmhLocked(gCurOpp)) gRpmhOpp = -1;
+        IOLockUnlock(gLock);
+    }
     int wantIdx;
     if (ov > 0) {
         wantIdx = oppIndexForKhz(static_cast<uint32_t>(ov));

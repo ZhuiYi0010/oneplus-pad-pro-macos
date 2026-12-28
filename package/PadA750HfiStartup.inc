@@ -361,6 +361,23 @@ static IOReturn padObserveA750Gx(PadA750GxObservation &seen)
 }
 
 #if defined(XNU_PAD_A750_GRAPHICS)
+extern "C" bool opd2404_rpmh_gpu_vote(unsigned);
+
+// The CP's notification follows WPTR. Only firmware-managed GX collapse
+// guarantees that the first WPTR can wake the device. Keep the CX doorbell
+// and HFI queues alive until the submit owner can fence *before* that write.
+static bool padA750IdleSnapshot()
+{
+    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&padA750KeepaliveRef, __ATOMIC_ACQUIRE)) return false;
+    uint32_t s0 = 0, h0 = 0, s1 = 0, h1 = 0, status = 0;
+    return padA750Submit.bothRingsFencesLockFree(&s0, &h0, &s1, &h1) &&
+           s0 == h0 && s1 == h1 &&
+           !padReadA750HfiCore(kPadGmuRegGfxPwrClkStatus, status) &&
+           status != UINT32_MAX && (status & 3u) == 3u;
+}
+
 #include "PadA750Dcvs.inc"
 #endif
 

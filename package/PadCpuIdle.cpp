@@ -97,6 +97,8 @@ volatile uint32_t gStage = 0;
 volatile uint32_t gMode = kModeNone;
 volatile uint32_t gEnabled = 0;
 volatile uint32_t gSleepPaused = 0;
+// A conservative WFI-only ceiling while any latency-sensitive client is live.
+uint32_t gLatencyHolds;
 volatile uint32_t gCoreMask = 0xFFU;
 volatile uint32_t gOsiActive = 0;
 volatile int32_t  gOsiRc = -999;
@@ -337,7 +339,8 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
     if (cpu < 0 || cpu >= 8) {
         return FALSE;
     }
-    if (!__atomic_load_n(&gEnabled, __ATOMIC_ACQUIRE) ||
+    if (__atomic_load_n(&gLatencyHolds, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&gEnabled, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&gSleepPaused, __ATOMIC_ACQUIRE) != 0U) {
         return FALSE;
     }
@@ -880,6 +883,13 @@ extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause)
     }
 }
 
+extern "C" uint32_t opd2404_bcast_sleep_irq()
+{
+    if (!gCntBase || !gCntFreq) return 0;
+    const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+    return mode == kModeBcastCntp ? kBcastPhysSpi : mode == kModeBcastCntv ? kBcastVirtSpi : 0u;
+}
+
 extern "C" bool opd2404_bcast_sleep_arm(uint64_t delayTicks)
 {
     if (!gCntBase || !gCntFreq) return false;
@@ -1033,4 +1043,19 @@ extern "C" unsigned opd2404_cpu_idle_report(char *out, size_t size)
     }
 
     return static_cast<size_t>(n) < size ? static_cast<unsigned>(n) : static_cast<unsigned>(size - 1);
+}
+
+extern "C" void opd2404_cpuidle_latency_hold(uint32_t maxExitUs)
+{
+    if (__atomic_fetch_add(&gLatencyHolds, 1u, __ATOMIC_ACQ_REL) || !&armcpu_wake_core_ipi) return;
+    // A core already in C4 must leave it before the first PHY frame.
+    for (unsigned i = 0; i < 8; ++i)
+        if (maxExitUs < kExitLeadNs[i] / 1000u) armcpu_wake_core_ipi(i);
+}
+
+extern "C" void opd2404_cpuidle_latency_release()
+{
+    uint32_t n = __atomic_load_n(&gLatencyHolds, __ATOMIC_ACQUIRE);
+    while (n && !__atomic_compare_exchange_n(&gLatencyHolds, &n, n-1, false,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
 }

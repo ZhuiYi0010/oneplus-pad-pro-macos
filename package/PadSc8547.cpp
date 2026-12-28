@@ -11,6 +11,25 @@
 #include "GeniI2c.h"
 #include "PadQupSerialVote.h"
 #include "PadChargePolicy.h"
+#include "PadBattery.h"
+#include "PadSvoocProto.h"
+#include "PadWcdUsbss.h"
+#include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
+#include <kern/sched.h>
+#include <mach/mach_time.h>
+
+extern "C" {
+void opd2404_cpuidle_latency_hold(uint32_t);
+void opd2404_cpuidle_latency_release();
+bool opd2404_usb_active(void) __attribute__((weak_import));
+bool opd2404_usb_device_enumerated(void) __attribute__((weak_import));
+bool opd2404_dp_is_active(void) __attribute__((weak_import));
+bool qcom_ucsi_power_source(void) __attribute__((weak_import));
+bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+}
 
 extern "C" int opd2404_charge_limit_pct __attribute__((weak_import));
 
@@ -46,6 +65,13 @@ struct Sc8547State {
     GeniI2c bus[2];
     bool initialized = false;
     bool ready = false;
+    bool workerStarted = false, session = false, pumps = false, latency = false;
+    bool giveBack = false, stopFailed = false, routeRequested = false;
+    IOPMDriverAssertionID assertion = 0;
+    PadSvoocState phy{};
+    PadSvoocInputs input{};
+    uint64_t derateUntil = 0, gaugeUntil = 0, rxUntil = 0, adcAt = 0, feedAt = 0;
+    uint32_t frames = 0, cutoffs = 0, generation = 0;
     bool present[2] = {};
     uint8_t devId[2] = {};
     uint8_t reg04[2] = {};
@@ -95,7 +121,7 @@ void ioWr(void *ctx, uint32_t reg, uint32_t value)
 int geniPoll(GeniI2c &g)
 {
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        for (unsigned i = 0; i < 4000; ++i) {
+        for (unsigned i = 0; i < (gSc.latency ? 150u : 4000u); ++i) {
             const int r = geni_i2c_poll(&g);
             if (r == GeniDone) return 0;
             if (r == GeniFailed) { ++gSc.i2cFail; return -1; }
@@ -198,6 +224,7 @@ void refreshRegsLocked(unsigned idx)
 bool applyPdqcLocked()
 {
     bool any = false;
+    bool safe = true;
     // Master SC8547A (oplus_chg_v2.ko sc8547_voocphy_hw_setting case 5 = SETTING_REASON_PDQC)
     // ovp_reg from OPD2404 stock FDT = 0x36 (12V VAC/VBUS OVP), VOOCPHY off (0x2b = 0x00).
     if (gSc.present[0]) {
@@ -209,7 +236,8 @@ bool applyPdqcLocked()
                   scWriteReg(0, 0x11u, 0x00u) &&
                   scWriteReg(0, 0x2bu, 0x00u);
         refreshRegsLocked(0);
-        any = any || ok;
+        safe = safe && ok;
+        any = true;
     }
     // Slave SC8547A (oplus_chg_v2.ko sc8547_slave_hw_setting case 5 = SETTING_REASON_PDQC)
     if (gSc.present[1]) {
@@ -220,11 +248,14 @@ bool applyPdqcLocked()
                   scWriteReg(1, 0x11u, 0x00u) &&
                   scWriteReg(1, 0x2bu, 0x00u);
         refreshRegsLocked(1);
-        any = any || ok;
+        safe = safe && ok;
+        any = true;
     }
     ++gSc.pdqcCalls;
-    return any;
+    return any && safe;
 }
+
+bool verified(unsigned i, uint8_t reg, uint8_t val);
 
 void initLocked()
 {
@@ -240,8 +271,8 @@ void initLocked()
     for (unsigned i = 0; i < 2; ++i) {
         if (!setupBus(i)) continue;
         uint8_t id = 0;
-        // SC8547A device ID register is 0x31 (or 0x36 on SC8547D) — read 0x31 first.
-        if (scReadReg(i, 0x31u, id)) {
+        // REG31/32 are predata. Only REG36 identifies SC8547A.
+        if (scReadReg(i, 0x36u, id) && id == kSc8547A) {
             gSc.present[i] = true;
             gSc.devId[i] = id;
             refreshRegsLocked(i);
@@ -251,10 +282,197 @@ void initLocked()
     if (!found) { gSc.stage = -3; return; }
     gSc.ready = true;
     gSc.stage = 4;
-    // Apply safe PD/QC OVP unlock on boot (matches Android init + SETTING_REASON_PDQC).
-    applyPdqcLocked();
+    // Boot GiveBack: disable inherited CPs independently before changing any limit.
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!gSc.present[i]) continue;
+        if ((gSc.reg07[i] | gSc.reg2b[i]) & 0x80) gSc.giveBack = true;
+        const bool off = verified(i, 7, i ? 5 : 4);
+        if (!verified(i, 0x2b, 0) || !off) gSc.stopFailed = true;
+    }
+    if (!gSc.stopFailed && !applyPdqcLocked()) gSc.stopFailed = true;
+    if (gSc.stopFailed) gSc.ready = false;
 }
 
+
+bool portClear()
+{
+    uint32_t status = 0, generation = 0;
+    return &qcom_ucsi_connection && qcom_ucsi_connection(&generation,&status) &&
+        padWallSink(status) && generation == gSc.generation &&
+        &opd2404_usb_active && !opd2404_usb_active() &&
+        &opd2404_usb_device_enumerated && !opd2404_usb_device_enumerated() &&
+        &opd2404_dp_is_active && !opd2404_dp_is_active() &&
+        &qcom_ucsi_power_source && !qcom_ucsi_power_source();
+}
+
+bool verified(unsigned i, uint8_t reg, uint8_t val)
+{
+    uint8_t rd = 0;
+    return scWriteReg(i, reg, val) && scReadReg(i, reg, rd) && rd == val;
+}
+
+bool sampleLeg(unsigned i, PadPumpAdc &adc)
+{
+    auto readPair = [&](uint8_t reg, uint16_t &value) {
+        uint8_t hi, lo, check;
+        if (!scReadReg(i, reg, hi) || !scReadReg(i, reg+1, lo) ||
+            !scReadReg(i, reg, check) || hi != check || (hi & 0xf0)) return false;
+        value = padScAdc12(hi,lo);
+        return true;
+    };
+    uint16_t bus, current, cell, die;
+    uint8_t status, flags, ctrl, wd;
+    if (!scReadReg(i,0x0e,status) || !scReadReg(i,0x0f,flags) || ((status | flags) & 0xf8) ||
+        !scReadReg(i,7,ctrl) || ((ctrl & 0x80) != 0) != gSc.pumps ||
+        !scReadReg(i,9,wd) || wd != kScWatchdog ||
+        !readPair(0x13,current) || !readPair(0x15,bus) || !readPair(0x1b,cell) ||
+        !readPair(0x1f,die) || die > 511) return false;
+    adc = padScAdc(bus,current,cell,die);
+    return true;
+}
+
+void giveBackLocked()
+{
+    // Never let an I2C failure on one leg skip the other leg. Stop feeding
+    // both watchdogs first, even when PHY or port restoration fails.
+    gSc.session = false;
+    gSc.giveBack = true;
+    ++gSc.cutoffs;
+    padVoocAbort(&gSc.phy);
+    bool off = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!gSc.present[i]) continue;
+        if (!verified(i,7,i ? 5 : 4)) off = false;
+    }
+    gSc.pumps = false;
+    if (gSc.present[0]) {
+        (void)scWriteReg(0,0x2c,0);
+        (void)scWriteReg(0,0x2d,1);
+        if (!verified(0,0x2b,0)) off = false;
+        (void)scWriteReg(0,0x21,0xc0);
+    }
+    if (gSc.routeRequested && !opd2404_wcd_route_dpdm(false)) off = false;
+    else gSc.routeRequested = false;
+    if (off) off = applyPdqcLocked();
+    gSc.stopFailed = !off;
+    if (gSc.latency) opd2404_cpuidle_latency_release();
+    gSc.latency = false;
+    if (gSc.assertion) {
+        if (auto *root = IOService::getPMRootDomain()) root->releasePMAssertion(gSc.assertion);
+        gSc.assertion = 0;
+    }
+}
+
+bool beginLocked()
+{
+    uint32_t status = 0;
+    if (!&qcom_ucsi_connection || !qcom_ucsi_connection(&gSc.generation,&status) ||
+        !padWallSink(status) || !portClear() || !gSc.workerStarted || !gSc.ready ||
+        !gSc.present[0] || !gSc.present[1] || gSc.stopFailed) return false;
+    auto *root = IOService::getPMRootDomain();
+    if (!root) return false;
+    gSc.assertion = root->createPMAssertion(kIOPMDriverAssertionCPUBit,
+        kIOPMDriverAssertionLevelOn, root, "OPD2404 SUPERVOOC");
+    if (!gSc.assertion) return false;
+    opd2404_cpuidle_latency_hold(44);
+    gSc.latency = true;
+    gSc.phy = {};
+    gSc.derateUntil = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!verified(i,7,i ? 5 : 4) || !verified(i,0,kScVbatOvp) ||
+            !verified(i,2,1) || !verified(i,4,0x50) || !verified(i,5,kScIbusOcp) ||
+            !verified(i,9,kScWatchdog) || !verified(i,0x12,0) || !verified(i,0x11,0x80)) return false;
+    }
+    // Prime both ADCs before handing D+/D- to the PHY. The first reply
+    // must not wait on two complete I2C telemetry scans.
+    IOSleep(10);
+    if (!sampleLeg(0,gSc.input.leg[0]) || !sampleLeg(1,gSc.input.leg[1]) ||
+        !padVoocCeiling(&gSc.input) || !portClear()) return false;
+    gSc.routeRequested = true;
+    if (!opd2404_wcd_route_dpdm(true) || !portClear() ||
+        !scWriteReg(0,0x21,0x21) || !scWriteReg(0,0x33,0xd1) ||
+        !scWriteReg(0,0x31,0) || !scWriteReg(0,0x32,0) ||
+        !scWriteReg(0,0x2c,0) || !scWriteReg(0,0x2d,0) ||
+        !scWriteReg(0,0x30,0x05) || !scWriteReg(0,0x2b,0x81)) return false;
+    gSc.session = true;
+    clock_interval_to_deadline(kScFrameTimeoutMs,kMillisecondScale,&gSc.rxUntil);
+    clock_interval_to_deadline(20,kMillisecondScale,&gSc.adcAt);
+    clock_interval_to_deadline(200,kMillisecondScale,&gSc.feedAt);
+    return true;
+}
+
+bool serviceLocked()
+{
+    const uint64_t now = mach_absolute_time();
+    if (!portClear() || !opd2404_wcd_pump_owned() || now >= gSc.rxUntil ||
+        now >= gSc.gaugeUntil || !gSc.input.wall) return false;
+    if (&opd2404_charge_limit_pct &&
+        gSc.input.soc >= __atomic_load_n(&opd2404_charge_limit_pct,__ATOMIC_ACQUIRE)) return false;
+    uint8_t flags;
+    if (!scReadReg(0,0x2f,flags) || (flags & 0x58)) return false;
+    // Re-sample both legs for the voltage qualification that can turn
+    // the pumps on. Current requests otherwise use the last bounded sample.
+    if (now >= gSc.adcAt || ((flags & 2) && gSc.phy.phase == PadVoocAdjust)) {
+        if (!sampleLeg(0,gSc.input.leg[0]) || !sampleLeg(1,gSc.input.leg[1])) return false;
+        const auto &a = gSc.input;
+        const uint8_t cap = padVoocCeiling(&a);
+        if (!cap) return false;
+        // A lower thermal code must reach the adapter promptly, even when
+        // it continues sending voltage queries but stops requesting current.
+        if (gSc.phy.code > cap) {
+            if (!gSc.derateUntil) clock_interval_to_deadline(100,kMillisecondScale,&gSc.derateUntil);
+            if (now >= gSc.derateUntil) return false;
+        } else gSc.derateUntil = 0;
+        if (gSc.pumps) {
+            for (auto &leg : a.leg)
+                if (leg.vbus < 2*leg.vbat || leg.vbus > 2*leg.vbat + 800) return false;
+            gSc.activePowerMw = padPumpPowerMw(a.leg);
+            if (gSc.activeSessionPeakMw < gSc.activePowerMw) gSc.activeSessionPeakMw = gSc.activePowerMw;
+            gSc.peakPowerMw = gSc.activeSessionPeakMw;
+        }
+        clock_interval_to_deadline(40,kMillisecondScale,&gSc.adcAt);
+        if (now >= gSc.feedAt) {
+            if (!verified(0,9,kScWatchdog) || !verified(1,9,kScWatchdog)) return false;
+            clock_interval_to_deadline(200,kMillisecondScale,&gSc.feedAt);
+        }
+    }
+    if (gSc.derateUntil && now >= gSc.derateUntil && gSc.phy.code > padVoocCeiling(&gSc.input))
+        return false;
+    if (!(flags & 2)) return true;
+    uint8_t rx;
+    if (!scReadReg(0,0x2e,rx) || !padVoocStep(&gSc.phy,&gSc.input,rx,flags)) return false;
+    if (!portClear() || !opd2404_wcd_pump_owned()) return false;
+    if (gSc.phy.phase == PadVoocRun && !gSc.pumps) {
+        for (auto &leg : gSc.input.leg)
+            if (leg.vbus < 2*leg.vbat + 50 || leg.vbus > 2*leg.vbat + 350) return false;
+        if (!portClear() || !opd2404_wcd_pump_owned() ||
+            !verified(0,7,0x84) || !verified(1,7,0x85)) return false;
+        gSc.pumps = true;
+    }
+    const auto tx = gSc.phy.reply;
+    if (!scWriteReg(0,0x2c,uint8_t(tx)) || !scWriteReg(0,0x2d,uint8_t(tx>>8))) return false;
+    if (gSc.phy.predata && (!scWriteReg(0,0x31,uint8_t(tx)) || !scWriteReg(0,0x32,uint8_t(tx>>8))))
+        return false;
+    ++gSc.frames;
+    clock_interval_to_deadline(kScFrameTimeoutMs,kMillisecondScale,&gSc.rxUntil);
+    return true;
+}
+
+void phyWorker(void *, wait_result_t)
+{
+    thread_set_thread_name(current_thread(), "opd2404-voocphy");
+    for (;;) {
+        IOLockLock(gSc.lock);
+        while (!gSc.session) IOLockSleep(gSc.lock,&gSc.session,THREAD_UNINT);
+        if (!serviceLocked()) giveBackLocked();
+        if (gSc.session) {
+            uint64_t deadline;
+            clock_interval_to_deadline(2,kMillisecondScale,&deadline);
+            IOLockSleepDeadline(gSc.lock,&gSc.session,deadline,THREAD_UNINT);
+        }
+        IOLockUnlock(gSc.lock);
+    }
+}
 } // namespace
 
 extern "C" bool opd2404_sc8547_init(void)
@@ -270,6 +488,13 @@ extern "C" bool opd2404_sc8547_init(void)
     IOLockLock(gSc.lock);
     initLocked();
     const bool ok = gSc.ready;
+    if (ok && !gSc.workerStarted && gSc.present[0] && gSc.present[1]) {
+        thread_t worker = THREAD_NULL;
+        if (kernel_thread_start_priority(phyWorker, nullptr, MAXPRI_KERNEL, &worker) == KERN_SUCCESS) {
+            gSc.workerStarted = true;
+            thread_deallocate(worker);
+        }
+    }
     IOLockUnlock(gSc.lock);
     return ok;
 }
@@ -279,7 +504,7 @@ extern "C" bool opd2404_sc8547_set_pdqc_config(void)
     if (!gSc.lock && !opd2404_sc8547_init()) return false;
     IOLockLock(gSc.lock);
     if (!gSc.initialized) initLocked();
-    const bool ok = gSc.ready ? applyPdqcLocked() : false;
+    const bool ok = gSc.ready && !gSc.session && !gSc.stopFailed && applyPdqcLocked();
     IOLockUnlock(gSc.lock);
     return ok;
 }
@@ -369,11 +594,73 @@ extern "C" unsigned opd2404_sc8547_report(char *out, size_t room)
     IOLockLock(gSc.lock);
     const int n = snprintf(out, room,
         "sc8547: st=%d m=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) "
-        "s=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) pdqc=%u fail=%u",
+        "s=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) pdqc=%u fail=%u "
+        "phy=%u code=%u pumps=%u frames=%u cutoffs=%u off_err=%u",
         gSc.stage,
         gSc.present[0] ? 1u : 0u, gSc.devId[0], gSc.reg04[0], gSc.reg07[0], gSc.reg2b[0],
         gSc.present[1] ? 1u : 0u, gSc.devId[1], gSc.reg04[1], gSc.reg07[1], gSc.reg2b[1],
-        gSc.pdqcCalls, gSc.i2cFail);
+        gSc.pdqcCalls, gSc.i2cFail, unsigned(gSc.phy.phase), unsigned(gSc.phy.code),
+        gSc.pumps ? 1u : 0u, gSc.frames, gSc.cutoffs, gSc.stopFailed ? 1u : 0u);
     IOLockUnlock(gSc.lock);
     return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0;
+}
+
+// Serialized with the PHY worker. The GLINK owner alone issues and verifies
+// USB ICL commands. No calls into GLINK from the pump lock.
+extern "C" bool opd2404_svooc_update(const PadSvoocInputs *in, PadChargerState *out)
+{
+    if (!gSc.lock) return false;
+    IOLockLock(gSc.lock);
+    if (!in || !in->wall || !in->fresh || !in->limitOk) {
+        if (gSc.session || gSc.stopFailed) giveBackLocked();
+    } else if (!gSc.giveBack) {
+        PadPumpAdc cached[2] = {gSc.input.leg[0],gSc.input.leg[1]};
+        gSc.input = *in;
+        gSc.input.leg[0] = cached[0];
+        gSc.input.leg[1] = cached[1];
+        clock_interval_to_deadline(900,kMillisecondScale,&gSc.gaugeUntil);
+        if (!gSc.session && !beginLocked()) giveBackLocked();
+        IOLockWakeup(gSc.lock,&gSc.session,false);
+    }
+    if (out && gSc.pumps && gSc.session) {
+        const auto &a = gSc.input.leg;
+        out->mode = PadModeSupervooc;
+        out->pumpVbusMv = (a[0].vbus + a[1].vbus)/2;
+        out->pumpIbusMa = a[0].ibus + a[1].ibus;
+        out->pumpPowerMw = padPumpPowerMw(a);
+        out->adapterRatedWatts = 67;
+    }
+    bool active = gSc.session;
+    IOLockUnlock(gSc.lock);
+    return active;
+}
+
+extern "C" bool opd2404_svooc_available()
+{
+    if (!gSc.lock) return false;
+    IOLockLock(gSc.lock);
+    const bool ok = gSc.ready && gSc.workerStarted && !gSc.stopFailed &&
+                    !gSc.session && !gSc.giveBack && gSc.present[0] && gSc.present[1];
+    IOLockUnlock(gSc.lock);
+    return ok;
+}
+
+extern "C" bool opd2404_svooc_stopped(bool detached)
+{
+    if (!gSc.lock) return true;
+    IOLockLock(gSc.lock);
+    const bool ok = !gSc.session && !gSc.stopFailed;
+    if (detached && ok) gSc.giveBack = false;
+    IOLockUnlock(gSc.lock);
+    return ok;
+}
+
+extern "C" void opd2404_svooc_irq()
+{
+    // PMIC port notification. The worker also checks PHY RX_DONE every
+    // 2 ms during negotiation, so a missing notification cannot strand it.
+    if (!gSc.lock) return;
+    IOLockLock(gSc.lock);
+    if (gSc.session) IOLockWakeup(gSc.lock,&gSc.session,false);
+    IOLockUnlock(gSc.lock);
 }
