@@ -64,6 +64,7 @@ typedef NS_ENUM(NSInteger, CaihongOtaRunState) {
 @end
 
 @protocol CaihongUpdateWindowDelegate <NSObject>
+- (void)updateWindowRequestCheck;
 - (void)updateWindowRequestCancel;
 - (void)updateWindowRequestRetry;
 - (void)updateWindowRequestRestartNow;
@@ -116,6 +117,7 @@ static inline NSString *CaihongFormatEta(long long done, long long total, long l
     CaihongOtaSnapshot *_snap;
     NSString *_currentVersion;
     BOOL _zh;
+    BOOL _refreshPending;
 }
 
 static const CGFloat kUpdateWinW = 440.0;
@@ -134,7 +136,7 @@ static const CGFloat kUpdateWinH = 500.0;
     win.titlebarAppearsTransparent = YES;
     win.movableByWindowBackground = YES;
     win.releasedWhenClosed = NO;
-    win.level = NSFloatingWindowLevel;
+    win.level = NSNormalWindowLevel;
     [win center];
 
     self = [super initWithWindow:win];
@@ -172,7 +174,6 @@ static const CGFloat kUpdateWinH = 500.0;
 }
 
 - (void)showAndFocus {
-    [self rebuildUI];
     [NSApp activateIgnoringOtherApps:YES];
     [self.window makeKeyAndOrderFront:nil];
 }
@@ -180,6 +181,22 @@ static const CGFloat kUpdateWinH = 500.0;
 - (void)applySnapshot:(CaihongOtaSnapshot *)snap currentVersion:(NSString *)currentVersion {
     if (snap) _snap = [snap copy];
     if (currentVersion) _currentVersion = [currentVersion copy];
+    [self refreshWhenIdle];
+}
+
+- (void)refreshWhenIdle {
+    if (_refreshPending) return;
+    if (self.window.isVisible && CaihongInteractionInProgress()) {
+        _refreshPending = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner) return;
+            owner->_refreshPending = NO;
+            [owner refreshWhenIdle];
+        });
+        return;
+    }
     [self rebuildUI];
 }
 
@@ -447,12 +464,19 @@ static const CGFloat kUpdateWinH = 500.0;
         retryBtn.action = @selector(onRetry:);
         [_body addSubview:retryBtn];
     } else if (_snap.state == CaihongOtaIdle) {
-        CaihongActionButton *closeBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad + (fullW - btnW) * 0.5, btnY, btnW, 32.0)];
+        CaihongActionButton *closeBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad, btnY, btnW, 32.0)];
         closeBtn.bordered = NO;
         closeBtn.buttonText = [self L:@"关闭" en:@"Close"];
         closeBtn.target = self;
         closeBtn.action = @selector(onHide:);
         [_body addSubview:closeBtn];
+        CaihongActionButton *check = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad + btnW + 10.0, btnY, btnW, 32.0)];
+        check.bordered = NO;
+        check.emphasizedStyle = YES;
+        check.buttonText = [self L:@"检查更新" en:@"Check for Updates"];
+        check.target = self;
+        check.action = @selector(onCheck:);
+        [_body addSubview:check];
     } else {
         BOOL inCommit = (curIdx >= 4);
         CaihongActionButton *cancelBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad, btnY, btnW, 32.0)];
@@ -489,6 +513,11 @@ static const CGFloat kUpdateWinH = 500.0;
     (void)sender;
     [self.window orderOut:nil];
     [self.delegate updateWindowRequestHideToMenuBar];
+}
+
+- (void)onCheck:(id)sender {
+    (void)sender;
+    [self.delegate updateWindowRequestCheck];
 }
 
 - (void)onCancel:(id)sender {

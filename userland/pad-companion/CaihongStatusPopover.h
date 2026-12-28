@@ -24,6 +24,8 @@ typedef struct {
     BOOL keepAwake;
     BOOL autoRotateUnlocked;
     BOOL oskFocusMode;
+    BOOL oskVisible;
+    BOOL bootStatusKnown;
     BOOL reverseMouse;
     BOOL reverseTrackpad;
     BOOL allowPrerelease;
@@ -51,6 +53,7 @@ typedef struct {
 - (void)popoverSetNightShiftKelvin:(int)kelvin;
 - (void)popoverSetChargeLimitPercent:(int)percent;
 - (void)popoverSetPanelAutoMinHz:(int)hz;
+- (void)popoverSetPanelHz:(int)hz;
 - (void)popoverToggleBetaChannel;
 - (void)popoverCheckUpdatesNow;
 - (void)popoverOnlineUpgradeNow;
@@ -189,8 +192,33 @@ static inline NSTextField *CaihongMakeLabel(NSString *text, NSFont *font, NSColo
 }
 @end
 
+/* 保留 AppKit 对翻转坐标、滚动裁剪、拖出取消和键盘操作的原生处理。
+ * 首次点击直接交给按钮，跟踪结束前保持同一个控件和 target。 */
+@interface CaihongControlButton : NSButton
+@end
+
+@implementation CaihongControlButton
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        [self setButtonType:NSButtonTypeMomentaryPushIn];
+        [self sendActionOn:NSEventMaskLeftMouseUp];
+    }
+    return self;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return self.enabled;
+}
+@end
+
+static inline BOOL CaihongInteractionInProgress(void) {
+    return [NSEvent pressedMouseButtons] != 0 || NSApp.modalWindow != nil ||
+           [[NSRunLoop mainRunLoop].currentMode isEqualToString:NSEventTrackingRunLoopMode];
+}
+
 /* 顶栏圆形功能按钮（支持更新提示红点） */
-@interface CaihongCircleIconButton : NSButton
+@interface CaihongCircleIconButton : CaihongControlButton
 @property (nonatomic, copy) NSString *symbolName;
 @property (nonatomic, assign) BOOL showBadgeDot;
 @property (nonatomic, assign) BOOL activeTint;
@@ -248,7 +276,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     CaihongPillWarning = 5
 };
 
-@interface CaihongPillButton : NSButton
+@interface CaihongPillButton : CaihongControlButton
 @property (nonatomic, assign) CaihongPillStyle pillStyle;
 @property (nonatomic, copy) NSString *pillText;
 @end
@@ -458,7 +486,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 @end
 
 /* 控制中心圆形快捷磁贴（38pt 圆形图标 + 底部标签） */
-@interface CaihongQuickTileButton : NSButton
+@interface CaihongQuickTileButton : CaihongControlButton
 @property (nonatomic, copy) NSString *symbolName;
 @property (nonatomic, copy) NSString *tileTitle;
 @property (nonatomic, assign) BOOL tileActive;
@@ -523,7 +551,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 @end
 
 /* 底部动作胶囊按钮（用于系统切换与维护操作） */
-@interface CaihongActionButton : NSButton
+@interface CaihongActionButton : CaihongControlButton
 @property (nonatomic, copy) NSString *buttonText;
 @property (nonatomic, assign) BOOL destructiveStyle;
 @property (nonatomic, assign) BOOL emphasizedStyle;
@@ -581,6 +609,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
              nextBootLabel:(NSString *)nextBootLabel
          hasPendingBootReq:(BOOL)hasPendingBoot;
 - (void)setCustomizeMode:(BOOL)customize;
+@property (nonatomic, assign) BOOL transitioning;
 - (CGFloat)preferredPopoverHeightForScreen:(NSScreen *)screen;
 @end
 
@@ -598,6 +627,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     NSString *_nextBootLabel;
     BOOL _hasPendingBoot;
     BOOL _customizeMode;
+    BOOL _layoutPending;
+    BOOL _customizeRendered;
     CGFloat _lastContentHeight;
 
     /* 复用的本地化辅助 */
@@ -646,7 +677,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
 - (void)setCustomizeMode:(BOOL)customize {
     _customizeMode = customize;
-    [self rebuildLayout];
+    _customizeRendered = NO;
 }
 
 - (CGFloat)preferredPopoverHeightForScreen:(NSScreen *)screen {
@@ -669,9 +700,25 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     _otaStage = [otaStage copy];
     _nextBootLabel = [nextBootLabel copy] ?: @"macOS";
     _hasPendingBoot = hasPendingBoot;
-    if (self.isViewLoaded) {
-        [self rebuildLayout];
+    /* 首次打开前强制加载文档视图，避免第一帧为空。设置页由原控件保留编辑状态。 */
+    if (!self.isViewLoaded) (void)self.view;
+    if (!_customizeMode || !_customizeRendered) [self refreshLayoutWhenIdle];
+}
+
+- (void)refreshLayoutWhenIdle {
+    if (_layoutPending) return;
+    if (self.transitioning || (_contentView.window.isVisible && CaihongInteractionInProgress())) {
+        _layoutPending = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner) return;
+            owner->_layoutPending = NO;
+            if (owner->_contentView.window.isVisible) [owner refreshLayoutWhenIdle];
+        });
+        return;
     }
+    [self rebuildLayout];
 }
 
 /* 添加折叠详情键值对行到卡片中 */
@@ -776,6 +823,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     y += 44.0;
 
     if (_customizeMode) {
+        _customizeRendered = YES;
         y = [self buildCustomizeSectionAtY:y width:fullW];
         _lastContentHeight = y + kCaihongOuterPad;
         _contentView.frame = NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, _lastContentHeight);
@@ -899,7 +947,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     memFootL.frame = NSMakeRect(10.0, 70.0, 102.0, 14.0);
     [memCard addSubview:memFootL];
 
-    NSString *pressStr = [self L:@"正常" en:@"Normal"];
+    NSString *pressStr = _snap.memory.valid ? [self L:@"正常" en:@"Normal"] : @"--";
     if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_WARN) pressStr = [self L:@"偏高" en:@"Warn"];
     else if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_CRITICAL) pressStr = [self L:@"吃紧" en:@"High"];
     NSTextField *memFootR = CaihongMakeLabel([@"● " stringByAppendingString:pressStr],
@@ -913,9 +961,9 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         char b1[24] = {0}, b2[24] = {0}, b3[24] = {0}, b4[24] = {0};
         NSArray *rows = @[
             @[[self L:@"应用" en:@"App"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.app_bytes, b1, sizeof(b1))]],
-            @[[self L:@"联动" en:@"Wired"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.wired_bytes, b2, sizeof(b2))]],
+            @[[self L:@"常驻内存" en:@"Wired"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.wired_bytes, b2, sizeof(b2))]],
             @[[self L:@"压缩" en:@"Compressed"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.compressed_bytes, b3, sizeof(b3))]],
-            @[[self L:@"交换" en:@"Swap"], [NSString stringWithUTF8String:opd2404_format_bytes_short(_snap.memory.swap_used_bytes, b4, sizeof(b4))]],
+            @[[self L:@"交换" en:@"Swap"], _snap.memory.has_swap_usage ? [NSString stringWithUTF8String:opd2404_format_bytes_short(_snap.memory.swap_used_bytes, b4, sizeof(b4))] : @"--"],
         ];
         memH = [self addDetailRows:rows toCard:memCard startY:88.0 width:halfW];
     }
@@ -982,6 +1030,18 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         }
         if (_snap.primaryIpv4[0] != '\0') {
             [rows addObject:@[[self L:@"本机 IPv4" en:@"Local IPv4"], [NSString stringWithUTF8String:_snap.primaryIpv4]]];
+        }
+        if (_snap.wifiLink.channel > 0) {
+            int mhz = _snap.wifiLink.frequency_mhz;
+            NSString *band = mhz < 2500 ? @"2.4 GHz" : (mhz < 5955 ? @"5 GHz" : @"6 GHz");
+            [rows addObject:@[[self L:@"Wi-Fi 频段 / 信道" en:@"Wi-Fi Band / Channel"],
+                              [NSString stringWithFormat:@"%@ · Ch %d", band, _snap.wifiLink.channel]]];
+            int rate = _snap.wifiLink.tx_deci_mbps;
+            NSString *rssi = _snap.wifiLink.rssi_dbm < 0
+                ? [NSString stringWithFormat:@"%d dBm", _snap.wifiLink.rssi_dbm] : @"--";
+            NSString *tx = rate > 0 ? [NSString stringWithFormat:@"%.1f Mbps", rate / 10.0] : @"--";
+            [rows addObject:@[[self L:@"信号 / 发送速率" en:@"RSSI / TX Rate"],
+                              [NSString stringWithFormat:@"%@ · %@", rssi, tx]]];
         }
         [rows addObject:@[[self L:@"收 / 发 / 错包" en:@"Pkts Rx/Tx/Err"],
                           [NSString stringWithFormat:@"%llu / %llu / %llu",
@@ -1119,8 +1179,9 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         NSMutableArray *rows = [NSMutableArray array];
         if (_snap.battery.voltage_mv > 0) {
             [rows addObject:@[[self L:@"电芯电压 / 电流" en:@"Cell V / I"],
-                              [NSString stringWithFormat:@"%.2f V · %d mA",
-                               _snap.battery.voltage_mv / 1000.0, _snap.battery.current_ma]]];
+                              [NSString stringWithFormat:@"%.2f V · %@",
+                               _snap.battery.voltage_mv / 1000.0, _snap.hasBatteryCurrent
+                                ? [NSString stringWithFormat:@"%d mA", _snap.battery.current_ma] : @"--"]]];
         }
         if (_snap.chargerEx.pump_vbus_mv > 0 || _snap.chargerEx.pump_ibus_ma > 0) {
             [rows addObject:@[[self L:@"电荷泵输入" en:@"Charge Pump"],
@@ -1135,7 +1196,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
             [rows addObject:@[[self L:@"电池健康度" en:@"Battery Health"],
                               [NSString stringWithFormat:@"%d%%", _snap.batteryHealthPct]]];
         }
-        if (_snap.batteryCycleCount > 0) {
+        if (_snap.batteryCycleCount >= 0) {
             [rows addObject:@[[self L:@"循环次数" en:@"Cycle Count"],
                               [NSString stringWithFormat:@"%d", _snap.batteryCycleCount]]];
         }
@@ -1306,7 +1367,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         @{ @"title": [self L:@"手电筒" en:@"Torch"],
            @"sym": @"flashlight.on.fill",
            @"on": @(_snap.torchPct > 0),
-           @"en": @(YES),
+           @"en": @(_snap.hasTorch),
            @"sel": @"onTileTorch:" },
         @{ @"title": [self L:@"夜览护眼" en:@"Night"],
            @"sym": @"sun.max.fill",
@@ -1320,7 +1381,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
            @"sel": @"onTileChargeLimit:" },
         @{ @"title": [self L:@"软键盘" en:@"OSK"],
            @"sym": @"keyboard",
-           @"on": @(_ctrl.oskFocusMode),
+           @"on": @(_ctrl.oskVisible),
            @"en": @(YES),
            @"sel": @"onTileOsk:" },
         @{ @"title": [self L:@"鼠标反向" en:@"Mouse"],
@@ -1352,14 +1413,24 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     }
     cy += 2.0 * (tileH + 4.0) + 4.0;
 
-    /* 屏幕刷新率自适应下限分段条（30Hz 省电 / 60Hz / 120Hz / 144Hz） */
-    if (_snap.hasPanelAutoMinHz) {
-        cy = [self addSegmentRowTitle:[self L:@"刷新率档位" en:@"Refresh Min"]
-                               labels:@[@"30Hz", @"60Hz", @"120Hz", @"144Hz"]
-                             selected:(opd2404_panel_min_hz_bucket(_snap.panelAutoMinHz) == 30 ? 0
-                                       : (opd2404_panel_min_hz_bucket(_snap.panelAutoMinHz) == 60 ? 1
-                                          : (opd2404_panel_min_hz_bucket(_snap.panelAutoMinHz) == 120 ? 2 : 3)))
-                               action:@selector(onSegPanelHzChanged:)
+    /* 固定刷新率写 panel_hz，写 0 恢复自适应。空闲下限只接受三档。 */
+    if (_snap.panelHz > 0) {
+        NSInteger selected = -1;
+        if (_snap.panelAutoMode > 0) selected = 0;
+        else if (_snap.panelAutoMode == 0) {
+            selected = _snap.panelHz == 30 ? 1 : (_snap.panelHz == 60 ? 2 :
+                       (_snap.panelHz == 120 ? 3 : (_snap.panelHz == 144 ? 4 : -1)));
+        }
+        cy = [self addSegmentRowTitle:[self L:@"刷新率 Hz" en:@"Refresh Hz"]
+                               labels:@[[self L:@"自动" en:@"Auto"], @"30", @"60", @"120", @"144"]
+                             selected:selected action:@selector(onSegPanelHzChanged:)
+                               toCard:card atY:cy width:fullW];
+    }
+    if (_snap.hasPanelAutoMinHz && _snap.panelAutoMode != 0) {
+        cy = [self addSegmentRowTitle:[self L:@"空闲下限" en:@"Idle Min"]
+                               labels:@[@"30 Hz", @"60 Hz", @"120 Hz"]
+                             selected:(_snap.panelAutoMinHz == 30 ? 0 : (_snap.panelAutoMinHz == 60 ? 1 : 2))
+                               action:@selector(onSegPanelMinChanged:)
                                toCard:card atY:cy width:fullW];
     }
 
@@ -1438,9 +1509,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                                                       action:action];
     seg.controlSize = NSControlSizeSmall;
     seg.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium];
-    if (selected >= 0 && (NSUInteger)selected < labels.count) {
-        seg.selectedSegment = selected;
-    }
+    seg.selectedSegment = (selected >= 0 && (NSUInteger)selected < labels.count) ? selected : -1;
     seg.frame = NSMakeRect(86.0, y, fullW - 96.0, 22.0);
     [card addSubview:seg];
     return y + 27.0;
@@ -1533,6 +1602,15 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     diagBtn.action = @selector(onExportDiagnostics:);
     [card addSubview:diagBtn];
     cy += 34.0;
+    if (!hasBoardState) {
+        CaihongActionButton *dashboard = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 26.0)];
+        dashboard.bordered = NO;
+        dashboard.buttonText = [self L:@"打开更新看板" en:@"Open Update Dashboard"];
+        dashboard.target = self;
+        dashboard.action = @selector(onShowUpdateWindow:);
+        [card addSubview:dashboard];
+        cy += 34.0;
+    }
 
     card.frame = NSMakeRect(kCaihongOuterPad, y, fullW, cy);
     [_contentView addSubview:card];
@@ -1550,7 +1628,13 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     [card addSubview:hdr];
     cy += 20.0;
 
-    if (_hasPendingBoot) {
+    if (!_ctrl.bootStatusKnown) {
+        NSTextField *unknown = CaihongMakeLabel([self L:@"暂时无法读取下次启动目标" en:@"Next boot target unavailable"],
+            [NSFont systemFontOfSize:10.5], [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+        unknown.frame = NSMakeRect(10.0, cy, fullW - 20.0, 16.0);
+        [card addSubview:unknown];
+        cy += 20.0;
+    } else if (_hasPendingBoot) {
         NSTextField *pendLbl = CaihongMakeLabel(
             [NSString stringWithFormat:[self L:@"下次启动：%@" en:@"Next Boot: %@"], _nextBootLabel ?: @"macOS"],
             [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
@@ -1697,7 +1781,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
 - (void)onRefreshNow:(id)sender { (void)sender; [self.delegate popoverRequestRefreshNow]; }
 - (void)onShowClassicMenu:(NSView *)sender { [self.delegate popoverRequestShowClassicMenuFromView:sender]; }
-- (void)onToggleCustomize:(id)sender { (void)sender; _customizeMode = !_customizeMode; [self rebuildLayout]; }
+- (void)onToggleCustomize:(id)sender { (void)sender; [self setCustomizeMode:!_customizeMode]; [self.delegate popoverRequestRefreshNow]; }
 - (void)onToggleExpandDetails:(id)sender { (void)sender; [self.delegate popoverSetExpandDetails:!_ctrl.expandDetails]; }
 - (void)onTileAutoRotate:(id)sender { (void)sender; [self.delegate popoverToggleAutoRotate]; }
 - (void)onTileKeepAwake:(id)sender { (void)sender; [self.delegate popoverToggleKeepAwake]; }
@@ -1736,9 +1820,15 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 }
 
 - (void)onSegPanelHzChanged:(NSSegmentedControl *)sender {
-    static const int kPresets[4] = { 30, 60, 120, 144 };
+    static const int kPresets[] = { 0, 30, 60, 120, 144 };
     NSInteger idx = sender.selectedSegment;
-    if (idx >= 0 && idx < 4) [self.delegate popoverSetPanelAutoMinHz:kPresets[idx]];
+    if (idx >= 0 && idx < 5) [self.delegate popoverSetPanelHz:kPresets[idx]];
+}
+
+- (void)onSegPanelMinChanged:(NSSegmentedControl *)sender {
+    static const int kPresets[] = { 30, 60, 120 };
+    NSInteger idx = sender.selectedSegment;
+    if (idx >= 0 && idx < 3) [self.delegate popoverSetPanelAutoMinHz:kPresets[idx]];
 }
 
 - (void)onSegTorchChanged:(NSSegmentedControl *)sender {
@@ -1774,7 +1864,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     NSInteger rIdx = _segRefresh.selectedSegment;
     double sec = (rIdx >= 0 && rIdx < 4) ? kRefSecs[rIdx] : 2.0;
 
-    [self.delegate popoverSetExpandDetails:(_chkExpandDefault.state == NSControlStateValueOn)];
+    BOOL expanded = _chkExpandDefault.state == NSControlStateValueOn;
+    if (expanded != _ctrl.expandDetails) [self.delegate popoverSetExpandDetails:expanded];
     [self.delegate popoverUpdateBarPrefs:prefs refreshSec:sec];
 }
 

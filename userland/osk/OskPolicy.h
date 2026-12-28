@@ -18,6 +18,7 @@
 #define OPD2404_OSK_NOTIFY_PREFS "org.opd2404.osk.prefs"
 #define OPD2404_OSK_MODE_NOTIFY "org.opd2404.osk.mode"
 #define OPD2404_ROTATED_DID_CHANGE_NOTIFY "org.opd2404.rotated.didChange"
+#define OPD2404_TOUCH_KEYBOARD_VISIBLE_NOTIFY "org.opd2404.touchkeyboard.visible"
 #define OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY "org.opd2404.touchkeyboard.toggle"
 
 enum PadOskAction { PAD_OSK_NONE = 0, PAD_OSK_SHOW = 1, PAD_OSK_HIDE = 2 };

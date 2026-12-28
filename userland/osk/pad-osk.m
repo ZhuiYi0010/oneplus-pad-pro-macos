@@ -570,8 +570,8 @@ int main(int argc, char **argv) {
                     }
                 }
                 /* 仅通过单一 Darwin notify 通道发送，避免与分布式通知双重投递导致“刚弹出瞬间又关闭” */
-                notify_post(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY);
-                return 0;
+                if (![NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID].count) return 1;
+                return notify_post(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY) == NOTIFY_STATUS_OK ? 0 : 1;
             }
             if (!ready) return 1;
             const bool cur = gUa.isEnabled();

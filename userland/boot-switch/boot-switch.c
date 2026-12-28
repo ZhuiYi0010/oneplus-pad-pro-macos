@@ -418,20 +418,21 @@ static int authorized(int fd)
     return cred.cr_uid == 0 || (cred.cr_uid != (uid_t)-1 && cred.cr_uid == console_owner());
 }
 
-static void restart_helper(void)
+static void restart_helper(int power_off)
 {
     /* 等待脚本的退出状态，只有调用失败时才走系统关机程序。 */
     signal(SIGCHLD, SIG_DFL);
     pid_t child = fork();
     if (!child) {
         execl("/usr/bin/osascript", "osascript", "-e",
-              "tell application \"System Events\" to restart", (char *)NULL);
+              power_off ? "tell application \"System Events\" to shut down" :
+                          "tell application \"System Events\" to restart", (char *)NULL);
         _exit(127);
     }
     int status;
     if (child > 0 && waitpid(child, &status, 0) == child &&
         WIFEXITED(status) && !WEXITSTATUS(status)) _exit(0);
-    execl("/sbin/shutdown", "shutdown", "-r", "now", (char *)NULL);
+    execl("/sbin/shutdown", "shutdown", power_off ? "-h" : "-r", "now", (char *)NULL);
     _exit(127);
 }
 
@@ -563,7 +564,13 @@ static bool ota_commit_gate(void *ctx, const char *stage)
         return false;
     }
     /* 与 ota-cancel 共享同一把互斥锁原子地进入提交阶段，彻底消除竞态。 */
-    if (stage && *stage) strlcpy(g_ota_stage, stage, sizeof(g_ota_stage));
+    if (stage && *stage) {
+        strlcpy(g_ota_stage, stage, sizeof(g_ota_stage));
+        /* 阶段已在此处切换，后续进度回调不会再重置下载字段。 */
+        g_ota_done = g_ota_total = g_ota_resumed = g_ota_bps = 0;
+        g_ota_retry = g_ota_max_retry = 0;
+        g_ota_file[0] = g_ota_msg[0] = 0;
+    }
     pthread_mutex_unlock(&g_ota_lock);
     return true;
 }
@@ -643,7 +650,8 @@ static int start_ota_job(const char *version, int allow_prerelease)
 {
     PadGhPart core[3];
     const char *pre = NULL;
-    if (version && *version && !padGhVersion(version, core, &pre)) return -2;
+    if (version && (!*version || strlen(version) >= sizeof(g_ota_version) ||
+                    !padGhVersion(version, core, &pre))) return -2;
     pthread_mutex_lock(&g_ota_lock);
     if (g_ota_state == 1) {
         pthread_mutex_unlock(&g_ota_lock);
@@ -704,7 +712,7 @@ static void serve_client(int fd)
 {
     char line[96], reply[2048];
     size_t used = 0;
-    int restart = 0;
+    int restart = 0, power_off = 0;
     const char *response = "ERR unauthorized\n";
     struct timeval timeout = { .tv_sec = 2 };
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
@@ -797,6 +805,19 @@ static void serve_client(int fd)
         else if (rc == -2) response = "ERR invalid version\n";
         else response = "ERR ota-start\n";
     } else {
+        /* 安装任务运行期间不允许另行改变启动目标或电源状态。 */
+        pthread_mutex_lock(&g_ota_lock);
+        int busy = g_ota_state == 1;
+        pthread_mutex_unlock(&g_ota_lock);
+        if (busy) {
+            response = "ERR updating\n";
+            goto send_reply;
+        }
+        if (!strcmp(line, "shutdown")) {
+            response = "OK\n";
+            power_off = 1;
+            goto send_reply;
+        }
         int request = !strncmp(line, "restart ", 8);
         if (!request && strncmp(line, "set-next ", 9)) goto send_reply;
         unsigned id = target_id(line + (request ? 8 : 9));
@@ -807,11 +828,11 @@ static void serve_client(int fd)
         restart = request;
     }
 send_reply:
-    if (!write_all(fd, response, strlen(response)) && restart) {
+    if (!write_all(fd, response, strlen(response)) && (restart || power_off)) {
         pid_t mid = fork();
         if (mid == 0) {
             close(fd);
-            if (fork() == 0) restart_helper();
+            if (fork() == 0) restart_helper(power_off);
             _exit(0);
         }
         if (mid > 0) {

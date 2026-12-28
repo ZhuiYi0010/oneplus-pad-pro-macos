@@ -66,6 +66,7 @@ typedef struct {
     char primaryIfName[32];
     char primaryIpv4[INET_ADDRSTRLEN];
     bool wifiReady;
+    PadWifiLink wifiLink;
 
     /* 电池、整机功耗与充电协议 */
     PadBatteryMetrics battery;
@@ -74,7 +75,8 @@ typedef struct {
     PadChargePolicySummary chargePolicy;
     PadPowerSummary power;
     int batteryHealthPct;     /* 0..100, <0 未知 */
-    int batteryCycleCount;    /* >0 有效, <=0 隐藏 */
+    int batteryCycleCount;    /* 0 次也有效，负数表示未知 */
+    bool hasBatteryCurrent;
 
     /* 手写笔 */
     PadPencilSummary pencil;
@@ -83,6 +85,7 @@ typedef struct {
     int screenWidthPx;
     int screenHeightPx;
     int panelHz;
+    int panelAutoMode; /* -1 未知，0 固定，1/2 自适应 */
     int panelAutoMinHz;
     bool hasPanelAutoMinHz;
     int brightnessPct;        /* 0..100, <0 未知 */
@@ -207,6 +210,7 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     uint64_t _baseRxBytes;
     uint64_t _baseTxBytes;
     double _prevNetTime;
+    uint64_t _lastRxRate, _lastTxRate;
 
     double _cpuHist[OPD2404_SPARKLINE_CAP];
     unsigned _cpuHistCount;
@@ -311,12 +315,12 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     vm_statistics64_data_t vm;
     memset(&vm, 0, sizeof(vm));
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t pageSize = 16384;
+    vm_size_t pageSize = 0;
     mach_port_t host = mach_host_self();
-    host_page_size(host, &pageSize);
+    kern_return_t pageResult = host_page_size(host, &pageSize);
     kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
     mach_port_deallocate(mach_task_self(), host);
-    if (kr != KERN_SUCCESS) {
+    if (kr != KERN_SUCCESS || pageResult != KERN_SUCCESS || !pageSize) {
         PadMemoryMetrics empty;
         memset(&empty, 0, sizeof(empty));
         return empty;
@@ -329,11 +333,12 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     struct xsw_usage xsw;
     memset(&xsw, 0, sizeof(xsw));
     size_t xswLen = sizeof(xsw);
-    if (sysctlbyname("vm.swapusage", &xsw, &xswLen, NULL, 0) == 0) {
+    BOOL hasSwap = sysctlbyname("vm.swapusage", &xsw, &xswLen, NULL, 0) == 0 && xswLen == sizeof(xsw);
+    if (hasSwap) {
         swapUsed = (uint64_t)xsw.xsu_used;
     }
 
-    return opd2404_compute_memory_metrics(
+    PadMemoryMetrics metrics = opd2404_compute_memory_metrics(
         totalBytes,
         (uint64_t)pageSize,
         (uint64_t)vm.internal_page_count,
@@ -343,6 +348,8 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
         (uint64_t)vm.compressor_page_count,
         swapUsed,
         rawPressure);
+    metrics.has_swap_usage = hasSwap;
+    return metrics;
 }
 
 /* 通过 getifaddrs 差分（并结合 NET_RT_IFLIST2 64 位字节计数防回绕）采集实时上下行网速与链路信息 */
@@ -451,13 +458,17 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     } else {
         double dt = nowSec - _prevNetTime;
         if (dt >= 0.15) {
-            snap->rxBytesPerSec = opd2404_compute_net_rate(_prevRxBytes, totalRx, dt);
-            snap->txBytesPerSec = opd2404_compute_net_rate(_prevTxBytes, totalTx, dt);
+            _lastRxRate = snap->rxBytesPerSec = opd2404_compute_net_rate(_prevRxBytes, totalRx, dt);
+            _lastTxRate = snap->txBytesPerSec = opd2404_compute_net_rate(_prevTxBytes, totalTx, dt);
             _prevRxBytes = totalRx;
             _prevTxBytes = totalTx;
             _prevNetTime = nowSec;
             opd2404_sparkline_push(_rxHist, OPD2404_SPARKLINE_CAP, &_rxHistCount, (double)snap->rxBytesPerSec);
             opd2404_sparkline_push(_txHist, OPD2404_SPARKLINE_CAP, &_txHistCount, (double)snap->txBytesPerSec);
+        } else {
+            /* 短时间内的控件回读沿用最近一次有效采样。 */
+            snap->rxBytesPerSec = _lastRxRate;
+            snap->txBytesPerSec = _lastTxRate;
         }
     }
 
@@ -500,11 +511,14 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     snap->batteryHealthPct = -1;
     snap->batteryCycleCount = -1;
 
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMPowerSource"));
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("CaihongBattery"));
+    if (!svc) svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMPowerSource"));
     if (svc != IO_OBJECT_NULL) {
         CFMutableDictionaryRef props = NULL;
         if (IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
             NSDictionary *dict = CFBridgingRelease(props);
+            NSNumber *valid = dict[@"PMICSampleValid"];
+            if ([valid isKindOfClass:[NSNumber class]] && !valid.boolValue) dict = nil;
 
             /* 1. 基础电池读数 */
             NSNumber *cur = [dict[@"CurrentCapacity"] isKindOfClass:[NSNumber class]] ? dict[@"CurrentCapacity"] : nil;
@@ -524,6 +538,7 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
             snap->battery.is_charging = chg.boolValue;
             snap->battery.fully_charged = full.boolValue;
             if (volt) snap->battery.voltage_mv = volt.intValue;
+            snap->hasBatteryCurrent = amp != nil;
             if (amp) snap->battery.current_ma = amp.intValue;
             if (temp) snap->battery.temp_deci_c = opd2404_normalize_battery_temp_deci_c(temp.intValue);
 
@@ -542,7 +557,7 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
                 }
             }
             NSNumber *cycles = [dict[@"CycleCount"] isKindOfClass:[NSNumber class]] ? dict[@"CycleCount"] : nil;
-            if (cycles && cycles.intValue > 0) {
+            if (cycles && cycles.intValue >= 0) {
                 snap->batteryCycleCount = cycles.intValue;
             }
 
@@ -719,10 +734,8 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
 
     /* 手写笔与常用控制项状态回读 */
     NSString *penRaw = CaihongReadSysctlString(OPD2404_SYSCTL_PEN_STATUS, 1024);
-    if (!penRaw || penRaw.length == 0) {
+    if (!opd2404_parse_pencil_summary(penRaw.UTF8String, &snap->pencil)) {
         penRaw = CaihongReadSysctlString("hw.opd2404_pencil_status", 1024);
-    }
-    if (penRaw) {
         opd2404_parse_pencil_summary(penRaw.UTF8String, &snap->pencil);
     }
 
@@ -751,17 +764,20 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
         snap->panelHz = val;
     }
 
+    snap->panelAutoMode = -1;
+    NSString *pacing = CaihongReadSysctlString("hw.opd2404_display_pacing", 2048);
+    const char *mode = pacing ? strstr(pacing.UTF8String, "(auto=") : NULL;
+    if (mode && mode[6] >= '0' && mode[6] <= '2' && mode[7] == ',') {
+        snap->panelAutoMode = mode[6] - '0';
+    }
+
     if (expanded) {
         /* 展开「全部硬件参数」抽屉时再采集较重或变化缓慢的硬件信息 */
         NSScreen *mainScreen = [NSScreen mainScreen];
-        if (mainScreen) {
-            CGFloat scale = mainScreen.backingScaleFactor > 0.0 ? mainScreen.backingScaleFactor : 2.0;
+        if (mainScreen.backingScaleFactor > 0.0) {
+            CGFloat scale = mainScreen.backingScaleFactor;
             snap->screenWidthPx = (int)(mainScreen.frame.size.width * scale + 0.5);
             snap->screenHeightPx = (int)(mainScreen.frame.size.height * scale + 0.5);
-        }
-        if (snap->screenWidthPx <= 0 || snap->screenHeightPx <= 0) {
-            snap->screenWidthPx = 3000;
-            snap->screenHeightPx = 2120;
         }
         if (CaihongReadSysctlInt(OPD2404_SYSCTL_BRIGHTNESS, &val)) {
             snap->brightnessPct = opd2404_brightness_raw_to_percent(val, 2047);
@@ -796,24 +812,20 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
         NSString *model = CaihongReadSysctlString("hw.model", 64);
         if (model) strlcpy(snap->hwModel, model.UTF8String, sizeof(snap->hwModel));
 
-        NSString *btRaw = CaihongReadSysctlString("hw.opd2404_bluetooth_status", 256);
-        if (btRaw && btRaw.length > 0) {
-            NSString *firstLine = [[btRaw componentsSeparatedByString:@"\n"] firstObject] ?: @"";
-            if ([firstLine rangeOfString:@"ready=1"].location != NSNotFound ||
-                [firstLine rangeOfString:@"on"].location != NSNotFound) {
-                strlcpy(snap->btSummary, "WCN7850 · Active", sizeof(snap->btSummary));
-            } else {
-                strlcpy(snap->btSummary, "WCN7850", sizeof(snap->btSummary));
-            }
+        NSString *btRaw = CaihongReadSysctlString("hw.opd2404_bluetooth_status", 1024);
+        if (btRaw.length && ![btRaw hasPrefix:@"pending"]) {
+            long stage = 0, error = 0;
+            BOOL active = opd2404_find_int_field(btRaw.UTF8String, "stage", &stage) && stage == 6 &&
+                          opd2404_find_int_field(btRaw.UTF8String, "error", &error) && !error;
+            strlcpy(snap->btSummary, active ? "WCN7850 · Active" : "WCN7850", sizeof(snap->btSummary));
         }
 
-        if (snap->wifiReady) {
-            strlcpy(snap->wifiSummary, "WCN7850 Wi-Fi 7 · Ready", sizeof(snap->wifiSummary));
-        } else {
-            NSString *wifiRaw = CaihongReadSysctlString("hw.opd2404_wifi_status", 256);
-            if (wifiRaw && wifiRaw.length > 0) {
-                strlcpy(snap->wifiSummary, "WCN7850 Wi-Fi 7", sizeof(snap->wifiSummary));
-            }
+        NSString *wifiRaw = CaihongReadSysctlString("hw.opd2404_wifi_status", 4096);
+        if (snap->wifiReady && opd2404_parse_wifi_link(wifiRaw.UTF8String, &snap->wifiLink)) {
+            snprintf(snap->wifiSummary, sizeof(snap->wifiSummary), "%d MHz · Ch %d",
+                     snap->wifiLink.frequency_mhz, snap->wifiLink.channel);
+        } else if (snap->wifiReady) {
+            strlcpy(snap->wifiSummary, "WCN7850 · Ready", sizeof(snap->wifiSummary));
         }
     }
 

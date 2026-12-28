@@ -352,8 +352,12 @@ class OtaResilientDownloadAndUITests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             detail_lines = [l for l in proc.stdout.splitlines() if l.startswith("PROGRESS_DETAIL ")]
             self.assertTrue(detail_lines)
-            self.assertTrue(any("phase=verify_commit" in l for l in detail_lines))
-            self.assertTrue(any("phase=complete" in l for l in detail_lines))
+            details = [dict(item.split("=", 1) for item in line.split()[1:]) for line in detail_lines]
+            phases = list(dict.fromkeys(d["phase"] for d in details))
+            self.assertEqual(phases, ["release", "download", "esp", "kernelcache", "verify_boot", "verify_kernel",
+                                      "verify_userland", "prelink", "inherit", "compose", "backup", "switch",
+                                      "verify_commit", "complete"])
+            self.assertEqual(details[-1]["exact"], "100")
             self.assertTrue(any("retry=1" in l for l in detail_lines))
             self.assertEqual((current / "Payloads/kernel.macho").read_bytes(), wifi_kernel() + make_policy_anchor())
             self.assertEqual((esp / "EFI/PREV/UniXNU/Payloads/kernel.macho").read_bytes(), b"v0.6.65-beta.1")
@@ -479,6 +483,101 @@ int main(void) {
         hdr_text = header.read_text(encoding="utf-8")
         for token in ('"-C", "-"', "PAD_GH_PKG_PARTIAL", "padGhDetectSystemProxy", "PadGhCancelled", "unlink(pkg)"):
             self.assertIn(token, hdr_text)
+
+    @unittest.skipUnless(CC and sys.platform.startswith("linux"), "需要 Linux 本地套接字与 C 编译器")
+    def test_boot_switch_detail_roundtrip(self):
+        """通过套接字执行原始服务端分发逻辑，替换设备访问和电源操作。"""
+        daemon = (ROOT / "userland/boot-switch/boot-switch.c").read_text(encoding="utf-8")
+
+        def part(start, stop):
+            return daemon[daemon.index(start):daemon.index(stop, daemon.index(start))]
+
+        source = r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include "userland/pad-companion/PadGithubUpdateBackend.h"
+#include "boot/stage0/handoff.h"
+static int gate = 1;
+static int authorized(int fd) { (void)fd; return gate; }
+static int next_target(unsigned id) { (void)id; return 0; }
+static int start_ota_job(const char *v, int pre) { (void)v; (void)pre; return 0; }
+static uint64_t clock_gettime_nsec_np(int id) { (void)id; return 0; }
+static int sysctlbyname(const char *name, void *data, size_t *len, void *val, size_t size) {
+    (void)val; (void)size;
+    const char *text = strstr(name, "boot_next") ? "android" : "guard=ok";
+    if (*len <= strlen(text)) return -1;
+    strcpy(data, text);
+    return 0;
+}
+#define fork() (-1)
+#define restart_helper(x) ((void)(x))
+''' + part("static const char *const targets", "#ifdef __APPLE__") + part(
+            "static int write_all", "#define AGENT_CAPACITY"
+        ) + part("static pthread_mutex_t g_ota_lock", "typedef struct {") + part(
+            "static void serve_client", "static int run_daemon"
+        ) + r'''
+static void query(const char *command, const char *prefix) {
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+    assert(!write_all(fd[0], command, strlen(command)));
+    serve_client(fd[1]);
+    close(fd[1]);
+    char result[2048] = {0};
+    assert(read(fd[0], result, sizeof(result) - 1) > 0);
+    assert(!strncmp(result, prefix, strlen(prefix)));
+    if (!strcmp(command, "ota-detail\n")) fputs(result + 3, stdout);
+    close(fd[0]);
+}
+int main(void) {
+    (void)g_ota_version;
+    (void)g_ota_child_pid;
+    gate = 0;
+    query("shutdown\n", "ERR unauthorized");
+    gate = 1;
+    query("status\n", "OK next=android guard=ok\n");
+    query("set-next none\n", "OK\n");
+    query("restart macos\n", "OK\n");
+    query("restart android\n", "OK\n");
+    query("restart menu\n", "OK\n");
+    query("restart fastboot\n", "OK\n");
+    query("shutdown\n", "OK\n");
+    query("restart none\n", "ERR");
+    g_ota_state = 1;
+    query("shutdown\n", "ERR updating");
+    query("restart android\n", "ERR updating");
+    PadGhRunOpts opts = {.progress=ota_progress_cb, .detail=ota_detail_cb, .commit_gate=ota_commit_gate};
+    bool commit = false, cancelled = false;
+    padGhProcessLine("PROGRESS 4 download", &opts, &commit, &cancelled, -1);
+    padGhProcessLine("PROGRESS_DETAIL phase=download file=boot.tar.zst version=0.6.65 "
+                     "done=512 total=2048 resumed=128 bps=600 retry=2 max_retry=8 exact=11 msg=重试%20%22A%22",
+                     &opts, &commit, &cancelled, -1);
+    query("ota-detail\n", "OK {");
+    query("ota-cancel\n", "OK\n");
+    padGhProcessLine("PROGRESS 90 backup", &opts, &commit, &cancelled, -1);
+    assert(cancelled && !commit);
+    cancelled = false;
+    g_ota_cancel_req = 0;
+    padGhProcessLine("PROGRESS 90 backup", &opts, &commit, &cancelled, -1);
+    assert(!cancelled && commit);
+    query("ota-cancel\n", "ERR committing");
+    query("ota-detail\n", "OK {");
+    return 0;
+}
+'''
+        exe = self.base / "daemon-test"
+        subprocess.run([CC, "-std=c11", "-O2", "-Werror", "-Wall", "-Wextra", "-pthread",
+                        "-I", str(ROOT), "-x", "c", "-", "-o", str(exe)],
+                       input=source, text=True, check=True)
+        output = subprocess.check_output([exe], text=True, timeout=10)
+        download, commit = [json.loads(line) for line in output.splitlines()]
+        expected = dict(state="running", percent=11, exact_percent=11, stage="download",
+                        version="0.6.65", file="boot.tar.zst", done=512, total=2048, resumed=128,
+                        bps=600, retry=2, max_retry=8, msg='重试 "A"')
+        self.assertEqual({key: download[key] for key in expected}, expected)
+        self.assertEqual((commit["stage"], commit["percent"]), ("backup", 90))
+        self.assertEqual((commit["retry"], commit["bps"], commit["file"]), (0, 0, ""))
 
     def test_update_window_and_panel_linkage_contracts(self):
         win_path = ROOT / "userland/pad-companion/CaihongUpdateWindow.h"

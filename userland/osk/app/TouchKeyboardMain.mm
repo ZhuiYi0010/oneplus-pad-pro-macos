@@ -8,6 +8,7 @@
 #import <InputMethodKit/InputMethodKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <notify.h>
+#include <unistd.h>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -119,6 +120,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     NSRect _focusedFrameInScreen;
 
     BOOL _shown;
+    int _visibleToken;
     BOOL _locked;
     BOOL _inhibitedByOskAgent;
     BOOL _inhibitedByExternalKbd;
@@ -148,6 +150,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     self = [super init];
     if (!self) return nil;
 
+    _visibleToken = -1;
+    if (notify_register_check(OPD2404_TOUCH_KEYBOARD_VISIBLE_NOTIFY, &_visibleToken) == NOTIFY_STATUS_OK) {
+        notify_set_state(_visibleToken, (uint64_t)getpid() << 1);
+    }
     _toggleToken = -1;
     _inhibitToken = -1;
     _modeToken = -1;
@@ -203,6 +209,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     [self stopMorphAnimator];
     [_focus stop];
     [_hid stop];
+    if (_visibleToken >= 0) {
+        notify_set_state(_visibleToken, 0);
+        notify_cancel(_visibleToken);
+    }
     if (_toggleToken >= 0) notify_cancel(_toggleToken);
     if (_inhibitToken >= 0) notify_cancel(_inhibitToken);
     if (_modeToken >= 0) notify_cancel(_modeToken);
@@ -615,6 +625,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         return;
     }
     _shown = YES;
+    if (_visibleToken >= 0) notify_set_state(_visibleToken, ((uint64_t)getpid() << 1) | 1u);
     _panel.alphaValue = animated ? 0.0 : 1.0;
     [_panel orderFrontRegardless];
     if (animated) {
@@ -635,6 +646,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     [_hid releaseAllKeys];
     if (!_shown) return;
     _shown = NO;
+    if (_visibleToken >= 0) notify_set_state(_visibleToken, (uint64_t)getpid() << 1);
     if (!animated) {
         [_panel orderOut:nil];
         return;

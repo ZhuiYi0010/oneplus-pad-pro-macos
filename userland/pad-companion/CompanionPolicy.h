@@ -289,6 +289,47 @@ static inline bool opd2404_find_int_field(const char *report, const char *key, l
     return false;
 }
 
+typedef struct {
+    int frequency_mhz;
+    int channel;
+    int rssi_dbm;
+    int tx_deci_mbps;
+} PadWifiLink;
+
+/* 仅采信驱动快照，避免混入末尾的历史日志或上次连接的信道。 */
+static inline bool opd2404_parse_wifi_link(const char *report, PadWifiLink *link) {
+    if (!link) return false;
+    memset(link, 0, sizeof(*link));
+    const char *station = report ? strstr(report, "OPD2404 ath12k: stage=") : NULL;
+    if (!station) return false;
+    const char *eol = strchr(station, '\n');
+    const char *freq = strstr(station, " freq=");
+    const char *down = strstr(station, " linked=0 ");
+    int mhz = 0;
+    char end = 0;
+    if (!eol || !freq || freq > eol || (down && down < eol) ||
+        sscanf(freq, " freq=%4d%c", &mhz, &end) != 2 || end != ' ') return false;
+    if (mhz == 2484) link->channel = 14;
+    else if (mhz >= 2412 && mhz <= 2472 && (mhz - 2407) % 5 == 0) link->channel = (mhz - 2407) / 5;
+    else if (mhz >= 5005 && mhz <= 5895 && mhz % 5 == 0) link->channel = (mhz - 5000) / 5;
+    else if (mhz >= 5955 && mhz <= 7115 && mhz % 5 == 0) link->channel = (mhz - 5950) / 5;
+    else return false;
+    link->frequency_mhz = mhz;
+    const char *dp = strstr(eol, "\nOPD2404 ath12k dp: ");
+    const char *data = dp ? strstr(dp, " link=[freq ") : NULL;
+    const char *stop = dp ? strchr(dp + 1, '\n') : NULL;
+    const char *logs = strstr(eol, "\nOPD2404 radio log ");
+    if (!data || !stop || data >= stop || (logs && logs < dp)) return true;
+    int measured = 0, dbm = 0, whole = 0, tenth = 0, used = 0;
+    if (sscanf(data, " link=[freq %4d rssi %4d tx %5d.%1d Mbps%n",
+               &measured, &dbm, &whole, &tenth, &used) == 4 && used > 0 &&
+        data + used <= stop && measured == mhz) {
+        if (dbm < 0 && dbm >= -126) link->rssi_dbm = dbm;
+        if (whole >= 0 && whole <= 50000) link->tx_deci_mbps = whole * 10 + tenth;
+    }
+    return true;
+}
+
 /* 解析 hw.opd2404_pen_status / hw.opd2404_pencil_status（如 present=1 ... pen=1 soc=85 或 attached=1 battery=85） */
 static inline bool opd2404_parse_pencil_summary(const char *report, PadPencilSummary *out) {
     if (!out) return false;
@@ -735,6 +776,7 @@ static inline int opd2404_pogo_mac_keys_toggle_target(int current_val) {
 static inline bool opd2404_sysctl_key_is_allowed_write(const char *key) {
     if (!key) return false;
     return strcmp(key, OPD2404_SYSCTL_POGO_MAC_KEYS) == 0 ||
+           strcmp(key, OPD2404_SYSCTL_PANEL_HZ) == 0 ||
            strcmp(key, OPD2404_SYSCTL_PANEL_AUTO_MIN) == 0 ||
            strcmp(key, OPD2404_SYSCTL_CHARGE_LIMIT_PCT) == 0 ||
            strcmp(key, OPD2404_SYSCTL_NIGHT_SHIFT_K) == 0;
@@ -932,6 +974,7 @@ typedef struct {
     uint64_t wired_bytes;
     uint64_t compressed_bytes;
     uint64_t swap_used_bytes;
+    bool has_swap_usage;
     int used_percent;
     int pressure_level;   /* PadMemoryPressureLevel */
     bool valid;
@@ -1334,17 +1377,20 @@ static inline int opd2404_brightness_raw_to_percent(int raw_level, int max_level
     return pct;
 }
 
-/* 屏幕刷新率自适应下限多档预设（30Hz 省电 / 60Hz / 120Hz / 144Hz） */
+/* 固定刷新率与自适应模式的空闲下限是两个不同的控制项。 */
 static inline bool opd2404_panel_min_hz_is_valid_preset(int hz) {
-    return hz == 30 || hz == 60 || hz == 120 || hz == 144;
+    return hz == 30 || hz == 60 || hz == 120;
+}
+
+static inline bool opd2404_panel_hz_is_valid_preset(int hz) {
+    return hz == 0 || hz == 144 || opd2404_panel_min_hz_is_valid_preset(hz);
 }
 
 static inline int opd2404_panel_min_hz_bucket(int hz) {
     if (hz <= 0) return 30;
     if (hz <= 45) return 30;
     if (hz <= 90) return 60;
-    if (hz <= 132) return 120;
-    return 144;
+    return 120;
 }
 
 /* 6. 状态栏离屏渲染去重与弹出面板高度限幅 */

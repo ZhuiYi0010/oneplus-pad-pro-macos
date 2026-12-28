@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -185,12 +186,29 @@ int main(void) {
     assert(opd2404_panel_min_hz_is_valid_preset(30) == true);
     assert(opd2404_panel_min_hz_is_valid_preset(60) == true);
     assert(opd2404_panel_min_hz_is_valid_preset(120) == true);
-    assert(opd2404_panel_min_hz_is_valid_preset(144) == true);
+    assert(!opd2404_panel_min_hz_is_valid_preset(144));
+    assert(opd2404_panel_hz_is_valid_preset(144));
+    assert(opd2404_panel_hz_is_valid_preset(0));
+    assert(!opd2404_panel_hz_is_valid_preset(145));
+    assert(opd2404_sysctl_key_is_allowed_write(OPD2404_SYSCTL_PANEL_HZ));
     assert(opd2404_panel_min_hz_is_valid_preset(90) == false);
     assert(opd2404_panel_min_hz_bucket(30) == 30);
     assert(opd2404_panel_min_hz_bucket(60) == 60);
     assert(opd2404_panel_min_hz_bucket(120) == 120);
-    assert(opd2404_panel_min_hz_bucket(144) == 144);
+    assert(opd2404_panel_min_hz_bucket(144) == 120);
+
+    PadWifiLink link;
+    const char *report = "OPD2404 ath12k: stage=4 freq=5180 linked=1 dispatch=3:3\n"
+                         "OPD2404 ath12k dp: rx=[] tx=[] ring=[] link=[freq 5180 rssi -53 tx 1201.5 Mbps flags 8]\n";
+    assert(opd2404_parse_wifi_link(report, &link));
+    assert(link.channel == 36 && link.rssi_dbm == -53 && link.tx_deci_mbps == 12015);
+    assert(!opd2404_parse_wifi_link("OPD2404 ath12k: stage=4 freq=5180 linked=0 dispatch=2:2\n", &link));
+    assert(!opd2404_parse_wifi_link("OPD2404 ath12k: stage=4 freq=2413 linked=1 dispatch=2:2\n", &link));
+    assert(opd2404_parse_wifi_link("OPD2404 ath12k: stage=4 freq=2412 dispatch=1:1\n"
+                                   "OPD2404 ath12k dp: link=[freq 5180 rssi -52 tx 30.0 Mbps]\n", &link));
+    assert(link.channel == 1 && !link.rssi_dbm && !link.tx_deci_mbps);
+    assert(opd2404_parse_wifi_link("OPD2404 ath12k: stage=4 freq=5955 dispatch=1:1\n", &link));
+    assert(link.channel == 1 && link.frequency_mhz == 5955);
 
     PadBarRenderState rst = {0.0, 0.0, false};
     assert(opd2404_bar_should_render(&rst, true, true, 2.0) == true);
@@ -287,6 +305,97 @@ class CaihongStatusBentoTests(unittest.TestCase):
             "opd2404_format_net_rate",
         ):
             self.assertIn(token, renderer)
+
+    def test_board_telemetry_exports(self):
+        folder = ROOT / "userland/pad-companion"
+        metrics = (folder / "CaihongMetrics.h").read_text(encoding="utf-8")
+        policy = (folder / "CompanionPolicy.h").read_text(encoding="utf-8")
+        kernel = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
+        battery = (ROOT / "package/PadBattery.cpp").read_text(encoding="utf-8")
+        defines = dict(re.findall(r'#define (OPD2404_SYSCTL_\w+)\s+"([^"]+)"', policy))
+        names = {defines[token] for token in re.findall(r'OPD2404_SYSCTL_\w+', metrics)}
+        names.update(re.findall(r'"((?:hw|machdep)\.opd2404_\w+)"', metrics))
+        # 显式列出消费端字段。删掉一个读数也应触发检查。
+        hw = ("bluetooth_status brightness charge_limit_pct charge_policy_status cpufreq_status "
+              "display_pacing gpu_max_level lpm night_shift_kelvin panel_auto_min_hz panel_hz "
+              "pen_status pencil_status pogo_mac_mods thermal_status torch wifi_status")
+        self.assertEqual(names, {"hw.opd2404_" + key for key in hw.split()} | {"machdep.opd2404_wifi_ready"})
+        for name in sorted(names):
+            group, key = name.split(".")
+            self.assertIn(f"SYSCTL_PROC(_{group}, OID_AUTO, {key},", kernel, name)
+        self.assertIn('IOServiceMatching("CaihongBattery")', metrics)
+        self.assertIn("class CaihongBattery : public IOPMPowerSource", battery)
+        power = ("PMICSampleValid CurrentCapacity MaxCapacity ExternalConnected IsCharging FullyCharged "
+                 "Voltage InstantAmperage Amperage Temperature MaximumCapacityPercent "
+                 "NominalChargeCapacity DesignCapacity CycleCount")
+        charger = ("CaihongCharger Mode FastChargeEnabled ThermalSuspended UsbVoltageMV UsbCurrentMA "
+                   "PumpVbusMV PumpIbusMA AdapterRatedWatts")
+        detail = "AdapterDetails Watts AdapterVoltage Current PowerTelemetryData SystemPowerIn SystemLoad BatteryPower"
+        keys = set(re.findall(r'\w+\[@"(\w+)"\]', metrics))
+        self.assertEqual(keys, set((power + " " + charger + " " + detail).split()))
+        for name in ("IOPMPowerSource", "IOUSBHostDevice", "IOUSBHostInterface", "AppleUSBECMData", "AppleUSBNCMData"):
+            self.assertIn(f'"{name}"', metrics)
+        for key in keys:
+            self.assertTrue(f'"{key}"' in battery or f"set{key}(" in battery, key)
+        for key in ("hw.memsize", "vm.swapusage", "kern.memorystatus_vm_pressure_level",
+                    "kern.boottime", "kern.osrelease", "hw.model"):
+            self.assertIn(f'"{key}"', metrics)
+        wifi = (ROOT / "package/PadWifiRuntime.cpp").read_text(encoding="utf-8")
+        self.assertIn("freq=%u linked=%u", wifi)
+        self.assertIn("link=[%s]", wifi)
+        self.assertIn("freq %u rssi %d tx %u.%u Mbps", (ROOT / "scripts/build_pad_ath12k.py").read_text(encoding="utf-8"))
+        self.assertIn('CaihongReadSysctlString("hw.opd2404_wifi_status", 4096)', metrics)
+        self.assertNotIn("screenWidthPx = 3000", metrics)
+
+    def test_boot_rotation_keyboard_sources(self):
+        def read(rel):
+            return (ROOT / rel).read_text(encoding="utf-8")
+
+        boot = read("userland/boot-switch/boot-switch.c")
+        driver = read("package/PadBootControl.cpp")
+        for key in ("opd2404_boot_next", "opd2404_boot_guard"):
+            self.assertIn(f'"hw.{key}"', boot)
+            self.assertIn(f"SYSCTL_PROC(_hw, OID_AUTO, {key},", driver)
+        panel = read("userland/pad-companion/CompanionPolicy.h") + read("userland/pad-companion/PadCompanion.m")
+        rotate = read("userland/rotate/AutoRotatePolicy.h")
+        osk = read("userland/osk/OskPolicy.h") + read("userland/osk/pad-osk.m")
+        for provider, keys in [
+            (rotate, ("org.opd2404.rotated", "Locked", "LockedDegrees", "org.opd2404.rotated.prefs")),
+            (osk, ("org.opd2404.osk", "OskMode", "org.opd2404.osk.prefs", "org.opd2404.touchkeyboard.visible")),
+        ]:
+            for key in keys:
+                self.assertIn(f'"{key}"', provider)
+                self.assertIn(f'"{key}"', panel)
+        self.assertIn("OPD2404_TOUCH_KEYBOARD_VISIBLE_NOTIFY", read("userland/osk/app/TouchKeyboardMain.mm"))
+
+    def test_delegate_wiring_and_tracking(self):
+        folder = ROOT / "userland/pad-companion"
+        main = (folder / "PadCompanion.m").read_text(encoding="utf-8")
+        self.assertIn("objc_precise_lifetime", main)
+        self.assertIn("popoverDidShow:", main)
+        self.assertIn("self.popoverController.delegate = self", main)
+        self.assertIn("self.updateWindowController.delegate = self", main)
+        for filename, protocol in [("CaihongStatusPopover.h", "CaihongStatusPopoverDelegate"),
+                                   ("CaihongUpdateWindow.h", "CaihongUpdateWindowDelegate")]:
+            code = (folder / filename).read_text(encoding="utf-8")
+            declarations = code.split("@protocol " + protocol, 1)[1].split("@end", 1)[0]
+            for method in re.findall(r"- \(void\)(\w+)", declarations):
+                self.assertIn(f"- (void){method}", main)
+                self.assertIn(f"[self.delegate {method}", code)
+            for action in set(re.findall(r'(?:@selector\(|@"|\b)(on[A-Z]\w+:)', code)):
+                self.assertIn(f"- (void){action}", code)
+            self.assertIn("CaihongInteractionInProgress()", code)
+            self.assertIn("dispatch_after", code)
+        popover = (folder / "CaihongStatusPopover.h").read_text(encoding="utf-8")
+        for token in ("pressedMouseButtons", "NSEventTrackingRunLoopMode", "NSApp.modalWindow",
+                      "_customizeRendered", "acceptsFirstMouse:", "NSEventMaskLeftMouseUp"):
+            self.assertIn(token, popover)
+        self.assertEqual(popover.count(" : CaihongControlButton"), 4)
+        self.assertNotIn("on\": @(_ctrl.oskFocusMode)", popover)
+        self.assertIn("ctrl.oskVisible = PadOskVisible()", main)
+        self.assertIn('requestBootCommand:@"status"', main)
+        self.assertIn('requestBootCommand:@"ota-cancel"', main)
+        self.assertIn("generation != strongSelf.otaGeneration", main)
 
     def test_bento_popover_and_dual_interaction_contracts(self):
         popover = (ROOT / "userland/pad-companion/CaihongStatusPopover.h").read_text(encoding="utf-8")
