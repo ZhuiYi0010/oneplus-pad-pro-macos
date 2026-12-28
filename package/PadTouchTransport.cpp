@@ -259,7 +259,9 @@ extern "C" unsigned opd2404_touch_report(char *text, size_t size, bool includeHa
     n += extra;
     const int engine = padGpiReport(text + n, size - n);
     if (engine > 0 && static_cast<size_t>(engine) < size - n) n += engine;
-    const int spared = snprintf(text + n, size - n, " reloads_spared=%u", __atomic_load_n(&padTouchReloadsSpared, __ATOMIC_RELAXED));
+    const int spared = snprintf(text + n, size - n, " reloads_spared=%u light_resumes=%u wake_status=%02x",
+        __atomic_load_n(&padTouchReloadsSpared, __ATOMIC_RELAXED), __atomic_load_n(&padTouchLightResumes, __ATOMIC_RELAXED),
+        __atomic_load_n(&padTouchWakeStatus, __ATOMIC_RELAXED));
     if (spared > 0 && static_cast<size_t>(spared) < size - n) n += spared;
     n += opd2404_digitizer_report(text + n, size - n);
     if (static_cast<size_t>(n + 1) < size) { text[n++] = '\n'; text[n] = 0; }
