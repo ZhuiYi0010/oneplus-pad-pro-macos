@@ -12,6 +12,13 @@
 #include <sys/types.h>
 #include <sys/systm.h>
 #include <pexpert/pexpert.h>
+
+// 板级内置 XNU 启动参数（覆盖 osfmk/kern/static_if_common.c 中的弱空定义，
+// 不占用 DarwinBoot 1024 字节命令行空间；命令行显式参数始终优先覆盖）。
+extern char PE_builtin_boot_args[];
+char PE_builtin_boot_args[] =
+    "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 "
+    "validation_disables=0x31c40 timebase-user=1";
 #if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/kalloc.h>
@@ -83,6 +90,8 @@ extern int opd2404_camera_get_torch(void) __attribute__((weak_import));
 extern int opd2404_camera_set_torch(int) __attribute__((weak_import));
 extern unsigned opd2404_audio_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_audio_driver_report(char *, size_t) __attribute__((weak_import));
+extern unsigned opd2404_audio_dsp_get(char *, size_t) __attribute__((weak_import));
+extern int opd2404_audio_dsp_set(const char *) __attribute__((weak_import));
 extern unsigned opd2404_cpufreq_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_cpu_idle_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_sleep_report(char *, size_t) __attribute__((weak_import));
@@ -331,7 +340,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_input_status, CTLTYPE_STRING | CTLFLAG_RD | C
 static int
 pad_audio_status SYSCTL_HANDLER_ARGS
 {
-    char text[1536];
+    char text[2048];
     size_t used = 0;
     text[0] = '\0';
     if (opd2404_audio_report && used + 1 < sizeof(text)) {
@@ -347,6 +356,41 @@ pad_audio_status SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_audio_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_audio_status, "A", "OPD2404 LPASS audio framework readiness");
+
+static int
+pad_audio_dsp SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_audio_dsp_get || !opd2404_audio_dsp_set) {
+        return ENODEV;
+    }
+    char text[384];
+    if (!opd2404_audio_dsp_get(text, sizeof(text))) {
+        strlcpy(text, "pending\n", sizeof(text));
+    }
+    if (req->oldptr) {
+        int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+        if (error) {
+            return error;
+        }
+    } else if (!req->newptr) {
+        return SYSCTL_OUT(req, text, strlen(text) + 1);
+    }
+    if (!req->newptr) {
+        return 0;
+    }
+    if (req->newlen == 0 || req->newlen >= 256) {
+        return EINVAL;
+    }
+    char cmd[256];
+    int error = SYSCTL_IN(req, cmd, req->newlen);
+    if (error) {
+        return error;
+    }
+    cmd[req->newlen] = '\0';
+    return opd2404_audio_dsp_set(cmd) == 0 ? 0 : EINVAL;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_audio_dsp, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, pad_audio_dsp, "A", "OPD2404 6-speaker DSP preset/EQ/crossover/spatial/spin/mic runtime control");
 
 static int
 pad_camera_status SYSCTL_HANDLER_ARGS
@@ -1339,8 +1383,59 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_sgi_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 uint64_t opd2404_clutch_ageout_stats[3];
 void sheng_sched_note_gpu_client_thread(void);
 void sheng_sched_note_gpu_client_thread(void) {}
-extern uint64_t opd2404_conn_tg_count __attribute__((weak_import));
-extern char opd2404_conn_tg_names[256] __attribute__((weak_import));
+uint64_t opd2404_conn_tg_count = 0;
+char opd2404_conn_tg_names[256] = "";
+/* 上游 ArmCpu / GopFramebuffer / RamBlock 在 Linux 静态链接下的可选弱符号兜底定义。 */
+void *arm64_platform_idle_enter_hook = 0;
+volatile uint32_t native_external_display_active = 0;
+volatile uint32_t sheng_system_sleeping = 0;
+bool sheng_sched_has_active_gpu_render(void);
+bool sheng_sched_has_active_gpu_render(void) { return false; }
+void sheng_gpu_note_display_wait(void);
+void sheng_gpu_note_display_wait(void) {}
+int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx);
+int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) { (void)cb; (void)ctx; return -1; }
+void sheng_dpu_vblank_arm(bool enable);
+void sheng_dpu_vblank_arm(bool enable) { (void)enable; }
+uint64_t sheng_dpu_vblank_last_abs(void);
+uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }
+void sheng_display_standby_notify(bool off);
+void sheng_display_standby_notify(bool off) { (void)off; }
+bool sheng_display_standby_mmio_ready(void);
+bool sheng_display_standby_mmio_ready(void) { return true; }
+bool sheng_display_standby_wait_awake(void);
+bool sheng_display_standby_wait_awake(void) { return true; }
+int qcom_dsi_backlight_set_level(int32_t level_q16);
+int qcom_dsi_backlight_set_level(int32_t level_q16) { (void)level_q16; return -536870201; }
+int qcom_dsi_backlight_set_nits(int32_t nits_q16);
+int qcom_dsi_backlight_set_nits(int32_t nits_q16) { (void)nits_q16; return -536870201; }
+int sheng_backlight_set_level(int32_t level_q16);
+int sheng_backlight_set_level(int32_t level_q16) { (void)level_q16; return -536870201; }
+bool native_dpu_ubwc_ready(void);
+bool native_dpu_ubwc_ready(void) { return false; }
+void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical);
+void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) { (void)slot; (void)physical; }
+bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_desc, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d);
+bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, void **out_desc, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    (void)anchor_pa; (void)out_desc; (void)a; (void)b; (void)c; (void)d; return false;
+}
+bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d);
+bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
+    (void)anchor_pa; (void)a; (void)b; (void)c; (void)d; return false;
+}
+bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *desc, bool check_valid);
+bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const void *desc, bool check_valid) {
+    (void)anchor_pa; (void)desc; (void)check_valid; return false;
+}
+struct PadUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+extern int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
+int native_ufs_store_readv(const struct PadUfsStoreRun *runs, uint32_t count);
+int native_ufs_store_readv(const struct PadUfsStoreRun *runs, uint32_t count) {
+    if (!&native_ufs_store_read) return 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+    return 1;
+}
 extern uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
 extern uint32_t opd2404_vblank_stats[6] __attribute__((weak_import));
 extern uint64_t opd2404_present_us[2] __attribute__((weak_import));

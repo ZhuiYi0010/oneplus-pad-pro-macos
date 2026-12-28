@@ -24,6 +24,7 @@ from build_pad_guarded_metal import seal_resources, sha, signed_gpu_binary, sign
 from build_pad_turnip_tiles import BASE, BUNDLE, CORE, GUARDED, PATCH, PATCH_SHA, ROOT, WORK, tool_environment
 from build_pad_perf_metal_ci_fix import patch_frontend
 from pad_recorded_bridge import build_authenticated_archive
+from upstream_pins import inspect_git_checkout, verify_locked_checkout
 
 UP = WORK / "upstream-20261126"
 STAGE = WORK / "upstream-20261126-stage"
@@ -35,7 +36,11 @@ EXPECTED_M2V = "87a869f7fc4b73265d4812c40d8cccb6a83c7b17"
 
 
 def git_rev(repo: Path) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    """旧版同步栈使用独立检出，禁止将未跟踪的本地文件一起复制进编译目录。"""
+    actual = inspect_git_checkout(repo)
+    if actual["dirty"]:
+        raise ValueError(f"{repo} 工作树不干净 (dirty)，请保存本地更改后重试")
+    return actual["commit"]
 
 
 def prepare_turnip(env: dict) -> Path:
@@ -59,6 +64,7 @@ def prepare_turnip(env: dict) -> Path:
     mesa = cache / "mesa-work"
     if not mesa.exists():
         subprocess.run(["cp", "--reflink=auto", "-a", BASE / ".cache/mesa-work", mesa], check=True)
+    verify_locked_checkout("mesa", mesa)
 
     inputs = STAGE / "scripts/data/adreno-compiler-inputs.json"
     pins = json.loads(inputs.read_text())
@@ -278,7 +284,7 @@ def build_rust_bridge(env: dict, metal_dst: Path, metal_rev: str, m2v_rev: str):
         "[profile.release]", 'panic = "unwind"', "debug = 1", 'lto = "fat"', "codegen-units = 1", "",
     ]))
 
-    m2v_tree = subprocess.check_output(["git", "-C", str(m2v_src), "rev-parse", "HEAD^{tree}"], text=True).strip()
+    m2v_tree = inspect_git_checkout(m2v_src)["tree"]
     patch_digests = {rel: sha(ROOT / rel) for rel in m2v_patches}
     runtime_id = hashlib.sha256(
         (f"{m2v_rev}\n{m2v_tree}\n" + "\n".join(f"{k}:{v}" for k, v in sorted(patch_digests.items()))).encode()
@@ -327,19 +333,16 @@ def build_rust_bridge(env: dict, metal_dst: Path, metal_rev: str, m2v_rev: str):
         RUSTC_BOOTSTRAP="1",
     )
     cargo = shutil.which("cargo", path=rust_env["PATH"]) or "/root/.cargo/bin/cargo"
-    # Try offline fetch first; if any new crate (e.g. sha1) is missing, fetch via HTTP proxy
-    # (overriding ~/.cargo/config.toml's socks5h proxy via CARGO_HTTP_PROXY).
+    # 优先使用本地缓存，缺少依赖时沿用构建环境的代理设置。
     offline_check = subprocess.run(
         [cargo, "+1.98.0", "fetch", "--offline", "--manifest-path", str(manifest)],
         env=dict(rust_env, CARGO_NET_OFFLINE="true"),
     )
     if offline_check.returncode != 0:
-        fetch_env = dict(rust_env,
-                         CARGO_HTTP_PROXY="http://127.0.0.1:10808",
-                         HTTP_PROXY="http://127.0.0.1:10808",
-                         HTTPS_PROXY="http://127.0.0.1:10808",
-                         http_proxy="http://127.0.0.1:10808",
-                         https_proxy="http://127.0.0.1:10808")
+        fetch_env = rust_env.copy()
+        proxy = fetch_env.get("HTTPS_PROXY") or fetch_env.get("HTTP_PROXY")
+        if proxy:
+            fetch_env.setdefault("CARGO_HTTP_PROXY", proxy)
         fetch_env.pop("CARGO_NET_OFFLINE", None)
         subprocess.run([cargo, "+1.98.0", "fetch", "--manifest-path", str(manifest)], check=True, env=fetch_env)
 
@@ -476,6 +479,7 @@ def link_and_package(env: dict, metal_dst: Path, turnip_build: Path, auth_archiv
 
 
 def main() -> None:
+    verify_locked_checkout("unixnu", ROOT / "sources/UniXNU")
     adreno_rev = git_rev(UP / "Adreno740")
     metal_rev = git_rev(UP / "AdrenoMetal")
     m2v_rev = git_rev(UP / "metal2vulkan")

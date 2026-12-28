@@ -9,8 +9,9 @@ static_assert(padTail - padBase >= 12000 * padHeight &&
               padTail - padBase + padPitch * padHeight <= 0x2b00000, "stock splash bounds");
 static constexpr unsigned padChunkRows = 256, padChunks = (padHeight + padChunkRows - 1) / padChunkRows;
 static_assert((padPitch * padChunkRows) % 16384 == 0, "native page-aligned scanout pieces");
-IOMemoryMap *padDpuMap = nullptr, *padBacking[padChunks] = {};
-uintptr_t padChunkBase[padChunks] = {};
+static inline IOMemoryMap *padBacking[padChunks] = {};
+static inline uintptr_t padChunkBase[padChunks] = {};
+IOMemoryMap *padDpuMap = nullptr;
 IOTimerEventSource *padTimer = nullptr;
 volatile uint32_t *padDpu = nullptr;
 const OriginalLegacySwapRequest *padPending = nullptr;
@@ -76,7 +77,7 @@ bool padSawReadyFence = false;
 uint64_t padRetryAt = 0;
 uint32_t *padHalfRow = nullptr;
 struct PadSourceView { IOMemoryDescriptor *descriptor; IOMemoryMap *view; uint64_t lastUse; bool preserveCache; };
-PadSourceView padSources[8] = {};
+static inline PadSourceView padSources[8] = {};
 uint64_t padUse = 0;
 struct PadPackJob {
     const uint8_t *source;
@@ -100,7 +101,7 @@ volatile uint32_t *padDsiHost[2] = {};
 uint32_t padDsiSavedDb[2] = {};
 unsigned padActivePanelHz = 120;
 uint64_t padAutoLastSwapNs = 0, padAutoWinStartNs = 0;
-uint64_t padAutoDtRing[12] = {};
+static inline uint64_t padAutoDtRing[12] = {};
 unsigned padAutoDtHead = 0, padAutoDtCount = 0;
 uint32_t padAutoWinSwaps = 0, padAutoFastStreak = 0;
 bool padInFenceAction = false;
@@ -974,28 +975,35 @@ void padWaitForGpu(const OriginalLegacySwapRequest *request, bool captured, uint
         return;
     }
     const unsigned fallbackUs = captured ? 1000 : 200;
+    // 在进入关中断自旋锁前预置有界超时，避免在锁内调用 setTimeoutUS。
+    fenceTimer->setTimeoutUS(fallbackUs);
+    bool sameWait = false;
+    bool retryReady = false;
     const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
     if (padVblank.fenceOwner == request && padVblank.targetKnown == captured &&
         (!captured || padVblank.fenceTarget == target)) {
-        // The timer may have fired while the GPU worker was reading both
-        // rings. Let it finish the same wait through a busy polling retry.
-        fenceTimer->setTimeoutUS(padVblank.snapshotReady ? 1 : fallbackUs);
-        IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
-        return;
+        sameWait = true;
+        retryReady = padVblank.snapshotReady;
+        if (!retryReady && !__atomic_load_n(&padVblank.activeWait, __ATOMIC_RELAXED)) {
+            ++padVblank.nextWait;
+            if (!padVblank.nextWait) ++padVblank.nextWait;
+            __atomic_store_n(&padVblank.activeWait, padVblank.nextWait, __ATOMIC_RELEASE);
+        }
+    } else {
+        padVblank.fenceTimer = fenceTimer;
+        padVblank.fenceOwner = request;
+        padVblank.targetKnown = captured;
+        padVblank.fenceTarget = target;
+        padVblank.snapshotReady = false;
+        ++padVblank.nextWait;
+        if (!padVblank.nextWait) ++padVblank.nextWait;
+        __atomic_add_fetch(&opd2404_gpu_fence_wakeups[0], 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&padVblank.activeWait, padVblank.nextWait, __ATOMIC_RELEASE);
     }
-    // Program the bounded fallback before publishing the target. A GPU
-    // completion can then only move the deadline earlier.
-    fenceTimer->setTimeoutUS(fallbackUs);
-    padVblank.fenceTimer = fenceTimer;
-    padVblank.fenceOwner = request;
-    padVblank.targetKnown = captured;
-    padVblank.fenceTarget = target;
-    padVblank.snapshotReady = false;
-    ++padVblank.nextWait;
-    if (!padVblank.nextWait) ++padVblank.nextWait;
-    __atomic_add_fetch(&opd2404_gpu_fence_wakeups[0], 1u, __ATOMIC_RELAXED);
-    __atomic_store_n(&padVblank.activeWait, padVblank.nextWait, __ATOMIC_RELEASE);
     IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+    if (sameWait && retryReady) {
+        fenceTimer->setTimeoutUS(1);
+    }
 }
 
 void padEndGpuWait() {
@@ -1210,10 +1218,12 @@ void padForgetSwapFence(const OriginalLegacySwapRequest *request) {
     if (padDeferredFence==request) padDeferredFence=nullptr;
     if (request && fenceFor == request) {
         padEndGpuWait();
+        if (fenceTimer) fenceTimer->cancelTimeout();
         if (fenceSince && !padPending && !gpuRequest && !latchRequest) transferred = false;
         fenceFor = nullptr;
         fenceSince = 0;
         fenceCaptured = false;
+        fenceSlow = false;
     }
 }
 
@@ -2160,7 +2170,11 @@ bool padBlankForSleep() {
     if (padAutoHzTimer) padAutoHzTimer->cancelTimeout();
     padCancelTimedPresent();
     if (fenceFor) padForgetSwapFence(fenceFor);
-    else padEndGpuWait();
+    else {
+        padEndGpuWait();
+        if (fenceTimer) fenceTimer->cancelTimeout();
+    }
+    padWbDeferredKick = false;
     padMeasuredSwap = nullptr;
     if (padTimer) padTimer->cancelTimeout();
     // Both targets remain owned by this display. A previously scheduled latch
@@ -2204,6 +2218,18 @@ bool padBlankForSleep() {
         native_legacy_transfer_observed(kIOReturnSuccess, pendingReq, 0);
         finishTransfer(pendingReq, true);
     }
+    // 息屏前排空仍在等待 GPU fence 或定时提交的挂起 swap，避免唤醒后 WindowServer 卡死。
+    for (unsigned drain = 0; drain < 32u; ++drain) {
+        const OriginalLegacySwapRequest *orphan = pendingSwapRequest();
+        if (!orphan) break;
+        if (fenceFor == orphan) padForgetSwapFence(orphan);
+        if (!padPending && !gpuRequest && !latchRequest) transferred = false;
+        native_legacy_transfer_observed(kIOReturnSuccess, orphan, 0);
+        finishTransfer(orphan, true);
+        if (pendingSwapRequest() == orphan) break;
+    }
+    if (!padPending && !gpuRequest && !latchRequest) transferred = false;
+    padUpdateLiveDiag(24u);
     return true;
 }
 void padInitDmaPipes() {

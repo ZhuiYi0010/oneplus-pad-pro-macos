@@ -707,6 +707,11 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             }
                             const uint64_t minCapsTicks = (timerHz * 95u) / 1000u;
                             if (hasCaps && !capsPhysDown) {
+                                if (capsHoldDeadline) {
+                                    // 存在尚未发出的 Caps Lock 展宽释放时，新按下前先补发释放帧防止快速连击合并吞键
+                                    capsHoldDeadline = 0;
+                                    submitMergedKeys(keyboard, now);
+                                }
                                 capsPhysDown = true;
                                 capsPressTicks = now;
                                 capsHoldDeadline = 0;

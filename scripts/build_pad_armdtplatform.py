@@ -13,6 +13,12 @@ overlay = tree / "build/opd2404-armdtplatform"
 overlay.mkdir(parents=True, exist_ok=True)
 
 src = (driver / "ArmDTPlatform.cpp").read_text()
+if "PMRegisterDevice" in src:
+    # Upstream UniXNU ArmDTPlatform (PR #4) already includes PMRegisterDevice + ArmDTPowerTree.h.
+    sys.argv = [str(tree / "scripts/build-arm-driver.py"), "ArmDTPlatform"]
+    recipe_path = tree / "scripts/build-arm-driver.py"
+    exec(compile(recipe_path.read_text(), str(recipe_path), "exec"), {"__file__": str(recipe_path), "__name__": "__main__"})
+    raise SystemExit(0)
 shutil.copyfile(device / "package/ArmDTPowerTree.h", overlay / "ArmDTPowerTree.h")
 
 replacements = {

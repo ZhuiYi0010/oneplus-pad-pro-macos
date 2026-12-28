@@ -11,6 +11,7 @@
 
 extern "C" IOBufferMemoryDescriptor *opd2404_audio_memory(uint32_t type);
 extern "C" int opd2404_audio_request(uint32_t selector);
+extern "C" void opd2404_audio_session_released(void);
 
 extern "C" {
 volatile int32_t opd2404_audio_service_stats[8];
@@ -115,6 +116,7 @@ class ShengAudioUserClient : public IOUserClient {
         if (owned & ShengAudioInputRunning)  opd2404_audio_request(ShengAudioStopInput);
         if (owned & PadAudioDpRunning)       opd2404_audio_request(PadAudioStopDpOutput);
         if (owned & PadAudioHphRunning)      opd2404_audio_request(PadAudioStopHphOutput);
+        opd2404_audio_session_released();
         __atomic_store_n(&gActiveAudioClient, 0u, __ATOMIC_RELEASE);
     }
 

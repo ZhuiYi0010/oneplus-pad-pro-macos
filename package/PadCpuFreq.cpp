@@ -237,6 +237,9 @@ bool initCpuDdrVoter() {
                     if (kbps) {
                         data |= 0x20000000u;
                         if (fixed[j]) {
+                            // Keep ACV perfmode at >= lvl 6 (10.68 GB/s/ch) so pure-CPU high-BW
+                            // workloads get full low-latency DDR QoS without burning extra PHY power
+                            // at moderate warm desktop/gaming levels (lvl 4..5).
                             if (kbps >= 10687500u) data |= 4u;
                         } else {
                             uint64_t peak = (static_cast<uint64_t>(kbps) * list[j].width) / busw[j];
@@ -486,10 +489,15 @@ void governorThread(void *, wait_result_t) {
     uint64_t curRotMig = 0ULL;
     bool d2Avoided = false;
     bool d1Avoided = false;
-    unsigned d2EnterTicks = 0u;
-    unsigned d2ExitTicks = 0u;
-    unsigned d1EnterTicks = 0u;
-    unsigned d1ExitTicks = 0u;
+    uint64_t d2EnterNs = 0ull;
+    uint64_t d2ExitNs = 0ull;
+    uint64_t d1EnterNs = 0ull;
+    uint64_t d1ExitNs = 0ull;
+    bool d1PrefActive = false;
+    uint64_t d1PrefEnterNs = 0ull;
+    uint64_t d1PrefExitNs = 0ull;
+    uint32_t domLmhCapKHz[kDomains] = {};
+    uint64_t domLmhHoldNs[kDomains] = {};
     bool rotInit = false;
     uint64_t ewmaBusy[kDomains] = {};
     uint8_t highStreak[kDomains] = {};
@@ -911,17 +919,18 @@ void governorThread(void *, wait_result_t) {
                     }
                 } else {
                     if (d == 2) {
-                        if (effTempMc >= 99000) capPct = 35u;
-                        else if (effTempMc >= 95000) capPct = 55u;
-                        else if (effTempMc >= 92000) capPct = 66u;
-                        else if (effTempMc >= 89000) capPct = 75u;
-                        else if (effTempMc >= 86000) capPct = 82u;
+                        if (effTempMc >= 100000) capPct = 38u;
+                        else if (effTempMc >= 97000) capPct = 58u;
+                        else if (effTempMc >= 94000) capPct = 70u;
+                        else if (effTempMc >= 91000) capPct = 78u;
+                        else if (effTempMc >= 88000) capPct = 86u;
                     } else if (effTempMc >= 89000) {
-                        if (effTempMc >= 102000) capPct = 25u;
-                        else if (effTempMc >= 99000) capPct = 50u;
-                        else if (effTempMc >= 95000) capPct = 70u;
-                        else if (effTempMc >= 92000) capPct = 82u;
-                        else capPct = 92u;
+                        if (effTempMc >= 102000) capPct = 30u;
+                        else if (effTempMc >= 100000) capPct = 52u;
+                        else if (effTempMc >= 97500) capPct = 68u;
+                        else if (effTempMc >= 95000) capPct = 80u;
+                        else if (effTempMc >= 92000) capPct = 88u;
+                        else capPct = 95u;
                     }
                 }
                 if (capPct < 100u) {
@@ -944,10 +953,22 @@ void governorThread(void *, wait_result_t) {
             }
             uint32_t effCapKHz = l.khz[effCapIdx];
             // Only incorporate live hardware state droop when the domain is genuinely saturated
-            // and LMh-throttled (< 88% of voted clock), never idle frequency dips.
-            if (obsStateKHz > 0u && effBusy >= 500u && obsStateKHz * 100u < l.khz[cur[d]] * 88u &&
-                obsStateKHz < effCapKHz) {
-                effCapKHz = obsStateKHz;
+            // and LMh-throttled (< 88% of voted clock), never idle frequency dips. Latch the
+            // observed LMh droop across a 600 ms wall-clock hold window so rotating threads off d2
+            // does not trigger 225 ms ping-pong while still returning promptly to X4 for 1T bursts.
+            if (obsStateKHz > 0u && effBusy >= 500u && obsStateKHz * 100u < l.khz[cur[d]] * 88u) {
+                domLmhCapKHz[d] = obsStateKHz;
+                domLmhHoldNs[d] = 600000000ull;
+            } else if (domLmhHoldNs[d] > 0ull) {
+                if (domTempMc[d] <= 84000 || ns >= domLmhHoldNs[d]) {
+                    domLmhHoldNs[d] = 0ull;
+                    domLmhCapKHz[d] = 0u;
+                } else {
+                    domLmhHoldNs[d] -= ns;
+                }
+            }
+            if (domLmhHoldNs[d] > 0ull && domLmhCapKHz[d] > 0u && domLmhCapKHz[d] < effCapKHz) {
+                effCapKHz = domLmhCapKHz[d];
             }
             domEffCapKHz[d] = effCapKHz;
             if (want > cur[d]) {
@@ -969,14 +990,24 @@ void governorThread(void *, wait_result_t) {
             busyNs[d] += busy[d] * ns / 10;
         }
         fastPoll = framing || uiDeadlineBoost || maxPBusy >= 500;
-        // Sustained 1T/8T pure-CPU load (7-Zip -mmt1 / Geekbench / llama CPU), active 120 Hz
-        // single-thread UI compositing, and heavy CPU-bound 3D gaming (maxPBusy >= 82%)
-        // get full L3/DDR scaling from maxPBusy; idle and light 3D gaming use blendedPBusy.
-        const uint64_t busPBusy = ((!activeGaming && (maxPBusy >= 820u ||
-                                                      (uiDeadlineBoost && maxPBusy >= 450u) ||
-                                                      (framing && maxPBusy >= 600u))) ||
-                                   (heavyCpuGaming && maxPBusy >= 820u))
-            ? maxPBusy : blendedPBusy;
+        // Migration-invariant total P-core utilization (sumPBusy == 1000 even if a 1T workload
+        // migrates across d2 and d3 splitting ewmaBusy 500/500). Smoothly ramp busPBusy from
+        // blendedPBusy to sumPBusy over [350..650] on pure-CPU workloads so 1T/2T bursts never
+        // fall off a discontinuous 820pm L3/DDR cliff, while idle (< 350) stays low-power.
+        const uint64_t sumPBusyRaw = ewmaBusy[1] * 2u + ewmaBusy[2] + ewmaBusy[3] * 3u;
+        const uint64_t sumPBusy = sumPBusyRaw > 1000u ? 1000u : sumPBusyRaw;
+        uint64_t busPBusy = blendedPBusy;
+        if (!activeGaming) {
+            if ((uiDeadlineBoost && maxPBusy >= 450u) || (framing && maxPBusy >= 600u)) {
+                busPBusy = (sumPBusy > maxPBusy) ? sumPBusy : maxPBusy;
+            } else if (sumPBusy >= 650u) {
+                busPBusy = sumPBusy;
+            } else if (sumPBusy > 350u && sumPBusy > blendedPBusy) {
+                busPBusy = blendedPBusy + ((sumPBusy - blendedPBusy) * (sumPBusy - 350u)) / 300u;
+            }
+        } else if (heavyCpuGaming && maxPBusy >= 700u) {
+            busPBusy = maxPBusy;
+        }
 
         // Dynamic L3 scaling: full L3 under sustained heavy P-core load; otherwise scale smoothly.
         if (gL3.va && (rd32(gL3.va, kRegEnable) & 1)) {
@@ -1073,25 +1104,32 @@ void governorThread(void *, wait_result_t) {
                                      (d2Score + 150000u < d3Score);
             const bool d2CanRecover = ((domTempMc[2] <= 84000) || (domTempMc[2] + 2000 < domTempMc[3])) &&
                                       (d2Score >= d3Score);
+            // Wall-clock hysteresis (200 ms enter, 750 ms exit) independent of 8 ms vs 16 ms poll
+            // cadence so pcore_rotation never ping-pongs across clusters yet returns promptly to X4.
+            constexpr uint64_t kRotEnterNs = 200000000ull;
+            constexpr uint64_t kRotExitNs = 750000000ull;
+            constexpr uint64_t kRotPrefNs = 250000000ull;
             if (!d2Avoided) {
                 if (d2WantAvoid) {
-                    if (++d2EnterTicks >= 4u) {
+                    d2EnterNs += ns;
+                    if (d2EnterNs >= kRotEnterNs) {
                         d2Avoided = true;
-                        d2EnterTicks = 0u;
-                        d2ExitTicks = 0u;
+                        d2EnterNs = 0ull;
+                        d2ExitNs = 0ull;
                     }
                 } else {
-                    d2EnterTicks = 0u;
+                    d2EnterNs = 0ull;
                 }
             } else {
                 if (d2CanRecover) {
-                    if (++d2ExitTicks >= 24u) {
+                    d2ExitNs += ns;
+                    if (d2ExitNs >= kRotExitNs) {
                         d2Avoided = false;
-                        d2EnterTicks = 0u;
-                        d2ExitTicks = 0u;
+                        d2EnterNs = 0ull;
+                        d2ExitNs = 0ull;
                     }
                 } else {
-                    d2ExitTicks = 0u;
+                    d2ExitNs = 0ull;
                 }
             }
             const bool d1WantAvoid = (domTempMc[1] >= 91000 && domTempMc[3] < domTempMc[1] - 1500) ||
@@ -1102,28 +1140,27 @@ void governorThread(void *, wait_result_t) {
                                        static_cast<uint64_t>(domEffCapKHz[1]) * 110u >= d3Score * 100u);
             if (!d1Avoided) {
                 if (d1WantAvoid) {
-                    if (++d1EnterTicks >= 4u) {
+                    d1EnterNs += ns;
+                    if (d1EnterNs >= kRotEnterNs) {
                         d1Avoided = true;
-                        d1EnterTicks = 0u;
-                        d1ExitTicks = 0u;
+                        d1EnterNs = 0ull;
+                        d1ExitNs = 0ull;
                     }
                 } else {
-                    d1EnterTicks = 0u;
+                    d1EnterNs = 0ull;
                 }
             } else {
                 if (d1CanRecover) {
-                    if (++d1ExitTicks >= 24u) {
+                    d1ExitNs += ns;
+                    if (d1ExitNs >= kRotExitNs) {
                         d1Avoided = false;
-                        d1EnterTicks = 0u;
-                        d1ExitTicks = 0u;
+                        d1EnterNs = 0ull;
+                        d1ExitNs = 0ull;
                     }
                 } else {
-                    d1ExitTicks = 0u;
+                    d1ExitNs = 0ull;
                 }
             }
-            static bool d1PrefActive = false;
-            static uint32_t d1PrefEnterTicks = 0u;
-            static uint32_t d1PrefExitTicks = 0u;
             const bool d1PreferableOverD3 =
                 d2Avoided && !d1Avoided &&
                 domTempMc[3] >= 91000 &&
@@ -1138,23 +1175,25 @@ void governorThread(void *, wait_result_t) {
                  static_cast<uint64_t>(domEffCapKHz[1]) * 110u < d3Score * 100u);
             if (!d1PrefActive) {
                 if (d1PreferableOverD3) {
-                    if (++d1PrefEnterTicks >= 8u) {
+                    d1PrefEnterNs += ns;
+                    if (d1PrefEnterNs >= kRotPrefNs) {
                         d1PrefActive = true;
-                        d1PrefEnterTicks = 0u;
-                        d1PrefExitTicks = 0u;
+                        d1PrefEnterNs = 0ull;
+                        d1PrefExitNs = 0ull;
                     }
                 } else {
-                    d1PrefEnterTicks = 0u;
+                    d1PrefEnterNs = 0ull;
                 }
             } else {
                 if (d1StopPrefer) {
-                    if (++d1PrefExitTicks >= 8u) {
+                    d1PrefExitNs += ns;
+                    if (d1PrefExitNs >= kRotPrefNs) {
                         d1PrefActive = false;
-                        d1PrefEnterTicks = 0u;
-                        d1PrefExitTicks = 0u;
+                        d1PrefEnterNs = 0ull;
+                        d1PrefExitNs = 0ull;
                     }
                 } else {
-                    d1PrefExitTicks = 0u;
+                    d1PrefExitNs = 0ull;
                 }
             }
             const uint64_t wantPref = d2Avoided ? (d1PrefActive ? kMaskD1 : kMaskD3) : kMaskD2;
@@ -1225,8 +1264,17 @@ void governorThread(void *, wait_result_t) {
                         : ((d3T >= 89000) ? 4u : ((d3T >= 84000) ? 5u : 7u));
                     if (wantDdr > uiMaxDdr) wantDdr = uiMaxDdr;
                 }
-                if (maxCpuTempMc >= 99000 && wantDdr > 4u) wantDdr = 4u;
-                else if (maxCpuTempMc >= 95000 && wantDdr > 6u) wantDdr = 6u;
+                if (activeGaming) {
+                    if (maxCpuTempMc >= 99000 && wantDdr > 4u) wantDdr = 4u;
+                    else if (maxCpuTempMc >= 95000 && wantDdr > 6u) wantDdr = 6u;
+                } else {
+                    // Pure CPU workloads (llama.cpp 4T/6T, 7-Zip, Geekbench) are memory-bandwidth
+                    // bound; avoid chopping DDR by -35% (lvl 9 -> lvl 6) at 95 C when LPDDR5X/LLCC
+                    // sits on the DDR/MMCX rail rather than the CPU core hotspot.
+                    if (maxCpuTempMc >= 102000 && wantDdr > 4u) wantDdr = 4u;
+                    else if (maxCpuTempMc >= 100000 && wantDdr > 5u) wantDdr = 5u;
+                    else if (maxCpuTempMc >= 97000 && wantDdr > 7u) wantDdr = 7u;
+                }
                 if (lpmActive && wantDdr > 4u) wantDdr = 4u;
 
                 if (wantDdr > gDdr.curLevel) {

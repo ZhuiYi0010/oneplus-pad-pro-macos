@@ -694,6 +694,9 @@ std::string defaultLogPath() {
 
 M3u8Playlist parseM3u8Playlist(const std::string &text, const std::string &baseUrl) {
     M3u8Playlist pl;
+    if (text.find("#EXTM3U") == std::string::npos) {
+        return pl;
+    }
     std::vector<std::string> lines;
     size_t start = 0;
     while (start <= text.size()) {
@@ -1376,24 +1379,63 @@ std::string extractSkdAssetAdamId(const std::string &skdUri) {
     return "";
 }
 
-bool isFairPlayFallbackWorthyError(const std::string &err) {
-    if (err.empty() || err == "cancelled" || err == "ksm_timeout" || err == "audio_renderer_failed") {
+static bool hasHttpStatusInRange(const std::string &err, const char *prefix, int lo, int hi) {
+    size_t pos = 0;
+    const size_t pLen = strlen(prefix);
+    while ((pos = err.find(prefix, pos)) != std::string::npos) {
+        size_t numPos = pos + pLen;
+        if (numPos + 3 <= err.size() &&
+            err[numPos] >= '0' && err[numPos] <= '9' &&
+            err[numPos + 1] >= '0' && err[numPos + 1] <= '9' &&
+            err[numPos + 2] >= '0' && err[numPos + 2] <= '9') {
+            int code = (err[numPos] - '0') * 100 + (err[numPos + 1] - '0') * 10 + (err[numPos + 2] - '0');
+            if (code >= lo && code <= hi) {
+                return true;
+            }
+        }
+        pos = numPos;
+    }
+    return false;
+}
+
+bool isTransientKsmError(const std::string &err) {
+    if (err.empty() || err == "cancelled") {
         return false;
     }
-    if (err.rfind("http_err:", 0) == 0 || err.rfind("ksm_http_err:", 0) == 0) {
-        return false;
+    if (err == "ksm_timeout" || err.rfind("http_err:", 0) == 0 || err.rfind("ksm_http_err:", 0) == 0) {
+        return true;
     }
-    // Purely transient NSURL transport/offline failures (e.g. Wi-Fi down) should not permanently
-    // abandon FairPlay for the session unless accompanied by an explicit KSM/server rejection.
+    // HTTP 5xx (500..599) and 429 from Apple MZPlay / KSM or test HTTP KSM are transient server
+    // conditions (e.g. reused H3/QUIC connection drop or MZPlay 500 blip), never DRM rejections.
+    if (hasHttpStatusInRange(err, "status code ", 500, 599) ||
+        hasHttpStatusInRange(err, "status code ", 429, 429) ||
+        hasHttpStatusInRange(err, "ksm_http_status_", 500, 599) ||
+        hasHttpStatusInRange(err, "ksm_http_status_", 429, 429)) {
+        return true;
+    }
     const bool hasNsUrlErr = (err.find("domain=NSURLErrorDomain") != std::string::npos);
-    const bool hasKeyServerReject =
+    const bool hasExplicitClientReject =
         (err.find("domain=ICKeyServerError") != std::string::npos) ||
-        (err.find("code=-7101") != std::string::npos) ||
-        (err.find("code=-7102") != std::string::npos) ||
-        (err.find("status code 400") != std::string::npos) ||
-        (err.find("status code 401") != std::string::npos) ||
-        (err.find("status code 403") != std::string::npos);
-    if (hasNsUrlErr && !hasKeyServerReject) {
+        hasHttpStatusInRange(err, "status code ", 400, 403) ||
+        hasHttpStatusInRange(err, "ksm_http_status_", 400, 403);
+    if (hasNsUrlErr && !hasExplicitClientReject) {
+        return true;
+    }
+    return false;
+}
+
+bool isFairPlaySessionFatalError(const std::string &err) {
+    return err == "itunescloud_unavailable" ||
+           err == "itunescloud_missing_required_selectors" ||
+           err == "invalid_fps_cert" ||
+           err.rfind("kd_gen_movie_id_failed:", 0) == 0 ||
+           err.rfind("kd_gen_spc_failed:", 0) == 0 ||
+           err.rfind("kd_process_ckc_failed:", 0) == 0 ||
+           err.rfind("kd_decrypt_batch_failed:", 0) == 0;
+}
+
+bool isFairPlayFallbackWorthyError(const std::string &err) {
+    if (err.empty() || err == "cancelled" || err == "audio_renderer_failed" || isTransientKsmError(err)) {
         return false;
     }
     if (err.rfind("ksm_fail_", 0) == 0 ||
@@ -2529,11 +2571,26 @@ struct MusicFairPlayController::Impl {
                     return false;
                 };
 
+                auto sleepCancelableMs = [&](int totalMs) -> bool {
+                    int remaining = totalMs;
+                    while (remaining > 0) {
+                        if (isCancelled(myGen)) {
+                            return false;
+                        }
+                        int step = std::min(remaining, 25);
+                        usleep(static_cast<useconds_t>(step * 1000));
+                        remaining -= step;
+                    }
+                    return !isCancelled(myGen);
+                };
+
                 std::string lastAttemptErr = "ksm_no_ckc";
+                std::string primaryTransientErr;
                 std::string firstRejectErr;
                 std::string timedOutUrl;
                 bool triedAltAdams = false;
-                for (const auto &att : attempts) {
+                for (size_t attIdx = 0; attIdx < attempts.size(); ++attIdx) {
+                    const auto &att = attempts[attIdx];
                     if (isCancelled(myGen)) {
                         if (outErr) *outErr = "cancelled";
                         return false;
@@ -2544,7 +2601,23 @@ struct MusicFairPlayController::Impl {
                     bool timedOut = false;
                     bool is1003 = false;
                     std::string attemptErr;
-                    if (performOneSkd(att, primaryAdamStr, &timedOut, &is1003, &attemptErr)) {
+                    bool ok = performOneSkd(att, primaryAdamStr, &timedOut, &is1003, &attemptErr);
+                    // Retry transient server/transport failures (HTTP 5xx/429 or NSURL drop, not
+                    // full request timeout) on the SAME endpoint/protocol before falling through
+                    // to incompatible fallback protocols (e.g. proto=0 on MZPlay which returns 400).
+                    static constexpr int kTransientRetryBackoffMs[2] = {250, 600};
+                    for (int retry = 0; !ok && !timedOut && retry < 2 && isTransientKsmError(attemptErr); ++retry) {
+                        logLine("KSM transient retry #" + std::to_string(retry + 1) +
+                                " (proto=" + std::to_string(att.protocolType) +
+                                ", adamId=" + primaryAdamStr +
+                                ", ksmUrl=" + describeUrlHostPresence(ksmNsUrl) + ")");
+                        if (!sleepCancelableMs(kTransientRetryBackoffMs[retry])) {
+                            if (outErr) *outErr = "cancelled";
+                            return false;
+                        }
+                        ok = performOneSkd(att, primaryAdamStr, &timedOut, &is1003, &attemptErr);
+                    }
+                    if (ok) {
                         return true;
                     }
                     if (attemptErr == "cancelled") {
@@ -2554,6 +2627,10 @@ struct MusicFairPlayController::Impl {
                     lastAttemptErr = attemptErr;
                     if (attemptErr == "ksm_req_alloc_failed") {
                         break;
+                    }
+                    if (attIdx == 0 && primaryTransientErr.empty() &&
+                        (timedOut || isTransientKsmError(lastAttemptErr))) {
+                        primaryTransientErr = lastAttemptErr;
                     }
                     if (timedOut) {
                         timedOutUrl = att.url;
@@ -2597,7 +2674,14 @@ struct MusicFairPlayController::Impl {
                     }
                 }
                 if (outErr) {
-                    *outErr = !firstRejectErr.empty() ? firstRejectErr : lastAttemptErr;
+                    // If the primary endpoint/protocol failed with a transient error (e.g. HTTP 500
+                    // on MZPlay.woa/music/fps), do NOT mask it behind a secondary incompatible
+                    // proto=0 HTTP 400 or play-edge -1002 probe error.
+                    if (!primaryTransientErr.empty()) {
+                        *outErr = primaryTransientErr;
+                    } else {
+                        *outErr = !firstRejectErr.empty() ? firstRejectErr : lastAttemptErr;
+                    }
                 }
                 return false;
             } @catch (NSException *ex) {
@@ -2656,28 +2740,60 @@ struct MusicFairPlayController::Impl {
         appendLE32(spcReq, static_cast<uint32_t>(key.uri.size()));
         spcReq.insert(spcReq.end(), key.uri.begin(), key.uri.end());
 
-        CoreFpResp spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
-                                        spcReq.data(), static_cast<uint32_t>(spcReq.size()));
-        if (spcResp.transportOk && spcResp.status == kStatusNoSession) {
-            // Helper daemon restarted; discard stale cached sessions and recreate MovieId once.
-            destroyTrackCryptoSessions();
-            cachedMovieSid = 0;
-            if (!ensureMovieIdSession(activeTrackReq, myGen, outErr)) {
+        uint32_t newExchangeSid = 0;
+        std::vector<uint8_t> ckc;
+        for (int spcPass = 0; spcPass < 2; ++spcPass) {
+            if (spcPass > 0) {
+                // Regenerate a fresh MovieId + SPC once after a transient KSM error (handles stale
+                // MovieId / rotated FPS cert / stale session after long display sleep).
+                logLine("KSM transient recovery: refreshing MovieId+SPC for key=" + key.uri);
+                if (cachedMovieSid != 0) {
+                    coreFpCall(config.corefpSocketPath, kOpKdDestroyMovieId, cachedMovieSid, nullptr, 0, 2.0);
+                    cachedMovieSid = 0;
+                }
+                cachedCertBytes.clear();
+                cachedCertUrl.clear();
+                for (int slept = 0; slept < 300; slept += 25) {
+                    if (isCancelled(myGen)) {
+                        if (outErr) *outErr = "cancelled";
+                        return false;
+                    }
+                    usleep(25000);
+                }
+                if (!ensureMovieIdSession(activeTrackReq, myGen, outErr)) {
+                    return false;
+                }
+            }
+
+            CoreFpResp spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
+                                            spcReq.data(), static_cast<uint32_t>(spcReq.size()));
+            if (spcResp.transportOk && spcResp.status == kStatusNoSession) {
+                // Helper daemon restarted; discard stale cached sessions and recreate MovieId once.
+                destroyTrackCryptoSessions();
+                cachedMovieSid = 0;
+                if (!ensureMovieIdSession(activeTrackReq, myGen, outErr)) {
+                    return false;
+                }
+                spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
+                                     spcReq.data(), static_cast<uint32_t>(spcReq.size()));
+            }
+            if (!spcResp.transportOk || spcResp.status != kStatusOk || spcResp.sessionId == 0 || spcResp.body.empty()) {
+                int32_t rc = (spcResp.body.size() == 4) ? readLE32S(spcResp.body.data()) : static_cast<int32_t>(spcResp.status);
+                if (outErr) *outErr = "kd_gen_spc_failed:" + std::to_string(rc);
                 return false;
             }
-            spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
-                                 spcReq.data(), static_cast<uint32_t>(spcReq.size()));
-        }
-        if (!spcResp.transportOk || spcResp.status != kStatusOk || spcResp.sessionId == 0 || spcResp.body.empty()) {
-            int32_t rc = (spcResp.body.size() == 4) ? readLE32S(spcResp.body.data()) : static_cast<int32_t>(spcResp.status);
-            if (outErr) *outErr = "kd_gen_spc_failed:" + std::to_string(rc);
-            return false;
-        }
-        uint32_t newExchangeSid = spcResp.sessionId;
+            newExchangeSid = spcResp.sessionId;
 
-        std::vector<uint8_t> ckc;
-        if (!exchangeSpcForCkc(activeTrackReq, key.uri, spcResp.body, myGen, &ckc, outErr)) {
+            std::string ksmErr;
+            if (exchangeSpcForCkc(activeTrackReq, key.uri, spcResp.body, myGen, &ckc, &ksmErr)) {
+                break;
+            }
             destroyKeySession(newExchangeSid, 0);
+            newExchangeSid = 0;
+            if (spcPass == 0 && !isCancelled(myGen) && isTransientKsmError(ksmErr)) {
+                continue;
+            }
+            if (outErr) *outErr = ksmErr;
             return false;
         }
 
@@ -2954,6 +3070,9 @@ struct MusicFairPlayController::Impl {
 
     bool ensureInitLoaded(const M3u8InitMap &initMap, uint64_t myGen, std::string *outErr) {
         if (!initMap.valid) {
+            if (activeFormatDesc == nullptr && outErr) {
+                *outErr = "m3u8_missing_init_map";
+            }
             return activeFormatDesc != nullptr;
         }
         if (activeFormatDesc != nullptr && activeInitUrl == initMap.url &&

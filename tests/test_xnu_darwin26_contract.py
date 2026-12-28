@@ -42,7 +42,8 @@ class Darwin26PatchTests(unittest.TestCase):
         self.assertEqual(len(main + edge), len(set(main + edge)))
         for name in (SYSCALLS, VOLFS, VM):
             self.assertLess(main.index(APP), main.index(name))
-        self.assertIn(EDGE_PIPE, edge)
+        self.assertIn("opd2404-builtin-boot-args.patch", edge)
+        self.assertIn("opd2404-strip-dev-ubsan.patch", edge)
         for name in main + edge:
             _verify_unified_diff_hunks(PATCHES / name)
 
@@ -53,10 +54,6 @@ class Darwin26PatchTests(unittest.TestCase):
         self.assertIn("return pipe_common(p, uap->flags, retval);", body)
         self.assertNotIn("copyout(", body)
         self.assertNotIn("uap->fildes", body)
-        edge = postimage(EDGE_PIPE)
-        self.assertNotIn("pipe2(", edge)
-        self.assertIn("offsetof(struct pipe2_args, flags)", edge)
-        self.assertIn("uu_rval", edge)
 
     def test_fcntl_has_one_clofork_implementation(self):
         stack = "\n".join(postimage(name) for name in series("series") + series("edge-series"))
@@ -80,20 +77,30 @@ class Darwin26PatchTests(unittest.TestCase):
     def test_translocation_and_volfs_union(self):
         src = postimage(VOLFS)
         self.assertIn("!NULLFS || !CONFIG_VOLFS", src)
+        self.assertIn("XNU_OWNER_UNION_SYSTEMOS && !CONFIG_UNION_MOUNTS", src)
         self.assertIn("error == ENOENT && (mp->mnt_flag & MNT_UNION)", src)
         self.assertIn("mp->mnt_vnodecovered != NULLVP", src)
         self.assertIn("lower != NULL && lower != mp", src)
         self.assertLess(src.index("vfs_busy(lower, LK_NOWAIT)"), src.index("vfs_unbusy(mp)"))
         self.assertRegex(src, r"vfs_unbusy\(mp\);\s+mp = lower;\s+goto unionget;")
+        self.assertIn("OPD_APFSIOC_BULK_ACCESS_64", src)
+        self.assertIn("fsctl_union_apfs_bulk_access", src)
+        self.assertIn("union_dir_match", src)
 
     def test_random_placement_uses_native_mask_and_checked_bounds(self):
         src = postimage(VM)
         self.assertIn("mask |= VM_MAP_PAGE_MASK(map);", src)
-        self.assertIn("vm_map_store_find_space_random(map, range, size, mask, rsv)", src)
+        self.assertIn("(mask & (mask + 1)) != 0", src)
+        self.assertIn("if (vm_map_store_find_space_random(map, range, size, mask, rsv) == KERN_SUCCESS)", src)
         self.assertIn("os_add_overflow(range.min_address, mask, &first)", src)
         self.assertIn("size > range.max_address - first", src)
         self.assertIn("early_random() % slots", src)
         self.assertIn("address < range.min_address", src)
+
+    def test_persona_audit_token_zero_inits_and_checks_entitlement(self):
+        app = postimage(APP)
+        self.assertIn("struct kpersona_info kinfo = {0};", app)
+        self.assertIn("IOTaskHasEntitlement(current_task(), PERSONA_MGMT_ENTITLEMENT)", app)
 
 
 @unittest.skipUnless(os.environ.get("OPD2404_XNU_TREE"), "requires an applied XNU patch stack")

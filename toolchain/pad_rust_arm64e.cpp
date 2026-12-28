@@ -80,6 +80,7 @@ public:
             continue;
          for (const char *attr : {"ptrauth-calls", "ptrauth-returns", "ptrauth-auth-traps", "ptrauth-indirect-gotos"})
             f.addFnAttr(attr);
+         f.addFnAttr("tune-cpu", "cortex-x4");
          for (auto &block : f) {
             for (auto &inst : make_early_inc_range(block)) {
                auto *call = dyn_cast<CallBase>(&inst);

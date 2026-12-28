@@ -59,6 +59,7 @@ static IOReturn padPrepareA750ClientVm(PadA750GpuDmaObservation &seen)
         return kIOReturnUnsupported;
 
     for (unsigned index = 0; index < sizeof(padA750GpuExtents) / sizeof(padA750GpuExtents[0]); ++index) {
+        static_assert(GpuSqeBytes == kPadA750SqeMapBytes, "A750 SQE mapping size mismatch");
         const auto &buffer = context->buffer(index);
         if (!buffer.mapping() || buffer.bytes() != padA750GpuExtents[index].bytes)
             return kIOReturnUnsupported;

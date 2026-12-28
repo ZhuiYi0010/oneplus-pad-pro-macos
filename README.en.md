@@ -17,7 +17,7 @@ Not a virtual machine, remote desktop, or emulator: the macOS XNU kernel runs di
 
 > **Preview Release**: Partition resizing and low-level bootloader modifications carry a risk of data loss. Back up all tablet data before proceeding and read the [Disclaimer](#disclaimer) at the bottom of this document.
 
-The hardware variant fully verified end-to-end on real silicon is the **OnePlus Pad Pro China Edition (`OPD2404`, 16 GB + 512 GB, Snapdragon 8 Gen 3 / `SM8650`)**. The 12 GB / 256 GB `OPD2404` SKU and the global **OnePlus Pad 2 (`OPD2403`)** share the same mainboard and are wired into hardware project-ID and RAM capacity preflight checks; for SKUs not yet individually verified by maintainers, run a read-only device inspection (`inspect`) before flashing.
+The hardware variant fully verified end-to-end on real silicon is the **OnePlus Pad Pro China Edition (`OPD2404`, 16 GB + 512 GB, Snapdragon 8 Gen 3 / `SM8650`)**. Other `OPD2404` configurations (**8 GB / 12 GB / 16 GB** and third-party **24 GB** upgraded RAM; **128 GB / 256 GB / 512 GB** and **1 TB** upgraded storage) as well as the global **OnePlus Pad 2 (`OPD2403`)** share the same mainboard and are wired into hardware project-ID, dynamic partitioning, and runtime memory/GPU pool tiering; for SKUs not yet individually verified by maintainers, run a read-only device inspection (`inspect`) before flashing.
 
 ## Highlights
 
@@ -104,7 +104,7 @@ Please read https://raw.githubusercontent.com/xin1104/oneplus-pad-pro-macos/main
 
 ### Prerequisites
 
-- **OnePlus Pad Pro (`OPD2404`)** 256 GB or 512 GB (**12 GB or 16 GB RAM**) with an unlocked bootloader; global **OnePlus Pad 2 (`OPD2403`)** has experimental recognition with automatic model and project-ID verification in the installer
+- **OnePlus Pad Pro (`OPD2404`)** 128 GB / 256 GB / 512 GB (or third-party 1 TB upgraded, minimum 100 GiB usable storage; **8 GB / 12 GB / 16 GB** or **24 GB** upgraded RAM) with an unlocked bootloader; global **OnePlus Pad 2 (`OPD2403`)** has experimental recognition with automatic model and project-ID verification in the installer
 - A host computer (Windows, macOS, or Linux — no Linux host required) with Google Platform-Tools (`fastboot` / `adb`) and a reliable USB-C cable
 - Internet-connected Wi-Fi: the tablet downloads ~13 GiB of macOS system files directly from Apple's official servers plus ~140 MiB of board drivers from this repository's GitHub Releases
 - Charger: flashing is blocked below **30%** battery when unplugged (or below **15%** when plugged in); see [docs/INSTALL.en.md](docs/INSTALL.en.md) for full details
@@ -191,10 +191,12 @@ python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 # Cross-compile native 16 KiB kernel and run offline compliance verification
 UNIXNU_TOOLCHAIN=.cache/pad-toolchain python3 scripts/build_pad_storage_kernel.py \
   --direct-ufs --edge-scheduler --gop-display --dpu-commit-active \
-  --backlight-pm --dpu-fence-gate --a750-graphics --a750-scoped-imports \
+  --backlight-pm --dpu-fence-gate --a750-graphics \
+  --a750-upstream sources/UniXNU/drivers/Adreno740 \
   --a750-cp-timestamps --wifi-stack --bluetooth --iris33
 python3 scripts/build_pad_release.py --help
 python3 scripts/pad_prebuilt.py verify <release-dir>
+python3 scripts/upstream_pins.py check-lock
 python3 tools/build_installer_rootfs.py --check-lock
 ```
 

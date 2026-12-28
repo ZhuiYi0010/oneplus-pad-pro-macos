@@ -211,20 +211,58 @@ def _release_version(tag: str) -> str:
     return tag.removeprefix("v")
 
 
+def _compare_semver_versions(a: str, b: str) -> int:
+    """按 SemVer 2.0 规则比较两个已校验版本号（忽略 +build 元数据），a < b 返回 -1，相等返回 0，a > b 返回 1。"""
+    def _split(ver: str):
+        core_pre = ver.removeprefix("v").split("+", 1)[0]
+        if "-" in core_pre:
+            core_s, pre_s = core_pre.split("-", 1)
+            pre_parts = pre_s.split(".")
+        else:
+            core_s, pre_parts = core_pre, None
+        return tuple(int(x) for x in core_s.split(".")), pre_parts
+
+    ca, pa = _split(a)
+    cb, pb = _split(b)
+    if ca != cb:
+        return -1 if ca < cb else 1
+    if pa is None and pb is None:
+        return 0
+    if pa is None:
+        return 1
+    if pb is None:
+        return -1
+    for xa, xb in zip(pa, pb):
+        na, nb = xa.isdigit(), xb.isdigit()
+        if na and nb:
+            ia, ib = int(xa), int(xb)
+            if ia != ib:
+                return -1 if ia < ib else 1
+        elif na != nb:
+            return -1 if na else 1
+        elif xa != xb:
+            return -1 if xa < xb else 1
+    if len(pa) != len(pb):
+        return -1 if len(pa) < len(pb) else 1
+    return 0
+
+
 def resolve_latest_release_version(
     *,
     repo: str = DEFAULT_GITHUB_REPO,
     proxy: str | None = None,
     timeout: int = 15,
+    allow_prerelease: bool = False,
 ) -> str:
-    """查询 GitHub Releases 最新正式版版本号（严格忽略草稿与任何 prerelease/beta 预览版）。"""
+    """查询 GitHub Releases 最新版本号。默认严格忽略草稿与任何 prerelease/beta 预览版；开启 allow_prerelease 时纳入预览版并按 SemVer 2.0 选最高版本。"""
     opener = apple_inputs.build_url_opener(proxy)
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "oneplus-pad-pro-macos",
     }
     base = f"https://api.github.com/repos/{repo}/releases"
-    for suffix in ("/latest", "?per_page=10"):
+    suffixes = ("?per_page=20",) if allow_prerelease else ("/latest", "?per_page=10")
+    for suffix in suffixes:
         latest = suffix == "/latest"
         req = urllib.request.Request(base + suffix, headers=headers)
         try:
@@ -241,18 +279,29 @@ def resolve_latest_release_version(
             raise
         if not isinstance(data, dict if latest else list):
             raise ValueError("远端发布格式无效")
+        best_ver: str | None = None
         for item in ([data] if latest else data):
             if not isinstance(item, dict):
                 continue
-            if item.get("draft", False) is not False or item.get("prerelease", False) is not False:
+            if item.get("draft", False) is not False:
+                continue
+            pre_flag = item.get("prerelease", False)
+            if not isinstance(pre_flag, bool):
+                continue
+            if not allow_prerelease and pre_flag:
                 continue
             try:
                 ver = _release_version(item.get("tag_name"))
             except ValueError:
                 continue
-            if "-" in ver.split("+", 1)[0]:
-                continue
-            return ver
+            if not allow_prerelease:
+                if "-" in ver.split("+", 1)[0]:
+                    continue
+                return ver
+            if best_ver is None or _compare_semver_versions(best_ver, ver) < 0:
+                best_ver = ver
+        if best_ver is not None:
+            return best_ver
         break
     raise ValueError("未找到可用的远端发布版本")
 
@@ -598,6 +647,7 @@ def perform_online_update(
     *,
     release_dir: Path | None = None,
     version: str | None = None,
+    allow_prerelease: bool = False,
     release_base: str = prebuilt.DEFAULT_RELEASE_BASE,
     esp_dir: Path | None = None,
     kernelcache_path: Path | None = None,
@@ -623,7 +673,11 @@ def perform_online_update(
         if missing:
             raise ValueError("发布包缺少必需归档: " + ", ".join(sorted(missing)))
     else:
-        target_version = _release_version(version) if version else resolve_latest_release_version(proxy=proxy)
+        target_version = (
+            _release_version(version)
+            if version
+            else resolve_latest_release_version(proxy=proxy, allow_prerelease=allow_prerelease)
+        )
         rel_path = cache_root / f"release-v{target_version}"
         manifest = None
         if not dry_run:
@@ -766,6 +820,8 @@ def perform_online_update(
 def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None) -> int:
     ap = argparse.ArgumentParser(description="一加平板 Pro macOS 免退回 Android 在线无损升级工具")
     ap.add_argument("--version", help="目标版本号（省略则自动查询最新 GitHub Release）")
+    ap.add_argument("--prerelease", "--beta", dest="prerelease", action="store_true",
+                    help="允许检测并升级至 GitHub Pre-release（-beta.x）预览版")
     ap.add_argument("--release-dir", type=Path, help="使用已下载并校验的本地发布目录")
     ap.add_argument("--release-base", default=prebuilt.DEFAULT_RELEASE_BASE, help="自定义发布基址")
     ap.add_argument("--esp-dir", type=Path, help="显式指定已挂载的 unixnu-boot 目录（默认自动定位）")
@@ -790,6 +846,7 @@ def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None) 
             perform_online_update(
                 release_dir=args.release_dir,
                 version=args.version,
+                allow_prerelease=args.prerelease,
                 release_base=args.release_base,
                 esp_dir=args.esp_dir,
                 kernelcache_path=args.kernelcache,

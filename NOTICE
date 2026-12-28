@@ -53,7 +53,7 @@ Third-party and upstream sources
   commit that introduces them.
 
 breezeczz/UniXNU-caihong (BSD-2-Clause-Patent, with per-file SPDX tags)
-  Base repository and full git history up to commit fef30ed (v505, 2026-12-22):
+  Base repository and history up to commit 977a6d2155a982e1f5208670abb05ce753b51e4f (v559, 2026-12-27, final BSD-2-Clause-Patent revision prior to the upstream license change in 55c808a):
   OnePlus Pad Pro (OPD2404 / SM8650) native 16 KiB XNU kernel adaptation,
   Adreno 750 KMD & DCVS, SM8650 DPU 10.0 UBWC 4.0 dual-DSI scanout, USB-C
   DisplayPort AltMode dual-display output, UFS 4.0 MCQ/ICE storage, 6-speaker

@@ -18,7 +18,12 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+
+import build_pad_audio_hal as audio
+import build_pad_video_service as video
+from installer import prebuilt
 
 LEGACY_COMPANION_APP = "Applications/PadCompanion.app"
 
@@ -27,7 +32,25 @@ def is_legacy_companion_path(name):
     return (name + "/").casefold().startswith(LEGACY_COMPANION_APP.casefold() + "/")
 
 
-def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=()):
+def verify_media_bundle(spec, binary, plist, seal):
+    """Check the same signed bytes in build reports and inherited addons."""
+    from build_pad_boot_switch import verify_macho_cdhash
+    if not seal:
+        raise ValueError(f"{spec.BUNDLE_REL} 缺少 CodeResources")
+    signed = verify_macho_cdhash(binary, spec.IDENT, bundle=True, require_execseg=True,
+                                 special_slots={1: plist, 3: seal})
+    try:
+        info = plistlib.loads(plist)
+    except ExpatError as exc:
+        raise ValueError(f"{spec.BUNDLE_REL} Info.plist 无效") from exc
+    if (not isinstance(info, dict) or info.get("CFBundleIdentifier") != spec.IDENT or
+            info.get("CFBundleExecutable") != Path(spec.BINARY).name):
+        raise ValueError(f"{spec.BUNDLE_REL} 插件标识与可执行文件不匹配")
+    return signed["cdhash"]
+
+
+def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=(),
+                  bundle=False):
     """校验整个构建结果后再一起写入，避免失败时留下部分文件或信任项。"""
     directory = Path(directory)
     manifest = directory / "report.json"
@@ -73,8 +96,12 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *
         staged[name] = (0o755 if is_exec else 0o644, data)
     from build_pad_boot_switch import verify_macho_cdhash
     is_companion = spec.IDENT == "org.opd2404.companion"
-    signature = verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT, require_execseg=is_companion)
-    if signature["cdhash"] != cdhash.lower():
+    binary = staged[spec.BINARY][1]
+    if bundle:
+        actual = verify_media_bundle(spec, binary, staged[spec.PLIST][1], staged[spec.SEAL][1])
+    else:
+        actual = verify_macho_cdhash(binary, spec.IDENT, require_execseg=is_companion)["cdhash"]
+    if actual != cdhash.lower():
         raise ValueError(f"{directory.name} 签名与清单不匹配")
     if is_companion:
         # boot-switch 对比并迁移随包分发的 XML plist。
@@ -123,6 +150,99 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *
         if not any(existing.lower() == h.lower() for existing in extra_cdhashes):
             extra_cdhashes.append(h)
     return report
+
+
+def stage_media_into_addon(files, hashes, audio_hal=None, video_service=None, *, payload=None):
+    """Use the same signed Data entries for direct staging and release archives."""
+    staged, trusted = {}, list(hashes)
+    metadata = {}
+    replaced_prefixes = []
+    replaced_labels = []
+    for label, spec, directory in (("audio_hal", audio, audio_hal), ("video_service", video, video_service)):
+        if directory:
+            report = _stage_signed(staged, trusted, directory, True, spec, (spec.PLIST, spec.SEAL), bundle=True)
+            metadata[label + "_cdhash"] = report["cdhash"]
+            metadata[label + "_sha256"] = report["sha256"]
+            replaced_prefixes.append(spec.BUNDLE_REL + "/")
+            replaced_labels.append(label)
+    if not replaced_prefixes:
+        return
+    # Replace only the bundles explicitly supplied in this staging call.
+    prefixes = tuple(replaced_prefixes)
+    for name in list(files):
+        if name.startswith(prefixes):
+            del files[name]
+    files.update(staged)
+    hashes[:] = trusted
+    if payload is not None:
+        for label in replaced_labels:
+            payload.pop(label + "_cdhash", None)
+            payload.pop(label + "_sha256", None)
+        payload.update(metadata)
+
+
+def _native_metal_input(directory):
+    """兼容构建输出目录、独立 bundle 和已展开的 addon。构建目录必须随附报告。"""
+    root = Path(directory)
+    if root.name == "NativeAdrenoMetal.bundle":
+        bundle = root
+    elif (root / "GPUBundles").is_dir():
+        bundle = root / prebuilt.METAL_BUNDLE
+    elif (root / "NativeAdrenoMetal.bundle").is_dir():
+        bundle = root / "NativeAdrenoMetal.bundle"
+    else:
+        bundle = root / "staging/NativeAdrenoMetal.bundle"
+        return bundle, root / "plugin-build.json"
+    report = bundle.parent.parent / "plugin-build.json" if bundle.parent.name == "staging" else None
+    return bundle, report
+
+
+def stage_native_metal_into_addon(files, hashes, gpu_bundle=None):
+    """校验显式或继承的插件，只在签名、资源和源码锁全部通过后更新信任项。"""
+    prefix, marker = prebuilt.METAL_BUNDLE, prebuilt.METAL_MARKER
+    old = [key for key in files if key in (marker, prefix) or key.startswith(prefix + "/")]
+    if not gpu_bundle and not old:
+        return None
+    expected = prebuilt.native_metal_expectations()
+    if gpu_bundle:
+        bundle, report = _native_metal_input(gpu_bundle)
+        publish = bundle.with_name("NativeAdrenoMetal.publish")
+        component = prebuilt.verify_native_metal_bundle(
+            bundle, publish_marker=publish, plugin_report=report, **expected)
+        staged = {}
+        digests = {}
+        for path in sorted(bundle.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(bundle).as_posix()
+                name = f"{prefix}/{rel}"
+                prebuilt.audit_member_name(name)
+                body = path.read_bytes()
+                staged[name] = (0o755 if rel == prebuilt.METAL_BINARY else 0o644, body)
+                digests[rel] = hashlib.sha256(body).hexdigest()
+        marker_data = publish.read_bytes()
+        if not marker_data or prebuilt.native_metal_files_sha256(digests) != component["bundle_files_sha256"]:
+            raise prebuilt.ComplianceError("暂存过程中 NativeMetal 插件内容发生变化")
+        staged[marker] = (0o644, marker_data)
+        for key in old:
+            del files[key]
+        files.update(staged)
+    else:
+        # 继承路径只有 NGPUADD2 内的字节，不能信任父版本 runtime.json 中的报告。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in old:
+                prebuilt.audit_member_name(name)
+                mode, data = files[name]
+                if name == f"{prefix}/{prebuilt.METAL_BINARY}" and mode != 0o755:
+                    raise prebuilt.ComplianceError("继承的 NativeMetal 主程序权限错误")
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as output:
+                    output.write(data)
+            component = prebuilt.verify_native_metal_bundle(root, publish_marker=root / marker, **expected)
+    if component["cdhash"] not in {h.lower() for h in hashes}:
+        hashes.append(component["cdhash"])
+    return component
 
 
 def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
@@ -261,7 +381,7 @@ def remove_owner_module(path, cdhash):
         raise ValueError("Owner trust readback differs after removing the executable entry")
 
 
-def main() -> None:
+def _parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--parent", type=Path,
                     default=ROOT / "out/power-caihong/wifi-serial-iris33-input-soc-diag")
@@ -283,7 +403,11 @@ def main() -> None:
     ap.add_argument("--require-torch", action="store_true")
     ap.add_argument("--rotated", type=Path, default=ROOT / "out/power-caihong/pad-rotated")
     ap.add_argument("--require-rotated", action="store_true")
-    ap.add_argument("--audio-hal", type=Path, default=None)
+    ap.add_argument("--audio-hal", type=Path, default=ROOT / "out/power-caihong/audio-hal")
+    ap.add_argument("--require-audio-hal", action="store_true")
+    ap.add_argument("--video-service", type=Path, default=ROOT / "out/power-caihong/video-service",
+                    help="Signed IRIS33 VTDecoderXPCService plug-in")
+    ap.add_argument("--require-video-service", action="store_true")
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
     ap.add_argument("--music-bridge", type=Path, default=None,
@@ -304,7 +428,18 @@ def main() -> None:
                     help="Optional new OS volume UUID replacing boot-uuid / apfs-preboot-uuid / root-matching in ADT")
     ap.add_argument("--output", type=Path,
                     default=ROOT / "out/power-caihong/hid-standard-dualmode")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    for key in ("audio_hal", "video_service"):
+        directory = getattr(args, key)
+        if not (directory / "report.json").is_file():
+            if getattr(args, "require_" + key) or directory != ap.get_default(key):
+                raise FileNotFoundError(directory / "report.json")
+            setattr(args, key, None)
+    return args
+
+
+def main() -> None:
+    args = _parse_args()
 
     # 只有完整打包才需要上游工具和设备输入。
     from stage_pad_scoped_gpu import (
@@ -315,7 +450,12 @@ def main() -> None:
     from build_pad_bluetooth import add_bluetooth_properties
 
     build = read(args.kernel_build)
+    if args.video_service and not build.get("iris33_linked"):
+        raise ValueError("VideoToolbox service requires a kernel built with --iris33")
     kernel = ROOT / build["kernel"]
+    if args.video_service:
+        from build_pad_video_service import require_iris_host
+        require_iris_host(kernel)
     if not (build["selected_page_size"] == 16384 and build["mapping_complete"]
             and not build["missing"] and not build["stubbed"] and sha(kernel) == build["kernel_sha256"]):
         raise ValueError("Incomplete native 16 KiB kernel build")
@@ -398,16 +538,7 @@ def main() -> None:
                 )
             files[rl_key] = (rl_mode, rl_text.encode("utf-8"))
         extra_cdhashes = [coverd_report["cdhash"]]
-        audio_hal_report = None
-        if args.audio_hal:
-            audio_hal_report = read(args.audio_hal / "report.json")
-            for rel, expected_sha in audio_hal_report["files"].items():
-                src_file = args.audio_hal / rel
-                if sha(src_file) != expected_sha:
-                    raise ValueError(f"audio-hal file sha256 mismatch: {rel}")
-                mode = 0o755 if "/MacOS/" in rel else 0o644
-                files[rel] = (mode, src_file.read_bytes())
-            extra_cdhashes.append(audio_hal_report["cdhash"])
+        stage_media_into_addon(files, extra_cdhashes, args.audio_hal, args.video_service, payload=payload)
         if args.corefp_helper:
             corefp_report = read(args.corefp_helper / "report.json")
             for rel, expected_sha in corefp_report["files"].items():
@@ -426,26 +557,14 @@ def main() -> None:
                 mode = 0o755 if rel.startswith("lib/") else 0o644
                 files[rel] = (mode, src_file.read_bytes())
             extra_cdhashes.append(music_report["cdhash"])
+        native_metal = stage_native_metal_into_addon(files, extra_cdhashes, args.gpu_bundle)
+        if native_metal:
+            runtime["native_metal"] = payload["native_metal"] = native_metal
         if args.gpu_bundle:
-            gpu_meta = read(args.gpu_bundle / "plugin-build.json")
-            gpu_src = args.gpu_bundle / "staging/NativeAdrenoMetal.bundle"
-            prefix = "GPUBundles/NativeAdrenoMetal.bundle"
-            for key in [k for k in list(files.keys()) if k == prefix or k.startswith(prefix + "/")]:
-                del files[key]
-            for path in sorted(gpu_src.rglob("*")):
-                if path.is_file():
-                    rel = f"{prefix}/{path.relative_to(gpu_src).as_posix()}"
-                    mode = 0o755 if "/Contents/MacOS/" in rel else 0o644
-                    files[rel] = (mode, path.read_bytes())
-            publish_src = args.gpu_bundle / "staging/NativeAdrenoMetal.publish"
-            files["GPUBundles/NativeAdrenoMetal.publish"] = (
-                0o644,
-                publish_src.read_bytes() if publish_src.is_file() and publish_src.stat().st_size > 0 else b"1\n",
-            )
-            extra_cdhashes.append(gpu_meta["plugin"]["cdhash"])
-            if gpu_meta.get("turnip"):
-                extra_cdhashes.append(gpu_meta["turnip"]["cdhash"])
-            runtime["plugin_metadata"] = str((args.gpu_bundle / "plugin-build.json").resolve().relative_to(ROOT))
+            _, report = _native_metal_input(args.gpu_bundle)
+            runtime.pop("plugin_metadata", None)
+            if report and report.resolve().is_relative_to(ROOT):
+                runtime["plugin_metadata"] = report.resolve().relative_to(ROOT).as_posix()
         boot_switch = stage_boot_switch_into_addon(files, extra_cdhashes, args.boot_switch, args.require_boot_switch)
         if boot_switch:
             payload.update(boot_switch_sha256=boot_switch["sha256"], boot_switch_cdhash=boot_switch["cdhash"])
@@ -467,6 +586,11 @@ def main() -> None:
         rotated = stage_rotated_into_addon(files, extra_cdhashes, args.rotated, args.require_rotated)
         if rotated:
             payload.update(rotated_sha256=rotated["sha256"], rotated_cdhash=rotated["cdhash"])
+        if any(k.startswith(video.BUNDLE_REL + "/") for k in files):
+            if not build.get("iris33_linked"):
+                raise ValueError("VideoToolbox service requires a kernel built with --iris33")
+            from build_pad_video_service import require_iris_host
+            require_iris_host(kernel)
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")
@@ -697,6 +821,8 @@ def main() -> None:
     write_json(out / "payload-build.json", previous)
 
     kb = dict(build)
+    if native_metal:
+        kb["native_metal"] = native_metal
     kb["kernel"] = str((out / "kernel.macho").relative_to(ROOT))
     write_json(out / "kernel-build.json", kb)
 

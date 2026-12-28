@@ -1,6 +1,6 @@
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -21,6 +21,9 @@
+@@ -22,6 +22,9 @@
  #include "MemoryWindow.h"
  #include "LoaderInputs.h"
  #include "PadHandoffWatchdog.h"
@@ -9,7 +9,7 @@
 +#endif
  
  #define WINDOW_SIZE  SIZE_256MB
- // OPD2404 XNU boots with 16 KiB pages and 32 MiB L2 block descriptors.
+ // Align the physical kernel load base to 32 MiB (ARM_TT_L2_SIZE for 16 KiB pages,
 @@ -63,6 +66,24 @@
  UINT64 EFIAPI DarwinCurrentEl (VOID);
  VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
@@ -35,7 +35,7 @@
  
  #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
  
-@@ -1214,10 +1235,10 @@
+@@ -1521,10 +1542,10 @@
        // range is not touched: the firmware may not even map it.
        Cursor = Address + HeadSize;
        for (Index = 0; Index < ExcludedCount; Index++) {

@@ -146,8 +146,8 @@ def resign_macho_adhoc(
     if len(raw) < 32:
         raise ValueError("Mach-O 文件头不完整")
     magic, cpu, sub, kind, ncmds, sizeofcmds = struct.unpack_from("<6I", raw, 0)
-    if (magic, cpu, kind) != (0xFEEDFACF, 0x100000C, 2):
-        raise ValueError("resign_macho_adhoc 仅支持 thin arm64/arm64e Mach-O 可执行文件")
+    if (magic, cpu, kind) != (0xFEEDFACF, 0x100000C, 2 if main_binary else 8):
+        raise ValueError("Mach-O 类型与待签名的 arm64/arm64e 程序或插件不符")
 
     at = 32
     end = 32 + sizeofcmds
@@ -291,13 +291,13 @@ def resign_macho_adhoc(
     return final_bytes
 
 
-def verify_macho_cdhash(data, expected_ident, *, special_slots=None, require_execseg=False):
-    """校验 thin arm64e 可执行文件的主 CodeDirectory，返回构建报告中的摘要字段。"""
+def verify_macho_cdhash(data, expected_ident, *, special_slots=None, require_execseg=False, bundle=False):
+    """校验 thin arm64e 主程序或指定的 MH_BUNDLE 插件的 CodeDirectory。"""
     if len(data) < 32:
         raise ValueError("Mach-O 文件头不完整")
     magic, cpu, sub, kind, count, size = struct.unpack_from("<6I", data)
-    if (magic, cpu, kind) != (0xFEEDFACF, 0x100000C, 2) or sub not in (2, 0x80000002, 0x81000002):
-        raise ValueError("需要 arm64e Mach-O 可执行文件")
+    if (magic, cpu, kind) != (0xFEEDFACF, 0x100000C, 8 if bundle else 2) or sub not in (2, 0x80000002, 0x81000002):
+        raise ValueError("arm64e Mach-O 类型与预期不符")
     at, end = 32, 32 + size
     if end > len(data):
         raise ValueError("Mach-O 加载命令越界")
@@ -357,8 +357,8 @@ def verify_macho_cdhash(data, expected_ident, *, special_slots=None, require_exe
             raise ValueError("Bundle 签名需要 CodeDirectory v0x20400+")
         if text_filesize and exec_seg_limit != text_filesize:
             raise ValueError(f"CodeDirectory execSegLimit ({exec_seg_limit}) 与 __TEXT ({text_filesize}) 不匹配")
-        if not (exec_seg_flags & 0x1):
-            raise ValueError("CodeDirectory 缺少 CS_EXECSEG_MAIN_BINARY 标志")
+        if bool(exec_seg_flags & 0x1) == bundle:
+            raise ValueError("CodeDirectory 的 CS_EXECSEG_MAIN_BINARY 标志与 Mach-O 类型不符")
         if not has_requirements_slot:
             raise ValueError("SuperBlob 缺少 CSSLOT_REQUIREMENTS (slot 2)")
     page_size = 1 << cd[39]

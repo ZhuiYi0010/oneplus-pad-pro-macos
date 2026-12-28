@@ -5,6 +5,42 @@ def native_vm_sources(adreno, compile_view):
     page_header = '#include "PadA750NativePage.h"\n'
     smmu_memory = adreno / "NativeAdrenoSmmuMemory.cpp"
     context = compile_view(adreno / "NativeAdrenoGpuContext.cpp", {
+        "static NativeAdrenoGpuContext *board_gpu_context;":
+            """static NativeAdrenoGpuContext *board_gpu_context;
+extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+static ArmSmmu4KIo board_gpu_raw_io;
+static size_t board_gpu_mair0_offset;
+static int boardGpuWrite32LlccMair(void *cookie,size_t offset,uint32_t value)
+{
+    /* SM8650 QSMMUv500: AttrIndx 0 = 0xF4 (Inner NC, Outer WB-RA-WA / ARM_LPAE_MAIR_ATTR_INC_OWBRWA)
+     * so GPU UCHE/CCU traffic allocates in the 3 MiB GPU LLCC slice (SCID 9) without CPU inner-cache snoops. */
+    if(offset==board_gpu_mair0_offset && value==0x0000FF44u)value=0x0000FFF4u;
+    return board_gpu_raw_io.write32(cookie,offset,value);
+}
+static int boardGpuRead32LlccMair(void *cookie,size_t offset,uint32_t *out)
+{
+    const int rc=board_gpu_raw_io.read32(cookie,offset,out);
+    if(!rc && offset==board_gpu_mair0_offset && out && *out==0x0000FFF4u)*out=0x0000FF44u;
+    return rc;
+}""",
+        "    if(ArmSmmu4KBindMmio(&mmio,&io)!=ArmSmmu4KSuccess)return kIOReturnBadArgument;\n    board_gpu_context=new NativeAdrenoGpuContext;":
+            """    if(ArmSmmu4KBindMmio(&mmio,&io)!=ArmSmmu4KSuccess)return kIOReturnBadArgument;
+    unsigned disable_llcc_mair=0;
+    PE_parse_boot_argn("opd2404-gpu-no-llcc-mair",&disable_llcc_mair,sizeof(disable_llcc_mair));
+    uint32_t id1=0;
+    if(!disable_llcc_mair && !io.read32(io.cookie,0x24,&id1)) {
+        const unsigned shift=(id1>>31)?16u:12u;
+        const size_t pages=size_t(1)<<(((id1>>28)&7u)+1u);
+        const size_t stride=size_t(1)<<shift;
+        const size_t mair0_off=(pages+bank)*stride+0x38u;
+        if(mair0_off+4u<=bytes) {
+            board_gpu_raw_io=io;
+            board_gpu_mair0_offset=mair0_off;
+            io.write32=boardGpuWrite32LlccMair;
+            io.read32=boardGpuRead32LlccMair;
+        }
+    }
+    board_gpu_context=new NativeAdrenoGpuContext;""",
         "input_bits_=NativeAdrenoSmmuInputBits(report->id2);":
             "input_bits_ = NativeAdrenoSmmuInputBits(report->id2);\n"
             "        if (input_bits_ > 39) input_bits_ = 39;",

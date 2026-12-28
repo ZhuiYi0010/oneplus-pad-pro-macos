@@ -592,26 +592,35 @@ void hostRelease(void *, void *memory, size_t bytes) { IOFreeData(memory, bytes)
 
 int mapPrepared(IOMemoryDescriptor *memory, uint64_t first, uint64_t end, uint32_t align, uint32_t *iova)
 {
-    size_t count = 0;
-    for (uint64_t at = first; at < end;) {
+    if (end <= first) return -EINVAL;
+    const uint64_t limit = UINT64_C(1) << v.mmu.arena.config.output_bits;
+    // Validate both walks of the prepared IOSurface. Only the final segment
+    // may be rounded up to the IRIS SMMU granule.
+    auto next = [&](uint64_t &at, struct qcom_iris_segment *segment) {
         IOByteCount length = 0;
         const addr64_t pa = memory->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
-        if (!pa || (pa & 4095) || !length) return -EFAULT;
-        if (pa + length > (UINT64_C(1) << v.mmu.arena.config.output_bits)) return -EFAULT;
-        at += length > end - at ? end - at : length;
+        const uint64_t take = length > end - at ? end - at : length;
+        if (!pa || (pa & 4095) || !take || pa >= limit || take > limit - pa ||
+            (take < end - at && (take & 4095))) return false;
+        if (segment) *segment = {pa, (take + 4095) & ~UINT64_C(4095)};
+        at += take;
+        return true;
+    };
+    size_t count = 0;
+    for (uint64_t at = first; at < end;) {
+        if (!next(at, nullptr)) return -EFAULT;
         ++count;
     }
     struct qcom_iris_segment *segments = IONewData(struct qcom_iris_segment, count);
     if (!segments) return -ENOMEM;
-    size_t n = 0;
-    for (uint64_t at = first; at < end; ++n) {
-        IOByteCount length = 0;
-        const addr64_t pa = memory->getPhysicalSegment(at, &length, kIOMemoryMapperNone);
-        const uint64_t take = length > end - at ? end - at : length;
-        segments[n] = {pa, (take + 4095) & ~UINT64_C(4095)};
-        at += take;
+    uint64_t at = first;
+    for (size_t n = 0; n < count; ++n) {
+        if (at == end || !next(at, &segments[n])) {
+            IODeleteData(segments, struct qcom_iris_segment, count);
+            return -EFAULT;
+        }
     }
-    const int rc = qcom_iris_mmu_map(&v.mmu, segments, count, align, iova);
+    const int rc = at == end ? qcom_iris_mmu_map(&v.mmu, segments, count, align, iova) : -EFAULT;
     IODeleteData(segments, struct qcom_iris_segment, count);
     return rc;
 }
@@ -748,7 +757,8 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
 int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t length, QcomIrisBuffer *b)
 {
     *b = {};
-    if (!memory || !length || offset + length > memory->getLength() || offset + length < offset) return -EINVAL;
+    if (!memory || !length || offset > UINT64_MAX - 4095 || length > UINT64_MAX - 4095 - offset ||
+        offset + length > memory->getLength()) return -EINVAL;
     const uint64_t first = offset & ~UINT64_C(4095), end = (offset + length + 4095) & ~UINT64_C(4095);
     if (memory->prepare(kIODirectionInOut) != kIOReturnSuccess) return -ENOMEM;
     memory->retain();

@@ -118,6 +118,9 @@ std::atomic<unixnu::music::MusicEmeController *> g_emePtr{nullptr};
 std::atomic<unixnu::music::MusicFairPlayController *> g_fpPtr{nullptr};
 std::atomic<int> g_backendMode{0};   // 0 = unset, 1 = FairPlay (Phase B), 2 = Widevine (EME)
 std::atomic<int> g_backendPolicy{0}; // 0 = auto, 1 = strict fairplay, 2 = widevine only
+std::atomic<uint64_t> g_fpPlaybackSuccesses{0};
+std::atomic<int64_t> g_fpLastFailedAdam{0};
+std::atomic<int> g_fpConsecutiveDistinctFailures{0};
 __unsafe_unretained dispatch_queue_t g_pollQueue = nil;
 __unsafe_unretained dispatch_source_t g_pollTimer = nil;
 
@@ -441,6 +444,47 @@ BackendPolicy resolveBackendPolicy() {
 
 bool canAutoFallbackFairPlayToWidevine() {
     return g_backendPolicy.load(std::memory_order_acquire) == static_cast<int>(BackendPolicy::Auto);
+}
+
+bool shouldFallbackFairPlayToWidevine(int64_t failedAdam, const std::string &errorReason) {
+    if (!canAutoFallbackFairPlayToWidevine() ||
+        !unixnu::music::isFairPlayFallbackWorthyError(errorReason)) {
+        return false;
+    }
+    // Always allow immediate fallback when an external CDP test/sidecar endpoint is explicitly
+    // configured or when CoreFP/iTunesCloud itself is broken at the session level.
+    const char *extCdp = getenv("UNIXNU_MUSIC_EXTERNAL_CDP_HTTP");
+    if ((extCdp && extCdp[0] != '\0') || unixnu::music::isFairPlaySessionFatalError(errorReason)) {
+        return true;
+    }
+    // Never destroy a working FairPlay session over a single track's KSM/playlist error.
+    // Once FairPlay has successfully played at least one track in this session, keep FairPlay
+    // active so subsequent tracks continue working even if one catalog item fails.
+    if (g_fpPlaybackSuccesses.load(std::memory_order_acquire) > 0) {
+        return false;
+    }
+    // If CoreFP helper is still reporting kd_fps_decrypt=ready, keep Native FairPlay active
+    // rather than permanently switching to Widevine EME (which cannot spawn Chrome inside
+    // Music.app's sandbox).
+    if (unixnu::music::probeCoreFpFairPlayAvailable(resolveCoreFpSocketPath(), 0.25)) {
+        os_log(bridgeLog(),
+               "keeping FairPlay backend active after track %lld error (%{public}s): CoreFP helper is healthy",
+               (long long)failedAdam, errorReason.c_str());
+        return false;
+    }
+    int64_t prevFailed = g_fpLastFailedAdam.exchange(failedAdam, std::memory_order_acq_rel);
+    int consecutive = g_fpConsecutiveDistinctFailures.load(std::memory_order_acquire);
+    if (failedAdam != prevFailed) {
+        consecutive = g_fpConsecutiveDistinctFailures.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    if (consecutive < 2) {
+        return false;
+    }
+    const char *chromePath = getenv("UNIXNU_MUSIC_CHROME_BIN");
+    if (!chromePath || chromePath[0] == '\0') {
+        chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    }
+    return access(chromePath, X_OK) == 0;
 }
 
 unixnu::music::MusicEmeController *createEmeController() {
@@ -1566,10 +1610,16 @@ void pollSidecarAndSyncClock() {
     const char *backendName = activeBackendLabel(polledMode);
     NSString *playState = [NSString stringWithUTF8String:playStateStd.c_str()] ?: @"none";
 
+    if (polledMode == 1 && chromePlaying && idMatch) {
+        g_fpPlaybackSuccesses.fetch_add(1, std::memory_order_acq_rel);
+        g_fpConsecutiveDistinctFailures.store(0, std::memory_order_release);
+        g_fpLastFailedAdam.store(0, std::memory_order_release);
+    }
+
     // In default auto mode, automatically transition from Phase B FairPlay to Widevine EME+MSE
-    // when FairPlay hits a non-transient KSM/CoreFP/DRM failure instead of playing silence forever.
-    if (backendError && polledMode == 1 && canAutoFallbackFairPlayToWidevine() &&
-        unixnu::music::isFairPlayFallbackWorthyError(st.error)) {
+    // only on genuine session-fatal FairPlay/CoreFP failures (or repeated distinct-track DRM
+    // rejections before FairPlay has ever succeeded), never on transient KSM 5xx/network blips.
+    if (backendError && polledMode == 1 && shouldFallbackFairPlayToWidevine(activeAdam, st.error)) {
         if (tryFallbackFairPlayToWidevine(activeAdam, st.error)) {
             return;
         }

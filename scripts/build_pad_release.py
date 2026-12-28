@@ -3,13 +3,11 @@
 """组装、审计 OPD2404 发布目录，只有显式指定 --publish 才调用 GitHub CLI。"""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -83,19 +81,36 @@ def _stage_kernel(dest, kernel, startup_json, unixnu_root):
     validate_prelink_inputs(dest.parent)
 
 
+def _verify_userland_metal(addon, listed):
+    """发布时强制以本次源码锁和实际插件签名为准。"""
+    expected = prebuilt.native_metal_expectations(ROOT / "pins/upstream-sources.lock.toml")
+    measured = prebuilt.verify_native_metal_bundle(
+        addon, publish_marker=addon / prebuilt.METAL_MARKER, **expected)
+    if measured["cdhash"] not in listed:
+        raise ComplianceError("发布用户态归档中 NativeAdrenoMetal 的 CDHash 未收录在 cdhashes.json 中")
+    return measured
+
+
 def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_service=None,
-                    powerd=None, torch=None, rotated=None):
+                    powerd=None, torch=None, rotated=None, audio_hal=None, video_service=None, gpu_bundle=None):
     addon = Path(addon)
     prebuilt.audit_prebuilt_tree(addon, kind="userland")
+    replaced = tuple(spec.BUNDLE_REL + "/" for spec, source in
+                     ((stage.audio, audio_hal), (stage.video, video_service)) if source)
     for source in addon.rglob("*"):
         name = source.relative_to(addon).as_posix()
         _audit_name(name)
         if len(name.encode()) >= 160:
             raise ComplianceError(f"NGPUADD2 插件路径过长 {name}")
-        if source.is_symlink() or source.is_junction():
+        if source.is_symlink() or getattr(source, "is_junction", lambda: False)():
             raise ComplianceError(f"插件含链接 {name}")
-        # 复用旧插件时，登录项和可执行文件均以本次校验的组件为准。
-        if stage.is_legacy_companion_path(name) or name in (build_pad_companion.PLIST, build_pad_companion.BINARY):
+        if gpu_bundle and (name in (prebuilt.METAL_BUNDLE, prebuilt.METAL_MARKER)
+                           or name.startswith(prebuilt.METAL_BUNDLE + "/")):
+            continue
+        # 复用旧插件时，登录项、可执行文件与显式传入的媒体插件均以本次校验的组件为准。
+        if (stage.is_legacy_companion_path(name)
+                or name in (build_pad_companion.PLIST, build_pad_companion.BINARY)
+                or name.startswith(replaced)):
             continue
         if source.is_file():
             _copy(source, dest / "addon" / name)
@@ -116,6 +131,16 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
     supplicant_hash = prebuilt.supplicant_cdhash(dest / "addon")
     if supplicant_hash not in {h.lower() for h in hashes}:
         hashes.append(supplicant_hash)
+    media = {}
+    stage.stage_media_into_addon(media, hashes, audio_hal, video_service)
+    if gpu_bundle:
+        stage.stage_native_metal_into_addon(media, hashes, gpu_bundle)
+    for name, (mode, data) in media.items():
+        _audit_name(name)
+        target = dest / "addon" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(mode)
     for label, package, validate in (
             ("boot-switch", boot_switch, stage.stage_boot_switch_into_addon),
             ("pad-companion", companion, stage.stage_companion_into_addon),
@@ -147,7 +172,9 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             target.chmod(mode)
         validate({}, [], folder, required=True)
     (dest / "cdhashes.json").write_text(json.dumps(hashes) + "\n", encoding="utf-8")
-    prebuilt.require_board_userland(dest)
+    prebuilt.require_board_userland(dest, require_audio_hal=bool(audio_hal),
+                                    require_video_service=bool(video_service))
+    return {"native_metal": _verify_userland_metal(dest / "addon", {h.lower() for h in hashes})}
 
 
 REQUIRED_USERLAND_PACKAGES = (
@@ -192,44 +219,22 @@ def _audit_image(image, *, expected_version=None):
         )
 
 
-def _extract_macho_cdhash(path: Path) -> str:
-    data = path.read_bytes()
-    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
-        raise ComplianceError(f"发布用户态归档中的 {path.name} 不是有效的 ARM64 Mach-O")
-    _, _, _, _, count = struct.unpack_from("<5I", data, 0)
-    at = 32
-    offset = length = 0
-    for _ in range(count):
-        if at + 8 > len(data):
-            break
-        cmd, sz = struct.unpack_from("<2I", data, at)
-        if sz < 8 or at + sz > len(data):
-            break
-        if cmd == 0x1D and sz >= 16:
-            offset, length = struct.unpack_from("<2I", data, at + 8)
-            break
-        at += sz
-    if not offset or not length or offset + length > len(data):
-        raise ComplianceError(f"发布用户态归档中的 {path.name} 缺少有效代码签名")
-    packed = data[offset : offset + length]
-    if len(packed) < 12:
-        raise ComplianceError(f"发布用户态归档中的 {path.name} 代码签名头不完整")
-    smagic, send, entries = struct.unpack_from(">3I", packed, 0)
-    if smagic != 0xFADE0CC0 or send > len(packed) or 12 + 8 * entries > len(packed):
-        raise ComplianceError(f"发布用户态归档中的 {path.name} 代码签名超级块损坏")
-    for slot, pos in struct.iter_unpack(">2I", packed[12 : 12 + 8 * entries]):
-        if slot == 0 and pos + 8 <= len(packed):
-            clen = struct.unpack_from(">I", packed, pos + 4)[0]
-            if clen >= 8 and pos + clen <= len(packed):
-                return hashlib.sha256(packed[pos : pos + clen]).hexdigest()[:40]
-    raise ComplianceError(f"发布用户态归档中的 {path.name} 缺少 CodeDirectory")
+def _say(message):
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(message.encode(enc, errors="replace").decode(enc, errors="replace"))
 
 
-def _audit_userland_archive(archive_path, *, require_all_packages=False):
+def _audit_userland_archive(archive_path, *, require_all_packages=False,
+                            require_audio_hal=False, require_video_service=False,
+                            kernel_path=None):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
-        prebuilt.require_board_userland(dest)
+        prebuilt.require_board_userland(dest, require_audio_hal=require_audio_hal,
+                                        require_video_service=require_video_service)
         cdhashes_path = dest / "cdhashes.json"
         if not cdhashes_path.is_file():
             raise ComplianceError("发布用户态归档缺少 cdhashes.json")
@@ -238,21 +243,10 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
                 not isinstance(h, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes):
             raise ComplianceError("发布用户态归档 cdhashes.json 格式无效")
         hash_set = {h.lower() for h in hashes}
-        gpu_bundle = dest / "addon/GPUBundles/NativeAdrenoMetal.bundle"
-        if require_all_packages and not gpu_bundle.is_dir():
-            raise ComplianceError("发布用户态归档缺少 GPUBundles/NativeAdrenoMetal.bundle")
-        if gpu_bundle.is_dir():
-            gpu_bin = gpu_bundle / "Contents/MacOS/NativeAdrenoMetal"
-            if not gpu_bin.is_file() or gpu_bin.is_symlink():
-                raise ComplianceError("发布用户态归档缺少 NativeAdrenoMetal 主程序")
-            gpu_cdhash = _extract_macho_cdhash(gpu_bin).lower()
-            if gpu_cdhash not in hash_set:
-                raise ComplianceError("发布用户态归档中 NativeAdrenoMetal 的 CDHash 未收录在 cdhashes.json 中")
-            publish_marker = dest / "addon/GPUBundles/NativeAdrenoMetal.publish"
-            if not publish_marker.is_file() or publish_marker.is_symlink() or publish_marker.stat().st_size == 0:
-                raise ComplianceError("发布用户态归档缺少 GPUBundles/NativeAdrenoMetal.publish 激活标记")
-            if (gpu_bundle / "Contents/MacOS/libvulkan_freedreno.dylib").exists():
-                raise ComplianceError("发布用户态归档混入已淘汰的 libvulkan_freedreno.dylib")
+        addon = dest / "addon"
+        native_metal = None
+        if require_all_packages or (addon / prebuilt.METAL_BUNDLE).exists() or (addon / prebuilt.METAL_MARKER).exists():
+            native_metal = _verify_userland_metal(addon, hash_set)
         for label, validate in REQUIRED_USERLAND_PACKAGES:
             folder = dest / label
             if not folder.is_dir():
@@ -272,9 +266,15 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
             report = validate(verified, hashes, folder, required=True)
             if report["cdhash"].lower() not in hash_set:
                 raise ComplianceError(f"发布用户态可选组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
+        if kernel_path is not None and (dest / "addon" / stage.video.BUNDLE_REL).is_dir():
+            try:
+                stage.video.require_iris_host(kernel_path)
+            except ValueError as exc:
+                raise ComplianceError(str(exc)) from exc
+        return native_metal
 
 
-def verify_release(directory):
+def verify_release(directory, *, require_audio_hal=False, require_video_service=False):
     directory = Path(directory)
     allowed = {prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME, prebuilt.INSTALLER_NAME,
                *prebuilt.ARCHIVE_NAMES.values()}
@@ -284,20 +284,26 @@ def verify_release(directory):
     manifest = prebuilt.verify_release_dir(directory, audit=True)
     if not {"boot", "kernel", "userland"} <= manifest["archives"].keys():
         raise ComplianceError("发布目录缺少引导、内核或用户态归档")
+    if "native_metal" not in manifest.get("components", {}):
+        raise ComplianceError("正式发布清单缺少 components.native_metal")
     with tempfile.TemporaryDirectory() as tmp:
         stage_root = Path(tmp)
         prebuilt.extract_archive(directory / manifest["archives"]["kernel"]["filename"],
                                  stage_root / "kernel", kind="kernel")
-        validate_prelink_inputs(stage_root)
+        _, _, kernel_mach = validate_prelink_inputs(stage_root)
+        measured = _audit_userland_archive(
+            directory / manifest["archives"]["userland"]["filename"],
+            require_all_packages=True,
+            require_audio_hal=require_audio_hal, require_video_service=require_video_service,
+            kernel_path=kernel_mach,
+        )
+        if measured != manifest["components"]["native_metal"]:
+            raise ComplianceError("正式发布清单 native_metal 与实测插件不一致")
     with prebuilt._audited(directory / manifest["archives"]["boot"]["filename"], "boot") as (_, members):
         names = {m.name for m in members if m.isfile()}
         if not {"kernel.macho.adt", "identity-offsets.json"} <= names:
             raise ComplianceError("发布目录启动包缺少 kernel.macho.adt 或 identity-offsets.json")
     has_installer = "installer" in manifest
-    _audit_userland_archive(
-        directory / manifest["archives"]["userland"]["filename"],
-        require_all_packages=True,
-    )
     if has_installer:
         _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])
     return manifest
@@ -311,9 +317,12 @@ def _publish(directory, version, manifest):
         names.append(prebuilt.INSTALLER_NAME)
     assets = [str((directory / name).resolve()) for name in sorted(names)]
     gh = ["gh", "release"]
+    is_prerelease = "-" in version.split("+", 1)[0]
     if subprocess.run([*gh, "view", tag], cwd=ROOT, stdout=subprocess.DEVNULL).returncode:
-        subprocess.run([*gh, "create", tag, "--title", tag, "--generate-notes", *assets],
-                       cwd=ROOT, check=True)
+        cmd = [*gh, "create", tag, "--title", tag, "--generate-notes"]
+        if is_prerelease:
+            cmd.append("--prerelease")
+        subprocess.run([*cmd, *assets], cwd=ROOT, check=True)
     else:
         subprocess.run([*gh, "upload", tag, *assets, "--clobber"], cwd=ROOT, check=True)
 
@@ -322,7 +331,7 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
                   userland_addon, cdhashes, stage0=None, build_stage0=False, cross_prefix="aarch64-linux-gnu-",
                   unixnu_root=None, boot_switch=None, companion=None, osk=None, wifi_service=None,
                   powerd=None, torch=None, rotated=None, host_tools=None, installer_img=None, version=None,
-                  output=None, publish=False):
+                  output=None, publish=False, audio_hal=None, video_service=None, gpu_bundle=None):
     """返回已通过目录审计的 prebuilt-manifest；默认输出到 out/release/v<版本>。"""
     version = prebuilt._version(version)
     output = Path(output) if output else ROOT / "out/release" / ("v" + version)
@@ -343,8 +352,15 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
         stages = {kind: work / kind for kind in ("boot", "kernel", "userland")}
         _stage_boot(stages["boot"], stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies)
         _stage_kernel(stages["kernel"], kernel, startup_json, unixnu_root)
-        _stage_userland(stages["userland"], userland_addon, cdhashes, boot_switch, companion, osk, wifi_service,
-                        powerd=powerd, torch=torch, rotated=rotated)
+        userland_components = _stage_userland(
+            stages["userland"], userland_addon, cdhashes, boot_switch, companion, osk, wifi_service,
+            powerd=powerd, torch=torch, rotated=rotated, audio_hal=audio_hal,
+            video_service=video_service, gpu_bundle=gpu_bundle)
+        addon = stages["userland"] / "addon"
+        has_audio = (addon / stage.audio.BUNDLE_REL).is_dir()
+        has_video = (addon / stage.video.BUNDLE_REL).is_dir()
+        if has_video:
+            stage.video.require_iris_host(stages["kernel"] / Path(kernel).name)
         if host_tools:
             dest = stages["host_tools"] = work / "host_tools"
             for tool in Path(host_tools).iterdir():
@@ -357,8 +373,9 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
         for kind, folder in stages.items():
             if kind != "kernel":
                 prebuilt.audit_prebuilt_tree(folder, kind="kernel")
-        prebuilt.pack_release(stages, output, version=version, installer_img=installer_img)
-    manifest = verify_release(output)
+        prebuilt.pack_release(stages, output, version=version, components=userland_components,
+                              installer_img=installer_img)
+    manifest = verify_release(output, require_audio_hal=has_audio, require_video_service=has_video)
     if publish:
         _publish(output, version, manifest)
     return manifest
@@ -376,7 +393,7 @@ def main(argv=None):
     required = ("uefi", "adt", "identity-offsets", "unixnu-toml", "root-policies", "kernel",
                 "startup-json", "userland-addon", "cdhashes")
     for name in (*required, "output", "unixnu-root", "boot-switch", "companion", "osk", "wifi-service",
-                 "powerd", "torch", "rotated", "host-tools", "installer-img"):
+                 "powerd", "torch", "rotated", "audio-hal", "video-service", "gpu-bundle", "host-tools", "installer-img"):
         parser.add_argument("--" + name, type=Path)
     options = vars(parser.parse_args(argv))
     directory = options.pop("verify_only")
@@ -389,7 +406,7 @@ def main(argv=None):
             if not options[name.replace("-", "_")]:
                 parser.error("缺少 --" + name)
         manifest = build_release(**options)
-    print(f"发布审计通过 v{manifest['version']}，共 {len(manifest['archives'])} 个归档")
+    _say(f"发布审计通过 v{manifest['version']}，共 {len(manifest['archives'])} 个归档")
 
 
 if __name__ == "__main__":

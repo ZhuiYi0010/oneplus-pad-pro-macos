@@ -153,6 +153,32 @@ class ReleaseTests(unittest.TestCase):
                         ota.resolve_latest_release_version()
                 self.assertEqual(build.return_value.open.call_count, 1)
 
+    @patch.object(ota.apple_inputs, "build_url_opener")
+    def test_prerelease_channel_prefers_highest_semver_and_promotes_stable(self, build):
+        opener = build.return_value
+        opener.open.return_value = self.reply([
+            {"draft": True, "prerelease": True, "tag_name": "v9.9.9-beta.1"},
+            {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.2"},
+            {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.10"},
+            {"draft": False, "prerelease": False, "tag_name": "v0.6.60"},
+        ])
+        self.assertEqual(ota.resolve_latest_release_version(allow_prerelease=True), "0.6.63-beta.10")
+        self.assertEqual(
+            opener.open.call_args[0][0].full_url,
+            "https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases?per_page=20",
+        )
+        opener.open.return_value = self.reply([
+            {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.10"},
+            {"draft": False, "prerelease": False, "tag_name": "v0.6.63"},
+        ])
+        self.assertEqual(ota.resolve_latest_release_version(allow_prerelease=True), "0.6.63")
+
+    def test_cli_prerelease_flag_forwarded(self):
+        with patch.object(ota, "perform_online_update") as mocked:
+            rc = ota.main(["--prerelease", "--dry-run", "--cache-dir", tempfile.gettempdir()])
+        self.assertEqual(rc, 0)
+        self.assertTrue(mocked.call_args.kwargs["allow_prerelease"])
+
 
 class OnlineUpdateTests(unittest.TestCase):
     def setUp(self):

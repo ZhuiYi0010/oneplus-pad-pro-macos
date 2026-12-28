@@ -20,6 +20,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from xml.parsers.expat import ExpatError
 
 from . import root_policy
 from .state import atomic_write, file_sha256
@@ -73,7 +74,7 @@ def audit_member_name(rel_posix_path):
 # Only this exact text object is metadata. All executable inputs remain subject
 # to the full marker scan, even when renamed or embedded in an archive.
 PRELINK_PROFILE = "prelink/profiles/os/macos-27.3-26C5035r/profile.toml"
-PROFILE_SHA256 = "944e77e4b207151ab4b6a20fb174f8d537178eada54884378ace39bc01da2225"
+PROFILE_SHA256 = "6b1c6b053d768fb5a7d992f713fe115195f7d6cc4eb6bb922802fe423bfbbe80"
 
 
 def _scan(stream, name, kind):
@@ -152,9 +153,10 @@ def _check_items(items, kind):
         elif stat.S_ISDIR(mode):
             info.type, info.mode = tarfile.DIRTYPE, 0o755
         elif stat.S_ISREG(mode):
-            executable = mode & 0o111 or (os.name == "nt" and kind == "userland" and name in {
-                "addon/" + WIFI_SUPPLICANT[0], "pad-companion/bin/pad-companion", "pad-companion/bin/pad-update",
-            })
+            executable = mode & 0o111 or (kind == "userland" and (
+                "/Contents/MacOS/" in name or (os.name == "nt" and name in {
+                    "addon/" + WIFI_SUPPLICANT[0], "pad-companion/bin/pad-companion", "pad-companion/bin/pad-update",
+                })))
             info.mode = 0o755 if executable else 0o644
             info.size = path.stat().st_size
             with path.open("rb") as stream:
@@ -428,6 +430,181 @@ WIFI_SUPPLICANT = (
     "Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist",
 )
 BOARD_PACKAGES = ("boot-switch", "pad-companion", "pad-osk", "wifi-service")
+METAL_BUNDLE = "GPUBundles/NativeAdrenoMetal.bundle"
+METAL_MARKER = "GPUBundles/NativeAdrenoMetal.publish"
+METAL_BINARY = "Contents/MacOS/NativeAdrenoMetal"
+METAL_IDENT = "org.blu-sharky.NativeAdrenoMetal"
+METAL_ARCH = "route3-native-metal-a750"
+UPSTREAM_LOCK = Path(__file__).resolve().parents[1] / "pins/upstream-sources.lock.toml"
+
+
+def _is_hex(value, length):
+    return isinstance(value, str) and len(value) == length and re.fullmatch("[0-9a-f]+", value) is not None
+
+
+def native_metal_expectations(lock_path=None, *, required=True):
+    """只读随仓库、安装镜像或解包后的 pad-update 分发的源码锁，不依赖构建主机。"""
+    path = Path(lock_path) if lock_path is not None else UPSTREAM_LOCK
+    try:
+        with path.open("rb") as stream:
+            lock = tomllib.load(stream)
+        version = lock["schema_version"]
+        commits = [lock["sources"][key]["commit"] for key in ("nativemetal", "mesa")]
+        if type(version) is not int or version != 1 or not all(_is_hex(c, 40) for c in commits):
+            raise ValueError("版本或提交格式无效")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        if not required and isinstance(exc, FileNotFoundError):
+            return {}
+        raise ComplianceError(f"无法读取 NativeMetal/Mesa 源码锁 {path}：{exc}") from exc
+    return dict(expected_commit=commits[0], expected_mesa_commit=commits[1])
+
+
+def validate_components_manifest(components):
+    """在打包和读取清单时使用相同的字段约束，保留其他组件的扩展空间。"""
+    if not isinstance(components, dict):
+        raise ComplianceError("发布清单 components 必须为字典")
+    if "native_metal" not in components:
+        return
+    item = components["native_metal"]
+    if (not isinstance(item, dict) or item.get("architecture") != METAL_ARCH
+            or not isinstance(item.get("repository"), str) or not item["repository"].strip()
+            or item.get("dirty") is not False or not isinstance(item.get("cache_build"), str)):
+        raise ComplianceError("发布清单 native_metal 的架构、仓库、dirty 或 cache_build 无效")
+    for key in ("commit", "mesa_commit", "cdhash"):
+        if not _is_hex(item.get(key), 40):
+            raise ComplianceError(f"发布清单 native_metal.{key} 必须为 40 位小写十六进制")
+    for key in ("binary_sha256", "info_plist_sha256", "gpu_build_sha256",
+                "code_resources_sha256", "bundle_files_sha256"):
+        if not _is_hex(item.get(key), 64):
+            raise ComplianceError(f"发布清单 native_metal.{key} 必须为 64 位小写十六进制")
+
+
+def _metal_metadata(raw, expected_commit, expected_mesa_commit):
+    """签名有效仍需拒绝实验构建、旧短哈希或宿主机路径。"""
+    meta = json.loads(raw)
+    if not isinstance(meta, dict) or {"native_metal_source", "native_metal_upstream"} & meta.keys():
+        raise ComplianceError("gpu-build.json 格式无效或含旧版源码路径、短哈希字段")
+    if meta.get("native_metal_dirty") is not False or meta.get("native_metal_pinned") is not True:
+        raise ComplianceError("NativeMetal 源码必须干净且已锁定 (dirty=false, pinned=true)")
+    if not isinstance(meta.get("native_metal_repository"), str) or not meta["native_metal_repository"].strip():
+        raise ComplianceError("gpu-build.json 缺少 native_metal_repository")
+    for key, expected in (("native_metal_commit", expected_commit), ("mesa_revision", expected_mesa_commit)):
+        if not _is_hex(meta.get(key), 40) or (expected is not None and meta[key] != expected):
+            raise ComplianceError(f"gpu-build.json 的 {key} 格式错误或与源码锁不符")
+    for key, size in (("native_metal_tree", 40), ("cargo_lock_sha256", 64)):
+        if key in meta and not _is_hex(meta[key], size):
+            raise ComplianceError(f"gpu-build.json 的 {key} 格式错误")
+    return meta
+
+
+def _check_plugin_report(report, meta, component, files):
+    """逐项比对构建报告，不允许漏报、多报或替换 bundle 成员。"""
+    if not isinstance(report, dict):
+        path = Path(report)
+        if path.is_symlink() or not path.is_file():
+            raise ComplianceError(f"缺少有效的 plugin-build.json {path}")
+        report = json.loads(path.read_bytes())
+    if not isinstance(report, dict) or not isinstance(report.get("plugin"), dict):
+        raise ComplianceError("plugin-build.json 的 plugin 无效")
+    plugin = report["plugin"]
+    if (plugin.get("cdhash") != component["cdhash"] or plugin.get("sha256") != component["binary_sha256"]
+            or report.get("native_metal_commit") != component["commit"] or report.get("files") != files):
+        raise ComplianceError("plugin-build.json 的签名、源码提交或 files 与实测结果不一致")
+    for key in ("info_plist_sha256", "gpu_build_sha256", "code_resources_sha256"):
+        if key in report and report[key] != component[key]:
+            raise ComplianceError(f"plugin-build.json 的 {key} 与实测结果不一致")
+    for key in ("native_metal_repository", "native_metal_tree", "native_metal_dirty", "native_metal_pinned",
+                "mesa_revision", "cargo_lock_sha256", "binary_uuid", "cross_lto", "cache_build",
+                "precompiled_seed_entries"):
+        if key in report and (report[key] != meta.get(key) or type(report[key]) is not type(meta.get(key))):
+            raise ComplianceError(f"plugin-build.json 的 {key} 与签名资源不一致")
+
+
+def _measure_metal_files(bundle):
+    """逐个读取普通文件，对资源同时核验 CodeResources 中的两种摘要。"""
+    paths = {}
+    for name, path in _tree(bundle):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ComplianceError(f"NativeMetal 禁止链接或特殊文件 {name}")
+        if name.casefold() == "contents/macos/libvulkan_freedreno.dylib":
+            raise ComplianceError("NativeMetal 混入已淘汰的 libvulkan_freedreno.dylib")
+        if path.is_file():
+            paths[name] = path
+    required = (METAL_BINARY, "Contents/Info.plist", "Contents/Resources/gpu-build.json",
+                "Contents/_CodeSignature/CodeResources")
+    for name in required:
+        if name not in paths:
+            raise ComplianceError(f"NativeMetal 缺少普通文件 {name}")
+    binary, info, gpu, seal = (paths[name].read_bytes() for name in required)
+    plist = plistlib.loads(info)
+    if (not isinstance(plist, dict) or plist.get("CFBundleIdentifier") != METAL_IDENT
+            or plist.get("CFBundleExecutable") != "NativeAdrenoMetal"):
+        raise ComplianceError("NativeMetal 的 Info.plist 标识或主程序无效")
+    resources = plistlib.loads(seal)
+    names = {name.removeprefix("Contents/") for name in paths if name.startswith("Contents/Resources/")}
+    if (not isinstance(resources, dict) or any(not isinstance(resources.get(key), dict)
+            or resources[key].keys() != names for key in ("files", "files2"))):
+        raise ComplianceError("NativeMetal CodeResources 资源清单与实际文件集合不一致")
+    files = {"Contents/Info.plist": hashlib.sha256(info).hexdigest(),
+             "Contents/_CodeSignature/CodeResources": hashlib.sha256(seal).hexdigest()}
+    for name in names:
+        rel = "Contents/" + name
+        body = gpu if name == "Resources/gpu-build.json" else paths[rel].read_bytes()
+        h1, h2 = hashlib.sha1(body).digest(), hashlib.sha256(body).digest()
+        entry = resources["files2"][name]
+        if (resources["files"][name] != h1 or not isinstance(entry, dict)
+                or entry.get("hash") != h1 or entry.get("hash2") != h2):
+            raise ComplianceError(f"NativeMetal CodeResources 摘要不符 {name}")
+        files[rel] = h2.hex()
+    for name in paths.keys() - files.keys() - {METAL_BINARY}:
+        files[name] = file_sha256(paths[name])
+    return binary, info, gpu, seal, files
+
+
+def native_metal_files_sha256(files):
+    """按相对 POSIX 路径排序，用无空白的 UTF-8 JSON 明确路径和摘要的边界。"""
+    canonical = json.dumps(files, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def verify_native_metal_bundle(bundle_or_addon_root, *, publish_marker=None, plugin_report=None,
+                               expected_commit=None, expected_mesa_commit=None) -> dict:
+    """核验整个插件及代码页、特殊槽位，返回只由实测内容决定的发布组件。"""
+    from scripts.build_pad_boot_switch import verify_macho_cdhash
+
+    root = Path(bundle_or_addon_root)
+    bundle = root if root.name == "NativeAdrenoMetal.bundle" else root / METAL_BUNDLE
+    try:
+        for directory in (root, bundle.parent, bundle):
+            if directory.is_symlink() or getattr(directory, "is_junction", lambda: False)():
+                raise ComplianceError(f"NativeMetal 禁止链接目录 {directory}")
+        if publish_marker is not None:
+            marker = Path(publish_marker)
+            if marker.is_symlink() or not marker.is_file() or not marker.stat().st_size:
+                raise ComplianceError("缺少有效的 NativeAdrenoMetal.publish 激活标记")
+        binary, info, gpu, seal, files = _measure_metal_files(bundle)
+        signed = verify_macho_cdhash(binary, METAL_IDENT, bundle=True, require_execseg=False,
+                                     special_slots={1: info, 3: seal})
+        meta = _metal_metadata(gpu, expected_commit, expected_mesa_commit)
+        files[METAL_BINARY] = signed["sha256"]
+        component = dict(
+            architecture=METAL_ARCH, repository=meta["native_metal_repository"],
+            commit=meta["native_metal_commit"], mesa_commit=meta["mesa_revision"], dirty=False,
+            cdhash=signed["cdhash"], binary_sha256=signed["sha256"],
+            info_plist_sha256=files["Contents/Info.plist"],
+            gpu_build_sha256=files["Contents/Resources/gpu-build.json"],
+            code_resources_sha256=files["Contents/_CodeSignature/CodeResources"],
+            bundle_files_sha256=native_metal_files_sha256(files),
+            cache_build=meta.get("cache_build", ""),
+        )
+        validate_components_manifest({"native_metal": component})
+        if plugin_report is not None:
+            _check_plugin_report(plugin_report, meta, component, files)
+        return component
+    except ComplianceError:
+        raise
+    except (OSError, ValueError, TypeError, ExpatError, plistlib.InvalidFileException) as exc:
+        raise ComplianceError(f"NativeMetal 插件校验失败：{exc}") from exc
 
 
 def supplicant_cdhash(addon):
@@ -460,9 +637,9 @@ def supplicant_cdhash(addon):
 LEGACY_ACCOUNT_JOB = "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist"
 
 
-def require_board_userland(directory):
-    from scripts.stage_pad_dualmode import (LEGACY_COMPANION_APP, stage_companion_into_addon,
-                                            stage_wifi_service_into_addon)
+def require_board_userland(directory, *, require_audio_hal=False, require_video_service=False):
+    from scripts.stage_pad_dualmode import (LEGACY_COMPANION_APP, audio, stage_companion_into_addon,
+                                            stage_wifi_service_into_addon, verify_media_bundle, video)
 
     base = Path(directory)
     if (base / "addon" / LEGACY_ACCOUNT_JOB).exists():
@@ -471,7 +648,7 @@ def require_board_userland(directory):
         legacy = base / folder / LEGACY_COMPANION_APP
         if legacy.exists() or legacy.is_symlink():
             raise ComplianceError("用户态包包含旧版 PadCompanion.app，请重建插件")
-    for rel in [*(f"addon/{p}" for p in WIFI_SUPPLICANT),
+    for rel in ["cdhashes.json", *(f"addon/{p}" for p in WIFI_SUPPLICANT),
                 *(f"{p}/report.json" for p in BOARD_PACKAGES)]:
         path = base / rel
         if not path.is_file() or path.is_symlink() or not path.stat().st_size:
@@ -485,13 +662,28 @@ def require_board_userland(directory):
     hashes = json.loads((base / "cdhashes.json").read_bytes())
     if not isinstance(hashes, list) or not all(
             isinstance(h, str) and re.fullmatch(r"[0-9a-fA-F]{40}", h) for h in hashes):
-        raise ComplianceError("用户态 cdhashes.json 格式无效")
+        raise ComplianceError("用户态归档 cdhashes.json 格式无效")
     listed = {h.lower() for h in hashes}
     if digest not in listed:
         raise ComplianceError("无线认证程序签名未收录在 cdhashes.json 中")
     if companion["cdhash"].lower() not in listed:
         raise ComplianceError("pad-companion 签名未收录在 cdhashes.json 中")
-
+    addon = base / "addon"
+    for spec, required in ((audio, require_audio_hal), (video, require_video_service)):
+        bundle = addon / spec.BUNDLE_REL
+        if not required and not bundle.exists() and not bundle.is_symlink():
+            continue
+        paths = [addon / name for name in (spec.BINARY, spec.PLIST, spec.SEAL)]
+        for path in paths:
+            if (not path.is_file() or path.is_symlink() or not path.stat().st_size or
+                    any(p.is_symlink() for p in path.parents if p.is_relative_to(addon))):
+                raise ComplianceError(f"媒体插件缺少有效文件 {path.relative_to(addon)}")
+        try:
+            cdhash = verify_media_bundle(spec, *(path.read_bytes() for path in paths))
+        except (OSError, ValueError) as exc:
+            raise ComplianceError(f"{spec.BUNDLE_REL} 签名无效 {exc}") from exc
+        if cdhash not in listed:
+            raise ComplianceError(f"{spec.BUNDLE_REL} 的 CDHash 未收录在 cdhashes.json 中")
 
 
 def audit_kernel_args(value):
@@ -719,9 +911,14 @@ def _version(version):
 def pack_release(stage_dirs, output_dir, *, version=None, components=None, installer_img=None):
     if not stage_dirs or set(stage_dirs) - ARCHIVE_NAMES.keys():
         raise ValueError("缺少暂存目录或包类型未知")
+    if components is None:
+        components = {}
+    validate_components_manifest(components)
+    if "native_metal" in components and "userland" not in stage_dirs:
+        raise ComplianceError("声明 native_metal 必须提供用户态归档")
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    manifest = dict(format=MANIFEST_FORMAT, version=_version(version), components=components or {}, archives={})
+    manifest = dict(format=MANIFEST_FORMAT, version=_version(version), components=components, archives={})
     sums = {}
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         folder = Path(tmp)
@@ -768,12 +965,17 @@ def _checked_manifest(path, sums):
     if path.is_symlink() or file_sha256(path) != sums[MANIFEST_NAME]:
         raise ValueError("发布清单 SHA-256 不匹配")
     manifest = json.loads(path.read_bytes())
+    if not isinstance(manifest, dict):
+        raise ComplianceError("发布清单必须为字典")
+    validate_components_manifest(manifest.get("components", {}))
     version = manifest.get("version")
     if not isinstance(version, str) or not version or _version(version) != version:
         raise ValueError("发布清单版本为空或格式不符")
     if (manifest.get("format") != MANIFEST_FORMAT or not manifest.get("archives")
             or not isinstance(manifest["archives"], dict)):
         raise ValueError("发布清单格式无效")
+    if "native_metal" in manifest.get("components", {}) and "userland" not in manifest["archives"]:
+        raise ComplianceError("发布清单声明 native_metal 但缺少用户态归档")
     assets = {}
     for kind, entry in manifest["archives"].items():
         if kind not in ARCHIVE_NAMES:
@@ -842,7 +1044,7 @@ def verify_release_dir(release_dir, *, audit=True):
                     # Verify the archived modes and bytes, even on a host whose
                     # native filesystem does not preserve Unix execute bits.
                     from scripts import build_pad_companion as companion, build_pad_wifi_service as service
-                    from scripts.stage_pad_dualmode import is_legacy_companion_path
+                    from scripts.stage_pad_dualmode import audio, is_legacy_companion_path, video
                     if any(is_legacy_companion_path(m.name.partition("/")[2]) for m in members
                            if m.name.startswith(("addon/", "pad-companion/"))):
                         raise ComplianceError("用户态归档包含旧版 PadCompanion.app")
@@ -855,6 +1057,21 @@ def verify_release_dir(release_dir, *, audit=True):
                               *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
                     optional = {"pad-companion/" + path for path in companion.OPTIONAL_RESOURCES}
                     needed.update(m.name for m in members if m.name in optional)
+                    # 在解包前检查归档原始类型、权限。Windows 文件系统会丢失 Unix 执行位。
+                    declared = manifest.get("components", {}).get("native_metal")
+                    prefix, marker = "addon/" + METAL_BUNDLE, "addon/" + METAL_MARKER
+                    metal = [m for m in members if m.name in (prefix, marker) or m.name.startswith(prefix + "/")]
+                    if metal or declared is not None:
+                        needed.update((marker, prefix + "/" + METAL_BINARY))
+                        for member in metal:
+                            if member.issym():
+                                raise ComplianceError(f"NativeMetal 归档禁止链接 {member.name}")
+                            if member.isfile():
+                                needed.add(member.name)
+                    for spec in (audio, video):
+                        prefix = "addon/" + spec.BUNDLE_REL
+                        if any(m.name == prefix or m.name.startswith(prefix + "/") for m in members):
+                            needed.update("addon/" + name for name in (spec.BINARY, spec.PLIST, spec.SEAL))
                     selected = {m.name: m for m in members if m.isfile() and m.name in needed}
                     if selected.keys() != needed:
                         raise ComplianceError("正式用户态归档缺少必需文件 " + ", ".join(sorted(needed - selected.keys())))
@@ -863,6 +1080,8 @@ def verify_release_dir(release_dir, *, audit=True):
                     if not selected["pad-companion/" + companion.BINARY].mode & 0o111:
                         raise ComplianceError("归档中的 pad-companion 缺少可执行权限")
                     for name, member in selected.items():
+                        if "/Contents/MacOS/" in name and member.mode != 0o755:
+                            raise ComplianceError(f"归档中的媒体插件可执行权限错误 {name}")
                         dest = Path(tmp) / name
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         with archive.extractfile(member) as source, dest.open("wb") as out:
@@ -870,6 +1089,15 @@ def verify_release_dir(release_dir, *, audit=True):
                         if os.name != "nt":
                             dest.chmod(member.mode & 0o755)
                     require_board_userland(tmp)
+                    if metal or declared is not None:
+                        measured = verify_native_metal_bundle(
+                            Path(tmp) / "addon", publish_marker=Path(tmp) / marker,
+                            **native_metal_expectations(required=False))
+                        hashes = json.loads((Path(tmp) / "cdhashes.json").read_bytes())
+                        if measured["cdhash"] not in {h.lower() for h in hashes}:
+                            raise ComplianceError("NativeMetal 的 CDHash 未收录在 cdhashes.json 中")
+                        if declared is not None and measured != declared:
+                            raise ComplianceError("发布清单 native_metal 与用户态归档实测组件不一致")
             elif kind != "kernel":
                 audit_prebuilt_archive(archive_file, kind=kind)
         if "kernel" in manifest["archives"]:

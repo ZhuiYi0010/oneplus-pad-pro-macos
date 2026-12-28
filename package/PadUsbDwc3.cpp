@@ -33,6 +33,7 @@ extern "C" {
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 int armcpu_spi_mask(uint32_t, bool);
 boolean_t ml_at_interrupt_context(void);
+bool opd2404_dp_phy_active(void) __attribute__((weak_import));
 volatile uint32_t native_usb_stats[54];
 }
 
@@ -258,7 +259,7 @@ bool spmiRead(const Spmi &s, uint8_t addr, uint8_t *out) {
     volatile uint32_t *ch = s.obs;
     ch[0] = spmiCmd(1, addr);
     if (!spmiWait(ch)) return false;
-    *out = static_cast<uint8_t>(ch[6]);
+    if (out) *out = static_cast<uint8_t>(ch[6] & 0xffu);
     return true;
 }
 
@@ -392,12 +393,14 @@ bool qmpInit(bool useSwOri, bool reverse) {
 
     volatile uint32_t *reset  = gGcc.va + 0x50000 / 4; // GCC_USB3_PHY_PRIM_BCR
     volatile uint32_t *common = gGcc.va + 0x50008 / 4; // GCC_USB3_DP_PHY_PRIM_BCR
+    // Never hard-reset the shared QMP USB3+DP COM block while DisplayPort is active on it!
+    const bool dpActive = (&opd2404_dp_phy_active && opd2404_dp_phy_active());
     *reset = *reset | 1u;
-    *common = *common | 1u;
+    if (!dpActive) *common = *common | 1u;
     barrier();
     IODelay(20);
     *reset = *reset & ~1u;
-    *common = *common & ~1u;
+    if (!dpActive) *common = *common & ~1u;
     barrier();
 
     if (!rcg(0x39070, 0u) || !branch(0x39060) || !branch(0x39064)) {
@@ -408,17 +411,19 @@ bool qmpInit(bool useSwOri, bool reverse) {
     gccUpdate32(gGcc.va + 0x3906c / 4, 3u, 0u);
     gccUpdate32(gGcc.va + 0x39068 / 4, 0u, 1u);
 
-    wr(kPadQmpComPower, rd(kPadQmpComPower) | 1u);
-    wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) | 0xfu);
-    if (useSwOri) {
-        wr(kPadQmpComTypec, (1u << 1) | (reverse ? 1u : 0u));
-    } else {
-        wr(kPadQmpComTypec, 0u); // hardware usb_phy portselect via GPIO29
+    if (!dpActive) {
+        wr(kPadQmpComPower, rd(kPadQmpComPower) | 1u);
+        wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) | 0xfu);
+        if (useSwOri) {
+            wr(kPadQmpComTypec, (1u << 1) | (reverse ? 1u : 0u));
+        } else {
+            wr(kPadQmpComTypec, 0u); // hardware usb_phy portselect via GPIO29
+        }
+        wr(kPadQmpComMode, 3u); // USB3_MODE | DP_MODE (concurrent combo PHY)
+        wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) & ~0xfu);
+        wr(kPadQmpComSwi, rd(kPadQmpComSwi) & ~3u);
+        wr(kPadQmpComReset, rd(kPadQmpComReset) & ~1u);
     }
-    wr(kPadQmpComMode, 3u); // USB3_MODE | DP_MODE (concurrent combo PHY)
-    wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) & ~0xfu);
-    wr(kPadQmpComSwi, rd(kPadQmpComSwi) & ~3u);
-    wr(kPadQmpComReset, rd(kPadQmpComReset) & ~1u);
     wr(kPadQmpPowerDown, rd(kPadQmpPowerDown) | 1u);
     for (const auto &w : kPadQmpUsb3Init) {
         wr(w.offset, w.value);
@@ -909,6 +914,9 @@ static void setCoreRole(int role) {
 static void followOrientation() {
     const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
     if (ori < 0) return;
+    // If DisplayPort already owns the QMP combo PHY, PadDp::phyEnsureComDpMode() already
+    // configured kComTypecCtrl orientation & kComPhyModeCtrl; do not tear down the combo PHY.
+    if (&opd2404_dp_phy_active && opd2404_dp_phy_active()) return;
     const uint32_t reverse = (ori == 1) ? 1u : 0u;
     if (gSuperSpeed && reverse != native_usb_stats[34]) {
         gSuperSpeed = qmpInit(true, reverse != 0);
@@ -1276,6 +1284,17 @@ extern "C" bool qcom_ucsi_power_source(void) {
 
 extern "C" bool opd2404_usb_active(void) {
     return static_cast<int>(__atomic_load_n(&native_usb_stats[0], __ATOMIC_ACQUIRE)) >= 2;
+}
+
+extern "C" bool opd2404_usb_device_enumerated(void) {
+    // True ONLY when xDCI is actively in Device mode AND a real USB host PC has assigned
+    // a non-zero USB device address in DWC3 DCFG[9:3] (0x0a60c700). Never blocks UCSI
+    // SET_UOR(DFP) for single-cable PD-Source DisplayPort monitors/docks!
+    if (gCoreRole != kRoleDevice || gRoleApplied != kRoleDevice || !gGlobals.va) return false;
+    if (native_usb_stats[12] <= native_usb_stats[13]) return false;
+    const uint32_t dcfg = gGlobals.va[0x700 / 4];
+    const uint32_t devAddr = (dcfg >> 3) & 0x7fu;
+    return devAddr != 0u;
 }
 
 extern "C" bool qcom_dwc3_bring_up(void) { return bringUp(); }

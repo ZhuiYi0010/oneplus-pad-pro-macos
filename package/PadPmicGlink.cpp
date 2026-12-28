@@ -26,6 +26,7 @@ bool qcom_ucsi_polling(void) __attribute__((weak_import));
 uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
 bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
 bool opd2404_usb_active(void) __attribute__((weak_import));
+bool opd2404_usb_device_enumerated(void) __attribute__((weak_import));
 bool opd2404_dp_is_active(void) __attribute__((weak_import));
 bool opd2404_sc8547_init(void) __attribute__((weak_import));
 bool opd2404_sc8547_set_pdqc_config(void) __attribute__((weak_import));
@@ -102,6 +103,10 @@ struct Session {
     uint32_t fastPollMs;
     PadChargerState chg;
     // OPLUS Type-C OTG / DRP / 5V VBUS boost state
+    bool firstPollDone;
+    bool lastOnline;
+    int32_t lastCid;
+    int32_t lastTc;
     bool otgInitPending;
     bool otgRearmPending;
     int otgApplied;
@@ -119,7 +124,21 @@ struct Session {
     uint8_t ucsiTx[kUcsiBufMax];
     uint32_t ucsiTxLen;
     bool ucsiNeedStart;
+    uint64_t ucsiStartTime;
     bool altmodeNeedEnable;
+    bool altmodeEnableAcked;
+    uint8_t altmodeEnableRetries;
+    uint64_t nextAltmodeEnable;
+    bool altmodePokeDone;
+    uint64_t altmodePokeDeadline;
+    uint32_t altmodeEnTxCount;
+    uint32_t altmodeAckRxCount;
+    int32_t altmodeLastAckRc;
+    uint32_t altmodeRxCount;
+    uint32_t altmodeAckTxCount;
+    uint32_t altmodeOtherRxCount;
+    uint32_t altmodeLastOp;
+    uint32_t altmodeLastTxSubcmd;
     bool altmodeNeedAck;
     uint32_t altmodeAckPort;
     uint64_t nextUcsiTick;
@@ -129,6 +148,7 @@ struct Session {
     uint32_t dpUorSentGen;
     uint32_t dpUorRetries;
     uint64_t dpUorDeadline;
+    uint32_t dpUorSentCount;
 };
 struct PowerTrace {
     unsigned cycles, up, rx, tx, published;
@@ -145,6 +165,14 @@ struct PowerTrace {
     uint32_t otgRearmCount;
     uint32_t vbusBoostCmdCount;
     uint32_t lastNotifyCode;
+    uint32_t altmodeEnTxCount;
+    uint32_t altmodeAckRxCount;
+    int32_t altmodeLastAckRc;
+    uint32_t altmodeRxCount;
+    uint32_t altmodeAckTxCount;
+    uint32_t altmodeOtherRxCount;
+    uint32_t altmodeLastOp;
+    uint32_t dpUorSentCount;
     char ssrReason[128];
 };
 PowerTrace trace;
@@ -302,11 +330,15 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     const bool allowHv = normalBand && !vbusOverVolt && !isFullOrTail;
 
     // Exact Android oplus_chg_8350_get_charger_type mapping (verified from oplus_chg_v2.ko):
-    //   adap == 6 (PD), 7 (PD_DRP), 8 (PPS), 17 (PD_SDP)
+    //   adap == 6 (PD), 7 (PD_DRP), 8 (PPS), 17 (PD_SDP with UsbCommCapable=1)
     //   subtype == 4 -> QC2 (type 11); subtype == 1 -> VOOC (type 13); subtype == 2 -> SVOOC (type 14)
+    // Match stock Android: never force 9V PD re-negotiation on adap == 17 (PD_SDP USB-C dock/monitor)
+    // since switching PDO from 5V->9V disrupts USB-C DP AltMode on pass-through hubs/monitors.
     const int32_t adap = (valid & (1u << AdapterType)) ? v[AdapterType] : 0;
     const int32_t sub = (valid & (1u << AdapterSubtype)) ? v[AdapterSubtype] : 0;
-    const bool isPd = (adap == 6 || adap == 7 || adap == 8 || adap == 17);
+    const bool isPdWall = (adap == 6 || adap == 7 || adap == 8);
+    const bool isPdSdp = (adap == 17);
+    const bool isPd = isPdWall || isPdSdp;
     const bool isQc = !isPd && (sub == 4);
     const bool isVooc = !isPd && (sub == 1 || sub == 2);
     const bool isDcp = !isPd && !isQc && !isVooc && (adap == 2 || adap == 9);
@@ -394,10 +426,10 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     }
 
     const bool vbusHigh = vbusUv >= 7800000;
-    if (isPd || isQc) {
+    if (isPdWall || isQc) {
         if (!allowHv || vbusOverVolt) {
             // Step down to 5V on warm/cold/full/OVP.
-            if (isPd && s->chg.pdRequestedMv != 5000u) {
+            if (isPdWall && s->chg.pdRequestedMv != 5000u) {
                 enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
                 s->chg.pdRequestedMv = 5000u;
                 s->fastPollNeeded = true;
@@ -425,7 +457,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
             return;
         } else if (s->chg.hvStage == kHvDropIcl) {
             // Now ICL == 500 mA has settled; request 9000 mV over PD or QC.
-            if (isPd) {
+            if (isPdWall) {
                 enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 9000u);
                 s->chg.pdRequestedMv = 9000u;
             } else {
@@ -445,7 +477,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
                 return;
             }
             // Exact Android oplus_chg_8350_set_qc_config fallback: VBUS < 8000 mV -> reset request to 5000 mV.
-            if (isPd) {
+            if (isPdWall) {
                 enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
                 s->chg.pdRequestedMv = 5000u;
             } else {
@@ -587,18 +619,37 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
     resetFastChargeSession(s);
     s->ucsiTxLen = 0;
     s->ucsiNeedStart = (up != 0);
+    s->ucsiStartTime = mach_absolute_time();
     s->altmodeNeedEnable = (up != 0);
+    s->altmodeEnableAcked = false;
+    s->altmodeEnableRetries = 0;
+    s->nextAltmodeEnable = 0;
+    s->altmodePokeDone = false;
+    s->altmodePokeDeadline = 0;
+    s->altmodeEnTxCount = 0;
+    s->altmodeAckRxCount = 0;
+    s->altmodeLastAckRc = 0;
+    s->altmodeRxCount = 0;
+    s->altmodeAckTxCount = 0;
+    s->altmodeOtherRxCount = 0;
+    s->altmodeLastOp = 0;
+    s->altmodeLastTxSubcmd = 0;
     s->altmodeNeedAck = false;
     s->nextUcsiTick = 0;
     s->dpUorArmed = false;
     s->dpUorSentGen = 0;
     s->dpUorRetries = 0;
     s->dpUorDeadline = 0;
+    s->dpUorSentCount = 0;
     {
         unsigned v = 1u;
         PE_parse_boot_argn("dp-uor", &v, sizeof(v));
         s->dpUorEnabled = (v != 0u);
     }
+    s->firstPollDone = false;
+    s->lastOnline = false;
+    s->lastCid = 0;
+    s->lastTc = 0;
     s->otgInitPending = (up != 0);
     s->otgRearmPending = false;
     s->otgApplied = -1;
@@ -625,6 +676,17 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
     if (header[0] == kAltmodeOwner) {
         const uint32_t op = header[2] & 0xffu;
         const uint16_t svid = static_cast<uint16_t>(header[2] >> 16);
+        s->altmodeLastOp = header[2];
+        if (op == 0x15u) { // USBC_CMD_WRITE_REQ response (ALTMODE_PAN_EN / ALTMODE_PAN_ACK)
+            ++s->altmodeAckRxCount;
+            if (bytes >= 16) {
+                memcpy(&s->altmodeLastAckRc, data + 12, sizeof(s->altmodeLastAckRc));
+                if (s->altmodeLastTxSubcmd == 0x10u && s->altmodeLastAckRc == 0) {
+                    s->altmodeEnableAcked = true;
+                }
+            }
+            return;
+        }
         if (op == 0x16u && bytes >= 16) { // USBC_NOTIFY_IND (SM8550/SM8650: 32 bytes total)
             const uint8_t portIdx = data[12];
             const uint8_t ori = data[13];
@@ -632,6 +694,7 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             uint32_t w[4] = {};
             const uint32_t copyLen = bytes > 28 ? 16u : (bytes - 12u);
             memcpy(w, data + 12, copyLen);
+            ++s->altmodeRxCount;
             if (qcom_dwc3_altmode) qcom_dwc3_altmode(svid, portIdx, ori, mux, w[0], w[1], w[2], w[3]);
             if (opd2404_dp_altmode_notify) opd2404_dp_altmode_notify(svid, portIdx, ori, mux, w[0], w[1], w[2], w[3]);
             if (qcom_dwc3_orientation) qcom_dwc3_orientation(ori <= 1 ? static_cast<int>(ori) : -1, mux);
@@ -643,11 +706,14 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             const uint8_t portIdx = static_cast<uint8_t>(notif & 0xffu);
             const uint8_t ori = static_cast<uint8_t>((notif >> 8) & 0xffu);
             const uint8_t mux = static_cast<uint8_t>((notif >> 16) & 0xffu);
+            ++s->altmodeRxCount;
             if (qcom_dwc3_altmode) qcom_dwc3_altmode(svid, portIdx, ori, mux, notif, 0u, 0u, 0u);
             if (opd2404_dp_altmode_notify) opd2404_dp_altmode_notify(svid, portIdx, ori, mux, notif, 0u, 0u, 0u);
             if (qcom_dwc3_orientation) qcom_dwc3_orientation(ori <= 1 ? static_cast<int>(ori) : -1, mux);
             s->altmodeAckPort = portIdx;
             s->altmodeNeedAck = true;
+        } else {
+            ++s->altmodeOtherRxCount;
         }
         return;
     }
@@ -749,10 +815,12 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
 void audioState(void *ctx, QcomGlinkChannel *, int up) {
     auto *s = static_cast<Session *>(ctx);
     const uint32_t lastToken = s->spf.token;
-    gpr_spf_init(&s->spf, 0x2001, 3);
+    // An early "not ready" reply consumes a query too. Keep probing at
+    // 500 ms intervals for the audio worker's bounded 60 s startup window.
+    gpr_spf_init(&s->spf, 0x2001, 120);
     s->spf.token = lastToken;
     s->nextAudioAction = 0;
-    if (up) clock_interval_to_deadline(15000, kMillisecondScale, &s->audioDeadline);
+    if (up) clock_interval_to_deadline(60000, kMillisecondScale, &s->audioDeadline);
 }
 
 void audioReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
@@ -975,15 +1043,37 @@ int run(Session *s) {
                 }
                 clock_interval_to_deadline(20, kMillisecondScale, &s->nextUcsiTick);
             }
-            if (s->altmodeNeedEnable) {
+            uint32_t ucsiGenNow = 0, ucsiStNow = 0;
+            const bool ucsiValidNow = (qcom_ucsi_connection && qcom_ucsi_connection(&ucsiGenNow, &ucsiStNow));
+            uint64_t ucsiElapsedNs = 0;
+            if (now > s->ucsiStartTime) absolutetime_to_nanoseconds(now - s->ucsiStartTime, &ucsiElapsedNs);
+            const bool ucsiSettled = ucsiValidNow || (ucsiElapsedNs >= 1500000000ULL);
+            if (s->altmodeNeedEnable && now >= s->nextAltmodeEnable) {
                 uint32_t req[6] = {kAltmodeOwner, 1u, 0x15u, 0x10u, 0u, 0u}; // ALTMODE_PAN_EN
                 if (qcom_glink_send(&s->link, channel, req, sizeof(req)) == QcomGlinkOk) {
                     s->altmodeNeedEnable = false;
+                    s->altmodeLastTxSubcmd = 0x10u;
+                    ++s->altmodeEnTxCount;
+                    ++s->altmodeEnableRetries;
+                    clock_interval_to_deadline(500, kMillisecondScale, &s->nextAltmodeEnable);
+                    if (!s->altmodePokeDone && s->altmodePokeDeadline == 0) {
+                        clock_interval_to_deadline(2500, kMillisecondScale, &s->altmodePokeDeadline);
+                    }
                 }
+            } else if (!s->altmodeNeedEnable && !s->altmodeEnableAcked && s->altmodeRxCount == 0 &&
+                       s->altmodeEnableRetries < 8u && now >= s->nextAltmodeEnable) {
+                s->altmodeNeedEnable = true;
+            } else if (!s->altmodeNeedEnable && !s->altmodePokeDone && s->altmodeRxCount == 0 &&
+                       ucsiSettled && ucsiValidNow && ((ucsiStNow >> 19) & 1u) != 0u &&
+                       s->altmodePokeDeadline != 0 && now >= s->altmodePokeDeadline) {
+                s->altmodePokeDone = true;
+                s->altmodeNeedEnable = true;
             } else if (s->altmodeNeedAck) {
                 uint32_t req[6] = {kAltmodeOwner, 1u, 0x15u, 0x11u, s->altmodeAckPort, 0u}; // ALTMODE_PAN_ACK
                 if (qcom_glink_send(&s->link, channel, req, sizeof(req)) == QcomGlinkOk) {
                     s->altmodeNeedAck = false;
+                    s->altmodeLastTxSubcmd = 0x11u;
+                    ++s->altmodeAckTxCount;
                 }
             }
             if (s->dpUorEnabled && !s->altmodeNeedEnable && !s->ucsiTxLen &&
@@ -1004,7 +1094,7 @@ int run(Session *s) {
                         s->dpUorRetries = 0;
                         clock_interval_to_deadline(1500, kMillisecondScale, &s->dpUorDeadline);
                     } else if (now >= s->dpUorDeadline) {
-                        if (&opd2404_usb_active && opd2404_usb_active()) {
+                        if (&opd2404_usb_device_enumerated && opd2404_usb_device_enumerated()) {
                             s->dpUorSentGen = gen;
                             s->dpUorArmed = false;
                         } else {
@@ -1012,6 +1102,9 @@ int run(Session *s) {
                             if (n && n <= sizeof(s->ucsiTx)) {
                                 s->dpUorSentGen = gen;
                                 s->dpUorArmed = false;
+                                ++s->dpUorSentCount;
+                                s->altmodePokeDone = false;
+                                clock_interval_to_deadline(1500, kMillisecondScale, &s->altmodePokeDeadline);
                                 if (qcom_glink_send(&s->link, channel, s->ucsiTx, n) != QcomGlinkOk) {
                                     s->ucsiTxLen = n;
                                 }
@@ -1026,17 +1119,31 @@ int run(Session *s) {
                 }
             }
         }
-        // OPLUS Type-C OTG / DRP initialization & persistence (runs once BC_SET_NOTIFY_REQ & gaugeInit complete).
-        if (channel->up && s->cursor >= 0) {
+        // OPLUS Type-C OTG / DRP initialization & persistence.
+        if (channel->up && s->cursor >= 0 && s->firstPollDone) {
             const int wantOtg = __atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
-            if (s->otgInitPending) {
-                enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
-                enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, static_cast<uint32_t>(wantOtg));
-                enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, wantOtg ? kTypecRoleDrp : kTypecRoleSnk);
+            uint32_t uGen = 0, uSt = 0;
+            const bool uOk = (qcom_ucsi_connection && qcom_ucsi_connection(&uGen, &uSt));
+            uint64_t uElapsedNs = 0;
+            if (now > s->ucsiStartTime) absolutetime_to_nanoseconds(now - s->ucsiStartTime, &uElapsedNs);
+            const bool uSettled = uOk || (uElapsedNs >= 1500000000ULL);
+            const bool uConnected = uOk && (((uSt >> 19) & 1u) != 0u);
+            const bool activeSinkOrPd =
+                s->lastOnline ||
+                (uConnected && ((((uSt >> 16) & 7u) == 3u) || (((uSt >> 22) & 1u) != 0u))) ||
+                (s->lastCid != 0 && s->lastTc == 0);
+            if (s->otgInitPending && uSettled) {
+                if (!activeSinkOrPd || !wantOtg) {
+                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
+                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, static_cast<uint32_t>(wantOtg));
+                    enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, wantOtg ? kTypecRoleDrp : kTypecRoleSnk);
+                } else {
+                    s->otgRearmPending = true;
+                }
                 s->otgInitPending = false;
                 s->otgApplied = wantOtg;
                 clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
-            } else if (s->otgApplied != wantOtg) {
+            } else if (!s->otgInitPending && s->otgApplied != wantOtg) {
                 if (wantOtg) {
                     enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
                 }
@@ -1054,7 +1161,9 @@ int run(Session *s) {
                 s->otgApplied = wantOtg;
                 clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
                 clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
-            } else if (s->otgRearmPending && wantOtg && now >= s->nextOtgRearm) {
+            } else if (!s->otgInitPending && s->otgRearmPending && wantOtg && now >= s->nextOtgRearm &&
+                       !activeSinkOrPd && !uConnected && s->lastCid == 0) {
+                enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
                 enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, 1u);
                 enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, kTypecRoleDrp);
                 s->otgRearmPending = false;
@@ -1105,6 +1214,10 @@ int run(Session *s) {
                 const int32_t cid = (s->reading.valid & (1u << CidStatus)) ? s->reading.value[CidStatus] : 0;
                 const int32_t tc = (s->reading.valid & (1u << TypecMode)) ? s->reading.value[TypecMode] : 0;
                 const int32_t usbUv = (s->reading.valid & (1u << UsbVoltage)) ? s->reading.value[UsbVoltage] : 0;
+                s->firstPollDone = true;
+                s->lastOnline = online;
+                s->lastCid = cid;
+                s->lastTc = tc;
                 const bool ucsiSrc = (qcom_ucsi_power_source && qcom_ucsi_power_source());
                 // Safeguard against missed BC_OTG_DISABLE on abrupt unplug: if CID=0 and UCSI is not Source,
                 // clear otgOnline immediately so 5V boost turns off and DRP re-arms cleanly.
@@ -1183,6 +1296,14 @@ int run(Session *s) {
         trace.spf = s->spf;
         trace.gaugeResult = s->gaugeResult;
         trace.chg = s->chg;
+        trace.altmodeEnTxCount = s->altmodeEnTxCount;
+        trace.altmodeAckRxCount = s->altmodeAckRxCount;
+        trace.altmodeLastAckRc = s->altmodeLastAckRc;
+        trace.altmodeRxCount = s->altmodeRxCount;
+        trace.altmodeAckTxCount = s->altmodeAckTxCount;
+        trace.altmodeOtherRxCount = s->altmodeOtherRxCount;
+        trace.altmodeLastOp = s->altmodeLastOp;
+        trace.dpUorSentCount = s->dpUorSentCount;
         trace.up = channel->up; trace.rx = s->link.rx_messages; trace.tx = s->link.tx_messages;
         IOLockUnlock(traceLock);
         const bool fastAudio = __atomic_load_n(&audioActive, __ATOMIC_ACQUIRE) != 0;
@@ -1432,7 +1553,8 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         "enabled=%d health=%d type=%d gauge=%d adapter=%d subtype=%d collapse=%d fv=%d published=%u "
         "fastchg=%u mode=%u hv=%u therm_susp=%u pd_mv=%u qc_mv=%u fv_set=%u tgt_icl=%u app_icl=%u "
         "tgt_fcc=%u app_fcc=%u ceil_icl=%u cmd=%u/%u/%u/%u last=%x:%u=%u(rc=%d) "
-        "otg(en=%u,on=%u,boost=%u/%u,cid=%d,tc=%d,cc=%d,ntf=%u/%u,lastn=0x%x,rearm=%u)\n",
+        "otg(en=%u,on=%u,boost=%u/%u,cid=%d,tc=%d,cc=%d,ntf=%u/%u,lastn=0x%x,rearm=%u) "
+        "alt(en=%u,ack=%u,rc=%d,rx=%u,atx=%u,oth=%u,op=0x%x,uor=%u)\n",
         stage, t.up, t.rx, t.tx, t.cycles, t.reading.valid, v[Online], v[Status], v[Capacity],
         v[Voltage], v[Current], v[Charge], v[Temperature], v[UsbVoltage], v[UsbVoltageMax],
         v[UsbCurrent], v[UsbLimit], v[UsbMax], v[ChargerEnabled], v[Health], v[ChargeType],
@@ -1442,7 +1564,9 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         c.collapseCeilingUa, c.cmdSent, c.cmdOk, c.cmdErr, c.cmdTimeout, c.lastSetOp, c.lastSetId,
         c.lastSetVal, c.lastSetRc,
         t.otgEnabled, t.otgOnline, t.vbusBoostOn, t.vbusBoostCmdCount, v[CidStatus], v[TypecMode],
-        v[TypecCcOrientation], t.otgNotifyCount, t.cidNotifyCount, t.lastNotifyCode, t.otgRearmCount);
+        v[TypecCcOrientation], t.otgNotifyCount, t.cidNotifyCount, t.lastNotifyCode, t.otgRearmCount,
+        t.altmodeEnTxCount, t.altmodeAckRxCount, t.altmodeLastAckRc, t.altmodeRxCount,
+        t.altmodeAckTxCount, t.altmodeOtherRxCount, t.altmodeLastOp, t.dpUorSentCount);
     if (n <= 0 || static_cast<size_t>(n) >= room) return 0;
     size_t used = static_cast<size_t>(n);
     if (opd2404_sc8547_report && used + 1 < room) {

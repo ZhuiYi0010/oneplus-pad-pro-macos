@@ -247,6 +247,38 @@ int main() {
         self.assertIn("_opd2404_kc_", builder)
         self.assertIn("NativeKeyStoreEvents.late.o", builder)
 
+    def test_osk_bluetooth_detach_manual_toggle_and_capslock_scim_migration(self):
+        """校验脱离磁吸后蓝牙待机不抑制软键盘、手动唤起解锁，以及简体中文 Caps Lock 大小写偏好种子与一次性迁移。"""
+        from installer import macos_seed
+        import plistlib
+
+        policy = (ROOT / "userland/osk/OskPolicy.h").read_text(encoding="utf-8")
+        self.assertIn("opd2404_osk_cover_is_attached", policy)
+        osk_src = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
+        self.assertIn("opd2404_osk_cover_is_attached", osk_src)
+        self.assertIn("scheduleTouchKeyboardRetry", osk_src)
+        self.assertIn("migrateCapsLockSwitchPreferenceOnce", osk_src)
+        self.assertIn("TISRomanSwitchState", osk_src)
+        self.assertIn("UseCapsLockSwitchToRomanMode", osk_src)
+        self.assertIn("CapsLockSwitchMigratedV1", osk_src)
+
+        tk_src = (ROOT / "userland/osk/TouchKeyboard.m").read_text(encoding="utf-8")
+        self.assertIn("choice == kNoChoice ? wantText : (choice == kRaise)", tk_src)
+        self.assertNotIn("choice == kRaise && !inhibited", tk_src)
+
+        bs_src = (ROOT / "userland/boot-switch/boot-switch.c").read_text(encoding="utf-8")
+        self.assertIn("osk_loaded", bs_src)
+        self.assertIn("org.opd2404.osk", bs_src)
+
+        entries = {
+            rel: blob
+            for rel, blob, _mode, _uid, _gid in macos_seed.generate_seed_entries({"language": "zh-Hans"})
+        }
+        user_global = plistlib.loads(entries["Users/pad/Library/Preferences/.GlobalPreferences.plist"])
+        self.assertEqual(user_global.get("TISRomanSwitchState"), 0)
+        scim = plistlib.loads(entries["Users/pad/Library/Preferences/com.apple.inputmethod.SCIM.plist"])
+        self.assertIs(scim.get("UseCapsLockSwitchToRomanMode"), False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,6 +48,11 @@ def commands(name):
 
 
 def generate(out):
+    if not FDT.is_file():
+        checked_in = DEVICE / "package/PadDpuPanelData.h"
+        if checked_in.is_file():
+            out.write_bytes(checked_in.read_bytes())
+            return
     require(field(PANEL, 'qcom,dsi-ctrl-num') == (0, 1), 'DSI controller order')
     require(field(PANEL, 'qcom,mdss-dsi-panel-type', 's') == 'dsi_video_mode', 'video mode')
     for key, value in [('display-topology', (4, 4, 2)), ('mdss-dsc-slice-width', (750,)),

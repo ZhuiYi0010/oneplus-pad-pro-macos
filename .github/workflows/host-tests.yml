@@ -47,6 +47,7 @@ jobs:
           #include "userland/osk/OskPolicy.h"
           #include "userland/pad-companion/CompanionPolicy.h"
           #include "package/PadTouchRotation.h"
+          #include "package/PadMemoryTiers.h"
           #include "userland/powerd/PowerPolicy.h"
           #include "userland/rotate/AutoRotatePolicy.h"
           #include "userland/torch/TorchArgs.h"
@@ -70,6 +71,7 @@ jobs:
           #include "userland/osk/OskPolicy.h"
           #include "userland/pad-companion/CompanionPolicy.h"
           #include "package/PadTouchRotation.h"
+          #include "package/PadMemoryTiers.h"
           #include "userland/powerd/PowerPolicy.h"
           #include "userland/rotate/AutoRotatePolicy.h"
           #include "userland/torch/TorchArgs.h"
@@ -103,6 +105,8 @@ jobs:
         run: python3 -m compileall -q scripts toolchain tools installer tests
       - name: Validate ARM64 rootfs lockfile
         run: python3 tools/build_installer_rootfs.py --check-lock
+      - name: Validate upstream source pins
+        run: python3 scripts/upstream_pins.py check-lock
       - name: Run host unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
@@ -127,4 +131,6 @@ jobs:
             tests.test_wave3_codex_r1_installer_parity `
             tests.test_wave5_maintenance_and_nvram `
             tests.test_wave6_codex_r2_installer_closure `
-            tests.test_wave7_ci_and_parallel_download
+            tests.test_wave7_ci_and_parallel_download `
+            tests.test_upstream_pins_and_gpu_provenance `
+            tests.test_ram_storage_tier_matrix

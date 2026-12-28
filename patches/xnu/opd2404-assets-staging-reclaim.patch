@@ -1,26 +1,10 @@
 Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD2404.
 
---- a/bsd/vfs/vfs_syscalls.c
-+++ b/bsd/vfs/vfs_syscalls.c
-@@ -11067,6 +11067,15 @@
- 	return rmdirat_internal(vfs_context_current(), AT_FDCWD,
- 	           CAST_USER_ADDR_T(uap->path), UIO_USERSPACE, 0);
- }
-+#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
-+int opd2404_rmdir_kernel(const char *path);
-+int
-+opd2404_rmdir_kernel(const char *path)
-+{
-+	return rmdirat_internal(vfs_context_kernel(), AT_FDCWD,
-+	           CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
-+}
-+#endif
- 
- /* Get direntry length padded to 8 byte alignment */
- #define DIRENT64_LEN(namlen) \
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index b779c3b..a44625d 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9563,6 +9563,202 @@
+@@ -9922,6 +9922,202 @@ native_owner_macos_gpu_shader_cache(proc_t p, user_addr_t scratch, bool covered)
  	printf("owner Data: GPU shader cache %s shown at %s: step %d, %d\n", cache, point, step, error);
  }
  
@@ -222,8 +206,8 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
 +
  /* gpu-bundle-system=1: 1 both mounts made, 0 not asked, 0x1000 + errno the cover failed, else the errno of the union. */
  volatile int native_gpu_bundle_system_view = 0;
- static void
-@@ -9607,6 +9803,9 @@
+ static int
+@@ -9984,6 +10180,9 @@ native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
  	if (native_gpu_addon_stage == 5) {
  		native_owner_macos_gpu_shader_cache(p, scratch, native_gpu_bundle_system_view == 1);
  	}
@@ -233,3 +217,23 @@ Reclaim orphaned com_apple_MobileAsset_UAF_*.auto.* staging directories on OPD24
  	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
  	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
  	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 27bf633..5d18b51 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -11106,6 +11106,15 @@ rmdir(__unused proc_t p, struct rmdir_args *uap, __unused int32_t *retval)
+ 	return rmdirat_internal(vfs_context_current(), AT_FDCWD,
+ 	           CAST_USER_ADDR_T(uap->path), UIO_USERSPACE, 0);
+ }
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++int opd2404_rmdir_kernel(const char *path);
++int
++opd2404_rmdir_kernel(const char *path)
++{
++	return rmdirat_internal(vfs_context_kernel(), AT_FDCWD,
++	           CAST_USER_ADDR_T(path), UIO_SYSSPACE, 0);
++}
++#endif
+ 
+ /* Get direntry length padded to 8 byte alignment */
+ #define DIRENT64_LEN(namlen) \

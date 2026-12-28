@@ -116,6 +116,16 @@ static inline bool opd2404_osk_is_cover_keyboard(const char *ioClass, uint32_t v
            (!hasAttachProp || attachPropValue);
 }
 
+static inline bool opd2404_osk_cover_is_attached(const char *transport, bool hasAttachProp,
+                                                 bool attachPropValue) {
+    // 明确发布物理附着属性时以属性为准；属性缺失时仅 Pogo 有线(Serial)计为物理吸合，
+    // 脱离磁吸底座后的蓝牙(Bluetooth)待机连接不抑制屏幕软键盘自动弹出。
+    if (hasAttachProp) {
+        return attachPropValue;
+    }
+    return transport && strcmp(transport, "Serial") == 0;
+}
+
 static inline bool opd2404_osk_is_external_keyboard_ex(const char *ioClass, const char *productName,
                                                         bool builtIn, uint32_t vendorId,
                                                         uint32_t productId, const char *transport,

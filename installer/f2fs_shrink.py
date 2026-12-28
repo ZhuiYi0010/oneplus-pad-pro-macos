@@ -365,7 +365,7 @@ def compute_safe_android_bounds(total_disk_sectors: int, f2fs_info: F2fsVolumeIn
     maximum = (usable - fixed - layout.TAIL[-1][2]) // ALIGN_8M * ALIGN_8M
     if minimum > maximum:
         raise F2fsInsufficientSpaceError("保留 Android 数据和安全余量后，剩余空间不足以安装 macOS")
-    default = (128 if total >= 400 * layout.GIB else 64) * layout.GIB
+    default = layout.default_android_gib(total) * layout.GIB
     return AndroidSpaceBounds(minimum, maximum, min(max(default, minimum), maximum),
                               f2fs_info.used_bytes, total, fixed)
 

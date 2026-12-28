@@ -1,0 +1,93 @@
+# 外部上游源码锁。仅在核对实际检出后通过 upstream_pins.py update 更新。
+schema_version = 1
+
+[sources.nativemetal]
+repository = "UniXNU/NativeMetal"
+url = "https://github.com/UniXNU/NativeMetal.git"
+commit = "7634a87c3d356a65a22dac755a8c1d69215c922a"
+tree = "26274a3d9a11e7aed69cc69b45f05dd05f45bb35"
+default_path = "../NativeMetal"
+require_clean = true
+cargo_locked = true
+
+[sources.mesa]
+repository = "mesa3d/mesa"
+url = "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa"
+commit = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+default_path = ".cache/pad-metal-linux/upstream-20261126-stage/.cache/mesa-work"
+require_clean = false
+
+[sources.adreno740]
+repository = "UniXNU/Adreno740"
+url = "https://github.com/UniXNU/Adreno740.git"
+commit = "9bf9160945029173f2c64a688f8caed8d74927c5"
+tree = "6ba75755cdf6a1a8ca603c1943311c0cd1005878"
+default_path = "sources/UniXNU/drivers/Adreno740"
+require_clean = true
+
+[sources.unixnu]
+repository = "UniXNU/UniXNU"
+url = "https://github.com/UniXNU/UniXNU.git"
+commit = "e839161d2405ef2fcb4bea26ba72e6203aabc1bf"
+default_path = "sources/UniXNU"
+require_clean = false
+
+[sources.unixnu_sheng]
+repository = "UniXNU/UniXNU-sheng"
+url = "https://github.com/UniXNU/UniXNU-sheng.git"
+commit = "cf36bb5d5086fda3b2e82a2c1682475118b3e7b0"
+default_path = "sources/UniXNU-sheng"
+require_clean = true
+
+[sources.sm8550_common]
+repository = "UniXNU/UniXNU-sm8550-common"
+url = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "23b2049fcd9e30356161def84231334fb55ecca9"
+tree = "cd0105edbbff665cb3fff54ae0d8497b36155c00"
+default_path = "sources/UniXNU-sm8550-common"
+require_clean = true
+
+[sources.sheng_ufs]
+repository = "UniXNU/ShengUfs"
+url = "https://github.com/UniXNU/ShengUfs.git"
+commit = "2b6638be3e5630969e316dd1755065542fcee505"
+default_path = "sources/ShengUfs"
+require_clean = true
+
+[sources.armsmmu4k]
+repository = "UniXNU/ArmSmmu4K"
+url = "https://github.com/UniXNU/ArmSmmu4K.git"
+commit = "caa70b01196ddc4c19f464076478aece48e1e389"
+tree = "4a6fc138a8ec172a2443c2ed0d2971cfcee7f87f"
+default_path = ".cache/pad-metal-linux/opd2404-smmu4k-pr6"
+require_clean = true
+
+[sources.uefi_caihong]
+repository = "UniXNU/uefi-sheng"
+url = "https://github.com/UniXNU/uefi-sheng.git"
+commit = "fb4efb37b4ac289ce83ad94c7acb73defb87955c"
+default_path = "sources/uefi-caihong"
+require_clean = false
+
+[sources.sheng_novatek_touch]
+repository = "UniXNU/ShengNovatekTouch"
+url = "https://github.com/UniXNU/ShengNovatekTouch.git"
+commit = "3b44b1b7603eaadae942ea44ddc51bdcc48ad060"
+tree = "5a878a08b7ce43ef3ebb3831028343143f5c3373"
+default_path = "sources/ShengNovatekTouch"
+require_clean = true
+
+[sources.sheng_hid_input]
+repository = "UniXNU/ShengHidInput"
+url = "https://github.com/UniXNU/ShengHidInput.git"
+commit = "114061452959a547aaa08f9ca5aa54033394ca2f"
+tree = "74046d56f1e429f8d032756848dd18b549840995"
+default_path = "sources/ShengHidInput"
+require_clean = true
+
+[sources.llvm_pad]
+repository = "llvm/llvm-project"
+url = "https://github.com/llvm/llvm-project.git"
+commit = "58c46bae21181fb4240cf964461bea738d96d50e"
+default_path = "sources/llvm-pad"
+require_clean = false

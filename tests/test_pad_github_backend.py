@@ -119,6 +119,7 @@ for arg do url="$arg"; done
 case "$url" in
     */latest) cat latest ;;
     *releases\?per_page=10) cat list ;;
+    *releases\?per_page=20) cat list_beta ;;
     *) exit 33 ;;
 esac
 ''')
@@ -128,9 +129,14 @@ esac
 #include <assert.h>
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        assert(argc == 4);
-        NSDictionary *r = PadGithubCheckLatest(@"v0.6.60", @"http://localhost:7890");
-        assert([[r objectForKey:@"current_version"] isEqual:@"0.6.60"]);
+        assert(argc == 4 || argc == 6);
+        BOOL allowPre = (argc == 6 && atoi(argv[4]) != 0);
+        NSString *cur = (argc == 6) ? [NSString stringWithUTF8String:argv[5]] : @"v0.6.60";
+        NSDictionary *r = allowPre
+            ? PadGithubCheckLatestForChannel(cur, @"http://localhost:7890", YES)
+            : PadGithubCheckLatest(cur, @"http://localhost:7890");
+        NSString *normCur = [cur hasPrefix:@"v"] ? [cur substringFromIndex:1] : cur;
+        assert([[r objectForKey:@"current_version"] isEqual:normCur]);
         assert([[r objectForKey:@"error_code"] isEqual:[NSString stringWithUTF8String:argv[1]]]);
         assert([[r objectForKey:@"latest_version"] isEqual:[NSString stringWithUTF8String:argv[2]]]);
         assert([[r objectForKey:@"has_update"] boolValue] == atoi(argv[3]));
@@ -144,6 +150,10 @@ int main(int argc, const char **argv) {
                                         '{"draft":false,"prerelease":true,"tag_name":"v0.6.62"},'
                                         '{"draft":false,"prerelease":false,"tag_name":"v0.6.61-rc.2"},'
                                         '{"draft":false,"prerelease":false,"tag_name":"v0.6.61"}]\n200')
+        (self.root / "list_beta").write_text('[{"draft":true,"tag_name":"v9.0.0-beta.1"},'
+                                             '{"draft":false,"prerelease":true,"tag_name":"v0.6.63-beta.2"},'
+                                             '{"draft":false,"prerelease":true,"tag_name":"v0.6.63-beta.10"},'
+                                             '{"draft":false,"prerelease":false,"tag_name":"v0.6.60"}]\n200')
         for data, error, version, update in [
             ('{"tag_name":"v0.6.61","html_url":"file:///tmp"}\n200', "", "0.6.61", 1),
             ('{"tag_name":"0.6.60+build.2"}\n200', "", "0.6.60+build.2", 0),
@@ -164,6 +174,16 @@ int main(int argc, const char **argv) {
                 calls = (self.root / "calls").read_text()
                 self.assertIn("https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases/latest", calls)
                 self.assertEqual("releases?per_page=10" in calls, data.endswith("404"))
+        # 预览版渠道直接拉取 ?per_page=20 并按 SemVer 2.0 选最高版本（beta.10 > beta.2）
+        (self.root / "calls").write_text("")
+        subprocess.run([binary, "", "0.6.63-beta.10", "1", "1", "v0.6.63-beta.1"], check=True, timeout=10, cwd=self.root)
+        beta_calls = (self.root / "calls").read_text()
+        self.assertIn("releases?per_page=20", beta_calls)
+        self.assertNotIn("/latest", beta_calls)
+        # 正式版发布后（0.6.63 > 0.6.63-beta.10），预览版用户可平滑升至正式版
+        (self.root / "list_beta").write_text('[{"draft":false,"prerelease":true,"tag_name":"v0.6.63-beta.10"},'
+                                             '{"draft":false,"prerelease":false,"tag_name":"v0.6.63"}]\n200')
+        subprocess.run([binary, "", "0.6.63", "1", "1", "0.6.63-beta.10"], check=True, timeout=10, cwd=self.root)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "isolated Linux tools simulate macOS")
     def test_runtime_verification_cleanup_reuse_and_stream(self):
@@ -224,7 +244,9 @@ static void event(void *ctx, int p, const char *s) {
 }
 int main(int argc, char **argv) {
     assert(argc == 2);
-    PadGithubStatus result = PadGithubRunUpdate("v0.6.61-rc.1", "http://127.0.0.1:7890", event, NULL);
+    PadGithubStatus result = !strcmp(argv[1], "beta")
+        ? PadGithubRunUpdateForChannel(NULL, true, "http://127.0.0.1:7890", event, NULL)
+        : PadGithubRunUpdate("v0.6.61-rc.1", "http://127.0.0.1:7890", event, NULL);
     if (!strcmp(argv[1], "digest")) return result != PadGhDigestMismatch;
     if (!strcmp(argv[1], "signature")) return result != PadGhSignatureFailed;
     if (!strcmp(argv[1], "broken")) return result != PadGhPythonFailed;
@@ -238,7 +260,7 @@ int main(int argc, char **argv) {
             result = subprocess.run([binary, expected], cwd=self.root, capture_output=True, timeout=10, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse(list(cache.glob(".python.*")))
-            self.assertEqual((cache / "pyruntime").exists(), expected == "ok")
+            self.assertEqual((cache / "pyruntime").exists(), expected in ("ok", "beta"))
             return result.stdout.splitlines()
 
         fixture, signer, calls = (self.root / n for n in ("fixture.pkg", "signer", "calls"))
@@ -262,3 +284,7 @@ int main(int argc, char **argv) {
         calls.write_text("")
         self.assertEqual(run("ok"), ["0 python_check", "36 esp", "100 complete"])
         self.assertNotIn("curl ", calls.read_text())
+        self.assertEqual(run("beta"), ["0 python_check", "36 esp", "100 complete"])
+        self.assertEqual((self.root / "argv").read_text().splitlines()[4:],
+                         ["/private/var/ngpu/bin/pad-update", "--yes", "--prerelease",
+                          "--proxy", "http://127.0.0.1:7890"])

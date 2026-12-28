@@ -1,12 +1,14 @@
-# Board changes follow the complete architecture and macOS series.
+# Board changes follow the complete upstream architecture and macOS series.
+# Patches upstreamed into UniXNU/UniXNU (arm64-bcm2837-16k-option, arm64-pmap-remove-batch,
+# window-outside-memory-adoption, arm64e-workloop-active-eventsource, arm64-ccidx-cache-info,
+# macos-disable-ios-cs-enforcement, darwin26-launch-constraint-kpi, necp-signing-id-without-appid)
+# are now supplied directly by arch:patches/xnu/series and os:patches/xnu/series.
 opd2404-native-16k.patch
 opd2404-secondary-ttbr-clean.patch
-opd2404-pmap-remove-batch.patch
 opd2404-scanout-memory.patch
 opd2404-prelinked-crypto-helpers.patch
 opd2404-stack-alignment-interface.patch
 opd2404-source-storage-start.patch
-opd2404-outside-ram-virtual-range.patch
 opd2404-ufs-data-mount.patch
 opd2404-linux-iig-dependency.patch
 opd2404-rtc-readiness.patch
@@ -14,7 +16,6 @@ opd2404-ufs-panic-trace.patch
 opd2404-shutdown-phase.patch
 opd2404-kernel-text-policy.patch
 opd2404-init-fault-trace.patch
-opd2404-user-va.patch
 opd2404-lockdown-state-abi.patch
 opd2404-dockchannel-match.patch
 opd2404-display-wait-trace.patch
@@ -29,13 +30,8 @@ opd2404-verified-cryptex-lc.patch
 opd2404-nvram-options.patch
 opd2404-acm-platform-action-key.patch
 opd2404-cpu-idle.patch
-opd2404-workloop-active-eventsource.patch
 opd2404-pm-quiesce-restart.patch
-opd2404-ccidx-cache-info.patch
-opd2404-macos-library-validation.patch
 opd2404-music-bridge-inject.patch
-opd2404-launch-constraint-26c62.patch
-opd2404-necp-signing-id.patch
 opd2404-armv9-pauth-and-cpu-ids.patch
 opd2404-dynamic-vnodes.patch
 opd2404-prune-legacy-vulkan-dylib.patch
@@ -43,3 +39,5 @@ opd2404-macos27-app-compat.patch
 opd2404-darwin26-syscalls.patch
 opd2404-volfs-union.patch
 opd2404-vm-random-alignment.patch
+opd2404-iris-video-service.patch
+opd2404-dynamic-compressor-limit.patch

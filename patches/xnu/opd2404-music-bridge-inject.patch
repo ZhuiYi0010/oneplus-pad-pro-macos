@@ -19,11 +19,12 @@ When music-bridge=1 (default on macOS; music-bridge=0 disables):
     is exactly "com.apple.Music", and the PID was authorized by kern_exec.c.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index be8b7f3..b779c3b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7043,6 +7043,70 @@ exec_extract_strings(struct image_params *imgp)
- 		}
+@@ -7231,6 +7231,70 @@ exec_extract_strings(struct image_params *imgp)
  	}
+ #endif
  
 +#if XNU_TARGET_OS_OSX
 +	/*
@@ -93,9 +94,10 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/security/mac_base.c b/security/mac_base.c
+index 14228d0..da9032c 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
-@@ -106,6 +106,54 @@
+@@ -106,6 +106,55 @@
  #endif
  
  #include <libkern/section_keywords.h>
@@ -103,9 +105,9 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +#include <sys/codesign.h>
 +#include <pexpert/pexpert.h>
 +
-+static volatile int opd2404_music_bridge_pids[8];
++static int opd2404_music_bridge_pids[8];
++static unsigned opd2404_music_bridge_next;
 +
-+void opd2404_music_bridge_set_pid(int pid, bool allow);
 +void
 +opd2404_music_bridge_set_pid(int pid, bool allow)
 +{
@@ -125,12 +127,13 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +	}
 +	for (unsigned i = 0; i < 8; ++i) {
 +		int expected = 0;
-+		if (__atomic_compare_exchange_n(&opd2404_music_bridge_pids[i], &expected, pid, false,
-+		    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++		if (__atomic_compare_exchange_n(&opd2404_music_bridge_pids[i], &expected, pid,
++		    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 +			return;
 +		}
 +	}
-+	__atomic_store_n(&opd2404_music_bridge_pids[(unsigned)pid & 7u], pid, __ATOMIC_RELEASE);
++	unsigned slot = __atomic_fetch_add(&opd2404_music_bridge_next, 1u, __ATOMIC_RELAXED) & 7u;
++	__atomic_store_n(&opd2404_music_bridge_pids[slot], pid, __ATOMIC_RELEASE);
 +}
 +
 +static bool
@@ -147,13 +150,13 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +	return false;
 +}
 +#endif
+ #include <sys/codesign.h>
+ #include <pexpert/pexpert.h>
  
- /*
-  * define MB_DEBUG to display run-time debugging information
 @@ -1614,6 +1662,39 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 		}
+ 		mac_policy_list_unbusy();
  	}
- 
- done:
 +#if XNU_TARGET_OS_OSX
 +	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {
 +		static const char kMusicArg[] __attribute__((section("__DATA_CONST,__const"))) = "music-bridge";
@@ -187,6 +190,6 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +		}
 +	}
 +#endif
- 	return error;
- }
  
+ done:
+ 	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {

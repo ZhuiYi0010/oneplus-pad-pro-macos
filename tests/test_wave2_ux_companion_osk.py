@@ -28,7 +28,10 @@ int main(void) {
     assert(opd2404_compare_release_tag("v0.6.26", "v0.6.26-rc.1") == 1);
     assert(opd2404_compare_release_tag("v0.6.26-beta.1", "v0.6.26-beta.2") == -1);
     assert(opd2404_compare_release_tag("v0.6.26-beta.2", "v0.6.26-beta.2") == 0);
+    assert(opd2404_compare_release_tag("v0.6.63-beta.2", "v0.6.63-beta.10") == -1);
+    assert(opd2404_compare_release_tag("0.6.63-beta.1", "v0.6.63") == -1);
     assert(opd2404_compare_release_tag("0.6.25", "v0.6.26-") == -2);
+    assert(opd2404_compare_release_tag("0.6.25", "v0.6.26-a..b") == -2);
     assert(opd2404_compare_release_tag("0.6.25", "v0.6.26-bad space") == -2);
 
     /* 保持既有 opd2404_compare_semver 严格行为不回归 */
@@ -42,6 +45,8 @@ int main(void) {
         { "v0.6.25", "https://github.com/xin1104/oneplus-pad-pro-macos/releases/tag/v0.6.25", false, false },
     };
     assert(opd2404_select_latest_release(list1, 5) == 3);
+    assert(opd2404_select_latest_release_for_channel(list1, 5, false) == 4);
+    assert(opd2404_select_latest_release_for_channel(list1, 5, true) == 3);
 
     const PadReleaseCandidate list2[] = {
         { "v0.6.27-rc.1", NULL, false, true },

@@ -13,12 +13,14 @@ mount_label_associate (which causes Sandbox.kext to set rootless_protect=1 on
 mp's own mount label, identical to /System/Volumes/Data), and hide MNT_UNION
 from kexts on read-only bindfs mounts in vfs_flags().
 
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 01ca3be..b38a1af 100644
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -282,6 +282,21 @@
- 	/* Associate the mac label information from the mirrored filesystem with the
- 	 * mirror */
- 	MAC_PERFORM(mount_label_associate, cred, vnode_mount(lowerrootvp), vfs_mntlabel(mp));
+@@ -282,6 +282,21 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
+ 	if (native_bindfs_boot_mount) {
 +#if CONFIG_MACF
 +	{
 +		mount_t lower_mp = vnode_mount(lowerrootvp);
@@ -34,12 +36,14 @@ from kexts on read-only bindfs mounts in vfs_flags().
 +		}
 +	}
 +#endif
- 
- 	BINDFSDEBUG("lower %s, alias at %s\n", sp->f_mntfromname, sp->f_mntonname);
- 	return 0;
+ 		xmp->bindm_flags |= BINDM_FORCE_ROOT;
+ 		if (native_bindfs_boot_mount == 2) {
+ 			xmp->bindm_flags |= BINDM_INHERIT_DEVVP;
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 3c2b7e8..1a786c7 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
-@@ -486,6 +486,10 @@
+@@ -486,6 +486,10 @@ vfs_flags(mount_t mp)
  	    (covered->v_mount->mnt_flag & MNT_ROOTFS)) {
  		flags &= ~(uint64_t)MNT_UNION;
  	}

@@ -79,10 +79,18 @@ std::vector<FpsKsmAttempt> planFpsKsmAttempts(const std::string &reqKsmUrl,
 // prefetch keys such as "P000000000/s1/e1" or non-matching URIs.
 std::string extractSkdAssetAdamId(const std::string &skdUri);
 
+// Return true when a FairPlay KSM/HTTP error is transient (HTTP 5xx/429, timeout, or transport
+// failure) and should be retried rather than treated as a permanent DRM rejection.
+bool isTransientKsmError(const std::string &err);
+
 // Return true when a FairPlay controller error reflects a non-transient KSM/CoreFP/DRM failure
-// (e.g. ICKeyServerError -1002, HTTP 400 / ICError -7101/-7102, KD_PROCESS_CKC failure) that
-// warrants automatic runtime fallback to Widevine EME in auto mode.
+// (e.g. ICKeyServerError -1002, HTTP 400 / 401 / 403, KD_PROCESS_CKC failure) that warrants
+// automatic runtime fallback to Widevine EME in auto mode.
 bool isFairPlayFallbackWorthyError(const std::string &err);
+
+// Return true when a FairPlay error indicates a session-wide CoreFP/iTunesCloud infrastructure
+// failure rather than a single-track rejection.
+bool isFairPlaySessionFatalError(const std::string &err);
 
 // ---------------------------------------------------------------------------
 // Pure HLS m3u8 + fMP4 parser types (exposed for deterministic host unit tests)

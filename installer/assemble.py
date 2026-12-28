@@ -611,7 +611,8 @@ def _compose_components(inputs, stage, *, install_id=None):
             out.write(bytes(-length % 8))
             end = out.tell()
             out.seek(start)
-            mode = modes.get(name, 0o755 if source.stat().st_mode & 0o111 else 0o644)
+            executable = "/Contents/MacOS/" in name or source.stat().st_mode & 0o111
+            mode = modes.get(name, 0o755 if executable else 0o644)
             out.write(struct.pack("<IIQQ", len(raw), mode, source.stat().st_size, length))
             out.seek(end)
         out.seek(0)
