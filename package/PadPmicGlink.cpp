@@ -633,6 +633,7 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
     s->altmodeAckTxCount = 0;
     s->altmodeOtherRxCount = 0;
     s->altmodeLastOp = 0;
+    s->altmodeLastTxSubcmd = 0;
     s->altmodeNeedAck = false;
     s->nextUcsiTick = 0;
     s->dpUorArmed = false;

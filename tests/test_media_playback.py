@@ -412,6 +412,18 @@ class PlaybackTests(unittest.TestCase):
                 int32_t boost_12db = abs((int)mic[200]);
                 assert(ref_0db >= 1900 && ref_0db <= 2100);
                 assert(boost_12db >= 7500 && boost_12db <= 8200);
+                /* 扬声器持续运行期间，麦克风独立停录->预静音->重启采集（仅调 reset_mic）首周期必须全零 */
+                pad_audio_dsp_reset_mic(&dsp);
+                for (int i = 0; i < 480; ++i) {
+                    mic[2 * i] = 4000;
+                    mic[2 * i + 1] = -4000;
+                }
+                rt.in_mute = 1u;
+                rt.in_gain_milli = 500u;
+                pad_audio_dsp_process_mic(&dsp, mic, 480u, &rt);
+                for (int i = 0; i < 480 * 2; ++i) {
+                    assert(mic[i] == 0);
+                }
                 return 0;
             }
         """

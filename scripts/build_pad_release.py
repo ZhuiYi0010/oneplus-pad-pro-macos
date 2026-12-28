@@ -317,9 +317,7 @@ def verify_release(directory, *, require_audio_hal=False, require_video_service=
         stage_root = Path(tmp)
         prebuilt.extract_archive(directory / manifest["archives"]["kernel"]["filename"],
                                  stage_root / "kernel", kind="kernel")
-        validate_prelink_inputs(stage_root)
-        mach_files = sorted((stage_root / "kernel").glob("mach.*"))
-        kernel_mach = mach_files[0] if mach_files else None
+        _, _, kernel_mach = validate_prelink_inputs(stage_root)
         _audit_userland_archive(
             directory / manifest["archives"]["userland"]["filename"],
             require_all_packages=True,

@@ -1305,6 +1305,7 @@ void startInput()
         }
     }
     ShengAudioControl *c = gAudio.ctl;
+    pad_audio_dsp_reset_mic(&gAudio.dsp);
     gAudio.capPos = framesNow();
     c->in_written = gAudio.capPos;
     c->in_frames = 0;
@@ -1321,6 +1322,7 @@ void stopInput()
 {
     if (!gAudio.capturing) return;
     gAudio.capturing = false;
+    gAudio.dsp.in_gain_primed = 0u;
     uint8_t b[GPR_MAX_PACKET];
     for (uint32_t sg : kMicDown)
         (void)runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_STOP, sg), b, PAD_AR_OP_GRAPH_STOP);

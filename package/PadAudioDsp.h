@@ -144,6 +144,7 @@ typedef struct {
 
 void pad_audio_dsp_init(PadAudioDsp *dsp);
 void pad_audio_dsp_reset_filters(PadAudioDsp *dsp);
+void pad_audio_dsp_reset_mic(PadAudioDsp *dsp);
 void pad_audio_dsp_default_params(PadAudioDspParams *p);
 void pad_audio_dsp_set_params(PadAudioDsp *dsp, const PadAudioDspParams *p);
 uint32_t pad_audio_dsp_xover_hz(int32_t xover_idx);

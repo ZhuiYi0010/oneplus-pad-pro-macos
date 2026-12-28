@@ -111,7 +111,7 @@ static int32_t db_q8_to_gain_q30(int32_t db_q8)
      * In Q24: (db_q8 * 2786635) >> 8 gives exponent in Q24! */
     const int64_t exp_q24 = ((int64_t)db_q8 * 2786635LL) >> 8;
     int32_t whole = (int32_t)(exp_q24 >> 24);
-    int64_t frac = exp_q24 - ((int64_t)whole << 24);
+    int64_t frac = exp_q24 - ((int64_t)whole * Q24_ONE);
     if (frac < 0) {
         frac += Q24_ONE;
         whole -= 1;
@@ -136,7 +136,7 @@ static int32_t db_q8_to_gain_q24(int32_t db_q8)
     if (db_q8 > 24 * 256) db_q8 = 24 * 256;
     const int64_t exp_q24 = ((int64_t)db_q8 * 2786635LL) >> 8;
     int32_t whole = (int32_t)(exp_q24 >> 24);
-    int64_t frac = exp_q24 - ((int64_t)whole << 24);
+    int64_t frac = exp_q24 - ((int64_t)whole * Q24_ONE);
     if (frac < 0) {
         frac += Q24_ONE;
         whole -= 1;
@@ -296,6 +296,17 @@ void pad_audio_dsp_default_params(PadAudioDspParams *p)
     p->mic_ns          = 1;
 }
 
+void pad_audio_dsp_reset_mic(PadAudioDsp *dsp)
+{
+    if (!dsp) return;
+    memset(dsp->mic_hpf, 0, sizeof(dsp->mic_hpf));
+    dsp->mic_dc_x[0] = dsp->mic_dc_x[1] = 0;
+    dsp->mic_dc_y[0] = dsp->mic_dc_y[1] = 0;
+    dsp->mic_env = 0;
+    dsp->mic_gate_q30 = (int32_t)Q30_ONE;
+    dsp->in_gain_primed = 0u;
+}
+
 void pad_audio_dsp_reset_filters(PadAudioDsp *dsp)
 {
     if (!dsp) return;
@@ -316,13 +327,8 @@ void pad_audio_dsp_reset_filters(PadAudioDsp *dsp)
     dsp->drc_high.env = 0; dsp->drc_high.gain = (int32_t)Q30_ONE;
     dsp->lim_woo.env  = 0; dsp->lim_woo.gain  = (int32_t)Q30_ONE;
     dsp->lim_twt.env  = 0; dsp->lim_twt.gain  = (int32_t)Q30_ONE;
-    memset(dsp->mic_hpf, 0, sizeof(dsp->mic_hpf));
-    dsp->mic_dc_x[0] = dsp->mic_dc_x[1] = 0;
-    dsp->mic_dc_y[0] = dsp->mic_dc_y[1] = 0;
-    dsp->mic_env = 0;
-    dsp->mic_gate_q30 = (int32_t)Q30_ONE;
     dsp->gain_primed = 0u;
-    dsp->in_gain_primed = 0u;
+    pad_audio_dsp_reset_mic(dsp);
 }
 
 void pad_audio_dsp_init(PadAudioDsp *dsp)
