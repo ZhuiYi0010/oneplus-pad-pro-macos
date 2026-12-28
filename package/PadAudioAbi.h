@@ -40,8 +40,8 @@ enum {
 #define PAD_AUDIO_CLK_OFFSET 1536u
 #define PAD_AUDIO_DSP_OFFSET 1728u
 
-/* Perceptual volume floor shared by CoreAudio HAL & kernel DSP (-56 dB quadratic curve) */
-#define PAD_AUDIO_MIN_DB (-56.0f)
+/* Perceptual volume floor shared by CoreAudio HAL & kernel DSP (-72..0 dB Apple 17-node curve) */
+#define PAD_AUDIO_MIN_DB (-72.0f)
 
 /* CoreAudio HAL clock & disjoint read-lag geometry (native 24 MHz timebase-hz=24000000):
  * - Keep 65536-frame (1.37 s) shared ring buffer for collision-free headroom.
@@ -59,7 +59,8 @@ enum {
     PadAudioClkSpeaker = 0,
     PadAudioClkDp      = 1,
     PadAudioClkHph     = 2,
-    PadAudioClkCount   = 3,
+    PadAudioClkMic     = 3,
+    PadAudioClkCount   = 4,
 };
 
 typedef struct {

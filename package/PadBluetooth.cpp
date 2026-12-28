@@ -271,7 +271,7 @@ size_t deliverControllerRx(const uint8_t *p, size_t n) {
     return deliverRawRx(p, n, true);
 }
 size_t nativeRx(void *,const uint8_t *p,size_t n) {
-    return vscShim.forwardRealRx(p, n, deliverControllerRx);
+    return vscShim.forwardRealRx(p, n, deliverControllerRx, uint32_t(now(nullptr) / 1000000ULL));
 }
 size_t deliverShimRx(const uint8_t *p, size_t n) {
     return deliverRawRx(p, n, false);
@@ -498,13 +498,14 @@ void worker(void *,wait_result_t) {
         }
         uint64_t deadline=UINT64_MAX;
         if(ready) {
+            const uint32_t nowMs = uint32_t(now(nullptr) / 1000000ULL);
             bool attached=qbt_transport_active();
             if (attached != active) {
                 if (attached) {
                     nativeTxStream = {}; nativeRxStream = {}; nativeCommands = {};
-                    vscShim.reset();
+                    vscShim.reset(nowMs);
                 } else {
-                    vscShim.reset();
+                    vscShim.reset(nowMs);
                     closeNativeStats();
                 }
                 qbt_set_service(controller, attached);
@@ -514,15 +515,34 @@ void worker(void *,wait_result_t) {
                 active = attached;
             }
             pump(nullptr);
+            if (active) {
+                // 驱动 BLE lerdy/lesec、Multi-Adv/IRK/0x2005 串行化以及 500ms IBS 空闲状态机
+                if (vscShim.tick(nowMs)) {
+                    (void)clockControl(nullptr, false);
+                }
+            }
             vscShim.drainRx(deliverShimRx);
             if (active) {
-                for (unsigned frames = 0; frames < 8; ++frames) {
-                    const int action = vscShim.pullFrame(qbt_transport_tx_take);
+                // 优先排空内部生成的标准 LE HCI 指令（Multi-Adv / IRK / 0x2005 串行化）
+                for (unsigned ic = 0; ic < 4; ++ic) {
+                    uint8_t cmdBuf[PAD_BT_CHIP_Q_PKT_MAX];
+                    uint32_t cmdLen = 0;
+                    if (qbt_transmit_capacity(controller) < sizeof(cmdBuf)) break;
+                    if (!vscShim.popInternalCmd(nowMs, cmdBuf, &cmdLen)) break;
+                    int error = qbt_transmit(controller, cmdBuf, cmdLen);
+                    if (error) { qbt_fail(controller, error); break; }
+                    padHciCount(nativeTxStream, nativeCommands, cmdBuf, cmdLen);
+                }
+                for (unsigned frames = 0; frames < 16; ++frames) {
+                    const int action = vscShim.pullFrame(qbt_transport_tx_take, nowMs);
                     if (action == 2) {
                         vscShim.drainRx(deliverShimRx);
                         continue;
                     }
                     if (action == 1) {
+                        // 内部 Multi-Adv/IRK/0x2005 正在执行扫描暂停序列时，延后主机控制命令防 0x0C 冲突；
+                        // ACL (0x02) 与 SCO (0x03) 音频数据流不阻塞，保持实时低延迟。
+                        if (vscShim.txBuf[0] == 0x01u && vscShim.hasDeferredInternalWork()) break;
                         if (qbt_transmit_capacity(controller) < vscShim.txHave) break;
                         int error = qbt_transmit(controller, vscShim.txBuf, vscShim.txHave);
                         if (error) { qbt_fail(controller, error); break; }
@@ -558,8 +578,13 @@ void worker(void *,wait_result_t) {
                 }
             } else {
                 deadline=qbt_deadline(controller);
+                if (active && vscShim.needsTick()) {
+                    const uint64_t tickLimit = now(nullptr) + 50000000ULL; /* 50 ms 协议与 IBS 节拍 */
+                    if (deadline > tickLimit) deadline = tickLimit;
+                }
                 if (active && __atomic_load_n(&opd2404_bt_tty_drain_waiters, __ATOMIC_ACQUIRE)) {
-                    if (!vscShim.txReady && !vscShim.txHave && qbt_transmit_capacity(controller) == emptyTxCapacity && idleTx(nullptr)) {
+                    if (!vscShim.txReady && !vscShim.txHave && !vscShim.scoSliceCount &&
+                        qbt_transmit_capacity(controller) == emptyTxCapacity && idleTx(nullptr)) {
                         // Only this worker can take bytes out of either queue.
                         if (!opd2404_bt_tty_wire_idle()) deadline = 0;
                     } else if (deadline == UINT64_MAX) {
@@ -631,10 +656,16 @@ extern "C" unsigned opd2404_bluetooth_report(char *out,size_t room) {
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (generation == __atomic_load_n(&closedGeneration,__ATOMIC_RELAXED) && extra>0 && size_t(extra)<room-n) n+=extra;
     }
-    if (vscShim.vscCount || vscShim.stdErrors) {
-        int extra = snprintf(out+n, room-n, "OPD2404 bt-shim: vsc=%u unique=%u std_err=%u last_err=%x scan_en=%x le_san=%u has_rand=%u",
-                             vscShim.vscCount, vscShim.vscUnique, vscShim.stdErrors, vscShim.lastStdError,
-                             unsigned(vscShim.lastScanEnable), vscShim.leSanitizedCount, unsigned(vscShim.hasRandomAddress));
+    if (vscShim.vscCount || vscShim.stdErrors || vscShim.engine.acl_tx || vscShim.engine.sco_tx) {
+        int extra = snprintf(
+            out+n, room-n,
+            "OPD2404 bt-shim: vsc=%u unique=%u std_err=%u last_err=%x scan_en=%x le_san=%u has_rand=%u "
+            "acl_max=%u sco_tx=%u sco_rx=%u sco_enh=%u sco_wbs=%u madv_tx=%u rlist_ok=%u ibs_slp=%u",
+            vscShim.vscCount, vscShim.vscUnique, vscShim.stdErrors, vscShim.lastStdError,
+            unsigned(vscShim.lastScanEnable), vscShim.leSanitizedCount, unsigned(vscShim.hasRandomAddress),
+            vscShim.engine.acl_max_tx, vscShim.engine.sco_tx, vscShim.engine.sco_rx,
+            vscShim.engine.sco_enh_xlated, unsigned(vscShim.engine.sco_wbs_hint),
+            vscShim.engine.madv_tx_cmds, vscShim.engine.rlist_hw_ok, vscShim.ibs.slp_out);
         if (extra > 0 && size_t(extra) < room-n) n += extra;
         if (vscShim.vscUnique) {
             const uint32_t lim = vscShim.vscUnique < 24u ? vscShim.vscUnique : 24u;

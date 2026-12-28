@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* OPD2404 6-speaker (4x woofer + 2x tweeter AW88261) + dual-mic integer DSP engine. */
 #include "PadAudioDsp.h"
+#include "PadAudioVolume.h"
 #include <string.h>
 
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
@@ -158,14 +159,8 @@ int32_t pad_audio_dsp_volume_gain_q30(uint32_t volume_milli)
 {
     if (volume_milli == 0u) return 0;
     if (volume_milli >= 1000u) return (int32_t)Q30_ONE;
-    /* Smooth Apple-like -56 dB perceptual curve: dB(s) = -56.0 * (1 - s)^2 (matches HAL toDb/toScalar!).
-     * At 1/16 bar (~6.25%): -49.2 dB (whisper quiet)
-     * At 25%: -31.5 dB
-     * At 50%: -14.0 dB
-     * At 75%: -3.5 dB
-     * At 100%: 0.0 dB */
-    const int64_t r = 1000LL - (int64_t)volume_milli;
-    const int32_t db_q8 = (int32_t)(-(56LL * 256LL * r * r) / 1000000LL);
+    /* 采用 Apple 原生 17 节点（-72..0 dB）分段线性音量曲线，与 CoreAudio HAL 保持单一真值源一致 */
+    const int32_t db_q8 = pad_audio_vol_milli_to_db_q8(volume_milli);
     return db_q8_to_gain_q30(db_q8);
 }
 
