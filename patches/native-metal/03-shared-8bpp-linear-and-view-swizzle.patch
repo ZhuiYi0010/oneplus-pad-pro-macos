@@ -1,0 +1,46 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index fc0d62c..c6611e4 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -19526,6 +19526,17 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+     if (crossRbSwapOnTiled) {
+         std::swap(baseSwiz[0], baseSwiz[2]);
+     }
++    // A cross-format view reinterprets the byte in its own native format.
++    // Parent channel selectors could read R8's implicit one or A8's zero
++    // instead of coverage. Apply the requested child swizzle only afterwards.
++    if (parentFmt == NM_FMT_R8_UNORM && viewFmt == NM_FMT_A8_UNORM) {
++        baseSwiz[0] = baseSwiz[1] = baseSwiz[2] = NM_A740_SWIZ_ZERO;
++        baseSwiz[3] = NM_A740_SWIZ_ALPHA;
++    } else if (parentFmt == NM_FMT_A8_UNORM && viewFmt == NM_FMT_R8_UNORM) {
++        baseSwiz[0] = NM_A740_SWIZ_RED;
++        baseSwiz[1] = baseSwiz[2] = NM_A740_SWIZ_ZERO;
++        baseSwiz[3] = NM_A740_SWIZ_ONE;
++    }
+     for (int c = 0; c < 4; ++c) {
+         view->_swizzle[c] = nm_v2_compose_tex_swizzle(childSwiz[c], baseSwiz);
+     }
+@@ -45567,11 +45578,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         (nm_v2_shared_rt_ubwc_allowed(chipId) && !nm_v2_is_window_server_proc() &&
+          isCpuAccessibleTex &&
+          ((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 || isDepthStencil));
+-    // v329: Promote large (>= 128 KiB) power-of-two single-mip/single-slice Shared 2D ShaderRead
+-    // textures (e.g. SNL volumetric noise/cloud 512x512/512x256 RGBA8 & 256x512/128x1024 R8 LUTs)
+-    // to UBWC 4.0 (or TILE6_3 for non-UBWC formats like R8) instead of LINEAR so TPL1/UCHE get
+-    // 2D macrotile cache locality & UBWC bandwidth savings. Skip BGRA8 & PixelFormatView & non-PoT
+-    // textures so desktop AppKit/CoreGraphics dynamic CPU-updated UI layers stay zero-stall LINEAR.
++    // Keep CPU-updated, single-channel glyph atlases linear. A TILE6_3
++    // replaceRegion may otherwise race sampling on a different command queue.
++    // Larger multi-byte ShaderRead textures still benefit from tiling.
+     const uint32_t srBpp =
+         (nm_v2_block_width(fmt) == 1u && nm_v2_block_height(fmt) == 1u)
+             ? nm_v2_block_size_bytes(fmt) : 0u;
+@@ -45588,7 +45597,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+          !isDepthStencil && !isSharedRtUbwc && isSharedSrPot2d && !isBgra8Fmt &&
+          ((desc.usage & MTLTextureUsageShaderRead) != 0) &&
+          ((desc.usage & MTLTextureUsagePixelFormatView) == 0) &&
+-         srRawBytes >= 131072ULL);
++         srBpp >= 2u && srRawBytes >= 131072ULL);
+     const BOOL isSmallCsOnlyColor =
+         !isDepthStencil &&
+         ((desc.usage & MTLTextureUsageRenderTarget) == 0) &&

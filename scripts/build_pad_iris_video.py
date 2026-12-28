@@ -2,6 +2,7 @@
 """Build OPD2404 SM8650 IRIS33 QcomIris + VideoToolbox paravirtualized decoder objects."""
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,6 +12,35 @@ DEVICE = Path(__file__).resolve().parent.parent
 SHENG_IRIS = DEVICE / "sources/UniXNU-sheng/drivers/QcomIris"
 LINUX_CACHE = DEVICE / ".cache/pad-qcom-iris-linux"
 ARM_SMMU = DEVICE / "sources/UniXNU/kits/ArmSmmu4K"
+IRIS_PATCHES = (
+    "caihong-hfi-queues.patch",
+    "caihong-vpu33.patch",
+    "caihong-codec-fixes.patch",
+    "caihong-av1-decode.patch",
+    "caihong-encoder-v2.patch",
+    "caihong-decoder-capabilities.patch",
+    "caihong-message-race.patch",
+    "opd2404-guest-surfaces.patch",
+    "opd2404-frame-pieces.patch",
+    "opd2404-refuse-interlaced.patch",
+    "opd2404-size-change.patch",
+    "opd2404-late-calls.patch",
+    "opd2404-close-wait.patch",
+    "opd2404-surface-size.patch",
+    "opd2404-step-decode.patch",
+)
+
+
+def stage_iris_sources(source, stage, patches=IRIS_PATCHES):
+    """Build and host tests consume the same ordered, context-checked stack."""
+    for sub in ("include", "src", "kernel", "shim"):
+        shutil.copytree(source / sub, stage / sub)
+    # A build directory inside another checkout must not inherit its path prefix.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(stage.resolve().parent))
+    for name in patches:
+        patch = DEVICE / "patches/iris33" / name
+        subprocess.run(["git", "apply", "--check", patch], cwd=stage, env=env, check=True)
+        subprocess.run(["git", "apply", patch], cwd=stage, env=env, check=True)
 
 
 def _ensure_linux_sources():
@@ -30,20 +60,7 @@ def board_objects(tree, namespace):
     stage = iris_dir / "qcom-iris-src"
     if stage.exists():
         shutil.rmtree(stage)
-    for sub in ("include", "src", "kernel", "shim"):
-        shutil.copytree(SHENG_IRIS / sub, stage / sub)
-    for patch_name in (
-        "caihong-hfi-queues.patch",
-        "caihong-vpu33.patch",
-        "caihong-codec-fixes.patch",
-        "caihong-av1-decode.patch",
-        "caihong-encoder-v2.patch",
-    ):
-        subprocess.run(
-            ["patch", "--batch", "--fuzz=0", "-p1", "-i", DEVICE / "patches/iris33" / patch_name],
-            cwd=stage,
-            check=True,
-        )
+    stage_iris_sources(SHENG_IRIS, stage)
 
     out = iris_dir / "obj"
     out.mkdir(parents=True, exist_ok=True)

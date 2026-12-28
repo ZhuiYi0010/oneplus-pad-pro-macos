@@ -1,0 +1,96 @@
+diff --git a/kernel/VtParavirt.cpp b/kernel/VtParavirt.cpp
+index ec0a8d1..62c6309 100644
+--- a/kernel/VtParavirt.cpp
++++ b/kernel/VtParavirt.cpp
+@@ -79,6 +79,7 @@ volatile uint32_t vt_paravirt_selectors[8];
+ // 3 the send buffer, 4 its mapping, 5 too large); clients closed.
+ volatile uint32_t vt_paravirt_notify_calls, vt_paravirt_notify_type, vt_paravirt_notify_result, vt_paravirt_buffer_fail;
+ volatile uint32_t vt_paravirt_closes;
++volatile uint32_t vt_paravirt_late;   // calls on a connection that was closed already
+ struct vt_paravirt_record vt_paravirt_log[LogEntries];
+ volatile uint64_t vt_paravirt_capture_pa;
+ int vt_paravirt_attach(void);
+@@ -124,14 +125,14 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
+     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationUserClient)
+     typedef IOUserClient super;
+     task_t owner;
+-    IOLock *lock;
++    IOLock *lock;         // the calls, one at a time (but selector 4), and `host`
+     IOBufferMemoryDescriptor *send;
+     IOMemoryMap *sendMap;
+     IOSharedDataQueue *queue;
+     IOMemoryMap *queueMap;
+     uint64_t capacity;
+     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
+-    bool closing;
++    bool closing;         // shared by the call lock and the send lock, accessed atomically
+     void *host;
+     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
+ 
+@@ -168,12 +169,20 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
+     vt_paravirt_closes = vt_paravirt_closes + 1;
+     if (sendLock) {
+         IOLockLock(sendLock);
+-        closing = true;
++        __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
+         IOLockWakeup(sendLock, &queue, false);
+         IOLockUnlock(sendLock);
+     }
+-    void *closingHost = host;
+-    host = nullptr;
++    // A normal close waits for the calls inside. The kernel does not when the program that opened the connection ends and another one
++    // holds a right to it (iokit_task_terminate_phase2 calls clientDied at once). Such a call ends first: it no longer waits for room in
++    // the queue. Later ones are refused, so that none finds the sessions or maps memory into the program that is gone.
++    void *closingHost = nullptr;
++    if (lock) {
++        IOLockLock(lock);
++        closingHost = host;
++        host = nullptr;
++        IOLockUnlock(lock);
++    }
+     vt_host_client_close(closingHost);
+     if (!isInactive()) terminate();
+     return kIOReturnSuccess;
+@@ -182,7 +191,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
+ void AppleVideoToolboxParavirtualizationUserClient::free() {
+     if (sendLock) {
+         IOLockLock(sendLock);
+-        closing = true;
++        __atomic_store_n(&closing, true, __ATOMIC_RELEASE);
+         IOLockWakeup(sendLock, &queue, false);
+         IOLockUnlock(sendLock);
+     }
+@@ -270,7 +279,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
+     captureMessage(bytes, size, 1);
+     IOLockLock(self->sendLock);
+     bool sent = false;
+-    for (unsigned attempt = 0; attempt < 250 && !self->closing && self->queue; ++attempt) {
++    for (unsigned attempt = 0; attempt < 250 && !__atomic_load_n(&self->closing, __ATOMIC_ACQUIRE) && self->queue; ++attempt) {
+         if (self->queue->enqueue(const_cast<uint8_t *>(bytes), size)) {
+             sent = true;
+             break;
+@@ -299,6 +308,11 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t
+     }
+     IOReturn result = kIOReturnUnsupported;
+     IOLockLock(lock);
++    if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) {
++        IOLockUnlock(lock);
++        __atomic_fetch_add(&vt_paravirt_late, 1, __ATOMIC_RELAXED);
++        return kIOReturnNotAttached;
++    }
+     switch (selector) {
+     case 0:
+         if (a->scalarInputCount != 1 || a->scalarOutputCount < 3) { result = kIOReturnBadArgument; break; }
+@@ -332,6 +346,12 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
+     if (type != 0) { vt_paravirt_notify_result = kIOReturnBadArgument; return kIOReturnBadArgument; }
+     IOLockLock(lock);
+     IOReturn result = kIOReturnNotReady;
++    if (__atomic_load_n(&closing, __ATOMIC_ACQUIRE)) {
++        IOLockUnlock(lock);
++        __atomic_fetch_add(&vt_paravirt_late, 1, __ATOMIC_RELAXED);
++        vt_paravirt_notify_result = uint32_t(kIOReturnNotAttached);
++        return kIOReturnNotAttached;
++    }
+     if (!queue) {
+         uint64_t out[3];
+         result = buffers(FirstSendBytes, out);
