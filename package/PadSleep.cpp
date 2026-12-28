@@ -19,6 +19,26 @@
 #include <stdint.h>
 #include <sys/errno.h>
 #include "PadBattery.h"
+#include "PadSmemSleepStats.h"
+
+extern "C" {
+int opd2404_sleep_ready = 0;
+bool opd2404_sleep_rtc_init();
+bool opd2404_sleep_rtc_arm();
+bool opd2404_sleep_rtc_fired();
+void opd2404_sleep_rtc_disarm();
+void opd2404_wdt_restore_guard();
+bool opd2404_rpmh_sleep_ready();
+bool opd2404_ufs_sleep_ready() __attribute__((weak_import));
+bool opd2404_ufs_sleep_park() __attribute__((weak_import));
+bool opd2404_ufs_sleep_unpark() __attribute__((weak_import));
+bool opd2404_gpu_system_sleep(bool) __attribute__((weak_import));
+bool opd2404_gpu_sleep_ready() __attribute__((weak_import));
+bool opd2404_glink_system_sleep(bool);
+void opd2404_sensors_system_sleep(bool);
+void opd2404_pencil_system_sleep(bool);
+bool opd2404_smem_sleep_item(volatile uint8_t *, uint16_t, uint16_t, uint32_t *, uint32_t *);
+}
 
 // Matches sources/UniXNU/drivers/ArmCpu/ArmCpuSleep.h exactly.
 struct armcpu_sleep_board {
@@ -79,6 +99,7 @@ constexpr uint32_t kGpioCount = 210U;
 constexpr uint32_t kHallGpio = 66U; // ROHM bu52053nvx Hall sensor
 constexpr uint32_t kTlmmSummaryIntid = 32U + 0xd0U; // GIC INTID 240
 constexpr uint32_t kSpmiPeriphIntid  = 32U + 0x1e1U; // PDC pin 1 -> SPI 481 -> GIC INTID 513
+constexpr uint32_t kBcastPhysIntid = 32U + 8U;
 constexpr uint32_t kBcastVirtIntid   = 32U + 6U;     // CNTBase0 virtual timer -> GIC INTID 38
 
 constexpr uint32_t kRegIo         = 0x04U;
@@ -96,7 +117,29 @@ constexpr uint32_t kIntrTargetApps = 3U << 5; // APSS summary
 
 constexpr IOOptionBits kWakeEventSource = 0x1U; // kIOPMWakeEventSource
 
-constexpr uint32_t kWakeSpis[] = { kTlmmSummaryIntid, kSpmiPeriphIntid, kBcastVirtIntid };
+constexpr uint32_t kIpccIntid = 32u + 229u;
+constexpr uint32_t kWakeSpis[] = { kTlmmSummaryIntid, kSpmiPeriphIntid, kBcastVirtIntid, kBcastPhysIntid, kIpccIntid };
+OSSharedPtr<IOMemoryMap> gIpccMap, gSmemMap;
+volatile uint32_t *gIpcc;
+bool gPrepared, gParked, gRtcArmed, gClientsReady, gRtcAvailable;
+uint32_t gDoorbells, gAlarmTicks, gAborted, gDiskFailures;
+
+void drainDoorbells() {
+    if (!gIpcc) return;
+    for (unsigned i = 0; i < 64; ++i) {
+        uint32_t id = gIpcc[0x10/4];
+        if (id == UINT32_MAX) break;
+        gIpcc[0x1c/4] = id;
+        __asm__ volatile("dsb sy" ::: "memory");
+        ++gDoorbells;
+    }
+}
+
+OSSharedPtr<IOMemoryMap> sleepMap(uint64_t pa, size_t bytes, bool input) {
+    OSSharedPtr<IOMemoryDescriptor> d(IOMemoryDescriptor::withPhysicalAddress(
+        pa, bytes, input ? kIODirectionIn : kIODirectionInOut), OSNoRetain);
+    return OSSharedPtr<IOMemoryMap>(d ? d->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr, OSNoRetain);
+}
 
 enum PadWakeSource : int32_t {
     kWakeNone = 0,
@@ -170,12 +213,25 @@ void sleepPrepare()
 {
     __atomic_store_n(&gWakeSource, kWakeNone, __ATOMIC_RELEASE);
     __atomic_store_n(&gChargerOnlineAtSleep, readChargerOnline() ? 1U : 0U, __ATOMIC_RELEASE);
-    if (&opd2404_wdt_sleep_prepare) {
-        opd2404_wdt_sleep_prepare();
+    gPrepared = gRtcArmed = gParked = false;
+    // Last possible point for storage. Earlier PM notifications can still
+    // generate filesystem traffic, so do not park during SystemWillSleep.
+    if (gClientsReady && __atomic_load_n(&opd2404_sleep_ready, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
+        (!&opd2404_gop_asleep || opd2404_gop_asleep()) &&
+        (!&opd2404_gpu_sleep_ready || opd2404_gpu_sleep_ready()) &&
+        &opd2404_ufs_sleep_park && opd2404_ufs_sleep_park()) {
+        gParked = true;
+        const int rc = opd2404_rpmh_program_sleep_wake(true);
+        __atomic_store_n(&gLastRpmhTcsCmds, rc, __ATOMIC_RELEASE);
+        gPrepared = rc > 0;
+        if (gPrepared) {
+            drainDoorbells();
+            opd2404_wdt_sleep_tick();
+            gRtcArmed = gRtcAvailable && opd2404_sleep_rtc_arm();
+        }
     }
-    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gLastRpmhTcsCmds, opd2404_rpmh_program_sleep_wake(true), __ATOMIC_RELEASE);
-    }
+    if (!gPrepared) ++gAborted;
     if (gTlmm) {
         const uint32_t curHall = readHallRaw();
         __atomic_store_n(&gHallRawAtSleep, curHall, __ATOMIC_RELEASE);
@@ -206,6 +262,7 @@ int sleepShouldWake(uint32_t intid)
 {
     // Accept the next wake interrupt instead of filtering it back to sleep.
     if (__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) return 1;
+    if (intid == kIpccIntid) { drainDoorbells(); return 0; }
     if (intid == kTlmmSummaryIntid && gTlmm) {
         const uint32_t curHall = readHallRaw();
         const uint32_t st = *tlmmReg(kHallGpio, kRegIntrStatus);
@@ -229,6 +286,13 @@ int sleepShouldWake(uint32_t intid)
             __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
             return 1;
         }
+        if (gRtcArmed && opd2404_sleep_rtc_fired()) {
+            ++gAlarmTicks;
+            opd2404_wdt_sleep_tick();
+            drainDoorbells();
+            gRtcArmed = opd2404_sleep_rtc_arm();
+            return gRtcArmed ? 0 : 1;
+        }
         /* 空 USB-C 口双角色（DRP）翻转引起的无负载误唤醒过滤 */
         const bool usbBusy = (&opd2404_usb_active != nullptr) && opd2404_usb_active();
         if (!chgNow && !usbBusy) {
@@ -236,7 +300,7 @@ int sleepShouldWake(uint32_t intid)
         }
         return 0;
     }
-    if (intid == kBcastVirtIntid) {
+    if (intid == kBcastVirtIntid || intid == kBcastPhysIntid) {
         if (&opd2404_bcast_sleep_disarm) opd2404_bcast_sleep_disarm();
         return 1;
     }
@@ -245,6 +309,16 @@ int sleepShouldWake(uint32_t intid)
 
 void sleepRestore()
 {
+    opd2404_wdt_restore_guard();
+    opd2404_sleep_rtc_disarm();
+    gRtcArmed = false;
+    if ((gParked && !opd2404_ufs_sleep_unpark()) ||
+        (&opd2404_ufs_sleep_ready && !opd2404_ufs_sleep_ready())) {
+        ++gDiskFailures;
+        __atomic_store_n(&opd2404_sleep_ready, 0, __ATOMIC_RELEASE);
+    }
+    gParked = false;
+    gPrepared = false;
     if (&opd2404_bcast_sleep_disarm) {
         opd2404_bcast_sleep_disarm();
     }
@@ -275,9 +349,7 @@ void sleepTick()
     if (&opd2404_wdt_sleep_tick) {
         opd2404_wdt_sleep_tick();
     }
-    if (&opd2404_rpmh_program_sleep_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&gLastRpmhTcsCmds, opd2404_rpmh_program_sleep_wake(true), __ATOMIC_RELEASE);
-    }
+    drainDoorbells();
 }
 
 const armcpu_sleep_board gBoard = {
@@ -287,7 +359,7 @@ const armcpu_sleep_board gBoard = {
     kWakeSpis,
     static_cast<uint32_t>(sizeof(kWakeSpis) / sizeof(kWakeSpis[0])),
     &sleepTick,
-    0U, // Watchdogs cleanly paused in prepare() and restored in restore() -> true zero-wakeup S2idle!
+    10U, // CNTV fallback if the RTC APID is unavailable or already owned.
 };
 
 IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t)
@@ -303,6 +375,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                 IOLog("OPD2404 sleep: torch off failed (%d)\n", torchRc);
             }
         }
+        gClientsReady = opd2404_glink_system_sleep(true);
         gDisplayWasAwake = !(&opd2404_gop_asleep && opd2404_gop_asleep());
         if (&opd2404_wifi_system_will_sleep) {
             const int status = opd2404_wifi_system_will_sleep();
@@ -316,12 +389,19 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (gDisplayWasAwake && &opd2404_display_sleep_request) {
             opd2404_display_sleep_request(true);
         }
+        if (&opd2404_gpu_system_sleep && !opd2404_gpu_system_sleep(true)) gClientsReady = false;
+        opd2404_sensors_system_sleep(true);
+        opd2404_pencil_system_sleep(true);
         break;
     case kIOMessageSystemWillNotSleep:
         __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
         if (&opd2404_wdt_sleep_resume) {
             opd2404_wdt_sleep_resume();
         }
+        opd2404_pencil_system_sleep(false);
+        opd2404_sensors_system_sleep(false);
+        (void)opd2404_glink_system_sleep(false);
+        if (&opd2404_gpu_system_sleep) (void)opd2404_gpu_system_sleep(false);
         if (&opd2404_cpu_idle_set_sleep_pause) {
             opd2404_cpu_idle_set_sleep_pause(false);
         }
@@ -349,6 +429,10 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (&opd2404_wdt_sleep_resume) {
             opd2404_wdt_sleep_resume();
         }
+        opd2404_pencil_system_sleep(false);
+        opd2404_sensors_system_sleep(false);
+        (void)opd2404_glink_system_sleep(false);
+        if (&opd2404_gpu_system_sleep) (void)opd2404_gpu_system_sleep(false);
         if (&opd2404_cpu_idle_set_sleep_pause) {
             opd2404_cpu_idle_set_sleep_pause(false);
         }
@@ -378,7 +462,9 @@ void initWorker(void *, wait_result_t)
 
     unsigned enabled = 1U;
     PE_parse_boot_argn("platform-sleep", &enabled, sizeof(enabled));
-    if (enabled == 0U) {
+    unsigned noSleep = 0;
+    PE_parse_boot_argn("opd2404-no-sleep", &noSleep, sizeof(noSleep));
+    if (enabled == 0U || noSleep) {
         __atomic_store_n(&gStage, -10, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
@@ -430,11 +516,26 @@ void initWorker(void *, wait_result_t)
         return;
     }
 
-    __atomic_store_n(&gStage, 2, __ATOMIC_RELEASE);
-
     if (&opd2404_rpmh_prepare_sleep_cx) {
         opd2404_rpmh_prepare_sleep_cx();
     }
+    gIpccMap = sleepMap(0x00406000, 0x1000, false);
+    gSmemMap = sleepMap(0x81d00000, 0x200000, true);
+    gIpcc = gIpccMap ? reinterpret_cast<volatile uint32_t *>(gIpccMap->getVirtualAddress()) : nullptr;
+    gRtcAvailable = opd2404_sleep_rtc_init();
+    if (&opd2404_ufs_sleep_ready) {
+        for (unsigned i = 0; i < 240 && !opd2404_ufs_sleep_ready(); ++i) IOSleep(250);
+    }
+    if (!gIpcc || !&armcpu_sleep_is_enabled || !armcpu_sleep_is_enabled() ||
+        !&opd2404_ufs_sleep_park || !&opd2404_ufs_sleep_unpark || !&opd2404_ufs_sleep_ready ||
+        !opd2404_ufs_sleep_ready() || !opd2404_rpmh_sleep_ready() ||
+        !&opd2404_rpmh_program_sleep_wake || !&opd2404_wdt_sleep_tick || !&opd2404_wdt_sleep_resume) {
+        __atomic_store_n(&gStage, -5, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    __atomic_store_n(&opd2404_sleep_ready, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStage, 2, __ATOMIC_RELEASE);
     // Note: 0x0b220000 (qcom,pineapple-pdc) is EL2/TZ stage-2 protected under Gunyah;
     // ABL/QTEE already enables PDC pin 1 (SPMI INTID 513) and TLMM wake-up paths.
 
@@ -529,7 +630,8 @@ extern "C" void opd2404_sleep_start(void)
 
 extern "C" int opd2404_sleep_trigger_timed(int seconds)
 {
-    if (__atomic_load_n(&gStage, __ATOMIC_ACQUIRE) != 2) return -19;
+    if (__atomic_load_n(&gStage, __ATOMIC_ACQUIRE) != 2 ||
+        !__atomic_load_n(&opd2404_sleep_ready, __ATOMIC_ACQUIRE)) return -19;
     if (seconds < 0 || seconds > 3600) return -22;
     if (seconds > 0 && &armcpu_sleep_set_wake_after) {
         armcpu_sleep_set_wake_after(static_cast<uint32_t>(seconds));
@@ -608,5 +710,30 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
         (&armcpu_deep_sleep_last_rc ? __atomic_load_n(&armcpu_deep_sleep_last_rc, __ATOMIC_RELAXED) : 0),
         aosdCnt, static_cast<unsigned long long>(aosdMs),
         cxsdCnt, static_cast<unsigned long long>(cxsdMs));
-    return n > 0 && static_cast<size_t>(n) < size ? static_cast<unsigned>(n) : 0;
+    if (n < 0 || static_cast<size_t>(n) >= size) return 0;
+    size_t used = n;
+    auto append = [&](int len) { if (len > 0) used += size_t(len) < size-used ? size_t(len) : size-used-1; };
+    append(snprintf(out+used, size-used, "  ready=%d veto=%u disk_fail=%u ipcc=%u rtc=%u\n",
+        __atomic_load_n(&opd2404_sleep_ready,__ATOMIC_ACQUIRE),gAborted,gDiskFailures,gDoorbells,gAlarmTicks));
+    if (gSmemMap) {
+        const struct { const char *name; uint16_t host, item; } parts[] = {
+            {"modem",1,605},{"wpss",13,605},{"adsp",2,606},{"cdsp",5,607},
+            {"slpi",3,608},{"gpu",0,609},{"display",0,610},{"apss",0,631}
+        };
+        auto *base = reinterpret_cast<volatile uint8_t *>(gSmemMap->getVirtualAddress());
+        uint64_t now;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+        for (const auto &p : parts) {
+            uint32_t at = 0, len = 0;
+            PadSmemStats st{};
+            if (!opd2404_smem_sleep_item(base,p.host,p.item,&at,&len) ||
+                at >= 0x200000 || len > 0x200000-at || !padSmemDecode(base+at,len,now,&st)) continue;
+            append(snprintf(out+used, size-used, "  smem %s cnt=%u acc_ms=%llu\n",
+                p.name, st.count, static_cast<unsigned long long>(st.ticks/19200)));
+        }
+    }
+    return static_cast<unsigned>(used);
 }
+
+extern "C" bool opd2404_sleep_can_wait() { return gPrepared; }
+extern "C" bool opd2404_sleep_can_collapse() { return gPrepared && gRtcArmed; }

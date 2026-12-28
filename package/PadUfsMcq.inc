@@ -114,10 +114,8 @@ static unsigned padMcqDrainCq (PadMcqHwQueue &hwq, bool fromIrq)
       }
       const uint64_t rawAddr = cqe->ucdBaseAddr;
       const uint8_t ocs = cqe->ocs;
-      cqe->ucdBaseAddr = 0;
-      if (!gPadMcq.coherentRings) {
-        cacheCivac (reinterpret_cast<const void *> (reinterpret_cast<uintptr_t> (cqe) & ~uintptr_t (63)), 64);
-      }
+      // CQHP is the consumption acknowledgement. A CPU writeback of the
+      // 64-byte line could clobber the other 32-byte, device-owned CQE.
       hwq.cqHead = (hwq.cqHead + 1U) & (kPadMcqDepth - 1U);
       ++drained;
       if (!rawAddr) continue;
@@ -158,6 +156,18 @@ static void padMcqPollAllCqs (void)
     (void) padMcqDrainCq (gPadMcq.q[i], false);
   }
   padUfsAsyncIrqFlushWake ();
+}
+
+static bool padMcqSleepIdle ()
+{
+  if (!padMcqActive ()) return true;
+  for (auto &q : gPadMcq.q) {
+    (void)padMcqDrainCq (q, false);
+    if (read32 (q.sqdBase, 0) != q.sqTail * 32U ||
+        read32 (q.sqdBase, 4) != q.sqTail * 32U ||
+        read32 (q.cqdBase, 4) != q.cqHead * 32U) return false;
+  }
+  return !__atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE);
 }
 
 extern "C" uint32_t padMcqPollSlot (unsigned slotIdx)

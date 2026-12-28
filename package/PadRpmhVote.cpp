@@ -10,6 +10,8 @@
 
 #include "PadPlatformLock.h"
 #include "PadRpmhVote.h"
+#include "PadRpmhSleepTcs.h"
+extern "C" bool opd2404_dpu_collapsed(void) __attribute__((weak_import));
 #include "QcomRpmh.h"
 
 namespace {
@@ -20,12 +22,14 @@ constexpr uint64_t kRscPhys    = 0x17a20000ull;
 constexpr size_t   kRscBytes   = 0x10000u;
 constexpr uint32_t kRscTcsOff  = 0xd00u;
 constexpr unsigned kOwnedTcs   = 2u;
-constexpr unsigned kMaxTracked = 16u;
+constexpr unsigned kMaxTracked = 32u;
+// PadRpmhVote.h belongs to the shared ABI. Reserve a private fifth client here.
+constexpr unsigned kAllClients = OPD2404_RPMH_CLIENT_COUNT + 1u;
 
 struct TrackedRes {
     uint32_t addr;
     uint8_t slave;
-    uint32_t votes[OPD2404_RPMH_CLIENT_COUNT];
+    uint32_t votes[kAllClients];
     uint32_t active; // bitmask of clients that have written this entry
     uint32_t lastAgg;
 };
@@ -115,7 +119,7 @@ static volatile uint32_t *ensureRsc() {
 static uint32_t mergeBcmLocked(const TrackedRes &r, uint32_t commitBit) {
     uint32_t sumX = 0, maxY = 0;
     bool anyValid = false;
-    for (unsigned c = 0; c < OPD2404_RPMH_CLIENT_COUNT; ++c) {
+    for (unsigned c = 0; c < kAllClients; ++c) {
         if (!(r.active & (1u << c))) continue;
         const uint32_t w = r.votes[c];
         if (!(w & (1u << 29))) continue;
@@ -134,7 +138,7 @@ static uint32_t mergeBcmLocked(const TrackedRes &r, uint32_t commitBit) {
 
 static uint32_t mergeArcLocked(const TrackedRes &r) {
     uint32_t best = 0;
-    for (unsigned c = 0; c < OPD2404_RPMH_CLIENT_COUNT; ++c) {
+    for (unsigned c = 0; c < kAllClients; ++c) {
         if ((r.active & (1u << c)) && r.votes[c] > best) best = r.votes[c];
     }
     return best;
@@ -143,7 +147,7 @@ static uint32_t mergeArcLocked(const TrackedRes &r) {
 } // namespace
 
 extern "C" uint32_t opd2404_rpmh_merge_write(unsigned client, uint32_t addr, uint32_t rawWord) {
-    if (client >= OPD2404_RPMH_CLIENT_COUNT || !addr) return rawWord;
+    if (client >= kAllClients || !addr) return rawWord;
     const uint8_t slave = static_cast<uint8_t>((addr >> 16) & 7u);
     if (slave != 3u && slave != 5u) return rawWord;
     // Skip ARC timer (.tmr) addresses (bit 2 set, e.g. 0x30084).
@@ -313,90 +317,86 @@ extern "C" void opd2404_rpmh_prepare_sleep_meta(void) {
     (void)ensureCmdDb();
 }
 
-static uint32_t gSleepCxAddr = 0;
-static uint32_t gSleepCxWakeIdx = 0;
-static uint32_t gSleepTcsProgrammed = 0;
+static PadSleepCatalog gSleepDb;
+static bool gSleepDbReady;
+static uint32_t gSleepTcsProgrammed;
 
-extern "C" void opd2404_rpmh_prepare_sleep_cx(void) {
-    (void)ensureRsc();
-    Opd2404RpmhInfo cx{};
-    if (opd2404_rpmh_lookup("cx.lvl", &cx) && cx.address) {
-        gSleepCxAddr = cx.address;
-        gSleepCxWakeIdx = opd2404_rpmh_arc_index(&cx, 256u);
-    }
+extern "C" bool opd2404_rpmh_gpu_vote(unsigned level) {
+    Opd2404RpmhInfo cx{}, mx{};
+    if (!opd2404_rpmh_lookup("cx.lvl", &cx) || !opd2404_rpmh_lookup("mx.lvl", &mx) ||
+        !cx.level_count || !mx.level_count) return false;
+    const uint32_t a[] = {cx.address, mx.address};
+    const uint32_t v[] = {opd2404_rpmh_arc_index(&cx, level), opd2404_rpmh_arc_index(&mx, level)};
+    return opd2404_rpmh_send(OPD2404_RPMH_CLIENT_COUNT, a, v, 2);
 }
 
+extern "C" void opd2404_rpmh_prepare_sleep_cx(void) {
+    if (!ensureRsc() || !ensureCmdDb() || !gTableLock ||
+        !padSleepCatalog(gCmdDbCopy, kCmdDbBytes, &gSleepDb)) return;
+    const char *names[] = {"xo.lvl","cx.lvl","mx.lvl","mmcx.lvl","ebi.lvl"};
+    for (unsigned i = PadCx; i < PadArcCount; ++i) {
+        Opd2404RpmhInfo info{};
+        if (i != PadMmcx && opd2404_rpmh_lookup(names[i], &info))
+            gSleepDb.arc[i].wake = opd2404_rpmh_arc_index(&info, 256u);
+    }
+    PadSleepPlan plan{};
+    __atomic_store_n(&gSleepDbReady, padSleepPlan(&gSleepDb, true, &plan), __ATOMIC_RELEASE);
+}
+
+extern "C" bool opd2404_rpmh_sleep_ready(void) {
+    return __atomic_load_n(&gSleepDbReady, __ATOMIC_ACQUIRE);
+}
+
+// Called only on the boot core with the other CPUs offline. No mappings,
+// allocations or sleeping locks here. Build the entire plan before publishing.
 extern "C" int opd2404_rpmh_program_sleep_wake(bool enable) {
-    // IRQ-safe programming of APSS RSC DRV2 SLEEP TCS (slot 3) and WAKE TCS (slot 5).
-    // Stock SM8650 FDT qcom,tcs-config: active=0..2, sleep=3..4, wake=5..6, fastpath=7.
-    volatile uint32_t *rsc = __atomic_load_n(&gRscVa, __ATOMIC_ACQUIRE);
-    if (!rsc) return -1;
-    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc, 0u));
-    const uint32_t sleepBase = kRscTcsOff + 3u * layout.tcs_stride;
-    const uint32_t wakeBase  = kRscTcsOff + 5u * layout.tcs_stride;
-
-    // Always clear enable/control before reprogramming.
-    wr32(rsc, sleepBase + layout.control, 0u);
-    wr32(rsc, sleepBase + layout.cmd_enable, 0u);
-    wr32(rsc, sleepBase + layout.wait_for_cmpl, 0u);
-    wr32(rsc, wakeBase + layout.control, 0u);
-    wr32(rsc, wakeBase + layout.cmd_enable, 0u);
-    wr32(rsc, wakeBase + layout.wait_for_cmpl, 0u);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    if (!enable) {
-        __atomic_store_n(&gSleepTcsProgrammed, 0u, __ATOMIC_RELEASE);
-        return 0;
+    if (!opd2404_rpmh_sleep_ready()) return -1;
+    auto *rsc = gRscVa;
+    const QcomRscLayout l = qcom_rsc_layout(rd32(rsc, 0u));
+    PadSleepPlan plan{};
+    if (enable) {
+        PadSleepCatalog c = gSleepDb;
+        auto update = [&](PadSleepVote &v) {
+            for (unsigned j = 0; j < gTrackedCount; ++j)
+                if (gTracked[j].addr == v.addr && gTracked[j].lastAgg > v.wake)
+                    v.wake = gTracked[j].lastAgg;
+        };
+        for (unsigned i = 0; i < c.count; ++i) update(c.bcm[i]);
+        for (auto &a : c.arc) update(a);
+        if (!padSleepPlan(&c, &opd2404_dpu_collapsed && opd2404_dpu_collapsed(), &plan)) return -2;
     }
-
-    constexpr uint32_t kMsgWriteSleep = 8u | (1u << 16);            // fire-and-forget write
-    constexpr uint32_t kMsgWriteWake  = 8u | (1u << 8) | (1u << 16); // response-required write
-
-    uint32_t addrs[16] = {};
-    uint32_t sleepVals[16] = {};
-    uint32_t wakeVals[16] = {};
-    unsigned count = 0;
-
-    bool haveCx = false;
-    const unsigned tracked = gTrackedCount < 15u ? gTrackedCount : 15u;
-    for (unsigned i = 0; i < tracked; ++i) {
-        const auto &r = gTracked[i];
-        if (!r.addr) continue;
-        if (r.addr == gSleepCxAddr) haveCx = true;
-        addrs[count] = r.addr;
-        sleepVals[count] = (r.slave == 3u) ? 0u : (1u << 30); // ARC=0 (off), BCM=0 bw + commit
-        wakeVals[count] = r.lastAgg;
-        ++count;
+    auto clear = [&]() {
+        for (unsigned i = 3; i <= 6; ++i) {
+            uint32_t base = kRscTcsOff + i*l.tcs_stride;
+            wr32(rsc, base + l.cmd_enable, 0);
+            wr32(rsc, base + l.control, 0);
+            wr32(rsc, base + l.wait_for_cmpl, 0);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        gSleepTcsProgrammed = 0;
+    };
+    clear();
+    if (!enable) return 0;
+    // Publish WAKE before SLEEP. No active TCS control/trigger writes.
+    for (unsigned i = 0; i < 4; ++i) {
+        bool wake = i < 2;
+        const auto &t = wake ? plan.wake[i] : plan.sleep[i-2];
+        uint32_t base = kRscTcsOff + (wake ? 5+i : 1+i)*l.tcs_stride;
+        for (unsigned j = 0; j < t.used; ++j) {
+            uint32_t off = base + j*l.cmd_stride;
+            wr32(rsc, off+l.cmd_msgid, wake ? 0x10108u : 0x10008u);
+            wr32(rsc, off+l.cmd_addr, t.cmd[j].addr);
+            wr32(rsc, off+l.cmd_data, t.cmd[j].data);
+        }
+        uint32_t mask = (1u << t.used) - 1;
+        wr32(rsc, base+l.wait_for_cmpl, wake ? mask : 0);
+        __asm__ volatile("dsb sy" ::: "memory");
+        wr32(rsc, base+l.cmd_enable, mask);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (rd32(rsc, base+l.cmd_enable) != mask) { clear(); return -3; }
+        gSleepTcsProgrammed += t.used;
     }
-    if (!haveCx && gSleepCxAddr && count < 16u) {
-        addrs[count] = gSleepCxAddr;
-        sleepVals[count] = 0u;
-        wakeVals[count] = gSleepCxWakeIdx;
-        ++count;
-    }
-
-    if (count == 0u) return 0;
-
-    for (unsigned i = 0; i < count; ++i) {
-        const uint32_t sc = sleepBase + i * layout.cmd_stride;
-        wr32(rsc, sc + layout.cmd_msgid, kMsgWriteSleep);
-        wr32(rsc, sc + layout.cmd_addr,  addrs[i]);
-        wr32(rsc, sc + layout.cmd_data,  sleepVals[i]);
-
-        const uint32_t wc = wakeBase + i * layout.cmd_stride;
-        wr32(rsc, wc + layout.cmd_msgid, kMsgWriteWake);
-        wr32(rsc, wc + layout.cmd_addr,  addrs[i]);
-        wr32(rsc, wc + layout.cmd_data,  wakeVals[i]);
-    }
-    const uint32_t mask = (count >= 32u) ? 0xffffffffu : ((1u << count) - 1u);
-    wr32(rsc, sleepBase + layout.wait_for_cmpl, 0u);
-    wr32(rsc, sleepBase + layout.cmd_enable, mask);
-    wr32(rsc, wakeBase + layout.wait_for_cmpl, mask);
-    wr32(rsc, wakeBase + layout.cmd_enable, mask);
-    __asm__ volatile("dsb sy" ::: "memory");
-
-    __atomic_store_n(&gSleepTcsProgrammed, count, __ATOMIC_RELEASE);
-    return static_cast<int>(count);
+    return (int)gSleepTcsProgrammed;
 }
 
 extern "C" unsigned opd2404_rpmh_report(char *buf, size_t size) {
@@ -425,8 +425,8 @@ extern "C" unsigned opd2404_rpmh_report(char *buf, size_t size) {
         for (unsigned i = 0; i < cnt; ++i) {
             const auto &r = snap[i];
             app(" [%#x=%#x:", r.addr, r.lastAgg);
-            static const char kTag[4] = {'D', 'C', 'I', 'P'};
-            for (unsigned c = 0; c < OPD2404_RPMH_CLIENT_COUNT; ++c) {
+            static const char kTag[kAllClients] = {'D', 'C', 'I', 'P', 'G'};
+            for (unsigned c = 0; c < kAllClients; ++c) {
                 if (r.active & (1u << c)) app("%c=%x,", kTag[c], r.votes[c]);
             }
             app("]");

@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "GeniI2c.h"
+#include "PadWcdUsbss.h"
 #include "PadDp.h"
 #include "PadDpuColor.h"
 #include "PadDpuPower.h"
@@ -378,6 +379,7 @@ struct DpState {
     // WCD939x I2C state & diagnostics
     GeniI2c wcdBus{};
     bool wcdReady = false;
+    bool pumpOwned = false, audioOwned = false;
     uint8_t wcdCurPage = 0xff;
     uint8_t wcdLastOri = 0;
     uint8_t wcdR403 = 0, wcdR404 = 0, wcdR407 = 0;
@@ -677,6 +679,7 @@ bool wcdUpdateBits(uint16_t reg, uint8_t mask, uint8_t val) {
 //   wcd_usbss_display_port_switch_update
 // wcdOri: 1 = normal (CC1 -> SBU1=AUX_P, SBU2=AUX_N), 2 = reverse (CC2 -> swapped)
 bool wcdSetDpAuxSwitch(uint8_t wcdOri) {
+    if (gDp.pumpOwned) return false;
     if (!wcdInitBus()) return false;
 
     // 1. wcd_usbss_update_reg_init (charge pump, bias, CLSH)
@@ -2384,6 +2387,7 @@ void dpBringUpLocked(bool enableTpg) {
 
     // 1. Switch WCD939x SBU1/SBU2 to DP AUX
     const uint8_t wcdOri = reverse ? 2u : 1u;
+    if (gDp.pumpOwned) { gDp.stage = -3; return; }
     if (!wcdSetDpAuxSwitch(wcdOri)) {
         IOLog("pad-dp: wcd939x switch warn ori=%u r403=%#x r404=%#x r407=%#x fail=%u\n",
               wcdOri, gDp.wcdR403, gDp.wcdR404, gDp.wcdR407, gDp.wcdFail);
@@ -3338,13 +3342,46 @@ bool opd2404_dp_set_sink_power(bool on) {
     return ok;
 }
 
+bool opd2404_wcd_pump_owned(void) {
+    return __atomic_load_n(&gDp.pumpOwned, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gDp.altHpd, __ATOMIC_ACQUIRE);
+}
+
+bool opd2404_wcd_route_dpdm(bool pump) {
+    if (!gDp.lock) return false;
+    IOLockLock(gDp.lock);
+    bool ok = !pump && !gDp.pumpOwned;
+    if (!ok && !gDp.audioOwned && (!pump || (!gDp.altHpd && !gDp.trained &&
+        !gDp.phyAuxReady && !gDp.wcdLastOri))) {
+        uint8_t enables = 0, select = 0;
+        if (wcdReadReg(0x0403, enables) && wcdReadReg(0x0404, select) &&
+            (!pump || !(enables & 0x67))) {
+            auto apply = [&](bool cp) {
+                PadWcdRoute r = routeDpdm(enables, select, cp);
+                uint8_t a = 0, b = 0;
+                return wcdUpdateBits(0x0403,0x18,0) &&
+                       wcdUpdateBits(0x0404,0x3c,r.select) &&
+                       wcdUpdateBits(0x0403,0x18,r.enable) &&
+                       wcdReadReg(0x0403,a) && wcdReadReg(0x0404,b) &&
+                       a == r.enable && b == r.select;
+            };
+            ok = apply(pump);
+            const bool released = ok ? !pump : apply(false);
+            __atomic_store_n(&gDp.pumpOwned, !released, __ATOMIC_RELEASE);
+        }
+    }
+    IOLockUnlock(gDp.lock);
+    return ok;
+}
+
 bool opd2404_wcd_usbss_set_audio(bool enable, bool reverse) {
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
     bool ok = false;
     // Never disturb an active DP AltMode SBU AUX connection
-    if (!enable || !gDp.altHpd) {
+    if (!gDp.pumpOwned && !gDp.altHpd && !gDp.wcdLastOri) {
         ok = wcdSetAudioAccessorySwitch(enable, reverse);
+        if (ok) gDp.audioOwned = enable;
     }
     IOLockUnlock(gDp.lock);
     return ok;

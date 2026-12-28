@@ -262,6 +262,12 @@ bool pollTelemetryLocked() {
     return true;
 }
 
+bool penPaused;
+bool armPenLocked() {
+    return cpsWriteLe16(kRegOcpTh, 500u) && cpsWriteLe16(kRegOvpTh, 12000u) &&
+           cpsWriteLe16(kRegUvpTh, 4000u) && cpsWriteLe16(kRegFod0Th, 400u) &&
+           cpsWriteLe16(kRegIntEn, 0x07ffu);
+}
 void pencilWorker(void *, wait_result_t) {
     IOSleep(3500);
     IOLockLock(gPen.lock);
@@ -289,6 +295,7 @@ void pencilWorker(void *, wait_result_t) {
         }
     }
     IOLockLock(gPen.lock);
+    while (penPaused) IOLockSleep(gPen.lock, &penPaused, THREAD_UNINT);
     gPen.hboostRc = hrc;
     gPen.stage = 3;
     // Enable load switch (wls_sw_en gpio10 HIGH) and wake CPS8601 MCU (wls_sleep gpio15 HIGH, per cps_update_fw).
@@ -300,17 +307,18 @@ void pencilWorker(void *, wait_result_t) {
     bool probed = false;
     for (unsigned attempt = 0; attempt < 8 && !probed; ++attempt) {
         IOLockLock(gPen.lock);
+        while (penPaused) IOLockSleep(gPen.lock, &penPaused, THREAD_UNINT);
         uint16_t id = 0, fw = 0;
         if (cpsReadLe16(kRegChipId, id) && id == 0x8601u) {
             gPen.chipId = id;
             if (cpsReadLe16(kRegFwVer, fw)) gPen.fwVer = fw;
             gPen.present = true;
             // Apply stock OPD2404 FDT safety thresholds
-            (void)cpsWriteLe16(kRegOcpTh, 500u);
-            (void)cpsWriteLe16(kRegOvpTh, 12000u);
-            (void)cpsWriteLe16(kRegUvpTh, 4000u);
-            (void)cpsWriteLe16(kRegFod0Th, 400u);
-            (void)cpsWriteLe16(kRegIntEn, 0x07ffu);
+            if (!armPenLocked()) {
+                gPen.present = false;
+                IOLockUnlock(gPen.lock);
+                continue;
+            }
             (void)pollTelemetryLocked();
             gPen.stage = 4;
             probed = true;
@@ -331,10 +339,13 @@ void pencilWorker(void *, wait_result_t) {
 
     unsigned idleTicks = 0;
     for (;;) {
-        IOSleep(1000);
         IOLockLock(gPen.lock);
+        uint64_t deadline;
+        clock_interval_to_deadline(gPen.penAttached ? 1000 : 4000, kMillisecondScale, &deadline);
+        if (!penPaused) IOLockSleepDeadline(gPen.lock, &penPaused, deadline, THREAD_UNINT);
+        while (penPaused) IOLockSleep(gPen.lock, &penPaused, THREAD_UNINT);
         gPen.intLine = getGpioIn(1);
-        const bool needPoll = gPen.penAttached || (gPen.intLine == 0u) || (++idleTicks >= 60u);
+        const bool needPoll = gPen.penAttached || (gPen.intLine == 0u) || (++idleTicks >= 15u);
         if (needPoll) {
             idleTicks = 0;
             (void)pollTelemetryLocked();
@@ -344,6 +355,30 @@ void pencilWorker(void *, wait_result_t) {
 }
 
 } // namespace
+
+extern "C" void opd2404_pencil_system_sleep(bool pause) {
+    if (!gPen.lock) return;
+    IOLockLock(gPen.lock);
+    if (penPaused != pause && gPen.stage >= 3) {
+        if (pause) {
+            setGpioOut(2, false);
+            setGpioOut(0, false);
+        } else {
+            setGpioOut(0, true);
+            setGpioOut(2, true);
+            IOSleep(150);
+            if (gPen.present && !armPenLocked()) {
+                setGpioOut(2, false);
+                setGpioOut(0, false);
+                gPen.stage = -5;
+                gPen.present = false;
+            }
+        }
+    }
+    penPaused = pause;
+    IOLockWakeup(gPen.lock, &penPaused, false);
+    IOLockUnlock(gPen.lock);
+}
 
 extern "C" void opd2404_pencil_start(void) {
     unsigned enable = 1u;

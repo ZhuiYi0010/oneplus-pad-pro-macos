@@ -299,8 +299,15 @@ extern "C" uint64_t opd2404_display_last_input_abs(void)
 
 // The GPU worker reads this ticket before it samples both rings under its
 // scheduler lock. A canceled or rearmed swap cannot inherit that sample.
+extern "C" void opd2404_cpufreq_activity(void) __attribute__((weak_import));
+static uint64_t padQuietSince;
+static uint32_t padQuietUbwc, padQuietLatched;
+static bool padQuietCompressed, padQuietMasked;
+
 extern "C" void opd2404_display_input_activity(uint32_t sourceMask)
 {
+    if (&opd2404_cpufreq_activity) opd2404_cpufreq_activity();
+    __atomic_store_n(&padQuietSince, 0ULL, __ATOMIC_RELEASE);
     const bool isHumanInput = (sourceMask & 0x3u) != 0u;
     if (isHumanInput) {
         const uint64_t now = mach_absolute_time();
@@ -444,6 +451,9 @@ static void padSuspendIrqs(bool suspend)
 static void padSetVblankLocked(bool on)
 {
     if (!padVblank.regs || padVblank.suspended || !opd2404_dpu_bus_live_fast()) { if (!on) padVblank.active = false; return; }
+    // The workloop supplies the union of pending flips, timed presents and
+    // vsync subscriptions. Never infer "unsubscribed" from lack of flips.
+    if (on) __atomic_store_n(&padQuietSince, 0ULL, __ATOMIC_RELEASE);
     if (padVblank.active == on) return;
     auto *regs = padVblank.regs;
     const uint32_t mask = regs[0x1010 / 4];
@@ -455,6 +465,46 @@ static void padSetVblankLocked(bool on)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     padVblank.active = on;
+}
+
+extern "C" void opd2404_dpu_idle_bandwidth(bool idle);
+extern "C" void opd2404_dpu_idle_tick(void)
+{
+    if (!padVblank.lock) return;
+    const auto flags = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+    const uint32_t latched = __atomic_load_n(&opd2404_flip_stats[2], __ATOMIC_RELAXED);
+    const uint32_t compressed = __atomic_load_n(&opd2404_dpu_ubwc_flips, __ATOMIC_RELAXED);
+    if (latched != padQuietLatched) {
+        padQuietCompressed = compressed - padQuietUbwc == latched - padQuietLatched;
+        padQuietLatched = latched;
+        padQuietUbwc = compressed;
+        __atomic_store_n(&padQuietSince, 0ULL, __ATOMIC_RELEASE);
+    }
+    const bool quiet = !padVblank.active && !padVblank.fenceOwner && !padVblank.activeWait &&
+        !padVblank.suspended && !padVblank.wbDoneMask && !padExtIrq.active &&
+        __atomic_load_n(&opd2404_panel_active_hz, __ATOMIC_RELAXED) == 30 &&
+        padQuietCompressed && opd2404_dpu_bus_live_fast();
+    const uint64_t now = mach_absolute_time();
+    const uint64_t start = __atomic_load_n(&padQuietSince, __ATOMIC_ACQUIRE);
+    if (!quiet || !start) __atomic_store_n(&padQuietSince, quiet ? now : 0ULL, __ATOMIC_RELEASE);
+    uint64_t ns = 0;
+    if (quiet && start) absolutetime_to_nanoseconds(now - start, &ns);
+    // The normal unsubscribe path masks immediately. Reconcile any
+    // firmware/restored mask once after two quiet frames, preserving DP,
+    // writeback and underrun interrupts on the same MDSS summary SPI.
+    if (ns <= 66666666ULL) padQuietMasked = false;
+    else if (!padQuietMasked && padVblank.regs) {
+        auto *regs = padVblank.regs;
+        const uint32_t mask = regs[0x1010 / 4];
+        if (mask != UINT32_MAX && (mask & padLeftVblank)) {
+            regs[0x1010 / 4] = mask & ~padLeftVblank;
+            regs[0x1018 / 4] = padLeftVblank;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        padQuietMasked = true;
+    }
+    IOSimpleLockUnlockEnableInterrupt(padVblank.lock, flags);
+    opd2404_dpu_idle_bandwidth(ns > 66666666ULL);
 }
 
 static void padSetUnderrunIrqLocked(uint32_t bits, bool on)

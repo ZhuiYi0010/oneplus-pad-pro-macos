@@ -40,6 +40,14 @@ extern void opd2404_thermal_sample(void) __attribute__((weak_import));
 extern unsigned armcpu_pad_sgi_probe(char *out, unsigned size) __attribute__((weak_import));
 }
 
+extern "C" void opd2404_dpu_idle_tick(void) __attribute__((weak_import));
+static uint32_t gCpuPollArmed, gCpuDemand;
+extern "C" void opd2404_cpufreq_activity(void) {
+    if (!__atomic_exchange_n(&gCpuDemand, 1u, __ATOMIC_SEQ_CST) &&
+        __atomic_load_n(&gCpuPollArmed, __ATOMIC_SEQ_CST))
+        thread_wakeup(event_t(&gCpuPollArmed));
+}
+
 namespace {
 constexpr unsigned kDomains = 4;
 constexpr unsigned kCpus = 8;
@@ -484,6 +492,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t busyNs[kDomains] = {};
     uint32_t changes[kDomains] = {};
     bool fastPoll = false;
+    unsigned floorTicks = 0;
     uint64_t thermNs = 0;
     uint64_t curRotPref = 0ULL;
     uint64_t curRotMig = 0ULL;
@@ -504,9 +513,20 @@ void governorThread(void *, wait_result_t) {
 
     for (;;) {
         const bool dispAsleep = (&opd2404_gop_asleep != nullptr) && opd2404_gop_asleep();
-        // Keep awake idle polling at 16 ms (100 ms only during display sleep) so cold clicks
-        // on the fullscreen button / Mission Control never wait 48 ms before CPU frequency ramps.
-        IOSleep(fastPoll ? 8 : (dispAsleep ? 100 : 16));
+        const bool idle = !fastPoll && (dispAsleep || floorTicks >= 4);
+        bool demand = false;
+        if (idle) {
+            uint64_t deadline;
+            clock_interval_to_deadline(96, kMillisecondScale, &deadline);
+            __atomic_store_n(&gCpuPollArmed, 1u, __ATOMIC_SEQ_CST);
+            if (assert_wait_deadline(event_t(&gCpuPollArmed), THREAD_UNINT, deadline) == THREAD_WAITING) {
+                if (__atomic_load_n(&gCpuDemand, __ATOMIC_SEQ_CST)) clear_wait(current_thread(), THREAD_AWAKENED);
+                else thread_block(THREAD_CONTINUE_NULL);
+            }
+            __atomic_store_n(&gCpuPollArmed, 0u, __ATOMIC_SEQ_CST);
+        } else IOSleep(fastPoll ? 8 : 16);
+        demand = __atomic_exchange_n(&gCpuDemand, 0u, __ATOMIC_SEQ_CST);
+        if (&opd2404_dpu_idle_tick && !dispAsleep) opd2404_dpu_idle_tick();
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -614,7 +634,7 @@ void governorThread(void *, wait_result_t) {
                 subWinCount = 0;
             }
         }
-        const bool framing = t < frameEnd;
+        const bool framing = demand || t < frameEnd;
         const bool activeGaming = t < gameEnd;
         __atomic_store_n(&gObsActiveGaming, activeGaming ? 1u : 0u, __ATOMIC_RELAXED);
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
@@ -1291,7 +1311,11 @@ void governorThread(void *, wait_result_t) {
             }
         }
 
-        if (&opd2404_cpu_idle_nudge_wfi_cores) {
+        bool floor = !fastPoll && !demand;
+        for (unsigned d = 0; d < kDomains; ++d)
+            if (!ready[d] || cur[d] || gCurBusyPm[d] >= 120u) floor = false;
+        floorTicks = floor ? (floorTicks < 4 ? floorTicks + 1 : 4) : 0;
+        if (!floor && &opd2404_cpu_idle_nudge_wfi_cores) {
             opd2404_cpu_idle_nudge_wfi_cores();
         }
 
