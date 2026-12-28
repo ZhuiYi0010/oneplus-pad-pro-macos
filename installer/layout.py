@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """按 LUN 0 实际容量校验和规划 4 KiB GPT。"""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 import struct
-import tomllib
 from uuid import UUID, uuid4, uuid5
 from zlib import crc32
 
+from . import _toml as tomllib
 from .boot_guard import PART_TYPE
 
 with (Path(__file__).resolve().parents[1] / "board.toml").open("rb") as stream:

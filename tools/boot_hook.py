@@ -2,6 +2,8 @@
 # 移植自 yzddmr6/onepluspad-2pro-macos @ f28ed30f854dd3304d0c65c71bffe3bf76ce8f70
 """OPD2404 / OPD2403 Android GKI v4 启动镜像挂接和恢复。"""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import hmac
@@ -10,11 +12,15 @@ import os
 from pathlib import Path
 import stat
 import struct
+import sys
 import tempfile
-import tomllib
 import zlib
 
 REPO = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(REPO))
+from installer import _toml as tomllib
+
 DEFAULT_BOARD = REPO / 'board.toml'
 MAX_BYTES = 256 << 20
 PAGE = 4096

@@ -2,6 +2,8 @@
 # Copyright (c) 2026, UniXNU contributors. All rights reserved.
 """按需读取本地或远端 IPSW。基于 UniXNU/scripts/unixnu/ipsw.py 改编。"""
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -23,12 +25,12 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 
+from . import _toml as tomllib
 from .state import file_sha256, save_json
 
 ROOT = Path(__file__).resolve().parents[1]

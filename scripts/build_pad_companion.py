@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """在 Linux 交叉编译、签名并暂存状态栏启动切换工具及内置 macOS 在线升级脚本。"""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import io
@@ -31,6 +33,7 @@ _UPDATE_BUNDLE_FILES = (
     "board.toml",
     "pins/upstream-sources.lock.toml",
     "installer/__init__.py",
+    "installer/_toml.py",
     "installer/apple_inputs.py",
     "installer/assemble.py",
     "installer/baseline.py",
@@ -57,6 +60,7 @@ _UPDATE_BUNDLE_FILES = (
     "scripts/stage_pad_dualmode.py",
     "tools/__init__.py",
     "tools/apple_aea.py",
+    "tools/boot_hook.py",
     "tools/build_installer_img.py",
 )
 
@@ -150,7 +154,7 @@ def main():
     report = dict(built=True, target="macos27", binary=BINARY, source=SRC.relative_to(build.ROOT).as_posix(),
                   **info, files=files)
     manifest = json.dumps(report, indent=2) + "\n"
-    (out / "cdhashes.txt").write_text(info["cdhash"] + "\n", encoding="ascii", newline="\n")
+    (out / "cdhashes.txt").write_bytes((info["cdhash"] + "\n").encode("ascii"))
     (out / "manifest.json").write_text(manifest, encoding="utf-8")
     # 发布工具沿用各板级组件统一的 report.json 入口。
     (out / "report.json").write_text(manifest, encoding="utf-8")

@@ -617,9 +617,9 @@ static inline bool padGhPythonUsable(const char *path, const char *runtime)
         }
     }
     const char *args[] = {path, "-I", "-S", "-B", "-c",
-        "import sys, ssl, tomllib, zlib, hashlib, ctypes, zipfile\n"
+        "import sys, ssl, zlib, hashlib, ctypes, zipfile\n"
         "if sys.version_info >= (3, 14): from compression import zstd\n"
-        "if sys.version_info >= (3, 11) and ssl.create_default_context().get_ca_certs(): print('pad-python-ok')",
+        "if sys.version_info >= (3, 9) and ssl.create_default_context().get_ca_certs(): print('pad-python-ok')",
         NULL};
     return !padGhRun(args, runtime, output, sizeof(output), NULL, NULL) && !strcmp(output, "pad-python-ok\n");
 }
@@ -827,8 +827,7 @@ static inline PadGithubStatus PadGithubEnsurePythonEx(const char *proxy, const c
     return result;
 }
 
-/* The returned path has static storage. Never invoke the CLT launcher, even
- * for a --version probe. The updater imports tomllib and hashlib.file_digest. */
+/* 返回静态路径，跳过命令行工具启动桩。自包含更新器兼容 Python 3.9 及以上版本。 */
 static inline PadGithubStatus PadGithubEnsurePython(const char *proxy, const char **path,
                                                     PadGithubProgress progress, void *context)
 {

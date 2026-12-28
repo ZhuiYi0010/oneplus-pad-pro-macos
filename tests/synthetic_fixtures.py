@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """符合内核驱动与发布审计真实二进制协议的最小合成测试夹具。"""
 
+from __future__ import annotations
+
 from functools import cache
 import hashlib
 import json

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Run the pinned prelinker with OPD2404 kernel ABI and crypto settings."""
+
+from __future__ import annotations
+
 import json
 from pathlib import Path
 import runpy

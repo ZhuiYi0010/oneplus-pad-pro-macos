@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """从只读 macOS 系统模板初始化 OPD2404 的首次安装 Data 卷。"""
 
+from __future__ import annotations
+
 from contextlib import ExitStack
 import datetime
 import hashlib

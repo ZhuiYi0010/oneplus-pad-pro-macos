@@ -6,6 +6,8 @@
 # 本地变更包括代理、标准流、内存上限、原子发布及独立命令行。
 """读取 AEA1 元数据，使用 Apple 发布的 FCS 密钥验证并解密官方 IPSW 成员。"""
 
+from __future__ import annotations
+
 import argparse
 from contextlib import nullcontext
 from pathlib import Path

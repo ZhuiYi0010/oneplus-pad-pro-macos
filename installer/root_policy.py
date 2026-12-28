@@ -4,12 +4,16 @@
 Wire format: VerifiedRoot 974f043d, SourceRootPolicies.cpp and _stage_windows.
 The kernel still authenticates the policy independently at boot.
 """
+
+from __future__ import annotations
+
 import hashlib
 from pathlib import Path
 import struct
 from uuid import UUID
 
 from .layout import BOARD, CFG, SECTOR
+from .state import stream_sha256
 
 MIB = 1 << 20
 MAX_POLICY = 128 * MIB
@@ -135,7 +139,7 @@ def load(path, *, check_tables=True, kernel=None):
             _need(table.is_file() and not table.is_symlink() and table.stat().st_size == required[0],
                   f"{name} 根哈希表长度不符")
             with table.open("rb") as stream:
-                _need(hashlib.file_digest(stream, "sha256").digest() == required[1], f"{name} 根哈希表摘要不符")
+                _need(stream_sha256(stream).digest() == required[1], f"{name} 根哈希表摘要不符")
     return objects
 
 

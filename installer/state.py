@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """安装事务日志与不可覆盖的备份清单。"""
 
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 import hashlib
@@ -14,9 +16,17 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def stream_sha256(stream):
+    """分块计算文件或归档成员的摘要，兼容系统 Python 3.9。"""
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest
+
+
 def file_sha256(path):
     with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return stream_sha256(stream).hexdigest()
 
 
 def atomic_write(path, data, *, exclusive=False):

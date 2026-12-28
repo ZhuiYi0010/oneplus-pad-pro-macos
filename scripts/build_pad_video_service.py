@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build the OPD2404 VideoToolbox factory for sandboxed decoding on 26C62."""
+
+from __future__ import annotations
+
 if __package__:
     from .build_pad_audio_hal import ROOT, build_bundle
 else:

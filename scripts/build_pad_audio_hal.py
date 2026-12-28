@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Cross-compile and sign the OPD2404 CoreAudio HAL AudioServerPlugIn bundle on Linux."""
+
+from __future__ import annotations
+
 import hashlib
 import json
 import os

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """在 Linux 交叉编译、签名并暂存命令行手电筒控制工具（pad-torch）。"""
 
+from __future__ import annotations
+
 if __package__:
     from . import build_pad_boot_switch as build
 else:

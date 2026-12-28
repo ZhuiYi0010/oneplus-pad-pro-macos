@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Stage OPD2404 dual-mode cover + Apple native battery + real SoC + touch/trackpad boot image."""
+
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -11,7 +14,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import tomllib
 import uuid
 from xml.parsers.expat import ExpatError
 from pathlib import Path
@@ -22,6 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_pad_audio_hal as audio
 import build_pad_video_service as video
+from installer import _toml as tomllib
 from installer import prebuilt
 
 LEGACY_COMPANION_APP = "Applications/PadCompanion.app"

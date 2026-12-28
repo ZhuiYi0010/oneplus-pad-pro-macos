@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """在 Linux 交叉编译、签名并校验 OPD2404 原生 Wi-Fi 用户态协同服务。"""
 
+from __future__ import annotations
+
 if __package__:
     from . import build_pad_boot_switch as build
 else:

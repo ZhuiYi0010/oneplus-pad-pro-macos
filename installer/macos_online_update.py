@@ -23,12 +23,12 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 from types import SimpleNamespace
 import urllib.error
 import urllib.request
 import zlib
 
+from . import _toml as tomllib
 from . import apple_inputs, assemble, device_firmware, prebuilt, root_policy
 from .layout import BOARD
 from .state import file_sha256, work_lock

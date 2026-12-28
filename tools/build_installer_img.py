@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """为 OPD2404 生成带 newc 覆盖层的 Android v2 / v4 临时启动镜像。"""
 
+from __future__ import annotations
+
 import argparse
 import gzip
 import hashlib
 from pathlib import Path, PurePosixPath
 import stat
 import struct
-import tomllib
+import sys
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+from installer import _toml as tomllib
+
 PAGE = 4096
 HEADER = 1580
 HEADER_V2 = 1660
@@ -25,7 +31,7 @@ SUMS = "PREBUILT-SHA256SUMS"
 UPSTREAM_LOCK = "pins/upstream-sources.lock.toml"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
-    "installer": ("__init__", "apple_inputs", "assemble", "baseline", "boot_guard", "boot_slot", "device_firmware",
+    "installer": ("__init__", "_toml", "apple_inputs", "assemble", "baseline", "boot_guard", "boot_slot", "device_firmware",
                   "executor", "f2fs_shrink", "host", "layout", "macos_online_update", "macos_seed", "maintenance",
                   "nvram_store", "prebuilt", "root_policy", "state",
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),

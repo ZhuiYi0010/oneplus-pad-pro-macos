@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """在 Linux 交叉编译、签名并暂存 OPD2404 双层屏幕软键盘（pad-osk + PadTouchKeyboard.app）。"""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json

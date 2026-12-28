@@ -2,6 +2,8 @@
 # 移植自 yzddmr6/onepluspad-2pro-macos @ f28ed30f854dd3304d0c65c71bffe3bf76ce8f70
 """与 boot/guard/boot_guard.h 共用的双槽启动计数格式。"""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, replace
 import struct
 import zlib

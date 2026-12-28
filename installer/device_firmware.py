@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """在平板内存中以只读方式从本机原厂分区提取 Linux 安装器与 macOS 运行时固件。"""
 
+from __future__ import annotations
+
 import argparse
 from contextlib import contextmanager, suppress
 import hashlib

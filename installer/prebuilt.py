@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """可复现的板级预构建包、发布清单与本地合规检查。"""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -10,7 +12,6 @@ import http.client
 import json
 import os
 import plistlib
-import tomllib
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
@@ -26,8 +27,9 @@ import urllib.parse
 import urllib.request
 from xml.parsers.expat import ExpatError
 
+from . import _toml as tomllib
 from . import root_policy
-from .state import atomic_write, file_sha256
+from .state import atomic_write, file_sha256, stream_sha256
 
 MANIFEST_FORMAT = 1
 MANIFEST_NAME = "prebuilt-manifest.json"
@@ -940,8 +942,8 @@ def pack_release(stage_dirs, output_dir, *, version=None, components=None, insta
             shutil.copyfile(installer_img, path)
             sums[path.name] = file_sha256(path)
             manifest["installer"] = dict(filename=path.name, size=path.stat().st_size, sha256=sums[path.name])
-        (folder / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                                            encoding="utf-8", newline="\n")
+        payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+        (folder / MANIFEST_NAME).write_bytes(payload.encode("utf-8"))
         sums[MANIFEST_NAME] = file_sha256(folder / MANIFEST_NAME)
         if any(path.name not in sums for path in output.glob("*.tar.zst")) or (
                 installer_img is None and (output / INSTALLER_NAME).exists()):
@@ -1041,7 +1043,7 @@ def verify_release_dir(release_dir, *, audit=True):
                         if not table or not expected or table.size != expected[0]:
                             raise ComplianceError(f"{name} 根哈希表缺失、冗余或长度错误")
                         with archive.extractfile(table) as stream:
-                            if hashlib.file_digest(stream, "sha256").digest() != expected[1]:
+                            if stream_sha256(stream).digest() != expected[1]:
                                 raise ComplianceError(f"{name} 根哈希表摘要错误")
             elif kind == "userland":
                 with _audited(archive_file, kind) as (archive, members), tempfile.TemporaryDirectory() as tmp:

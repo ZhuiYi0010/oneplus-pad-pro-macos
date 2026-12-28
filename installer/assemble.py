@@ -2,6 +2,8 @@
 # Copyright (c) 2026, UniXNU contributors. All rights reserved.
 """板级安装和升级计划。镜像逐个写入，升级不打开根分区或数据卷。"""
 
+from __future__ import annotations
+
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 import base64
@@ -16,10 +18,10 @@ import struct
 import subprocess
 import sys
 import tempfile
-import tomllib
 import uuid
 import zlib
 
+from . import _toml as tomllib
 from . import device_firmware, macos_seed, maintenance, root_policy
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
                            decode_kernelcache, unwrap_im4p)
@@ -236,7 +238,7 @@ def build_boot_fat_tree(stage_dir, *, kernel_path, adt_path, addon_path, trustca
         for suffix, source in (("", kernel_path), (".adt", adt_path), (".gpuaddon", addon_path),
                                (".trustcache", trustcache_path), (".vroot", vroot_path)):
             shutil.copyfile(source, payload / ("kernel.macho" + suffix))
-        (current / "unixnu.toml").write_text(unixnu_toml_text, encoding="utf-8", newline="\n")
+        (current / "unixnu.toml").write_bytes(unixnu_toml_text.encode("utf-8"))
         pairs = [(current, efi / "UniXNU")]
         if maintenance_dir is not None:
             maint_src = Path(maintenance_dir)

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """在 Linux 交叉编译、签名并核验 OPD2404 的启动切换工具。"""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
