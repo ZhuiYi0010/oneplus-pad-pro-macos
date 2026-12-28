@@ -21,6 +21,7 @@ extern "C" volatile uint64_t opd2404_ufs_pipe_cmds = 0;
 extern "C" volatile uint64_t opd2404_ufs_async_ops = 0;
 extern "C" volatile uint64_t opd2404_ufs_async_errs = 0;
 extern "C" volatile uint64_t opd2404_ufs_async_rescues = 0;
+extern "C" volatile uint64_t opd2404_ufs_unit_attentions = 0;   // commands sent again after UNIT ATTENTION (PadUfsRetry.h)
 extern "C" volatile uint64_t opd2404_ufs_fua_ops = 0;
 extern "C" volatile uint64_t opd2404_ufs_unmap_ops = 0;
 extern "C" volatile uint64_t opd2404_ufs_unmap_extents = 0;
@@ -492,6 +493,9 @@ struct PadUfsWbState {
   uint8_t lifetimeEst;        // 1..10 normal, >=11 exhausted
   uint8_t flushStatus;        // 0=idle, 1=in progress, 2=stopped, 3=completed
   uint8_t lastQresp;
+  bool iccKnown;
+  uint32_t iccLevel;          // bActiveICCLevel as the boot firmware left it
+  uint32_t restores;
   uint32_t extFeatures;
   uint32_t allocUnits;
   uint32_t curBufUnits;
@@ -501,6 +505,7 @@ struct PadUfsWbState {
   uint64_t pollTicks;
 };
 static PadUfsWbState gPadWb = {};
+static volatile bool gPadWbRestore = false;   // the device was reset (PadUfsRecover.inc)
 
 static void padUfsWbSampleLive (void)
 {
@@ -525,6 +530,16 @@ static void padUfsWbFlusherThread (void *, wait_result_t)
     IOSleep (5000);
     if (!gHost.ready || gHost.poisoned || gHostPanic || !gPadWb.enabled) continue;
     ++gPadWb.pollTicks;
+    if (__atomic_exchange_n (&gPadWbRestore, false, __ATOMIC_ACQ_REL)) {
+      // As ufshcd_probe_hba does after a reset: ufshcd_set_active_icc_lvl, ufshcd_wb_toggle, ufshcd_wb_toggle_buf_flush_during_h8.
+      uint32_t v = 0, icc = gPadWb.iccLevel;
+      if (gPadWb.iccKnown && padUfsQuery (0x01, 0x03, 0x03, 0, 0, &v, nullptr, 0, nullptr) == kIOReturnSuccess && v != icc)
+        (void) padUfsQuery (0x81, 0x04, 0x03, 0, 0, &icc, nullptr, 0, nullptr);
+      (void) padUfsQuery (0x81, 0x06, 0x0e, 0, 0, &v, nullptr, 0, nullptr);
+      (void) padUfsQuery (0x81, 0x06, 0x10, 0, 0, &v, nullptr, 0, nullptr);
+      gPadWb.flushActive = false;
+      ++gPadWb.restores;
+    }
     padUfsWbSampleLive ();
     if (gPadWb.lifetimeEst >= 0x0b) {
       uint32_t v = 0;
@@ -607,6 +622,7 @@ static void padUfsWbInit (void)
       gPadWb.auSizeMiB = static_cast<uint32_t> ((static_cast<uint64_t> (segSize512) * auSegs) >> 11);
     }
   }
+  gPadWb.iccKnown = padUfsQuery (0x01, 0x03, 0x03, 0, 0, &gPadWb.iccLevel, nullptr, 0, nullptr) == kIOReturnSuccess;
   if (!gPadWb.supported) return;
   padUfsWbSampleLive ();
   if (!wbArg || gPadWb.lifetimeEst >= 0x0b || (!gPadWb.allocUnits && !gPadWb.curBufUnits)) return;
@@ -637,7 +653,7 @@ extern "C" unsigned opd2404_ufs_wb_report (char *out, size_t size)
                     "OPD2404 UFS WriteBooster: supported=%u enabled=%u type=%u(%s) preserve=%u "
                     "ext_feat=%08x alloc=%u(%lluMiB) cur=%u(%lluMiB) au=%uMiB "
                     "avail=%u0%% life=%u flush_st=%u flush_en=%u flushes=%llu/%llu polls=%llu "
-                    "lun0_prov=%u qresp=%02x\n",
+                    "lun0_prov=%u qresp=%02x icc=%x restores=%u\n",
                     gPadWb.supported ? 1U : 0U, gPadWb.enabled ? 1U : 0U,
                     gPadWb.wbType, gPadWb.wbType == 1 ? "shared" : "lu",
                     gPadWb.preserveUserSpace, gPadWb.extFeatures,
@@ -648,7 +664,7 @@ extern "C" unsigned opd2404_ufs_wb_report (char *out, size_t size)
                     static_cast<unsigned long long> (gPadWb.flushStarts),
                     static_cast<unsigned long long> (gPadWb.flushStops),
                     static_cast<unsigned long long> (gPadWb.pollTicks),
-                    gPadWb.lun0ProvType, gPadWb.lastQresp);
+                    gPadWb.lun0ProvType, gPadWb.lastQresp, gPadWb.iccLevel, gPadWb.restores);
   return n > 0 ? static_cast<unsigned> (n < static_cast<int> (size) ? n : static_cast<int> (size - 1)) : 0;
 }
 
@@ -670,6 +686,7 @@ struct PadAsyncReq {
   uint8_t retries;
   bool write;
   bool fua;
+  uint8_t lost;               // forgotten by the controller in a reset (PadUfsRecover.inc): 1 send again, 2 the reset did not help
   PadSlotCrypto crypto;
   IOStorageCompletion completion;
 };
@@ -735,13 +752,21 @@ extern "C" void padUfsAsyncIrqFlushWake (void)
   }
 }
 
+static bool padUfsRecoverRequest (uint32_t reason, uint32_t generation);
+static uint32_t padUfsRecoverGeneration (void);
+
 static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
 {
   PadAsyncReq &req = gPadAsyncReqs[slotIdx];
   const UfsSlot slot = req.slot;
   IOReturn status = kIOReturnIOError;
   uint32_t scsi = 0xffff;
-  if (timedOut) {
+  const uint8_t lost = req.lost;
+  req.lost = 0;
+  if (lost == 1) {
+    status = kIOReturnNotReady;
+    scsi = PadUfsRetry::Lost;
+  } else if (timedOut || lost) {
     gHost.poisoned = true;
     gHost.ready = false;
     status = recordTransport (kIOReturnTimeout, 0x0fU);
@@ -755,6 +780,7 @@ static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
       status = hostResponseHeader (slot, 0x21, 0, tag);
       if (status == kIOReturnSuccess) {
         const uint8_t *rsp = slot.ucd + kRspOffset;
+        if (!padMcqActive ()) padUfsObserveResponse (gSlotOpcode[slotIdx], rsp);
         scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
         gRootDiagnostic.scsi = scsi;
         gRootDiagnostic.residual = loadBe32 (rsp + 12);
@@ -776,33 +802,35 @@ static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
         }
         if (status == kIOReturnSuccess) {
           status = (scsi == 0) ? kIOReturnSuccess : kIOReturnNotReady;
+          scsi = PadUfsRetry::withSense (scsi, rsp);
           gRootDiagnostic.result = static_cast<uint32_t> (status);
         }
       }
     }
-    // Retryable BUSY (0x08) or TASK SET FULL (0x28): re-issue on same slot using existing PRDs.
-    if (status == kIOReturnNotReady && (scsi == 0x08 || scsi == 0x28) && req.retries < kBusyRetries && !gHost.poisoned) {
-      __atomic_fetch_add (&gBusyRetries, 1, __ATOMIC_RELAXED);
-      const unsigned attempt = req.retries++;
-      IODelay (attempt < 4 ? 50U << attempt : 1000U);
-      *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) = 0x0fU;
-      __asm__ volatile ("dsb sy" ::: "memory");
-      if (!gListUncached) cacheCivac (slot.utrd, 32);
-      __atomic_store_n (&req.state, 1U, __ATOMIC_RELEASE);
-      uint8_t cdb[10] = { uint8_t (req.write ? 0x2a : 0x28), uint8_t (req.write && req.fua ? 0x08 : 0),
-                          uint8_t (req.lba >> 24), uint8_t (req.lba >> 16),
-                          uint8_t (req.lba >> 8), uint8_t (req.lba),
-                          0, uint8_t (req.blocks >> 8), uint8_t (req.blocks), 0 };
-      uint32_t retryScsi = 0;
-      const IOReturn reissue = hostScsiIssue (slot, 0, cdb, 10, req.write ? 1U : 2U, req.bytes,
-                                              req.write ? kPadWriteTimeoutUs : kPadReadTimeoutUs,
-                                              &req.deadline, &retryScsi, gPadSlotPrds[slotIdx],
-                                              req.prdCount, kUfsExternalCache);
-      if (reissue == kIOReturnSuccess) {
-        return; // Back in flight; keep slot & gPadAsyncInFlight
-      }
-      status = reissue;
+  }
+  // Retryable BUSY, TASK SET FULL, UNIT ATTENTION or lost in a reset: re-issue on same slot using existing PRDs.
+  if (status == kIOReturnNotReady && PadUfsRetry::again (scsi) && req.retries < kBusyRetries && !gHost.poisoned) {
+    if (PadUfsRetry::attention (scsi)) __atomic_fetch_add (&opd2404_ufs_unit_attentions, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&gBusyRetries, 1, __ATOMIC_RELAXED);
+    const unsigned attempt = req.retries++;
+    if (const unsigned us = PadUfsRetry::pauseUs (scsi, attempt)) IODelay (us);
+    *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) = 0x0fU;
+    __asm__ volatile ("dsb sy" ::: "memory");
+    if (!gListUncached) cacheCivac (slot.utrd, 32);
+    __atomic_store_n (&req.state, 1U, __ATOMIC_RELEASE);
+    uint8_t cdb[10] = { uint8_t (req.write ? 0x2a : 0x28), uint8_t (req.write && req.fua ? 0x08 : 0),
+                        uint8_t (req.lba >> 24), uint8_t (req.lba >> 16),
+                        uint8_t (req.lba >> 8), uint8_t (req.lba),
+                        0, uint8_t (req.blocks >> 8), uint8_t (req.blocks), 0 };
+    uint32_t retryScsi = 0;
+    const IOReturn reissue = hostScsiIssue (slot, 0, cdb, 10, req.write ? 1U : 2U, req.bytes,
+                                            req.write ? kPadWriteTimeoutUs : kPadReadTimeoutUs,
+                                            &req.deadline, &retryScsi, gPadSlotPrds[slotIdx],
+                                            req.prdCount, kUfsExternalCache);
+    if (reissue == kIOReturnSuccess) {
+      return; // Back in flight; keep slot & gPadAsyncInFlight
     }
+    status = reissue;
   }
   if (!req.write && status == kIOReturnSuccess) {
     __asm__ volatile ("dsb ish" ::: "memory");
@@ -847,6 +875,7 @@ static void padUfsCompletionThread (void *, wait_result_t)
       if (padMcqActive ()) {
         padMcqPollAllCqs ();
       }
+      const uint32_t generation = padUfsRecoverGeneration ();
       const uint32_t out = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE);
       const uint32_t db = (!padMcqActive () && gHost.hc) ? read32 (gHost.hc, 0x58) : 0xffffffffU;
       const uint64_t now = mach_absolute_time ();
@@ -864,6 +893,7 @@ static void padUfsCompletionThread (void *, wait_result_t)
             padUfsAsyncFinishSlot (s, false);
           }
         } else if (req.deadline && now >= req.deadline) {
+          if (padUfsRecoverRequest (1U, generation)) continue;   // the reset hands the request back
           uint32_t expected = 1U;
           if (__atomic_compare_exchange_n (&req.state, &expected, 2U, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             __atomic_and_fetch (&gOutstanding, ~bit, __ATOMIC_RELEASE);
@@ -947,6 +977,7 @@ static bool padDataAsyncSubmit (IOMemoryDescriptor *buffer, uint64_t rel, uint32
   req.bytes = totalBytes;
   req.prdCount = prdCount;
   req.retries = 0;
+  req.lost = 0;
   req.write = write;
   req.fua = fua;
   if (crypto && crypto->enabled) {
@@ -1001,10 +1032,11 @@ extern "C" unsigned opd2404_ufs_report (char *out, size_t size)
   (void) native_ufs_dme_get (0x1560, 0, &txLanes);
   char stats[512] = {};
   native_ufs_stats_text (stats, sizeof (stats));
+  PadUfsRegsGate gate (kPadGateShared);
   uint64_t maxNs = 0;
   absolutetime_to_nanoseconds (__atomic_load_n (&native_ufs_store_max_ticks, __ATOMIC_RELAXED), &maxNs);
   uint32_t ufsCap = 0, ufsMcqCap = 0, ufsVer = 0, ufsCcap = 0, ufsCcap0 = 0, ufsMemCfg = 0;
-  if (gHost.hc) {
+  if (gHost.hc && gate.open) {
     ufsCap = read32 (gHost.hc, 0x00);
     ufsMcqCap = read32 (gHost.hc, 0x04);
     ufsVer = read32 (gHost.hc, 0x08);
@@ -1015,7 +1047,7 @@ extern "C" unsigned opd2404_ufs_report (char *out, size_t size)
   int n = snprintf (out, size,
                     "OPD2404 UFS: slots=%u(peak=%u,waits=%llu) list=%u zerocopy=%d coherent=%d(probed=%d) "
                     "mcq=%u(%s,q=%u) ice=%u(%s,st=%u) "
-                    "async=%d(ops=%llu,peak=%u,errs=%llu,resc=%llu) fua=%llu "
+                    "async=%d(ops=%llu,peak=%u,errs=%llu,resc=%llu) attn=%llu fua=%llu "
                     "unmap=%llu/%llu/%llu(err=%llu) wb=%u(av=%u0%%,life=%u) "
                     "pipe=%llu/%llu max_ms=%llu link=G%u/%u L%u/%u "
                     "cap=%08x mcq=%08x ver=%08x ccap=%08x/%08x mcfg=%08x\n  %s",
@@ -1032,6 +1064,7 @@ extern "C" unsigned opd2404_ufs_report (char *out, size_t size)
                     __atomic_load_n (&gPadAsyncPeak, __ATOMIC_RELAXED),
                     static_cast<unsigned long long> (__atomic_load_n (&opd2404_ufs_async_errs, __ATOMIC_RELAXED)),
                     static_cast<unsigned long long> (__atomic_load_n (&opd2404_ufs_async_rescues, __ATOMIC_RELAXED)),
+                    static_cast<unsigned long long> (__atomic_load_n (&opd2404_ufs_unit_attentions, __ATOMIC_RELAXED)),
                     static_cast<unsigned long long> (__atomic_load_n (&opd2404_ufs_fua_ops, __ATOMIC_RELAXED)),
                     static_cast<unsigned long long> (__atomic_load_n (&opd2404_ufs_unmap_ops, __ATOMIC_RELAXED)),
                     static_cast<unsigned long long> (__atomic_load_n (&opd2404_ufs_unmap_extents, __ATOMIC_RELAXED)),
@@ -1142,6 +1175,7 @@ IOReturn NativeUfsBlock::dataIo (IOMemoryDescriptor *buffer, UInt64 block, UInt6
   const IODirection direction = buffer->getDirection ();
   if (direction != kIODirectionIn && direction != kIODirectionOut) return kIOReturnBadArgument;
   const bool write = (direction == kIODirectionOut);
+  if (write && padUfsWriteRefused (0x2aU)) return kIOReturnIOError;
   const bool fua = write && attributes && ((attributes->options & kIOStorageOptionForceUnitAccess) != 0);
   PadSlotCrypto crypto = {};
   (void) padUfsIcePrepareFromAttrs (attributes, block, write, &crypto);
@@ -1240,6 +1274,7 @@ IOReturn NativeUfsBlock::bootIo (IOMemoryDescriptor *buffer, UInt64 block, UInt6
   const IODirection direction = buffer->getDirection ();
   if (direction != kIODirectionIn && direction != kIODirectionOut) return kIOReturnBadArgument;
   const bool write = (direction == kIODirectionOut);
+  if (write && padUfsWriteRefused (0x2aU)) return kIOReturnIOError;
 
   uint64_t done = 0;
   IOReturn status = kIOReturnSuccess;
@@ -1382,6 +1417,7 @@ extern "C" int opd2404_nvram_panic_write (const void *page4k)
   return opd2404_nvram_slot_write (3U, page4k, true);
 }
 
+static void padUfsRecoverInit (void);
 extern "C" bool native_ufs_pad_start_data (IOService *provider)
 {
   const bool legacy = !gPadNvramFirst && !gPadNvramLast && gStoreGeometry.first == gPadBootLast + 1;
@@ -1409,6 +1445,7 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
   padUfsWbInit ();
   padUfsIceInit ();
   padUfsAsyncInit ();
+  padUfsRecoverInit ();
 
   NativeUfsBlock *disk = OSTypeAlloc (NativeUfsBlock);
   if (!disk) return false;
@@ -1549,4 +1586,48 @@ extern "C" int native_ufs_pad_volume (const char *uuid, dev_t *device, char *pat
     }
   }
   return 0;
+}
+
+// ---- Deepest standby: the link is parked before the main supply goes (PadUfsHibern8.h) ------------------------------------------
+// Both functions run on the boot core with interrupts masked and every other core off (PadSleep.cpp), so no command can start meanwhile.
+#include "PadUfsHibern8.h"
+struct PadHibern8Port {
+  uint32_t read (uint32_t offset) { return read32 (gHost.hc, offset); }
+  void write (uint32_t offset, uint32_t value) { hostWrite (offset, value); }
+  void wait (uint32_t us) { IODelay (us); }
+};
+static PadHibern8Port gPadHibern8Port;
+[[clang::require_constant_initialization]] static PadHibern8::Link<PadHibern8Port> gPadHibern8 (gPadHibern8Port);
+
+extern "C" bool opd2404_ufs_park (void)
+{
+  if (!gHost.ready || gHost.poisoned || gHostPanic || !gHost.hc || gPadGateClosed) return false;
+  const uint32_t busy = __atomic_load_n (&gSlotsBusy, __ATOMIC_ACQUIRE) | (padMcqActive () ? __atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE) : 0U);
+  if (gPadHibern8.park (busy | __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE))) return true;
+  // A timed-out enter can also fail to roll back. Do not let I/O use an unknown link.
+  if (gPadHibern8.parked) {
+    gHost.poisoned = true;
+    gHost.ready = false;
+  }
+  return false;
+}
+
+extern "C" bool opd2404_ufs_unpark (void)
+{
+  if (!gPadHibern8.parked) return true;
+  if (gPadHibern8.wake ()) return true;
+  // No answer, or the controller forgot its queues: a command now could reach the wrong memory. Every access fails instead.
+  gHost.poisoned = true;
+  gHost.ready = false;
+  return false;
+}
+
+extern "C" unsigned opd2404_ufs_park_report (char *out, size_t size)
+{
+  if (!out || !size) return 0;
+  const auto &l = gPadHibern8;
+  const int n = snprintf (out, size, "  storage_link: parked=%u enters=%u(%u us) exits=%u(%u us, tries=%u) refused=%u enter_error=%d exit_error=%d code=%u is=%x hcs=%x ahit=%x\n",
+                          l.parked ? 1U : 0U, l.enters, l.enterUs, l.exits, l.exitUs, l.exitTries, l.refusals, static_cast<int> (l.enterError),
+                          static_cast<int> (l.exitError), l.lastCode, l.lastStatus, l.lastHost, l.savedAhit);
+  return n > 0 ? static_cast<unsigned> (n < static_cast<int> (size) ? n : static_cast<int> (size - 1)) : 0;
 }
