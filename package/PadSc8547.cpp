@@ -18,7 +18,6 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
-#include <kern/sched.h>
 #include <mach/mach_time.h>
 
 extern "C" {
@@ -490,7 +489,7 @@ extern "C" bool opd2404_sc8547_init(void)
     const bool ok = gSc.ready;
     if (ok && !gSc.workerStarted && gSc.present[0] && gSc.present[1]) {
         thread_t worker = THREAD_NULL;
-        if (kernel_thread_start_priority(phyWorker, nullptr, MAXPRI_KERNEL, &worker) == KERN_SUCCESS) {
+        if (kernel_thread_start(phyWorker, nullptr, &worker) == KERN_SUCCESS) {
             gSc.workerStarted = true;
             thread_deallocate(worker);
         }
