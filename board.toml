@@ -90,6 +90,8 @@ last_lba = 123786234
 lba_bytes = 4096
 
 [payload]
+# 只接收已用本机 26C62 镜像逐字节核对的条目。
+text_fixups = []
 tools = true
 volume = "UNIXNUPAD"
 size_mib = 256

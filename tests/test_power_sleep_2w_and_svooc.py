@@ -144,12 +144,32 @@ static void charge(void) {
     assert(padScAdc12(0xab,0xcd)==0xbcd);
     PadPumpAdc a=padScAdc(2400,1600,3200,60);
     assert(a.vbus==9000 && a.ibus==3000 && a.vbat==4000 && a.dieDeciC==300);
-    PadSvoocInputs p={true,true,true,true,false,50,250,4000,{a,a}};
+    PadSvoocInputs p={true,true,true,true,false,50,250,4000,{a,a},false};
     assert(padPumpPowerMw(p.leg)==54000 && padVoocCeiling(&p)==61);
     p.leg[0].vbus=p.leg[1].vbus=8150;
     PadSvoocState s;
     memset(&s,0,sizeof s);
-    assert(send(&s,&p,4) && send(&s,&p,5) && send(&s,&p,2) && send(&s,&p,12));
+    s.challenge = 0x1234;
+    assert(padVoocStep(&s,&p,0xa8,2) && s.reply==0x3002 && !s.allowed);
+    assert(send(&s,&p,5) && s.reply==0x2802 && send(&s,&p,2) && send(&s,&p,12));
+    assert(send(&s,&p,12) && send(&s,&p,0));
+    PadSvoocState bad=s;
+    for (int i=3;i>=0;i--) {
+        unsigned nibble=(0x2468>>(4*i))&15;
+        assert(send(&s,&p,nibble));
+        assert(send(&bad,&p,nibble^2)==(i!=0));
+    }
+    assert(s.checked && !bad.checked && send(&s,&p,13));
+    const unsigned rows[]={15,104,15,44,15,10};
+    for (int i=0;i<6;i++) {
+        assert(!s.curveSent && send(&s,&p,0) && s.reply==padVoocWire(rows[i],false));
+    }
+    assert(padVoocIdentified(&s) && send(&s,&p,4) && !s.allowed);
+    bad=s;
+    assert(!send(&bad,&p,2));
+    s.buckReady=true;
+    assert(send(&s,&p,4) && s.allowed && s.reply==0x7002 && s.predata==0x2002);
+    assert(padVoocStep(&s,&p,0x44,2) && s.reply==0x3801);
     assert(s.model==0x2c && send(&s,&p,1) && s.predata);
     assert(send(&s,&p,2) && s.phase==PadVoocRun && !s.code);
     for (unsigned j=0;j<100;j++) assert(send(&s,&p,3) && s.code==(j<17 ? 10+3*j : 61));
@@ -197,7 +217,7 @@ GLINK = r"""
 #include "PadWcdUsbss.h"
 #include <cassert>
 constexpr unsigned kUsbSet=0x33, kUsbPropIcl=5, kBatterySet=0x31, kBattPropFv=8;
-constexpr unsigned kBattPropPdConfig=25, kBattPropQcConfig=26, kHvIdle=0, kMillisecondScale=1;
+constexpr unsigned kBattPropPdConfig=25, kBattPropQcConfig=26, kBattPropChgEnable=24, kHvIdle=0, kMillisecondScale=1;
 struct SetCmd { uint32_t op,id,value; };
 struct Session {
     PadChargerState chg;
@@ -210,7 +230,8 @@ struct Session {
 unsigned generation=1, partner=1u<<19;
 int fastchgEnabled=1;
 extern int opd2404_charge_limit_pct __attribute__((weak));
-bool data, dp, live, available=true;
+bool data, dp, live, available=true, identified;
+bool opd2404_svooc_retry() {return true;}
 uint64_t now=200;
 uint64_t mach_absolute_time() {return now;}
 void clock_interval_to_deadline(unsigned t,unsigned,uint64_t *d) {*d=now+t;}
@@ -225,7 +246,8 @@ bool opd2404_svooc_stopped(bool) {return !live;}
 bool opd2404_svooc_available() {return available && !live;}
 bool opd2404_svooc_update(const PadSvoocInputs *in,PadChargerState *out) {
     live=in && in->dual && in->wall && in->fresh && in->limitOk;
-    if (live) {out->mode=PadModeSupervooc; out->pumpIbusMa=3000; out->adapterRatedWatts=67;}
+    if (out) out->voocIdentified = live && identified;
+    if (live && in->buckReady) {out->mode=PadModeSupervooc; out->pumpIbusMa=3000; out->adapterRatedWatts=67;}
     return live;
 }
 @CONTROL@
@@ -247,8 +269,16 @@ static PadBatteryReading wall() {
 static void request(Session &s, PadBatteryReading &r) {
     s.pollStart=100;
     assert(pumpControl(&s,r,false) && s.pumpAttempt && !live);
-    assert(s.cmdTail==2 && s.cmdQueue[0].value==4455000 && s.cmdQueue[1].value==0);
-    s.activeCmd=s.cmdQueue[1]; s.cmdHead=s.cmdTail;
+    assert(s.cmdTail==2 && s.cmdQueue[0].value==1000000 && s.cmdQueue[1].value==4455000);
+    s.activeCmd=s.cmdQueue[0]; s.cmdHead=s.cmdTail;
+    identified=false;
+    pumpAck(&s,true);
+    assert(pumpControl(&s,r,false) && live && !s.pumpIcl && s.cmdTail==2);
+    identified=true;
+    assert(pumpControl(&s,r,false) && live && s.pumpIcl && s.cmdTail==3);
+    assert(s.cmdQueue[2].id==kUsbPropIcl && s.cmdQueue[2].value==0);
+    live=false;
+    s.activeCmd=s.cmdQueue[2]; s.cmdHead=s.cmdTail;
     r.value[UsbLimit]=0;
     assert(pumpControl(&s,r,false) && !live);
 }
@@ -260,10 +290,38 @@ int main() {
         if (mode==4) r.value[Temperature]=4500;
         if (mode==5) r.valid &= ~(1u<<AdapterType);
         if (mode==6) r.value[AdapterType]=17;
-        if (mode==7) r.value[UsbVoltage]=9000000;
+        if (mode==7) r.value[Current]=-13500001;
         assert(!pumpControl(&s,r,mode==8) && !s.cmdTail && !live);
     }
-    for (int mode=0;mode<7;mode++) {
+    {
+        Session t{}; t.pollStart=100; auto wallPd=wall();
+        wallPd.value[AdapterType]=6; wallPd.value[AdapterSubtype]=2;
+        wallPd.value[UsbVoltage]=9000000; wallPd.value[UsbMax]=3000000;
+        assert(pumpControl(&t,wallPd,false) && t.cmdTail==2 && !t.pumpAttempt);
+        assert(t.cmdQueue[1].id==kBattPropPdConfig && t.cmdQueue[1].value==5000);
+        t.cmdHead=t.cmdTail; wallPd.value[UsbVoltage]=5000000;
+        assert(pumpControl(&t,wallPd,false) && t.cmdQueue[2].value==2000000);
+        t.activeCmd=t.cmdQueue[2]; pumpAck(&t,false);
+        assert(!t.pumpAttempt && !live);
+    }
+    {
+        Session t{}; auto r=wall();
+        t.pumpGeneration=generation;
+        for (unsigned retry=0;retry<3;++retry) {
+            t.chg.voocFault=PadVoocTimeout;
+            pumpStop(&t);
+            if (retry==2) { assert(!t.retryAt && t.pumpFailed); break; }
+            assert(t.retryAt==now+(1000u<<retry));
+            now=t.retryAt-1; t.pollStart=now-1;
+            assert(!pumpControl(&t,r,false) && t.pumpFailed);
+            ++now;
+            assert(pumpControl(&t,r,false) && t.pumpAttempt && !t.retryAt);
+            assert(t.chg.voocRetries==retry+1);
+            t.cmdHead=t.cmdTail;
+        }
+        now=200;
+    }
+    for (int mode=0;mode<8;mode++) {
         Session s{}; auto r=wall(); request(s,r);
         pumpAck(&s,mode!=0);
         if (mode==1) r.value[BatteryVoltageMax]=4456000;
@@ -272,16 +330,17 @@ int main() {
         if (mode==4) s.chg.cmdErr++;
         if (mode==5) r.value[Temperature]=4500;
         if (mode==6) r.value[UsbLimit]=500000;
+        if (mode==7) r.value[UsbCurrent]=3001;
         pumpControl(&s,r,false);
         assert(!live && s.pumpFailed && !s.pumpAttempt);
     }
     Session s{}; auto r=wall(); request(s,r); pumpAck(&s,true);
     assert(pumpControl(&s,r,false) && live && s.chg.mode==9 && s.chg.adapterRatedWatts==67);
     s.prepareSleep=true; r.value[UsbVoltage]=8300000;
-    assert(pumpControl(&s,r,false) && !live && !s.sleepSafe && s.cmdTail==2);
+    assert(pumpControl(&s,r,false) && !live && !s.sleepSafe && s.cmdTail==3);
     r.value[UsbVoltage]=5000000;
-    assert(pumpControl(&s,r,false) && !s.sleepSafe && s.cmdQueue[2].value==500000);
-    s.activeCmd=s.cmdQueue[2]; s.cmdHead=s.cmdTail; pumpAck(&s,true);
+    assert(pumpControl(&s,r,false) && !s.sleepSafe && s.cmdQueue[3].value==500000);
+    s.activeCmd=s.cmdQueue[3]; s.cmdHead=s.cmdTail; pumpAck(&s,true);
     assert(pumpControl(&s,r,false) && !s.sleepSafe);
     s.cmdHead=s.cmdTail; r.value[UsbLimit]=500000;
     assert(pumpControl(&s,r,false) && s.sleepSafe && !s.pumpIcl);
@@ -289,9 +348,19 @@ int main() {
     assert(pumpControl(&s,r,false) && live);
     assert(pumpControl(&s,r,true) && !live);
     r.value[UsbVoltage]=r.value[Online]=0;
-    s.activeCmd=s.cmdQueue[2]; s.cmdHead=s.cmdTail; pumpAck(&s,true);
+    s.activeCmd=s.cmdQueue[3]; s.cmdHead=s.cmdTail; pumpAck(&s,true);
     pumpControl(&s,r,false);
     assert(!s.recovering && !s.pumpIcl);
+    s={}; r=wall(); request(s,r); pumpAck(&s,true);
+    assert(pumpControl(&s,r,false) && live);
+    r.value[Capacity]=8000; r.value[ChargerEnabled]=1;
+    assert(pumpControl(&s,r,false) && !live && s.weSuspendedCharger);
+    assert(s.cmdQueue[3].id==kBattPropChgEnable && !s.cmdQueue[3].value);
+    s.cmdHead=s.cmdTail; r.value[Online]=r.value[UsbVoltage]=0;
+    assert(pumpControl(&s,r,true) && s.cmdQueue[4].value==500000);
+    s.activeCmd=s.cmdQueue[4];s.cmdHead=s.cmdTail;pumpAck(&s,true);
+    pumpControl(&s,r,true);
+    assert(!s.pumpIcl && !s.recovering);
     s={}; r=wall(); r.value[UsbLimit]=0; s.pollStart=100;
     assert(pumpControl(&s,r,false) && s.recovering && s.cmdQueue[0].value==500000);
 }
@@ -328,6 +397,13 @@ bool scWriteReg(unsigned i,uint8_t reg,uint8_t v) {
     regs[i][reg]=v;
     return true;
 }
+bool scReadWord(unsigned i,uint8_t reg,uint16_t &w) {
+    w=regs[i][reg]|(regs[i][reg+1]<<8);return i!=failedLeg;
+}
+bool scWriteWord(uint8_t reg,uint16_t w) {
+    return scWriteReg(0,reg,uint8_t(w)) && scWriteReg(0,reg+1,uint8_t(w>>8));
+}
+void phyInterruptEnable(bool) {}
 extern int opd2404_charge_limit_pct __attribute__((weak));
 #define OPTIONAL __attribute__((weak))
 OPTIONAL bool opd2404_usb_active();
@@ -357,7 +433,7 @@ bool tick(unsigned cmd) {
     return true;
 }
 int main() {
-    for (unsigned i=0;i<10;i++) {
+    for (unsigned i=0;i<13;i++) {
         failedLeg=2;
         now=0; data=false; gSc=Sim{}; memset(regs,0,sizeof regs);
         for (unsigned j=0;j<2;j++) {
@@ -367,12 +443,33 @@ int main() {
         gSc.input.soc=50; gSc.input.tempDeciC=250; gSc.input.cellMv=4000;
         gSc.gaugeUntil=900; gSc.workerStarted=true;
         assert(beginLocked() && !gSc.pumps && asserted && held && routed);
-        assert(tick(4) && tick(5) && tick(2) && tick(12) && tick(2) && !gSc.pumps);
+        if (i == 11) {
+            adc(0,0x15,2400); adc(1,0x15,2400); now+=25;
+            assert(!tick(4) && gSc.fault==PadVoocProtection && !gSc.pumps);
+            continue;
+        }
+        assert(tick(4) && tick(5) && tick(2) && tick(12) && tick(12));
+        for (unsigned j=0;j<5;j++) {
+            regs[0][0x2e]=0x80 | ((j==4 ? 2 : 0)<<1);
+            regs[0][0x2f]=2;
+            assert(serviceLocked());
+        }
+        assert(gSc.phy.checked && tick(13));
+        for (int j=0;j<6;j++) assert(tick(1));
+        assert(tick(4) && !gSc.phy.allowed && !gSc.pumps);
+        gSc.input.buckReady=true;
+        assert(tick(4) && gSc.phy.allowed && regs[0][0x31]==2 && regs[0][0x32]==0x20);
+        assert(tick(2) && !gSc.pumps);
         adc(0,0x15,2174); adc(1,0x15,2174);
         assert(tick(2) && gSc.pumps && regs[0][7]==0x84 && regs[1][7]==0x85);
         for (int n=0;n<20;n++) assert(tick(3));
         assert(gSc.phy.code==61);
         adc(0,0x13,1600); adc(1,0x13,1600); now+=205;
+        if (i == 10) {
+            assert(!tick(3) && gSc.fault==PadVoocProtection && !gSc.pumps);
+            continue;
+        }
+        regs[0][0x06]=4;
         assert(tick(3) && gSc.activePowerMw>48000 && gSc.feedAt>now);
         now+=45;
         switch (i) {
@@ -387,6 +484,7 @@ int main() {
             case 7: failedLeg=0; break;
             case 8: regs[0][0x0f]=0x40; break;
             case 9: adc(1,0x1f,170); assert(tick(0)); now+=101; break;
+            case 12: gSc.input.tempDeciC=400; assert(tick(3) && gSc.phy.code==30); now+=101; break;
         }
         assert(!tick(0) && !gSc.pumps && !gSc.session && !routed && !asserted && !held);
         assert(!(regs[1][7]&128) && gSc.giveBack);

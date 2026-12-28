@@ -10,7 +10,7 @@
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" bool qcom_dwc3_bring_up(void);
 extern "C" void qcom_dwc3_publish(void);
-extern "C" void qcom_dwc3_host_load(int);
+extern "C" void qcom_dwc3_host_load(int, bool);
 extern "C" void pad_usb_static_init(void) __asm__("__GLOBAL__sub_I_PadUsbDwc3.cpp");
 extern "C" volatile uint32_t native_usb_stats[54];
 
@@ -29,7 +29,10 @@ void worker(void *, wait_result_t) {
             thread_terminate(current_thread());
             return;
         }
-        qcom_dwc3_host_load(static_cast<int>(OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI")));
+        const OSReturn host = OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBXHCI");
+        const bool ready = host == kOSReturnSuccess || host == kOSKextReturnStartStopError;
+        qcom_dwc3_host_load(static_cast<int>(host), ready);
+        if (!ready) IOLog("OPD2404 USB xHCI load=%#x\n", static_cast<unsigned>(host));
         void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
         if (!handle) {
             native_usb_stats[0] = static_cast<uint32_t>(-10);

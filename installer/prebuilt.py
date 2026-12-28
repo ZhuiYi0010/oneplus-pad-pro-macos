@@ -700,6 +700,8 @@ _AUTH_BOOT_OPTIONS = {**_AKS_OPTIONS, "acm_fastsim": 1}
 def audit_kernel_args(value):
     if isinstance(value, dict):
         for key, entry in value.items():
+            if re.fullmatch(r"text-fixup(?:[0-7]|s)", key):
+                raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
             if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
                 raise ComplianceError(f"正式启动配置禁止 {key}")
             if key == "kern.maxvnodes" or (key == "sleep-disabled" and entry != 1):
@@ -713,6 +715,8 @@ def audit_kernel_args(value):
     elif isinstance(value, str):
         for word in re.split(r"[\s\x00]+", value):
             key, _, option = word.partition("=")
+            if re.fullmatch(r"text-fixup(?:[0-7]|s)", key):
+                raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
             if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
                 raise ComplianceError(f"正式启动参数禁止 {key}")
             if key == "kern.maxvnodes":
@@ -771,7 +775,7 @@ def audit_boot_config(text):
 
 def audit_adt_template(data: bytes, offsets: dict) -> None:
     """强制验证模板 kernel.macho.adt 为完整结构化 Apple Device Tree，且身份/内存/蓝牙属性精确对齐。"""
-    from .assemble import _encode_identity_field, _walk_adt, derive_device_identity
+    from .assemble import _encode_identity_field, _walk_adt, audit_text_fixups, derive_device_identity
 
     fields = derive_device_identity("template")
     if not isinstance(offsets, dict) or offsets.keys() != fields.keys():
@@ -797,6 +801,10 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
     if consumed != len(data) or () not in nodes or ("chosen",) not in nodes or ("arm-io", "bluetooth") not in nodes:
         raise ComplianceError("模板 kernel.macho.adt 未被完整消费或缺少根节点、/chosen、/arm-io/bluetooth 必需节点")
 
+    try:
+        audit_text_fixups(data, nodes=nodes)
+    except ValueError as exc:
+        raise ComplianceError(str(exc)) from exc
     chosen_props = nodes[("chosen",)][3]
     defaults = nodes.get(("defaults",), (None, None, None, {}))[3]
     off, size = defaults.get("sleep-disabled", (0, 0))

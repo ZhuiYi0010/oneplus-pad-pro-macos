@@ -729,6 +729,50 @@ def _walk_adt(data, start, path=(), nodes=None):
     return pos, count, props_end, properties
 
 
+def audit_text_fixups(data, board=BOARD, nodes=None):
+    """核对 26C62 的板级清单及 /chosen 中按零字节分隔的完整记录。"""
+    if nodes is None:
+        nodes = {}
+        if _walk_adt(data, 0, (), nodes)[0] != len(data):
+            raise ValueError("ADT 长度不匹配")
+    payload = board["payload"]
+    if board["ipsw"]["build"] != "26C62" or payload["runtime"]["build"] != "26C62":
+        raise ValueError("系统镜像与运行时必须同为 26C62")
+    if ("chosen",) not in nodes:
+        raise ValueError("ADT 缺少 /chosen 节点")
+    page_size = board["arch"]["page_size"]
+    if page_size != 16384:
+        raise ValueError("板级指令清单要求原生 16 KiB 页")
+    entries = payload.get("text_fixups", [])
+    if not isinstance(entries, list):
+        raise ValueError("text_fixups 必须是列表")
+    if len(entries) > 32:
+        raise ValueError("指令清单超出内核 32 条上限")
+    spans = []
+    for entry in entries:
+        if not isinstance(entry, str) or not re.fullmatch(
+                r"[A-Za-z0-9_.-]{1,63},[0-9a-fA-F]{1,16}(?:,(?:[0-9a-fA-F]{8}){1,4}){2}", entry):
+            raise ValueError("指令修正记录格式无效")
+        name, offset, before, after = entry.split(",")
+        start = int(offset, 16)
+        end = start + len(before) // 2
+        if (len(before) != len(after) or before.lower() == after.lower() or start % 4
+                or end > 1 << 63 or start // page_size != (end - 1) // page_size
+                or any(name == n and a < end and start < b for n, a, b in spans)):
+            raise ValueError("指令修正长度、范围或对齐无效")
+        spans.append((name, start, end))
+    if entries != BOARD["payload"].get("text_fixups", []):
+        raise ValueError("生成配置不符合 26C62 板级清单")
+    expected = b"".join(entry.encode("ascii") + b"\0" for entry in entries)
+    prop = nodes[("chosen",)][3].get("text-fixups")
+    if prop is not None:
+        pos, size = prop
+        if not expected or data[pos:pos + size] != expected:
+            raise ValueError("ADT 指令修正与 26C62 板级清单不符")
+    elif expected:
+        raise ValueError("ADT 缺少板级指令修正")
+
+
 def _set_adt_property(adt: bytearray, node_path: tuple[str, ...], prop_name: str, value: bytes) -> None:
     """向指定 ADT 节点写入或替换属性，并校验整棵 ADT 二进制长度一致。"""
     encoded_name = prop_name.encode("ascii")
@@ -948,6 +992,7 @@ def _stamp(plan, stage, *, verified_fw=None):
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
     if valid_adt:
         codes = apply_board_identity(adt)
+        audit_text_fixups(adt)
     (stage / "board.adt").write_bytes(adt)
     objects = root_policy.load(policy, check_tables=not plan.preserve_previous_efi,
                                kernel=stage / "kernel.macho")

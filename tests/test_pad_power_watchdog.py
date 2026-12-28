@@ -68,7 +68,9 @@ SLEEP_MOCK = r"""
 static uintptr_t gTlmm = 1;
 static uint32_t pins[kGpioCount][4];
 static uint32_t &hall = pins[kHallGpio][kRegIo / 4];
-static bool charger, latched, mayPark;
+static bool charger, latched, mayPark, fired, failArm, failUnpark, failWdt, failClear;
+static void IODelay(unsigned) {}
+static bool opd2404_wdt_sleep_ready() { return !failWdt; }
 static unsigned swallows, parks, unparks, votes, clears;
 static int commands;
 static constexpr uint32_t kIpccIntid = 32U + 229U;
@@ -87,10 +89,10 @@ static bool opd2404_sleep_usbin_online_raw(int *out) { if (out) *out = charger ?
 static bool opd2404_gop_asleep() { return true; }
 static bool opd2404_gpu_sleep_ready() { return true; }
 static bool opd2404_ufs_sleep_park() { ++parks; return mayPark; }
-static bool opd2404_ufs_sleep_unpark() { ++unparks; return true; }
+static bool opd2404_ufs_sleep_unpark() { ++unparks; return !failUnpark; }
 static bool opd2404_ufs_sleep_ready() { return true; }
-static bool opd2404_sleep_rtc_arm() { return true; }
-static bool opd2404_sleep_rtc_fired() { return false; }
+static bool opd2404_sleep_rtc_arm() { fired = false; return !failArm; }
+static bool opd2404_sleep_rtc_fired() { return fired; }
 static void opd2404_sleep_rtc_disarm() {}
 static void opd2404_bcast_sleep_disarm() {}
 static void opd2404_wdt_sleep_prepare() {}
@@ -99,7 +101,7 @@ static void opd2404_wdt_restore_guard() {}
 static void opd2404_wdt_sleep_resume() {}
 static bool opd2404_ufs_park() { ++parks; return mayPark; }
 static bool opd2404_ufs_unpark() { ++unparks; return true; }
-static int opd2404_rpmh_program_sleep_wake(bool enable) { if (enable) ++votes; else ++clears; return commands; }
+static int opd2404_rpmh_program_sleep_wake(bool enable) { if (enable) ++votes; else { ++clears; if (failClear) return -1; } return commands; }
 """
 SLEEP_MAIN = r"""
 int main() {
@@ -137,6 +139,60 @@ int main() {
     sleepRestore();  // cold PSCI return skips sleepShouldWake
     assert(!gUfsParked && clears == 2 && unparks == 2);
     assert(gWakeSource == kWakePower && swallows == 2 && !latched);
+    gClientsReady = gRtcAvailable = true;
+    opd2404_sleep_ready = 1;
+    charger = false;
+    failWdt = true;
+    sleepPrepare();
+    assert(!gPrepared && !gParked);
+    sleepRestore();
+    failWdt = false;
+    commands = -1;
+    sleepPrepare();
+    assert(!gPrepared && gParked);
+    commands = 2;
+    sleepRestore();
+    assert(!gParked && clears == 3 && unparks == 3);
+    sleepPrepare();
+    assert(gPrepared && gParked && gRtcArmed && !opd2404_deep_sleep_ready());
+    *tlmmReg(66, kRegIntrStatus) = 1;
+    assert(!sleepShouldWake(240));
+    // 以十秒为周期模拟八个半小时，交替走 RTC 与 CNTV 补收。
+    for (unsigned i = 0; i < 3060; ++i) {
+        fired = true;
+        if (i % 2) sleepTick();
+        else assert(!sleepShouldWake(513));
+        assert(gRtcArmed && !fired);
+    }
+    assert(gAlarmTicks == 3060);
+    charger = fired = true;
+    assert(sleepShouldWake(513) && gWakeSource == kWakeCharger);
+    sleepRestore();
+    assert(clears == 4 && unparks == 4);
+    sleepPrepare();
+    charger = false;
+    assert(!sleepShouldWake(513));
+    charger = true;
+    assert(sleepShouldWake(513));
+    sleepRestore();
+    sleepPrepare();
+    failArm = fired = true;
+    assert(sleepShouldWake(513) && !gRtcArmed);
+    sleepRestore();
+    failArm = false;
+    sleepPrepare();
+    latched = failClear = true;
+    sleepRestore();
+    assert(gWakeSource == kWakePower && !latched && !opd2404_sleep_ready && unparks == 7);
+    opd2404_sleep_ready = 1;
+    failClear = false;
+    sleepPrepare();
+    failUnpark = true;
+    sleepRestore();
+    assert(gDiskFailures == 2 && !opd2404_sleep_ready && !gPrepared && clears == 8 && unparks == 8);
+    sleepPrepare();
+    assert(!gParked && !gPrepared);
+    sleepRestore();
 }
 """
 
@@ -146,6 +202,55 @@ class PowerWatchdog(unittest.TestCase):
     def test_late_answer_and_unverified_setup(self):
         body = "".join(function(n) for n in ("padPmicSpmiWait", "padPmicWdtUsable", "padPmicWdtPet", "padPmicWdtSleepEnable"))
         self.compile_and_run(MOCK + body + MAIN)
+
+    @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
+    def test_verified_watchdog_transition(self):
+        start = SOURCE.index("static uint32_t gWdtSleepActive")
+        end = SOURCE.index('extern "C" int opd2404_watchdog_trigger_test', start)
+        body = "".join(function(n) for n in ("padPmicSpmiWait", "padPmicWdtUsable",
+                                             "padPmicWdtPet", "padPmicWdtSleepEnable"))
+        self.compile_and_run(MOCK + body + r"""
+static uint32_t armcpu_wdt_armed, armcpu_wdt_cpu0_check;
+static uint64_t armcpu_wdt_last_pet_cnt, armcpu_wdt_cpu0_cnt, armcpu_wdt_core_cnt[8];
+namespace PadGunyahWatchdog {
+bool active = true, refuse;
+bool enabled() { return active; }
+int call(uint32_t cmd, int action, int = 0) {
+    if (cmd == 0x86000005) {
+        if (refuse && action == 2) return -1;
+        active = action == 3;
+    }
+    return 0;
+}
+bool refresh() { return active; }
+}
+""" + SOURCE[start:end] + r"""
+int main() {
+    gPmicWdtStage = 1;
+    bus[2] = 1;
+    assert(padPmicSpmiWait(bus) && padPmicWdtPet());
+    armcpu_wdt_armed = 1;
+    control = 128;
+    opd2404_wdt_sleep_prepare();
+    assert(!armcpu_wdt_armed && opd2404_wdt_sleep_ready() && !control);
+    opd2404_wdt_sleep_prepare();
+    opd2404_wdt_sleep_resume();
+    opd2404_wdt_sleep_resume();
+    assert(armcpu_wdt_armed == 1 && !armcpu_wdt_cpu0_check && control == 128 && programs == 2);
+    assert(armcpu_wdt_core_cnt[7] && !opd2404_wdt_sleep_ready());
+    PadGunyahWatchdog::refuse = true;
+    opd2404_wdt_sleep_prepare();
+    assert(!opd2404_wdt_sleep_ready());
+    opd2404_wdt_sleep_resume();
+    PadGunyahWatchdog::refuse = false;
+    failures = 99;
+    opd2404_wdt_sleep_prepare();
+    assert(!opd2404_wdt_sleep_ready() && gPmicWdtErrors == 1);
+    failures = 0;
+    opd2404_wdt_sleep_resume();
+    assert(control == 128 && armcpu_wdt_armed && PadGunyahWatchdog::enabled());
+}
+""")
 
     def compile_and_run(self, code):
         code = re.sub(r"__asm__ volatile\([^;]*\);", ";", code)
@@ -184,7 +289,7 @@ class PowerWatchdog(unittest.TestCase):
         board += section("uint32_t gSavedIntrCfg", "volatile uint32_t gStartOnce")
         board += section("volatile uint32_t gHallRawAtSleep", "uint32_t gPdcVer")
         board += section("inline bool pinUsable", "inline volatile uint32_t *tlmmReg")
-        functions = section("void sleepPrepare()", "void sleepTick()")
+        functions = section("void sleepPrepare()", "const armcpu_sleep_board gBoard")
         start = SLEEP.index('extern "C" bool opd2404_deep_sleep_ready(void)')
         functions += SLEEP[start:SLEEP.index("\n}", start) + 2]
         self.compile_and_run("#include <cassert>\n#include <cstdint>\n" + board + SLEEP_MOCK + functions + SLEEP_MAIN)

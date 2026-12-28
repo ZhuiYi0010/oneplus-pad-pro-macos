@@ -167,7 +167,7 @@ static bool padParkAction (void *, PadParkStep step)
           gParkIe = read32 (gHost.hc, 0x24);
           hostWrite (0x24, 0);
           gParkMasked = true;
-          return true;
+          return read32 (gHost.hc, 0x24) == 0;
         }
         IODelay (5);
       }
@@ -190,7 +190,8 @@ static bool padParkAction (void *, PadParkStep step)
     case PadNop: return padParkCommand (false);
     case PadRestart:
       // DME_LINK_STARTUP. Never recycle a descriptor still owned by the controller.
-      if (!padSleepUic (0x16) || read32 (gHost.hc, 0x58) || !padMcqSleepIdle () ||
+      if (read32 (gHost.hc, 0x58) || !padMcqSleepIdle () ||
+          !padSleepUic (0x16) || read32 (gHost.hc, 0x58) || !padMcqSleepIdle () ||
           (read32 (gHost.hc, 0x20) & kUfsFatalStatus)) return false;
       // No in-flight transfer may be discarded or its DMA buffer reused.
       // The sole exception is a positively completed late NOP.
@@ -206,7 +207,10 @@ static bool padParkAction (void *, PadParkStep step)
       return true;
     case PadThaw:
       if (!gHost.ready || gHost.poisoned) return false;
-      if (gParkMasked) hostWrite (0x24, gParkIe);
+      if (gParkMasked) {
+        hostWrite (0x24, gParkIe);
+        if (read32 (gHost.hc, 0x24) != gParkIe) return false;
+      }
       gParkMasked = false;
       __atomic_store_n (&gPadUfsHold, 0U, __ATOMIC_RELEASE);
       return true;

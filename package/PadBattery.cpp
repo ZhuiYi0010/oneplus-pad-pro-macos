@@ -234,7 +234,11 @@ public:
         if ((valid & (1u << Temperature)) && v[Temperature] >= -4000 && v[Temperature] <= 12000)
             number("Temperature", static_cast<uint32_t>((v[Temperature] + 27315) / 10));
         else clearReading("Temperature");
-        setExternalChargeCapable(online && (valid & (1u << UsbLimit)) && v[UsbLimit] > 0);
+        PadChargerState chg{};
+        const bool haveChg = opd2404_charger_state(&chg);
+        const bool pump = online && haveChg && chg.mode == PadModeSupervooc;
+        // 直充时主充输入已挂起，供电能力来自运行中的电荷泵。
+        setExternalChargeCapable(pump || (online && (valid & (1u << UsbLimit)) && v[UsbLimit] > 0));
         // IOPM counts the logical power source exposed by this driver.
         number("BatteryPackCount", 1);
         if (valid & (1u << CycleCount)) number("CycleCount", static_cast<uint32_t>(v[CycleCount]));
@@ -262,9 +266,6 @@ public:
             bd->release();
         }
         // PMIC does not report a reason code. Leave ChargerData absent.
-        PadChargerState chg{};
-        const bool haveChg = opd2404_charger_state(&chg);
-        const bool pump = online && haveChg && chg.mode == PadModeSupervooc;
         const uint32_t usbMv = pump ? chg.pumpVbusMv :
             (online && (valid & (1u << UsbVoltage)) && v[UsbVoltage] > 0 ? uint32_t(v[UsbVoltage]/1000) : 0);
         const uint32_t usbMa = pump ? chg.pumpIbusMa :
@@ -329,12 +330,21 @@ public:
             clearReading("AdapterDetails");
         }
         if (haveChg) {
-            if (OSDictionary *cc = OSDictionary::withCapacity(28)) {
+            if (OSDictionary *cc = OSDictionary::withCapacity(42)) {
                 auto putU32 = [&](const char *k, uint32_t val) {
                     if (OSNumber *n = OSNumber::withNumber(val, 32)) { cc->setObject(k, n); n->release(); }
                 };
                 putU32("FastChargeEnabled", chg.fastchgEnabled);
                 putU32("Mode", chg.mode);
+                putU32("InputPowerMW", inMw);
+                putU32("VoocPhase", chg.voocPhase);
+                putU32("VoocFault", chg.voocFault);
+                putU32("VoocModel", chg.voocModel);
+                putU32("VoocCode", chg.voocCode);
+                putU32("VoocRetries", chg.voocRetries);
+                putU32("OTGRequested", chg.otgRequested);
+                putU32("OTGConfirmed", chg.otgConfirmed);
+                putU32("OTGFault", chg.otgFault);
                 putU32("PumpVbusMV", pump ? chg.pumpVbusMv : 0u);
                 putU32("PumpIbusMA", pump ? chg.pumpIbusMa : 0u);
                 const uint32_t usbMaxMv = (valid & (1u << UsbVoltageMax)) && v[UsbVoltageMax] > 0 ? static_cast<uint32_t>(v[UsbVoltageMax] / 1000) : 0u;

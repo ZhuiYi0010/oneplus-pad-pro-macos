@@ -653,6 +653,62 @@ class PadAwdlTests(unittest.TestCase):
             subprocess.run([*flags, str(file), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True, cwd=td)
 
+    @unittest.skipUnless(CXX, "需要 C++17 编译器")
+    def test_channel_queue_and_busy(self):
+        driver = source("package/PadWifiAwdl.cpp")
+        code = r"""
+#include <cassert>
+#include <cerrno>
+#include "PadAwdlProto.h"
+#include "PadWifiAwdlCore.h"
+#include "PadWifiAwdlBridge.h"
+using namespace opd2404_awdl;
+""" + driver[driver.index("constexpr unsigned kQueueSlots"):driver.index("IOSimpleLock *gRxLock;")] + r"""
+int gAwdlLock;
+void IOLockLock(int) {}
+void IOLockUnlock(int) {}
+bool radioWanted() { return true; }
+uint64_t counterTicks() { return 1; }
+AwdlEngineState gEngine{};
+sheng_awdl_ioctl_state coreState{}, *gAwdlState = &coreState;
+uint32_t gFrequency = 2437;
+bool busy;
+int sent;
+int opd2404_ath12k_awdl_peer(const uint8_t *, int) { return 0; }
+int opd2404_ath12k_awdl_tx(const uint8_t *, size_t, uint32_t freq) {
+    assert(freq == gFrequency);
+    ++sent;
+    return busy ? -EBUSY : 0;
+}
+""" + driver[driver.index("void transmitFrames("):driver.index("} // namespace", driver.index("void transmitFrames("))] + r"""
+int main() {
+    static RadioBuffers buf{};
+    gRadio = &buf;
+    gEngine.clock.cntfrqHz = 100;
+    for (unsigned freq : {5745u, 2437u}) {
+        auto *f = buf.tx.reserve();
+        f->kind = FrameKind::Action;
+        f->freq = freq;
+        f->dst[0] = 1;
+        f->len = 16;
+    }
+    transmitFrames(0, 6);
+    assert(sent == 1 && buf.tx.count == 1 && buf.tx.slots[buf.tx.head].freq == 5745);
+    gFrequency = 5745;
+    busy = true;
+    transmitFrames(0, 149);
+    assert(sent == 2 && buf.tx.count == 1);
+    busy = false;
+    transmitFrames(0, 149);
+    assert(sent == 3 && !buf.tx.count);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "queue"
+            subprocess.run([CXX, "-std=c++17", "-include", "initializer_list", "-I", str(ROOT / "package"),
+                            "-x", "c++", "-", "-o", str(exe)], input=code, text=True, check=True)
+            subprocess.run([str(exe)], cwd=td, check=True)
+
     def test_patch_integrity_and_registration(self):
         for name in PATCHES:
             with self.subTest(patch=name):
@@ -684,6 +740,11 @@ class PadAwdlTests(unittest.TestCase):
         self.assertRegex(runtime, r"opd2404_wifi_awdl_sleep_quiesce\(false\);\s+msiSuspendAndMask\(\);\s+nw_wifi_stop\(\)")
         self.assertIn("opd2404_wifi_awdl_wake()", runtime)
         self.assertIn("opd2404_wifi_awdl_step(pNow())", runtime)
+        self.assertLess(runtime.index("nw_wifi_restarts(&restarting)"), runtime.index("opd2404_wifi_awdl_step(pNow())"))
+        self.assertIn("resetAwdl = opd2404_wifi_awdl_running()", runtime)
+        self.assertIn("controlSession && !restartSince", runtime)
+        self.assertIn("opd2404_country_requested", ath)
+        self.assertIn("err = pad_awdl_stop_locked(ar);", ath)
         self.assertIn("PadWifiAwdl.cpp", source("scripts/build_pad_source_storage.py"))
         proto = source("package/PadAwdlProto.h")
         self.assertIn("cntfrq_el0", proto)

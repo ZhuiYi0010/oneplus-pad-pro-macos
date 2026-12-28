@@ -1,0 +1,155 @@
+"""用模拟 GLINK 应答和端口采样验证实际角色决策。"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from installer.layout import BOARD
+
+ROOT = Path(__file__).resolve().parents[1]
+PMIC = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
+DWC = (ROOT / "package/PadUsbDwc3.cpp").read_text(encoding="utf-8")
+CXX = os.environ.get("CXX", "c++")
+
+
+def part(source, start, end):
+    a = source.index(start)
+    return source[a:source.index(end, a)]
+
+
+class UsbHost(unittest.TestCase):
+    @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
+    def test_glink_and_roles(self):
+        code = r"""
+#include "PadBattery.h"
+#include <cassert>
+#include <cstdint>
+constexpr unsigned kMillisecondScale=1;
+unsigned now, hints;
+bool stopped=true, owned;
+void clock_interval_to_deadline(unsigned ms,unsigned,uint64_t *d) {*d=now+ms;}
+bool opd2404_svooc_stopped(bool) {return stopped;}
+bool opd2404_wcd_pump_owned() {return owned;}
+void hint(int on) {hints=on;}
+auto qcom_dwc3_otg_hint=&hint;
+""" + part(PMIC, "constexpr uint32_t kBatteryGet", "constexpr uint8_t kHvIdle") + """
+struct SetCmd {uint32_t op,id,value;};
+struct Session {
+    PadChargerState chg;
+    SetCmd activeCmd,cmdQueue[16];
+    uint8_t cmdHead,cmdTail;
+    bool changed,cmdWaiting,prepareSleep,pumpAttempt,pumpIcl,recovering;
+""" + part(PMIC, "    bool otgInitPending;", "    uint8_t ucsiTx") + """
+};
+void pumpStop(Session *s) {s->pumpAttempt=false;stopped=false;}
+enum {kRoleNone,kRoleDevice,kRoleHost,kUcsiPartnerDfp=1,kUcsiPartnerUfp=2,kUcsiPartnerCableUfp=4};
+""" + part(PMIC, "bool enqueueSetCmd(", "void pumpStop(") + part(
+            PMIC, "void otgAck(", "void state(void *ctx") + part(
+            DWC, "static int autoRole(", "static void cableChanged()") + r"""
+int main() {
+    constexpr unsigned connected=1u<<19,src=connected|(1u<<20),sink=connected|(1u<<29);
+    for (unsigned p=0;p<8;p++) {
+        unsigned st=src|(p<<29);
+        assert(autoRole(true,st,false,false)==kRoleNone);
+        assert((autoRole(true,st,true,false)==kRoleHost)==(p==0||p==2||p==4));
+    }
+    assert(autoRole(true,sink|(1u<<21),false,true)==kRoleDevice);
+    assert(autoRole(true,connected|(2u<<29),false,true)==kRoleHost);
+    assert(autoRole(true,0,false,false)==kRoleNone);
+    Session s{};
+    s.otgApplied=s.vbusBoostApplied=-1;
+    PadBatteryReading r{};
+    r.valid=(1u<<FieldCount)-1;
+    r.value[CidStatus]=r.value[TypecMode]=1;
+    auto poll=[&](unsigned status,bool enable=true) {
+        return otgControl(&s,r,enable,true,status,true,now);
+    };
+    auto ack=[&](unsigned id,unsigned value,bool ok=true) {
+        assert(s.cmdHead!=s.cmdTail);
+        s.activeCmd=s.cmdQueue[s.cmdHead++ & 15];
+        assert(s.activeCmd.id==id && s.activeCmd.value==value);
+        otgAck(&s,ok);
+    };
+    assert(!poll(sink) && !s.cmdTail);
+    assert(poll(src) && s.cmdTail==3 && !hints);
+    ack(17,1);ack(18,1);ack(22,0);
+    assert(s.otgApplied==1 && poll(src) && !hints && s.vbusBoostApplied!=1);
+    ack(24,1,false);
+    assert(s.chg.otgFault==2 && poll(src) && s.cmdHead==s.cmdTail && !hints);
+    now=301;
+    assert(poll(src)); ack(24,1);
+    assert(!s.chg.otgConfirmed && !hints);
+    r.value[UsbVoltage]=5000000;
+    r.value[Online]=r.value[OtgVbus]=1;
+    s.otgRearmPending=true;now+=61000;
+    assert(poll(src) && s.chg.otgConfirmed && hints && s.cmdHead==s.cmdTail);
+    assert(poll(src,false) && !hints);
+    ack(24,0,false);
+    assert(poll(src,false) && !hints && s.vbusBoostApplied==1);
+    ack(24,0);
+    s={};s.otgApplied=1;
+    r.value[Online]=r.value[OtgVbus]=0;
+    r.value[UsbVoltage]=9000000;
+    assert(poll(src) && !s.cmdTail);
+    r.value[UsbVoltage]=0;
+    s={};s.otgApplied=1;s.pumpAttempt=true;
+    assert(poll(src) && !s.pumpAttempt && !s.cmdTail);
+    stopped=true;owned=true;
+    assert(poll(src) && !s.cmdTail);
+    owned=false;
+    assert(poll(0) && s.cmdTail==1);
+    ack(24,1);
+    r.valid &= ~(1u<<OtgVbus);
+    r.value[UsbVoltage]=5000000;
+    assert(poll(0) && hints);
+    assert(poll(sink) && !hints);ack(24,0);
+    s={};s.otgApplied=1;r.value[UsbVoltage]=0;
+    for (unsigned i=0;i<3;i++) {
+        now+=1500;
+        assert(poll(src));ack(24,1);
+    }
+    now+=2000;assert(poll(src) && s.boostBlocked && !hints);ack(24,0);
+    assert(poll(src) && s.cmdHead==s.cmdTail);
+    s={};s.otgApplied=-1;
+    assert(poll(src) && s.cmdTail==3);
+    ack(17,1,false);ack(18,1);ack(22,0);
+    assert(s.otgApplied==-1 && s.chg.otgFault==1);
+    assert(poll(src) && s.cmdHead==s.cmdTail);
+    now+=2001;
+    assert(poll(src) && s.cmdTail==6);
+    s={};s.otgApplied=1;s.otgOnline=1;
+    r.valid &= ~(1u<<CidStatus);
+    assert(!poll(0) && !s.cmdTail && !hints);
+    s.cmdTail=15;
+    assert(poll(src) && s.cmdTail==15 && !s.boostTries);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "otg"
+            subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            "-I", str(ROOT / "package"), "-x", "c++", "-", "-o", str(exe)],
+                           text=True, input=code, check=True)
+            subprocess.run([str(exe)], cwd=td, check=True, timeout=5)
+
+    def test_host_power_and_abi(self):
+        for name in ("xdci", "xhci"):
+            spec = json.loads((ROOT / f"scripts/abi-26C62/usb-{name}-26C62.json").read_bytes())
+            self.assertEqual(spec["kernelcache_sha256"], BOARD["kernel"]["prelink"]["kernelcache_sha256"])
+        for prop in ("kUSBWakePortCurrentLimit", "kUSBWakePowerSupply", "kUSBSleepPowerSupply",
+                     "OPD2404PoweredPorts", "OPD2404PowerErrors", "AppleUSBHostResources"):
+            self.assertIn(f'"{prop}"', DWC)
+        role = part(DWC, "static bool setCoreRole(", "static void followOrientation")
+        self.assertLess(role.index("vbusOverride(false)"), role.index("repeater(true, role == kRoleHost)"))
+        self.assertIn("opd2404_wcd_usb_host()", role)
+        self.assertIn("repeater(true, false, true)", DWC)
+        self.assertIn("probing || (status & kPadRepeaterOk) != 0", DWC)
+        self.assertIn("if (!repeater(true, role == kRoleHost))", role)
+        self.assertLess(DWC.index("setHostBudget(host)"), DWC.index("host->start(nub)"))
+        self.assertIn("waitBits(irq,bit,bit,30)", DWC)
+        self.assertIn("otgAck(s,false)", PMIC)
+        self.assertIn("OPD2404RootPortPowerMask", DWC)
+        self.assertIn("if (!gHostDriverReady)", DWC)
+        self.assertIn("if (needBoost) battery.value[Online] = 0", PMIC)

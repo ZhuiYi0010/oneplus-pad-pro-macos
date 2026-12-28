@@ -6,7 +6,7 @@
 enum PadBatteryField { Online, Status, Present, Capacity, Voltage, Current, Charge, Temperature,
                        UsbVoltage, UsbCurrent, UsbLimit, Full, UsbMax, ChargerEnabled, Health, ChargeType,
                        AdapterType, DesignCapacity, UsbVoltageMax, AdapterSubtype, VbusCollapse,
-                       BatteryVoltageMax, TypecCcOrientation, CidStatus, TypecMode, CycleCount, FieldCount };
+                       BatteryVoltageMax, TypecCcOrientation, CidStatus, TypecMode, CycleCount, OtgVbus, FieldCount };
 struct PadBatteryReading {
     uint32_t valid;
     int32_t value[FieldCount];
@@ -99,6 +99,9 @@ struct PadChargerState {
     uint8_t hvStage; // 0=idle, 1=drop_icl_500, 2=wait_9v, 3=active_9v, 4=fallback_5v
     uint8_t mode; // 0=battery, 1=sdp, 2=cdp, 3=dcp, 4=typec, 5=pd5v, 6=pd9v, 7=qc5v, 8=qc9v, 9=SUPERVOOC, 10=VOOC
     uint32_t pumpVbusMv, pumpIbusMa, adapterRatedWatts, pumpPowerMw;
+    uint32_t voocPhase, voocFault, voocCode, voocModel, voocRetries;
+    bool voocIdentified;
+    uint32_t otgRequested, otgConfirmed, otgFault;
 };
 extern "C" bool opd2404_battery_update(const PadBatteryReading *);
 extern "C" bool opd2404_charger_state(PadChargerState *);

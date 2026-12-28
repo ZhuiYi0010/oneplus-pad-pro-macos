@@ -763,7 +763,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 static int
 pad_charger_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
+    char text[1536];
     if (!opd2404_pmic_report || !opd2404_pmic_report(text, sizeof(text))) {
         strlcpy(text, "pending\n", sizeof(text));
     }
@@ -1628,7 +1628,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_charge_limit_pct, CTLTYPE_INT | CTLFLAG_RW | 
 static int
 pad_charge_policy_status SYSCTL_HANDLER_ARGS
 {
-    char text[512];
+    char text[768];
     size_t used = 0;
     text[0] = '\0';
     if (&opd2404_sc8547_policy_report && opd2404_sc8547_policy_report) {

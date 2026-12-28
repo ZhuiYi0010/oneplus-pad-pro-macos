@@ -628,8 +628,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
         return !teardownPending;
     };
     auto adoptNetwork = [&]() {
-        if (!netAttached || !opd2404_wifi_net_did_wake) return;
-        opd2404_wifi_net_did_wake(resetWindow, physicalWake);
+        if (!netAttached) return;
+        if (opd2404_wifi_net_did_wake) opd2404_wifi_net_did_wake(resetWindow, physicalWake);
         opd2404_wifi_awdl_wake();
         resetWindow = physicalWake = false;
     };
@@ -637,6 +637,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
     PE_parse_boot_argn("opd2404-wifi-ps", &powerSave, sizeof(powerSave));
     unsigned restartsSeen = 0;
     uint64_t restartSince = 0;
+    bool resetAwdl = false;
     auto bringUpRadio = [&](bool isResume) -> bool {
         // Mapping, LTSSM and GDSC failures all require another teardown
         // pass. Reuse the existing worker's backoff, never retrain first.
@@ -723,6 +724,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             nw_wifi_power_save(powerSave != 0);
             __atomic_store_n(&powerSaveState, -1, __ATOMIC_RELEASE);
             restartsSeen = 0;
+            resetAwdl = false;
             restartSince = 0;
             setStage(4);
             nw_wifi_irq_mode(0);
@@ -748,7 +750,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         nextControlCheck = 0;
                     } else if (!netAttached) {
                         (void)tryAttachNetwork();
-                    } else if (opd2404_wifi_net_did_wake) {
+                    } else {
                         adoptNetwork();
                     }
                     ready = true;
@@ -848,7 +850,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
             if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
             pciReady = false;
             if (published) {
-                opd2404_wifi_awdl_sleep_quiesce(true);
+                if (restartSince) opd2404_wifi_awdl_sleep_quiesce(false);
+                else opd2404_wifi_awdl_sleep_quiesce(true);
                 msiSuspendAndMask();
                 nw_wifi_stop();
                 controlKickClient();
@@ -926,13 +929,20 @@ extern "C" void opd2404_wifi_start(bool trained) {
             powerSave = requested;
             nw_wifi_power_save(powerSave);
         }
-        const bool awdlActive = published && netAttached && opd2404_wifi_awdl_step(pNow());
+        bool awdlActive = false;
         const int busy = nw_wifi_step();
         if (published) {
             const uint64_t nowSnap = pNow();
             bool restarting = false;
             const unsigned restarts = nw_wifi_restarts(&restarting);
             if (restarts != restartsSeen || (restarting && !restartSince)) {
+                // 固件重启后旧虚拟接口已失效，只在完整移除后释放其描述符。
+                if (!restartSince && netAttached) {
+                    resetAwdl = opd2404_wifi_awdl_running();
+                    opd2404_wifi_awdl_sleep_quiesce(false);
+                    if (controlSession && opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
+                }
+                controlSession = 0;
                 restartsSeen = restarts;
                 __atomic_store_n(&firmwareRestarts, restarts, __ATOMIC_RELAXED);
                 restartSince = nowSnap;
@@ -945,21 +955,21 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 waitForRadio(10);
                 continue;
             }
-            if (restartSince && !restarting) {
+            if (resetAwdl) {
+                restarting = true;
+                nextDpSnap = 0;
+                consecutiveDeadEe = 1;
+            } else if (restartSince && !restarting) {
                 restartSince = 0;
                 nextControlCheck = 0;
-                if (netAttached && controlSession && opd2404_wifi_net_will_sleep) {
-                    opd2404_wifi_net_will_sleep();
-                    controlSession = 0; // re-adopt via the bounded session recovery below
-                }
             }
             if (!restarting && nowSnap >= nextControlCheck) {
                 nextControlCheck = nowSnap + 500;
                 const uint64_t session = controlReady();
                 if (session != controlSession) {
-                    if (controlSession && netAttached && opd2404_wifi_net_will_sleep) {
+                    if (controlSession && netAttached) {
                         opd2404_wifi_awdl_sleep_quiesce(true);
-                        opd2404_wifi_net_will_sleep();
+                        if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
                     }
                     controlSession = session;
                     stallStage = 0;
@@ -1145,6 +1155,10 @@ extern "C" void opd2404_wifi_start(bool trained) {
                     if (applied || nowSnap >= stallDeadline) stallStage = 0;
                 }
             }
+        }
+        if (published && netAttached && controlSession && !restartSince &&
+            !consecutiveDeadEe && !sleepRequested()) {
+            awdlActive = opd2404_wifi_awdl_step(pNow());
         }
         if (busy) {
             quietSince = 0;

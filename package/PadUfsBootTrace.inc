@@ -2091,19 +2091,32 @@ static void padPmicWdtSleepEnable(bool enable)
     __atomic_add_fetch(&gPmicWdtErrors, 1u, __ATOMIC_RELAXED);
 }
 
+static uint32_t gWdtSleepActive, gWdtSavedArmed, gWdtSavedCpuCheck;
+static bool gWdtSleepVerified;
+
+extern "C" bool opd2404_wdt_sleep_ready(void)
+{
+    return __atomic_load_n(&gWdtSleepActive, __ATOMIC_ACQUIRE) && gWdtSleepVerified;
+}
+
 extern "C" void opd2404_wdt_sleep_prepare(void)
 {
-    if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, 0u, __ATOMIC_RELEASE);
-    if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, 0u, __ATOMIC_RELEASE);
-    // Pause Gunyah 28s hypervisor WDT and PMK8550 40s PMIC hardware WDT across deep sleep
-    // so the SoC can stay in true zero-wakeup CXSD/AOSD sleep indefinitely.
-    (void)PadGunyahWatchdog::call(0x86000005, 2); // disable Gunyah WDT during sleep
+    if (__atomic_exchange_n(&gWdtSleepActive, 1u, __ATOMIC_ACQ_REL)) return;
+    gWdtSleepVerified = false;
+    if (&armcpu_wdt_armed) gWdtSavedArmed = __atomic_exchange_n(&armcpu_wdt_armed, 0u, __ATOMIC_ACQ_REL);
+    if (&armcpu_wdt_cpu0_check) gWdtSavedCpuCheck = __atomic_exchange_n(&armcpu_wdt_cpu0_check, 0u, __ATOMIC_ACQ_REL);
+    const bool active = PadGunyahWatchdog::enabled();
+    const int rc = PadGunyahWatchdog::call(0x86000005, 2);
+    const uint32_t errors = __atomic_load_n(&gPmicWdtErrors, __ATOMIC_RELAXED);
     if (padPmicWdtUsable()) padPmicWdtSleepEnable(false);
+    gWdtSleepVerified = (!active || (rc == 0 && !PadGunyahWatchdog::enabled())) &&
+        errors == __atomic_load_n(&gPmicWdtErrors, __ATOMIC_RELAXED);
 }
 
 extern "C" void opd2404_wdt_sleep_resume(void)
 {
-    // Re-enable Gunyah 28s/32s WDT and PMK8550 20s/20s PMIC hardware WDT immediately on wake.
+    // 冷返回和电源通知可能先后到达，只恢复一次原有的检查状态。
+    if (!__atomic_exchange_n(&gWdtSleepActive, 0u, __ATOMIC_ACQ_REL)) return;
     (void)PadGunyahWatchdog::call(0x86000008, 28000, 32000);
     (void)PadGunyahWatchdog::call(0x86000005, 3);
     (void)PadGunyahWatchdog::refresh();
@@ -2116,8 +2129,8 @@ extern "C" void opd2404_wdt_sleep_resume(void)
             __atomic_store_n(&armcpu_wdt_core_cnt[c], now, __ATOMIC_RELEASE);
         }
     }
-    if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, 1u, __ATOMIC_RELEASE);
-    if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, 1u, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, gWdtSavedCpuCheck, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, gWdtSavedArmed, __ATOMIC_RELEASE);
 }
 
 extern "C" int opd2404_watchdog_trigger_test(int mode)

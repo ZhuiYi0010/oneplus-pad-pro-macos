@@ -344,6 +344,7 @@ extern "C" bool opd2404_sleep_rtc_arm() {
         alarmWrite(0x46,alarmCtrl) && alarmWrite(0x48,0) && alarmWrite(0x14,2) &&
         alarmWrite(0x40,now + 10,4) && alarmWrite(0x15,2) && alarmWrite(0x46,alarmCtrl | 0x80) &&
         rtcIo(alarmReadCh,0x40,&check,4) && check == now + 10 &&
+        rtcIo(alarmReadCh,0x15,&check,1) && (check & 2u) && (alarmWriteCh[kPicEnable] & 1u) &&
         rtcIo(alarmReadCh,0x46,&ctrl,1) && (ctrl & 0x80)) return true;
     opd2404_sleep_rtc_disarm();
     return false;

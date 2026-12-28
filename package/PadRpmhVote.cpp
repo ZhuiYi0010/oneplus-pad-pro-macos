@@ -373,9 +373,15 @@ extern "C" int opd2404_rpmh_program_sleep_wake(bool enable) {
             wr32(rsc, base + l.wait_for_cmpl, 0);
         }
         __asm__ volatile("dsb sy" ::: "memory");
+        for (unsigned i = 3; i <= 6; ++i) {
+            const uint32_t base = kRscTcsOff + i*l.tcs_stride;
+            if (rd32(rsc, base+l.cmd_enable) || rd32(rsc, base+l.wait_for_cmpl) ||
+                rd32(rsc, base+l.control)) return false;
+        }
         gSleepTcsProgrammed = 0;
+        return true;
     };
-    clear();
+    if (!clear()) return -4;
     if (!enable) return 0;
     // Publish WAKE before SLEEP. No active TCS control/trigger writes.
     for (unsigned i = 0; i < 4; ++i) {
@@ -393,7 +399,8 @@ extern "C" int opd2404_rpmh_program_sleep_wake(bool enable) {
         __asm__ volatile("dsb sy" ::: "memory");
         wr32(rsc, base+l.cmd_enable, mask);
         __asm__ volatile("dsb sy" ::: "memory");
-        if (rd32(rsc, base+l.cmd_enable) != mask) { clear(); return -3; }
+        if (rd32(rsc, base+l.cmd_enable) != mask ||
+            rd32(rsc, base+l.wait_for_cmpl) != (wake ? mask : 0)) { clear(); return -3; }
         gSleepTcsProgrammed += t.used;
     }
     return (int)gSleepTcsProgrammed;

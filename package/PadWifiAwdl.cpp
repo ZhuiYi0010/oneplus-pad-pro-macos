@@ -557,7 +557,11 @@ void receiveFrames(uint64_t now) {
 void transmitFrames(uint64_t tsf, uint8_t channel) {
     auto &e = gEngine;
     Frame &f = gRadio->scratch;
-    for (unsigned i = 0; i < 16; ++i) {
+    // 每轮最多看一次已有帧，跨信道等待不阻塞当前信道的报文。
+    IOLockLock(gAwdlLock);
+    const unsigned budget = gRadio->tx.count < 16 ? gRadio->tx.count : 16;
+    IOLockUnlock(gAwdlLock);
+    for (unsigned i = 0; i < budget; ++i) {
         IOLockLock(gAwdlLock);
         const bool have = radioWanted() && gRadio->tx.count && !memcmp(e.selfMac, gAwdlState->mac, 6);
         if (have) gRadio->tx.pop(f);
@@ -598,7 +602,7 @@ void transmitFrames(uint64_t tsf, uint8_t channel) {
                 if (retry) *retry = f;
             }
             IOLockUnlock(gAwdlLock);
-            return;
+            if (ready) return;
         }
     }
 }
@@ -635,6 +639,9 @@ extern "C" void opd2404_ath12k_awdl_tsf(uint64_t tsf) {
     IOSimpleLockUnlock(gRxLock);
 }
 
+// 与启停操作均在无线工作线程执行。
+extern "C" bool opd2404_wifi_awdl_running(void) { return gRunning; }
+
 extern "C" bool opd2404_wifi_awdl_step(uint64_t now) {
     if (!started()) return false;
     if (!radioWanted()) {
@@ -663,7 +670,8 @@ extern "C" bool opd2404_wifi_awdl_step(uint64_t now) {
         if (gRunning || gRetryAt) stopRadio(true);
         return false;
     }
-    if (restart) {
+    // 国家码变化后，即使信道号相同也重新校验监管限制与发射功率。
+    if (restart || memcmp(e.country, cc, 2)) {
         if (gRunning) stopRadio(true);
         e.init(mac, cc);
         e.clock.calibrate(now * 1000u, counterTicks(), AwdlTsfClock::counterHz());

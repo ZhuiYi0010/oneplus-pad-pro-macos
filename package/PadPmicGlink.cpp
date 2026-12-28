@@ -17,6 +17,7 @@
 extern "C" bool opd2404_svooc_update(const PadSvoocInputs *, PadChargerState *);
 extern "C" bool opd2404_svooc_stopped(bool);
 extern "C" bool opd2404_svooc_available();
+extern "C" bool opd2404_svooc_retry();
 extern "C" void opd2404_svooc_irq();
 extern "C" int opd2404_charge_limit_pct __attribute__((weak_import));
 
@@ -81,7 +82,8 @@ constexpr Property properties[] = {{kUsbGet,0},{kBatteryGet,0},{kBatteryGet,2},{
     {kBatteryGet,7},{kBatteryGet,9},{kBatteryGet,14},{kBatteryGet,12},{kUsbGet,1},{kUsbGet,3},
     {kUsbGet,5},{kBatteryGet,17},{kUsbGet,4},{kBatteryGet,24},{kBatteryGet,1},{kBatteryGet,3},
     {kUsbGet,7},{kBatteryGet,16},{kUsbGet,2},{kUsbGet,13},{kUsbGet,14},{kBatteryGet,8},
-    {kUsbGet,kUsbPropTypecCcOri},{kUsbGet,kUsbPropCidStatus},{kUsbGet,kUsbPropTypecMode},{kBatteryGet,15}};
+    {kUsbGet,kUsbPropTypecCcOri},{kUsbGet,kUsbPropCidStatus},{kUsbGet,kUsbPropTypecMode},{kBatteryGet,15},
+    {kUsbGet,kUsbPropOtgVbusEn}};
 static_assert(sizeof(properties) / sizeof(properties[0]) == FieldCount, "battery field count");
 static_assert(kOwner == PadBatteryGauge::request[0]);
 struct Session {
@@ -114,17 +116,17 @@ struct Session {
     uint32_t fastPollMs;
     PadChargerState chg;
     // OPLUS Type-C OTG / DRP / 5V VBUS boost state
-    bool firstPollDone;
     bool pumpIcl, pumpAck, restoreAck, pumpAttempt, pumpFailed, recovering, prepareSleep, sleepSafe;
-    uint64_t pollStart, pumpDeadline;
+    bool pumpPrepAck;
+    uint32_t pumpHoldUa;
+    uint64_t pollStart, pumpDeadline, retryAt, classifyUntil;
     uint32_t pumpErrors, pumpGeneration;
-    bool lastOnline;
-    int32_t lastCid;
-    int32_t lastTc;
     bool otgInitPending;
     bool otgRearmPending;
     int otgApplied;
     int vbusBoostApplied;
+    bool otgConfigFailed, boostBlocked;
+    uint8_t boostTries;
     uint8_t otgOnline;
     uint32_t otgNotifyCount;
     uint32_t cidNotifyCount;
@@ -139,6 +141,7 @@ struct Session {
     uint32_t ucsiTxLen;
     bool ucsiNeedStart;
     uint64_t ucsiStartTime;
+    uint32_t lastUcsiGen, lastUcsiStatus;
     bool altmodeNeedEnable;
     bool altmodeEnableAcked;
     uint8_t altmodeEnableRetries;
@@ -234,6 +237,7 @@ void kick(void *ctx) {
 }
 void resetFastChargeSession(Session *s) {
     s->attachPolls = 0;
+    s->classifyUntil = 0;
     s->hvWaitPolls = 0;
     s->weSuspendedCharger = false;
     s->bypassActive = false;
@@ -267,7 +271,11 @@ bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t value) {
 // Called with glinkLock held. Never mix a VOOC PHY exchange and a regular
 // PD/QC SET. A SET ACK is not evidence of the voltage or current on the wire.
 void pumpStop(Session *s) {
-    (void)opd2404_svooc_update(nullptr,nullptr);
+    (void)opd2404_svooc_update(nullptr,&s->chg);
+    s->retryAt = 0;
+    if (s->chg.voocFault == PadVoocTimeout && s->chg.voocRetries < 2 && !s->prepareSleep)
+        clock_interval_to_deadline(1000u << s->chg.voocRetries,kMillisecondScale,&s->retryAt);
+    s->pumpPrepAck = false;
     s->pumpFailed = true;
     s->pumpAck = false;
     s->pumpAttempt = false;
@@ -277,10 +285,17 @@ void pumpStop(Session *s) {
 
 void pumpAck(Session *s, bool accepted) {
     const SetCmd &cmd = s->activeCmd;
-    if (cmd.op != kUsbSet || cmd.id != kUsbPropIcl || !s->pumpIcl) return;
+    if (cmd.op != kUsbSet || cmd.id != kUsbPropIcl) return;
+    if (s->pumpAttempt && !s->pumpIcl && cmd.value == s->pumpHoldUa) {
+        if (accepted) s->pumpPrepAck = true;
+        else { pumpStop(s); s->chg.voocFault = PadVoocBuck; }
+        s->changed = true;
+        return;
+    }
+    if (!s->pumpIcl) return;
     if (cmd.value == 0 && s->pumpAttempt) {
         if (accepted) s->pumpAck = true;
-        else pumpStop(s);
+        else { pumpStop(s); s->chg.voocFault = PadVoocBuck; }
     } else if (cmd.value == 500000 && s->recovering) {
         s->restoreAck = accepted;
     }
@@ -292,6 +307,8 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
     const auto *v = r.value;
     auto valid = [&](unsigned field) { return (r.valid & (1u<<field)) != 0; };
     const bool online = valid(Online) && v[Online] == 1;
+    const bool discharged = valid(Online) && !v[Online] && valid(UsbVoltage) &&
+        v[UsbVoltage] >= 0 && v[UsbVoltage] <= 800000;
     const bool detached = valid(Online) && !v[Online] && !source &&
         ((valid(UsbVoltage) && v[UsbVoltage] >= 0 && v[UsbVoltage] < 1000000) ||
          (!valid(UsbVoltage) && !s->pumpIcl && valid(CidStatus) && !v[CidStatus] &&
@@ -301,11 +318,14 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
     const bool restored = valid(UsbLimit) && v[UsbLimit] > 0;
     const uint64_t now = mach_absolute_time();
     const uint32_t lastIbus = c.pumpIbusMa;
+    const bool running = c.mode == PadModeSupervooc;
     c.pumpVbusMv = c.pumpIbusMa = c.adapterRatedWatts = c.pumpPowerMw = 0;
     if (c.mode == PadModeSupervooc) c.mode = 0;
     if (detached) {
         if (s->pumpAttempt) pumpStop(s);
         s->pumpFailed = !opd2404_svooc_stopped(true);
+        s->retryAt = 0;
+        c.voocRetries = c.voocFault = c.voocPhase = c.voocModel = c.voocCode = 0;
     }
     // Fresh sink-only evidence is required for every sample, including after
     // a UCSI role change. No fallback from a missing field to a default wall port.
@@ -319,12 +339,22 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
                     !&opd2404_dp_is_active || opd2404_dp_is_active(),source || s->otgOnline);
     const bool fresh = valid(Capacity) && v[Capacity] >= 0 && v[Capacity] < 10000 &&
         valid(Temperature) && v[Temperature] > 1500 && v[Temperature] <= 4300 &&
+        valid(Current) && v[Current] >= -kScMaxBatteryUa && v[Current] <= kScMaxBatteryUa &&
         valid(Present) && v[Present] == 1 && valid(Voltage) && v[Voltage] >= 3404000 &&
         v[Voltage] < 4455000 && valid(Status) && v[Status] != 4 &&
         valid(VbusCollapse) && v[VbusCollapse] == 0 && valid(UsbVoltage) &&
         v[UsbVoltage] >= 4000000 && v[UsbVoltage] <= 11000000;
     uint64_t age = 0;
     if (s->pollStart) absolutetime_to_nanoseconds(now - s->pollStart,&age);
+    if (source || s->prepareSleep || (generation && generation != s->pumpGeneration)) s->retryAt = 0;
+    if (s->retryAt && now >= s->retryAt && !s->recovering) {
+        s->retryAt = 0;
+        if (wall && at5 && fresh && generation == s->pumpGeneration &&
+            __atomic_load_n(&fastchgEnabled,__ATOMIC_ACQUIRE) && opd2404_svooc_retry()) {
+            ++c.voocRetries;
+            s->pumpFailed = false;
+        }
+    }
     const bool allow = !s->prepareSleep && !s->pumpFailed && wall && fresh &&
         age < 700000000ULL && s->pollStart && __atomic_load_n(&fastchgEnabled,__ATOMIC_ACQUIRE) &&
         &opd2404_charge_limit_pct && &opd2404_sc8547_eval_policy && !s->bypassActive &&
@@ -339,34 +369,78 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
     }
     const bool permitted = allow && soc >= 0 && soc < __atomic_load_n(&opd2404_charge_limit_pct,__ATOMIC_ACQUIRE) &&
         opd2404_charge_request_code(temp) && (s->pumpAttempt || opd2404_svooc_available()) &&
-        opd2404_sc8547_eval_policy(soc,temp,s->pumpAttempt ? 9 : 3,v[UsbVoltage]/1000,lastIbus);
+        opd2404_sc8547_eval_policy(soc,temp,running ? PAD_CHARGE_PROTO_SVOOC_CP : PAD_CHARGE_PROTO_DCP,
+                                   v[UsbVoltage]/1000,lastIbus);
+    const bool idle = !s->cmdWaiting && s->cmdHead == s->cmdTail;
     if (s->pumpAttempt && (!permitted || s->pumpErrors != c.cmdErr+c.cmdTimeout ||
-        (!s->pumpAck && now >= s->pumpDeadline))) pumpStop(s);
-    if (!s->pumpAttempt && permitted && at5 && restored && !s->recovering &&
-        !s->pumpFailed && !s->cmdWaiting && s->cmdHead == s->cmdTail && c.hvStage == kHvIdle) {
-        if (enqueueSetCmd(s,kBatterySet,kBattPropFv,opd2404_charge_float_mv(temp)*1000u) &&
-            enqueueSetCmd(s,kUsbSet,kUsbPropIcl,0)) {
-            s->pumpAttempt = s->pumpIcl = true;
-            s->pumpGeneration = generation;
-            s->pumpErrors = c.cmdErr+c.cmdTimeout;
-            s->restoreAck = s->pumpAck = false;
-            clock_interval_to_deadline(2000,kMillisecondScale,&s->pumpDeadline);
+        ((!s->pumpPrepAck || (s->pumpIcl && !s->pumpAck)) && now >= s->pumpDeadline))) {
+        pumpStop(s);
+        if (!c.voocFault || c.voocFault == PadVoocPort)
+            c.voocFault = !wall ? PadVoocPort : !fresh ? PadVoocGauge : !permitted ? PadVoocLimit : PadVoocBuck;
+    }
+    // 先回到 5 V，等待 UCSI 与电源类型稳定。禁止与升压请求共用一轮。
+    if (!s->pumpAttempt && permitted && !s->recovering && !s->pumpFailed && restored) {
+        if (!at5 || c.pdRequestedMv > 5000 || c.qcRequestedMv > 5000) {
+            if (idle) {
+                const bool pd = c.pdRequestedMv > 5000 || (v[AdapterType] >= 6 && v[AdapterType] <= 8);
+                if (pd || c.qcRequestedMv > 5000 || v[AdapterType] == 9) {
+                    enqueueSetCmd(s,kUsbSet,kUsbPropIcl,500000);
+                    enqueueSetCmd(s,kBatterySet,pd ? kBattPropPdConfig : kBattPropQcConfig,5000);
+                    if (pd) c.pdRequestedMv = 5000;
+                    else c.qcRequestedMv = 5000;
+                }
+            }
+            c.hvStage = kHvIdle;
+            s->fastPollNeeded = true;
+            s->fastPollMs = 250;
+            return true;
         }
-    } else if (s->pumpAttempt && s->pumpAck) {
+        c.hvStage = kHvIdle;
+        if (idle) {
+            s->pumpHoldUa = padIdentifyIclUa(valid(UsbMax) ? v[UsbMax] : 0, v[UsbLimit]);
+            if (c.collapseCeilingUa && c.collapseCeilingUa < s->pumpHoldUa)
+                s->pumpHoldUa = c.collapseCeilingUa;
+            if (s->pumpHoldUa && enqueueSetCmd(s,kUsbSet,kUsbPropIcl,s->pumpHoldUa) &&
+                enqueueSetCmd(s,kBatterySet,kBattPropFv,opd2404_charge_float_mv(temp)*1000u)) {
+                s->pumpAttempt = true;
+                s->pumpGeneration = generation;
+                s->pumpErrors = c.cmdErr+c.cmdTimeout;
+                s->restoreAck = s->pumpAck = s->pumpPrepAck = false;
+                c.voocFault = PadVoocOk;
+                clock_interval_to_deadline(2000,kMillisecondScale,&s->pumpDeadline);
+            }
+        } else {
+            s->fastPollNeeded = true;
+            s->fastPollMs = 80;
+            return true;
+        }
+    } else if (s->pumpAttempt && s->pumpPrepAck && idle && (!s->pumpIcl || s->pumpAck)) {
         PadSvoocInputs in{};
         in.fresh = fresh; in.wall = wall; in.limitOk = permitted;
         in.soc = soc; in.tempDeciC = temp; in.cellMv = v[Voltage]/1000;
-        in.dual = true; // independently checked by the PHY against both device IDs
-        if (!iclZero || !valid(BatteryVoltageMax) || v[BatteryVoltageMax] < 4000000 ||
-            uint32_t(v[BatteryVoltageMax]) > opd2404_charge_float_mv(temp)*1000u ||
-            !opd2404_svooc_update(&in,&c)) pumpStop(s);
+        in.dual = true;
+        in.buckReady = s->pumpAck && iclZero && valid(UsbCurrent) &&
+                       v[UsbCurrent] >= 0 && v[UsbCurrent] <= 3000;
+        const bool iclOk = s->pumpIcl ? in.buckReady :
+            at5 && restored && uint32_t(v[UsbLimit]) <= s->pumpHoldUa;
+        if (!iclOk || !valid(BatteryVoltageMax) || v[BatteryVoltageMax] < 4000000 ||
+            uint32_t(v[BatteryVoltageMax]) > opd2404_charge_float_mv(temp)*1000u) {
+            pumpStop(s);
+            c.voocFault = PadVoocBuck;
+        } else if (!opd2404_svooc_update(&in,&c)) {
+            pumpStop(s);
+        } else if (c.voocIdentified && !s->pumpIcl && enqueueSetCmd(s,kUsbSet,kUsbPropIcl,0)) {
+            s->pumpIcl = true;
+            clock_interval_to_deadline(600,kMillisecondScale,&s->pumpDeadline);
+        }
     }
     if (s->pumpAttempt) {
         c.fastchgEnabled = 1;
-        c.targetIclUa = 0;
-        if (s->pumpAck && iclZero) c.appliedIclUa = 0;
+        c.targetIclUa = s->pumpIcl ? 0 : s->pumpHoldUa;
+        if (valid(UsbLimit) && v[UsbLimit] >= 0) c.appliedIclUa = uint32_t(v[UsbLimit]);
+        if (c.mode != PadModeSupervooc) c.mode = PAD_CHARGE_PROTO_DCP;
         s->fastPollNeeded = true;
-        s->fastPollMs = 80;
+        s->fastPollMs = s->pumpAck ? 80 : 20;
         return true;
     }
     if (s->recovering || s->prepareSleep) {
@@ -374,12 +448,23 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         if (!stopped) (void)opd2404_svooc_update(nullptr,nullptr);
         // At a thermal transition the old FV may exceed the new ceiling.
         // Read back the lower limit before releasing input suspend.
-        const bool tempValid = valid(Temperature) && v[Temperature] >= 0 && v[Temperature] < 5300;
+        const bool tempValid = valid(Temperature) && v[Temperature] >= 0 && v[Temperature] <= 4800;
+        const bool busOff = detached || discharged;
+        // 退出直充时若已达到养护上限，先确认主充停用，再恢复输入限流。
+        const bool mustStop = s->pumpIcl && !busOff && (!tempValid || !valid(Capacity) ||
+            v[Capacity] < 0 || v[Capacity] > 10000 || !&opd2404_charge_limit_pct ||
+            (v[Capacity]+50)/100 >= __atomic_load_n(&opd2404_charge_limit_pct,__ATOMIC_ACQUIRE));
+        if (mustStop && (!valid(ChargerEnabled) || v[ChargerEnabled] != 0)) {
+            if (idle && enqueueSetCmd(s,kBatterySet,kBattPropChgEnable,0)) s->weSuspendedCharger = true;
+            s->fastPollNeeded = true;
+            s->fastPollMs = 80;
+            return true;
+        }
         const uint32_t fv = tempValid ? opd2404_charge_float_mv(v[Temperature]/10)*1000u : 4130000u;
-        const bool fvOk = !s->pumpIcl || detached || (tempValid && valid(BatteryVoltageMax) &&
+        const bool fvOk = !s->pumpIcl || busOff || mustStop || (tempValid && valid(BatteryVoltageMax) &&
             v[BatteryVoltageMax] >= 4000000 && uint32_t(v[BatteryVoltageMax]) <= fv);
         // Do not reconnect a suspended buck to a high voltage pump input.
-        if (stopped && fvOk && (at5 || detached) && (restored || (detached && (!s->pumpIcl || s->restoreAck)))) {
+        if (stopped && fvOk && (at5 || busOff) && (restored || (busOff && (!s->pumpIcl || s->restoreAck)))) {
             s->restoreAck = s->pumpIcl = s->recovering = false;
             if (at5) {
                 c.hvStage = kHvIdle;
@@ -389,12 +474,14 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
             s->sleepSafe = s->prepareSleep && !s->cmdWaiting && s->cmdHead == s->cmdTail;
         } else if (!s->cmdWaiting && s->cmdHead == s->cmdTail) {
             if (online && !at5 && !source && stopped) {
-                if (c.pdRequestedMv > 5000) enqueueSetCmd(s,kBatterySet,kBattPropPdConfig,5000);
-                if (c.qcRequestedMv > 5000) enqueueSetCmd(s,kBatterySet,kBattPropQcConfig,5000);
+                const bool pd = valid(AdapterType) && v[AdapterType] >= 6 && v[AdapterType] <= 8;
+                if (pd || c.pdRequestedMv > 5000) enqueueSetCmd(s,kBatterySet,kBattPropPdConfig,5000);
+                else if (c.qcRequestedMv > 5000 || (valid(AdapterSubtype) && v[AdapterSubtype] == 4))
+                    enqueueSetCmd(s,kBatterySet,kBattPropQcConfig,5000);
             }
             if (stopped && at5 && !fvOk && tempValid)
                 enqueueSetCmd(s,kBatterySet,kBattPropFv,fv);
-            else if (stopped && fvOk && (at5 || detached) && s->pumpIcl && !restored)
+            else if (stopped && fvOk && (at5 || busOff) && s->pumpIcl && !restored)
                 enqueueSetCmd(s,kUsbSet,kUsbPropIcl,500000);
         }
         s->fastPollNeeded = true;
@@ -446,7 +533,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
         const bool limitAllowOff = (&opd2404_sc8547_eval_policy != nullptr)
             ? opd2404_sc8547_eval_policy(socPct, tempDeciOff, 1u, vbusMvOff, ibusMaOff)
             : true;
-        if (!limitAllowOff) {
+        if (!tempOkOff || !limitAllowOff) {
             if (!(valid & (1u << ChargerEnabled)) || v[ChargerEnabled] != 0) {
                 enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 0u);
                 s->weSuspendedCharger = true;
@@ -486,7 +573,11 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     // OPD2404 FDT oplus_spec,vbus_ov_thr_mv = 10200 mV. Never exceed 9V on PM8550B buck.
     const bool vbusOverVolt = vbusUv > 10000000;
     const bool isFullOrTail = (status == 4) || (vbattUv >= 4420000 && ibattUa > -500000);
-    const bool allowHv = normalBand && !vbusOverVolt && !isFullOrTail;
+    const uint64_t now = mach_absolute_time();
+    if (!s->classifyUntil) clock_interval_to_deadline(2000,kMillisecondScale,&s->classifyUntil);
+    const bool identifying = now < s->classifyUntil || s->retryAt || s->otgInitPending ||
+        !(valid & (1u << AdapterSubtype)) || v[AdapterSubtype] == 1 || v[AdapterSubtype] == 2;
+    const bool allowHv = !identifying && normalBand && !vbusOverVolt && !isFullOrTail;
 
     // Exact Android oplus_chg_8350_get_charger_type mapping (verified from oplus_chg_v2.ko):
     //   adap == 6 (PD), 7 (PD_DRP), 8 (PPS), 17 (PD_SDP with UsbCommCapable=1)
@@ -605,8 +696,11 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
             s->hvWaitPolls = 0;
         } else if (s->chg.hvStage == kHvIdle) {
             // Match Android: configure SC8547A master+slave PDQC OVP & drop ICL to 500 mA BEFORE requesting 9V!
-            if (opd2404_sc8547_set_pdqc_config) opd2404_sc8547_set_pdqc_config();
-            enqueueSetCmd(s, kUsbSet, kUsbPropIcl, 500000u);
+            if (!opd2404_sc8547_set_pdqc_config || !opd2404_sc8547_set_pdqc_config() ||
+                !enqueueSetCmd(s, kUsbSet, kUsbPropIcl, 500000u)) {
+                s->chg.hvStage = kHvFallback5V;
+                return;
+            }
             s->chg.appliedIclUa = 500000u;
             s->chg.targetIclUa = 500000u;
             s->chg.hvStage = kHvDropIcl;
@@ -615,7 +709,12 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
             s->fastPollMs = 500u;
             return;
         } else if (s->chg.hvStage == kHvDropIcl) {
-            // Now ICL == 500 mA has settled; request 9000 mV over PD or QC.
+            // 只有主充输入回读已降至 500 mA 以内才允许常规升压。
+            if (!(valid & (1u << UsbLimit)) || v[UsbLimit] <= 0 || v[UsbLimit] > 500000 ||
+                vbusUv < 4000000 || vbusUv > 5500000 || !opd2404_svooc_stopped(false)) {
+                s->chg.hvStage = kHvFallback5V;
+                return;
+            }
             if (isPdWall) {
                 enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 9000u);
                 s->chg.pdRequestedMv = 9000u;
@@ -717,6 +816,12 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
         if (targetIcl > 1200000u) targetIcl = 1200000u;
         if (targetFcc > 1000000u) targetFcc = 1000000u;
     }
+    if ((identifying || isVooc) && !vbusHigh) {
+        const uint32_t ceiling = padIdentifyIclUa(usbMaxUa, 2000000);
+        if (targetIcl > ceiling) targetIcl = ceiling;
+        s->fastPollNeeded = true;
+        s->fastPollMs = 250;
+    }
     if (s->chg.collapseCeilingUa && targetIcl > s->chg.collapseCeilingUa) {
         targetIcl = s->chg.collapseCeilingUa;
     }
@@ -770,6 +875,107 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     if (s->attachPolls <= 4) s->fastPollNeeded = true;
 }
 
+// 只有最后一个角色命令确认且前两步无错，才算完成设置。
+void otgAck(Session *s, bool ok)
+{
+    const auto &cmd = s->activeCmd;
+    if (cmd.op != kUsbSet) return;
+    if (cmd.id == kUsbPropOtgVbusEn) {
+        // 停止命令未确认时仍按带电处理，继续撤销供电。
+        s->vbusBoostApplied = ok ? int(cmd.value) : (cmd.value ? -1 : 1);
+        if (!ok) s->chg.otgFault = 2;
+        if (ok && !cmd.value) s->boostTries = 0;
+        s->changed = true;
+    } else if (cmd.id == kUsbPropOtgApEnable || cmd.id == kUsbPropOtgSwitch ||
+               cmd.id == kUsbPropTypecMode) {
+        if (!ok) { s->otgConfigFailed = true; s->chg.otgFault = 1; s->changed = true; }
+        if (cmd.id == kUsbPropTypecMode) {
+            s->otgApplied = s->otgConfigFailed ? -1 : int(cmd.value == kTypecRoleDrp);
+            s->chg.otgFault = s->otgConfigFailed ? 1 : 0;
+            s->changed = true;
+        }
+    }
+}
+
+bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
+                bool ucsi, uint32_t status, bool settled, uint64_t now)
+{
+    auto valid = [&](unsigned f) { return (r.valid & (1u << f)) != 0; };
+    const auto *v = r.value;
+    const bool connected = ucsi && (status & (1u << 19));
+    const bool src = connected && (status & (1u << 20));
+    const unsigned partner = status >> 29;
+    const bool sink = connected && !src;
+    const bool cid = valid(CidStatus) && v[CidStatus] == 1;
+    const bool rd = cid && valid(TypecMode) && v[TypecMode] == 1;
+    const bool unplug = !connected && valid(CidStatus) && !v[CidStatus] &&
+        valid(TypecCcOrientation) && !v[TypecCcOrientation] && !rd;
+    auto &c = s->chg;
+    if (unplug || sink) {
+        s->otgOnline = 0;
+        s->boostBlocked = false;
+        if (s->vbusBoostApplied == 0) s->boostTries = 0;
+    }
+    const bool source = !sink && (src ? (partner == 0 || partner == 2 || partner == 4) :
+        (rd || (s->otgOnline && cid)));
+    const int uv = valid(UsbVoltage) ? v[UsbVoltage] : -1;
+    const bool at5 = uv >= 4400000 && uv <= 5500000;
+    const bool own = c.otgRequested && s->vbusBoostApplied == 1;
+    const bool offline = valid(Online) && !v[Online];
+    const bool idle = !s->cmdWaiting && s->cmdHead == s->cmdTail;
+    const bool on = valid(OtgVbus) && v[OtgVbus] == 1;
+    if (settled) s->otgInitPending = false;
+    if (source && s->pumpAttempt) pumpStop(s);
+    const bool safe = !s->pumpAttempt && !s->pumpIcl && !s->recovering &&
+        opd2404_svooc_stopped(false) && !opd2404_wcd_pump_owned();
+    // 自供电压可能使 Online 置位。外部已有电压时不得从零启动升压。
+    const bool canStart = offline && uv >= 0 && uv <= 800000;
+    const bool mismatch = own && (!at5 || (valid(OtgVbus) && !on)) && now >= s->nextBoostRetry;
+    if (source && (uv > 5500000 || (mismatch && (!canStart || s->boostTries >= 3)))) {
+        s->boostBlocked = true;
+        c.otgFault = 4;
+    }
+    const bool want = enabled && !s->prepareSleep && !s->boostBlocked && source && safe &&
+                      (canStart || (own && (at5 || offline)) || (on && at5 && src));
+    const bool active = own || on || s->vbusBoostApplied == 1;
+    c.otgRequested = want;
+    c.otgConfirmed = want && at5 && (valid(OtgVbus) ? on : own);
+    if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(c.otgConfirmed);
+    if (c.otgConfirmed) {
+        c.otgFault = 0;
+        s->boostTries = 0;
+    }
+    if (idle && !want && (active || (s->vbusBoostApplied < 0 && s->boostTries))) {
+        if (enqueueSetCmd(s,kUsbSet,kUsbPropOtgVbusEn,0)) ++s->vbusBoostCmdCount;
+    } else if (idle && !s->otgInitPending && !active && safe && !s->prepareSleep &&
+               (!enabled || (!sink && offline && (source || unplug))) &&
+               (s->otgApplied != int(enabled) || (enabled && s->otgRearmPending && unplug)) &&
+               now >= s->nextOtgRearm) {
+        // 队列空闲时一次保留三项，按 AP 管理、开关、角色顺序提交。
+        s->otgConfigFailed = false;
+        s->otgApplied = -1;
+        enqueueSetCmd(s,kUsbSet,kUsbPropOtgApEnable,1);
+        enqueueSetCmd(s,kUsbSet,kUsbPropOtgSwitch,enabled ? 1 : 0);
+        enqueueSetCmd(s,kUsbSet,kUsbPropTypecMode,enabled ? kTypecRoleDrp : kTypecRoleSnk);
+        s->otgRearmPending = false;
+        ++s->otgRearmCount;
+        clock_interval_to_deadline(2000,kMillisecondScale,&s->nextOtgRearm);
+        clock_interval_to_deadline(60000,kMillisecondScale,&s->nextIdleDrpRefresh);
+    } else if (idle && want && !c.otgConfirmed && canStart && s->otgApplied == 1 &&
+               now >= s->nextBoostRetry) {
+        if (s->boostTries >= 3) {
+            s->boostBlocked = true;
+            c.otgFault = 4;
+        } else if (enqueueSetCmd(s,kUsbSet,kUsbPropOtgVbusEn,1)) {
+            ++s->vbusBoostCmdCount;
+            clock_interval_to_deadline(300u << s->boostTries++,kMillisecondScale,&s->nextBoostRetry);
+            c.otgFault = 3;
+        }
+    }
+    if (unplug && offline && !active && now >= s->nextIdleDrpRefresh) s->otgRearmPending = true;
+    return source || src || active;
+}
+
 void state(void *ctx, QcomGlinkChannel *, int up) {
     auto *s = static_cast<Session *>(ctx);
     s->waiting = false; s->cursor = -2; s->gaugeResult = -1; s->changed = true; s->reading = {};
@@ -808,14 +1014,15 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
         PE_parse_boot_argn("dp-uor", &v, sizeof(v));
         s->dpUorEnabled = (v != 0u);
     }
-    s->firstPollDone = false;
-    s->lastOnline = false;
-    s->lastCid = 0;
-    s->lastTc = 0;
+    s->lastUcsiGen = s->lastUcsiStatus = 0;
     s->otgInitPending = (up != 0);
     s->otgRearmPending = false;
     s->otgApplied = -1;
     s->vbusBoostApplied = -1;
+    s->boostTries = 0;
+    s->boostBlocked = s->otgConfigFailed = false;
+    s->chg.otgConfirmed = s->chg.otgRequested = s->chg.otgFault = 0;
+    if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
     s->otgOnline = 0;
     s->nextOtgRearm = 0;
     s->nextBoostRetry = 0;
@@ -832,8 +1039,19 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
         if (qcom_ucsi_receive) {
             const uint32_t n = qcom_ucsi_receive(data, bytes, s->ucsiTx);
             if (n && n <= sizeof(s->ucsiTx)) s->ucsiTxLen = n;
+            uint32_t gen = 0, status = 0;
+            if (qcom_ucsi_connection && qcom_ucsi_connection(&gen,&status)) {
+                if (gen != s->lastUcsiGen || status != s->lastUcsiStatus) {
+                    s->changed = true;
+                    s->lastUcsiGen = gen;
+                    s->lastUcsiStatus = status;
+                }
+                if ((status & (3u << 19)) == (1u << 19)) {
+                    s->chg.otgRequested = s->chg.otgConfirmed = 0;
+                    if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
+                }
+            }
             if (s->pumpAttempt) {
-                uint32_t gen = 0, status = 0;
                 if (!&qcom_ucsi_connection || !qcom_ucsi_connection(&gen,&status) ||
                     gen != s->pumpGeneration || !padWallSink(status)) pumpStop(s);
             }
@@ -902,29 +1120,16 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
         opd2404_svooc_irq();
         if (s->pumpAttempt && (notif == kBcOtgEnable || notif == kBcTypecStateChange ||
             notif == kBcPluginIrq || notif == kBcCidDetect)) pumpStop(s);
-        if (notif == kBcOtgEnable) {
-            s->otgOnline = 1;
+        if (notif == kBcOtgEnable || notif == kBcOtgDisable) {
+            s->otgOnline = notif == kBcOtgEnable;
             ++s->otgNotifyCount;
             s->changed = true;
-            if (__atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0 && s->vbusBoostApplied != 1) {
-                enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 1u);
-                s->vbusBoostApplied = 1;
-                ++s->vbusBoostCmdCount;
+            if (!s->otgOnline) {
+                s->boostBlocked = true;
+                s->otgRearmPending = true;
+                s->chg.otgRequested = s->chg.otgConfirmed = 0;
+                if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
             }
-            if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(1);
-            return;
-        }
-        if (notif == kBcOtgDisable) {
-            s->otgOnline = 0;
-            ++s->otgNotifyCount;
-            s->changed = true;
-            if (s->vbusBoostApplied != 0) {
-                enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 0u);
-                s->vbusBoostApplied = 0;
-                ++s->vbusBoostCmdCount;
-            }
-            s->otgRearmPending = true;
-            if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
             return;
         }
         if (notif == kBcCidDetect) {
@@ -947,6 +1152,7 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             if (msg[3] == s->activeCmd.id) {
                 s->chg.lastSetRc = static_cast<int32_t>(msg[5]);
                 pumpAck(s, msg[5] == 0);
+                otgAck(s, msg[5] == 0);
                 if (msg[5] == 0) ++s->chg.cmdOk;
                 else ++s->chg.cmdErr;
                 s->cmdWaiting = false;
@@ -957,6 +1163,7 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             memcpy(msg, data, sizeof(msg));
             s->chg.lastSetRc = static_cast<int32_t>(msg[3]);
             pumpAck(s, msg[3] == 0);
+            otgAck(s, msg[3] == 0);
             if (msg[3] == 0) ++s->chg.cmdOk;
             else ++s->chg.cmdErr;
             s->cmdWaiting = false;
@@ -1303,68 +1510,34 @@ int run(Session *s) {
                 }
             }
         }
-        // OPLUS Type-C OTG / DRP initialization & persistence.
-        if (channel->up && s->cursor >= 0 && s->firstPollDone) {
-            const int wantOtg = __atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
-            uint32_t uGen = 0, uSt = 0;
-            const bool uOk = (qcom_ucsi_connection && qcom_ucsi_connection(&uGen, &uSt));
-            uint64_t uElapsedNs = 0;
-            if (now > s->ucsiStartTime) absolutetime_to_nanoseconds(now - s->ucsiStartTime, &uElapsedNs);
-            const bool uSettled = uOk || (uElapsedNs >= 1500000000ULL);
-            const bool uConnected = uOk && (((uSt >> 19) & 1u) != 0u);
-            const bool activeSinkOrPd =
-                s->lastOnline ||
-                (uConnected && ((((uSt >> 16) & 7u) == 3u) || (((uSt >> 22) & 1u) != 0u))) ||
-                (s->lastCid != 0 && s->lastTc == 0);
-            if (s->otgInitPending && uSettled) {
-                if (!activeSinkOrPd || !wantOtg) {
-                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
-                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, static_cast<uint32_t>(wantOtg));
-                    enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, wantOtg ? kTypecRoleDrp : kTypecRoleSnk);
-                } else {
-                    s->otgRearmPending = true;
-                }
-                s->otgInitPending = false;
-                s->otgApplied = wantOtg;
-                clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
-            } else if (!s->otgInitPending && s->otgApplied != wantOtg) {
-                if (wantOtg) {
-                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
-                }
-                enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, static_cast<uint32_t>(wantOtg));
-                enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, wantOtg ? kTypecRoleDrp : kTypecRoleSnk);
-                if (!wantOtg) {
-                    s->otgOnline = 0;
-                    if (s->vbusBoostApplied != 0) {
-                        enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 0u);
-                        s->vbusBoostApplied = 0;
-                        ++s->vbusBoostCmdCount;
-                    }
-                    if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
-                }
-                s->otgApplied = wantOtg;
-                clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
-                clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
-            } else if (!s->otgInitPending && s->otgRearmPending && wantOtg && now >= s->nextOtgRearm &&
-                       !activeSinkOrPd && !uConnected && s->lastCid == 0) {
-                enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
-                enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, 1u);
-                enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, kTypecRoleDrp);
-                s->otgRearmPending = false;
-                ++s->otgRearmCount;
-                clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
-                clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
-            }
-        }
-        // Drain queued fast-charge / OTG SET commands serialized cleanly with GET polls.
         if (channel->up && !s->waiting && (s->cmdWaiting || s->cmdHead != s->cmdTail)) {
             if (s->cmdWaiting && now >= s->cmdDeadline) {
                 s->cmdWaiting = false;
                 ++s->chg.cmdTimeout;
                 pumpAck(s,false);
+                otgAck(s,false);
             }
             if (!s->cmdWaiting && s->cmdHead != s->cmdTail) {
                 const SetCmd cmd = s->cmdQueue[s->cmdHead];
+                // 通知可在入队和发送之间改变端口方向，丢弃已失效的请求。
+                const bool staleBoost = cmd.op == kUsbSet && cmd.id == kUsbPropOtgVbusEn && cmd.value &&
+                    (!s->chg.otgRequested || s->prepareSleep || !__atomic_load_n(&otgEnabled,__ATOMIC_ACQUIRE));
+                uint32_t portStatus = 0;
+                const bool supplying = s->otgOnline || s->chg.otgRequested || s->vbusBoostApplied == 1 ||
+                    (qcom_ucsi_connection && qcom_ucsi_connection(nullptr,&portStatus) &&
+                     (portStatus & (3u << 19)) == (3u << 19));
+                const bool staleCharge = (cmd.op == kUsbSet && cmd.id == kUsbPropIcl &&
+                    ((!cmd.value && !s->pumpAttempt) || (cmd.value > 500000 && supplying))) ||
+                    (cmd.op == kBatterySet && (cmd.id == kBattPropPdConfig || cmd.id == kBattPropQcConfig) &&
+                     cmd.value != 5000 && (supplying || s->pumpAttempt || s->prepareSleep || s->recovering || s->retryAt));
+                const bool failedRole = cmd.op == kUsbSet && s->otgConfigFailed &&
+                    (cmd.id == kUsbPropOtgSwitch || cmd.id == kUsbPropTypecMode);
+                if (staleBoost || staleCharge || failedRole) {
+                    s->cmdHead = uint8_t((s->cmdHead + 1) & 15);
+                    s->changed = true;
+                    IOLockUnlock(glinkLock);
+                    continue;
+                }
                 uint32_t req[6] = {kOwner, 1u, cmd.op, 0u, cmd.id, cmd.value};
                 if (qcom_glink_send(&s->link, channel, req, sizeof(req)) == QcomGlinkOk) {
                     s->cmdHead = static_cast<uint8_t>((s->cmdHead + 1u) & 15u);
@@ -1385,9 +1558,6 @@ int run(Session *s) {
             }
             if (s->cursor == FieldCount) {
                 const bool online = (s->reading.valid & (1u << Online)) && s->reading.value[Online] == 1;
-                if (qcom_dwc3_vbus && (s->reading.valid & (1u << Online))) {
-                    qcom_dwc3_vbus(s->reading.value[Online]);
-                }
                 if (s->reading.valid & (1u << TypecCcOrientation)) {
                     const int32_t cc = s->reading.value[TypecCcOrientation];
                     if (qcom_dwc3_orientation) {
@@ -1396,55 +1566,35 @@ int run(Session *s) {
                         else if (cc == 0 && !online && !s->otgOnline) qcom_dwc3_orientation(-1, 0x100u);
                     }
                 }
-                // Drive PM8550B 5V OTG VBUS boost regulator whenever we are the Type-C Power Source
-                // (matching Android oplus_chg_8350_otg_boost_enable -> USB_OTG_VBUS_REGULATOR_ENABLE=24).
-                // Handles both live hotplug (BC_OTG_ENABLE) and boot-time already-plugged docks/hubs.
-                const bool wantOtg = (__atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0);
-                const int32_t cid = (s->reading.valid & (1u << CidStatus)) ? s->reading.value[CidStatus] : 0;
-                const int32_t tc = (s->reading.valid & (1u << TypecMode)) ? s->reading.value[TypecMode] : 0;
+                const bool wantOtg = __atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0;
                 const int32_t usbUv = (s->reading.valid & (1u << UsbVoltage)) ? s->reading.value[UsbVoltage] : 0;
-                s->firstPollDone = true;
-                s->lastOnline = online;
-                s->lastCid = cid;
-                s->lastTc = tc;
-                const bool ucsiSrc = (qcom_ucsi_power_source && qcom_ucsi_power_source());
-                // Safeguard against missed BC_OTG_DISABLE on abrupt unplug: if CID=0 and UCSI is not Source,
-                // clear otgOnline immediately so 5V boost turns off and DRP re-arms cleanly.
-                if (cid == 0 && !ucsiSrc && s->otgOnline) {
-                    s->otgOnline = 0;
-                    s->otgRearmPending = true;
-                    if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
-                }
-                // Prevent OPLUS ADSP's 10-minute idle OTG auto-disable timer from dropping DRP while unplugged.
-                if (wantOtg && cid == 0 && !online && !ucsiSrc && !s->otgOnline && now >= s->nextIdleDrpRefresh) {
-                    s->otgRearmPending = true;
-                    clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
-                }
-                const bool needBoost = wantOtg && !online && (s->otgOnline || ucsiSrc || (cid != 0 && tc != 0));
-                const int wantBoost = needBoost ? 1 : 0;
-                if (s->vbusBoostApplied != wantBoost) {
-                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, static_cast<uint32_t>(wantBoost));
-                    s->vbusBoostApplied = wantBoost;
-                    ++s->vbusBoostCmdCount;
-                    clock_interval_to_deadline(3000, kMillisecondScale, &s->nextBoostRetry);
-                    if (wantBoost) s->fastPollNeeded = true;
-                } else if (wantBoost == 1 && usbUv < 4000000 && now >= s->nextBoostRetry) {
-                    // Retry once every 3s if PM8550B boost did not rise yet (e.g. raced with initial DRP attach).
-                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 1u);
-                    ++s->vbusBoostCmdCount;
-                    clock_interval_to_deadline(3000, kMillisecondScale, &s->nextBoostRetry);
-                }
-                if (!pumpControl(s,s->reading,needBoost || ucsiSrc))
+                uint32_t generation = 0, status = 0;
+                const bool valid = qcom_ucsi_connection && qcom_ucsi_connection(&generation,&status);
+                uint64_t elapsed = 0;
+                if (now > s->ucsiStartTime) absolutetime_to_nanoseconds(now - s->ucsiStartTime,&elapsed);
+                const bool needBoost = otgControl(s,s->reading,wantOtg,valid,status,
+                                                  valid || elapsed >= 1500000000ULL,now);
+                if (qcom_dwc3_vbus && (s->reading.valid & (1u << Online)))
+                    qcom_dwc3_vbus(online && !needBoost);
+                if (!pumpControl(s,s->reading,needBoost) && !needBoost)
                     evaluateFastCharge(s, s->reading);
+                if (needBoost) {
+                    s->chg.mode = 0;
+                    s->fastPollNeeded = true;
+                    s->fastPollMs = s->chg.otgConfirmed ? 1000 : 100;
+                }
                 IOLockLock(traceLock);
                 trace.chg = s->chg;
                 IOLockUnlock(traceLock);
-                bool published = opd2404_battery_update(&s->reading);
+                // 保存原始端口读数用于诊断，不能把本机升压当成外部电源。
+                auto battery = s->reading;
+                if (needBoost) battery.value[Online] = 0;
+                bool published = opd2404_battery_update(&battery);
                 const uint32_t pollMs = s->fastPollNeeded
                     ? (s->fastPollMs ? s->fastPollMs : 1000u)
                     : ((s->cmdHead != s->cmdTail) ? 1000u : ((online || needBoost) ? 5000u : 10000u));
                 IOLockLock(traceLock);
-                __atomic_store_n(&cachedOnline,online || usbUv >= 4000000,__ATOMIC_RELEASE);
+                __atomic_store_n(&cachedOnline,!needBoost && (online || usbUv >= 4000000),__ATOMIC_RELEASE);
                 trace.reading = s->reading;
                 trace.legacyCycles = s->useLegacyCycles;
                 trace.gauge = s->gauge;
@@ -1452,7 +1602,7 @@ int run(Session *s) {
                 trace.published = published;
                 trace.otgEnabled = wantOtg ? 1u : 0u;
                 trace.otgOnline = s->otgOnline;
-                trace.vbusBoostOn = (s->vbusBoostApplied == 1) ? 1u : 0u;
+                trace.vbusBoostOn = s->chg.otgConfirmed;
                 trace.otgNotifyCount = s->otgNotifyCount;
                 trace.cidNotifyCount = s->cidNotifyCount;
                 trace.otgRearmCount = s->otgRearmCount;
@@ -1473,6 +1623,11 @@ int run(Session *s) {
                 unsigned bytes = sizeof(request);
                 // Use the OEM buffer for the final field. A timeout or malformed reply
                 // selects the legacy property on the next poll for this channel.
+                if (s->cursor == OtgVbus && !s->chg.otgRequested && !s->boostTries && s->vbusBoostApplied != 1) {
+                    ++s->cursor;
+                    IOLockUnlock(glinkLock);
+                    continue;
+                }
                 if (s->cursor == CycleCount && !s->useLegacyCycles) {
                     bytes = sizeof(PadBatteryGauge::request);
                     memcpy(request, PadBatteryGauge::request, bytes);
@@ -1484,7 +1639,7 @@ int run(Session *s) {
                 }
                 if (!qcom_glink_send(&s->link, channel, request, bytes)) {
                     s->waiting = true;
-                    clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+                    clock_interval_to_deadline(s->cursor == OtgVbus ? 100 : 1500, kMillisecondScale, &deadline);
                 }
             }
         }
@@ -1716,7 +1871,10 @@ extern "C" int opd2404_fastchg_set_enable(int enable) {
     __atomic_store_n(&fastchgEnabled, enable != 0 ? 1 : 0, __ATOMIC_RELEASE);
     if (glinkLock) {
         IOLockLock(glinkLock);
-        if (activeSession) activeSession->changed = true;
+        if (activeSession) {
+            if (!enable && activeSession->pumpAttempt) pumpStop(activeSession);
+            activeSession->changed = true;
+        }
         IOLockUnlock(glinkLock);
     }
     return 0;
@@ -1752,7 +1910,8 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         "tgt_fcc=%u app_fcc=%u ceil_icl=%u "
         "batt_cycles=%d cc_source=%s gauge_left=%d gauge_full=%d gauge_health=%d charger_cycle=%d "
         "cmd=%u/%u/%u/%u last=%x:%u=%u(rc=%d) "
-        "otg(en=%u,on=%u,boost=%u/%u,cid=%d,tc=%d,cc=%d,ntf=%u/%u,lastn=0x%x,rearm=%u) "
+        "vooc(phase=%u/%s,fault=%u/%s,retries=%u,mw=%u) "
+        "otg(en=%u,on=%u,boost=%u/%u,request=%u,fault=%u,cid=%d,tc=%d,cc=%d,ntf=%u/%u,lastn=0x%x,rearm=%u) "
         "alt(en=%u,ack=%u,rc=%d,rx=%u,atx=%u,oth=%u,op=0x%x,uor=%u)\n",
         stage, t.up, t.rx, t.tx, t.cycles, t.reading.valid, v[Online], v[Status], v[Capacity],
         v[Voltage], v[Current], v[Charge], v[Temperature], v[UsbVoltage], v[UsbVoltageMax],
@@ -1763,8 +1922,9 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         c.collapseCeilingUa, (t.reading.valid & (1u << CycleCount)) ? v[CycleCount] : -1,
         t.legacyCycles ? "fallback" : "oem", t.gauge.left, t.gauge.full, t.gauge.health, t.gauge.chargerCycle,
         c.cmdSent, c.cmdOk, c.cmdErr, c.cmdTimeout, c.lastSetOp, c.lastSetId,
-        c.lastSetVal, c.lastSetRc,
-        t.otgEnabled, t.otgOnline, t.vbusBoostOn, t.vbusBoostCmdCount, v[CidStatus], v[TypecMode],
+        c.lastSetVal, c.lastSetRc, c.voocPhase, padVoocPhaseName(c.voocPhase),
+        c.voocFault, padVoocFaultName(c.voocFault), c.voocRetries, c.pumpPowerMw,
+        t.otgEnabled, t.otgOnline, t.vbusBoostOn, t.vbusBoostCmdCount, c.otgRequested, c.otgFault, v[CidStatus], v[TypecMode],
         v[TypecCcOrientation], t.otgNotifyCount, t.cidNotifyCount, t.lastNotifyCode, t.otgRearmCount,
         t.altmodeEnTxCount, t.altmodeAckRxCount, t.altmodeLastAckRc, t.altmodeRxCount,
         t.altmodeAckTxCount, t.altmodeOtherRxCount, t.altmodeLastOp, t.dpUorSentCount);
@@ -1804,6 +1964,10 @@ extern "C" bool opd2404_glink_system_sleep(bool sleep) {
     }
     Session *s = activeSession;
     if (!s) { IOLockUnlock(glinkLock); return false; }
+    if (s->chg.otgRequested || s->chg.otgConfirmed || s->vbusBoostApplied == 1) {
+        IOLockUnlock(glinkLock);
+        return false;
+    }
     s->prepareSleep = true;
     s->sleepSafe = false;
     if (s->pumpAttempt || s->pumpIcl) pumpStop(s);
@@ -1817,6 +1981,10 @@ extern "C" bool opd2404_glink_system_sleep(bool sleep) {
     }
     glinkPaused = activeSession == s && s->sleepSafe;
     const bool ok = glinkPaused;
+    if (!ok && activeSession == s) {
+        s->prepareSleep = false;
+        s->changed = true;
+    }
     IOLockUnlock(glinkLock);
     return ok;
 }

@@ -65,6 +65,7 @@ extern "C" uint32_t armcpu_sleep_get_wake_after(void) __attribute__((weak_import
 extern "C" bool armcpu_sleep_is_enabled(void) __attribute__((weak_import));
 extern "C" uint32_t opd2404_pmrd_sleep_disabled_get(void) __attribute__((weak_import));
 extern "C" int opd2404_power_button_pressed_raw(void) __attribute__((weak_import));
+extern "C" bool opd2404_wdt_sleep_ready(void) __attribute__((weak_import));
 extern "C" void opd2404_wdt_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void opd2404_wdt_sleep_tick(void) __attribute__((weak_import));
 extern "C" void opd2404_wdt_sleep_resume(void) __attribute__((weak_import));
@@ -234,14 +235,16 @@ void sleepPrepare()
 {
     __atomic_store_n(&gWakeSource, kWakeNone, __ATOMIC_RELEASE);
     __atomic_store_n(&gChargerOnlineAtSleep, readChargerOnline() ? 1U : 0U, __ATOMIC_RELEASE);
-    gPrepared = gRtcArmed = gParked = false;
+    gPrepared = gRtcArmed = false;
     if (gButtonIrqRc == 0) (void)opd2404_power_button_irq_clear();
     if (&opd2404_wdt_sleep_prepare) {
         opd2404_wdt_sleep_prepare();
     }
     // Last possible point for storage. Earlier PM notifications can still
     // generate filesystem traffic, so do not park during SystemWillSleep.
-    if (gClientsReady && __atomic_load_n(&opd2404_sleep_ready, __ATOMIC_ACQUIRE) &&
+    if (!gParked && !gUfsParked && gClientsReady &&
+        &opd2404_wdt_sleep_ready && opd2404_wdt_sleep_ready() &&
+        __atomic_load_n(&opd2404_sleep_ready, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
         (!&opd2404_gop_asleep || opd2404_gop_asleep()) &&
         (!&opd2404_gpu_sleep_ready || opd2404_gpu_sleep_ready()) &&
@@ -290,12 +293,13 @@ int sleepShouldWake(uint32_t intid)
     if (intid == kIpccIntid) { drainDoorbells(); return 0; }
     if (intid == kTlmmSummaryIntid && gTlmm) {
         const uint32_t curHall = readHallRaw();
-        const uint32_t st = *tlmmReg(kHallGpio, kRegIntrStatus);
         *tlmmReg(kHallGpio, kRegIntrStatus) = 0U;
         __asm__ volatile("dsb sy" ::: "memory");
-        // Closing the cover (0) over a sleeping tablet must not wake it, only opening it.
+        // 共享中断上的旧边沿和瞬时抖动不能替代实际开盖。
+        IODelay(250);
+        if (readHallRaw() != curHall) return 0;
         const uint32_t before = __atomic_exchange_n(&gHallRawAtSleep, curHall, __ATOMIC_ACQ_REL);
-        if (curHall != 0U && (before == 0U || (st & 1U))) {
+        if (curHall != 0U && before == 0U) {
             __atomic_store_n(&gWakeSource, kWakeHall, __ATOMIC_RELEASE);
             return 1;
         }
@@ -309,12 +313,13 @@ int sleepShouldWake(uint32_t intid)
             __atomic_store_n(&gWakeSource, kWakePower, __ATOMIC_RELEASE);
             return 1;
         }
-        if (gRtcArmed && opd2404_sleep_rtc_fired()) {
+        const bool maintenance = gRtcArmed && opd2404_sleep_rtc_fired();
+        if (maintenance) {
             ++gAlarmTicks;
             opd2404_wdt_sleep_tick();
             drainDoorbells();
             gRtcArmed = opd2404_sleep_rtc_arm();
-            return gRtcArmed ? 0 : 1;
+            if (!gRtcArmed) return 1;
         }
         const uint32_t chgBefore = __atomic_load_n(&gChargerOnlineAtSleep, __ATOMIC_ACQUIRE);
         int rawOnline = 0;
@@ -322,6 +327,12 @@ int sleepShouldWake(uint32_t intid)
                              opd2404_sleep_usbin_online_raw(&rawOnline);
         if (haveRaw) {
             const bool chgNow = (rawOnline != 0);
+            if (chgNow != (chgBefore != 0)) {
+                IODelay(500);
+                int confirm = 0;
+                if (!opd2404_sleep_usbin_online_raw(&confirm) || (confirm != 0) != chgNow) return 0;
+                __atomic_store_n(&gChargerOnlineAtSleep, chgNow ? 1U : 0U, __ATOMIC_RELEASE);
+            }
             if (!chgBefore && chgNow) {
                 __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
                 return 1;
@@ -334,7 +345,7 @@ int sleepShouldWake(uint32_t intid)
             return 0;
         }
         /* 若 SPMI 只读观察通道不可用，绝不依赖深睡期冻结的 GLINK 缓存吞掉未知插电中断 */
-        if (!chgBefore) {
+        if (!maintenance && !chgBefore) {
             __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
             return 1;
         }
@@ -352,26 +363,23 @@ void sleepRestore()
     opd2404_wdt_restore_guard();
     opd2404_sleep_rtc_disarm();
     gRtcArmed = false;
-    if ((gParked && !opd2404_ufs_sleep_unpark()) ||
-        (&opd2404_ufs_sleep_ready && !opd2404_ufs_sleep_ready())) {
-        ++gDiskFailures;
-        __atomic_store_n(&opd2404_sleep_ready, 0, __ATOMIC_RELEASE);
-    }
-    gParked = false;
     gPrepared = false;
-    if (&opd2404_bcast_sleep_disarm) {
-        opd2404_bcast_sleep_disarm();
-    }
-    if (gUfsParked) {
-        // A cold PSCI return goes straight to restore(), bypassing sleepShouldWake.
-        // Consume a latched press here too, before the polling thread can see it.
+    if (&opd2404_bcast_sleep_disarm) opd2404_bcast_sleep_disarm();
+    bool restored = true;
+    if (gParked || gUfsParked) {
+        // 冷返回可能跳过唤醒过滤。两条停放路径均须撤销投票并恢复磁盘。
         if (__atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE) == kWakeNone &&
             gButtonIrqRc == 0 && opd2404_power_button_irq_clear()) {
             __atomic_store_n(&gWakeSource, kWakePower, __ATOMIC_RELEASE);
         }
-        (void)opd2404_rpmh_program_sleep_wake(false);
-        (void)opd2404_ufs_unpark();
-        gUfsParked = false;
+        if (opd2404_rpmh_program_sleep_wake(false) < 0) restored = false;
+        if (gParked && !opd2404_ufs_sleep_unpark()) restored = false;
+        if (gUfsParked && !opd2404_ufs_unpark()) restored = false;
+        gParked = gUfsParked = false;
+    }
+    if (!restored || (&opd2404_ufs_sleep_ready && !opd2404_ufs_sleep_ready())) {
+        ++gDiskFailures;
+        __atomic_store_n(&opd2404_sleep_ready, 0, __ATOMIC_RELEASE);
     }
     if (gTlmm) {
         for (uint32_t i = 0; i < kGpioCount; ++i) {
@@ -399,6 +407,11 @@ void sleepTick()
     __atomic_fetch_add(&gTickCount, 1U, __ATOMIC_RELAXED);
     if (&opd2404_wdt_sleep_tick) {
         opd2404_wdt_sleep_tick();
+    }
+    // CNTV 到期时补收丢失的 RTC 边沿，续期失败后保留定时等待。
+    if (gRtcArmed && opd2404_sleep_rtc_fired()) {
+        ++gAlarmTicks;
+        gRtcArmed = opd2404_sleep_rtc_arm();
     }
     drainDoorbells();
 }
@@ -428,9 +441,14 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         }
         gClientsReady = opd2404_glink_system_sleep(true);
         gDisplayWasAwake = !(&opd2404_gop_asleep && opd2404_gop_asleep());
+        __atomic_store_n(&gWifiSuspendStatus, 0, __ATOMIC_RELEASE);
         if (&opd2404_wifi_system_will_sleep) {
             const int status = opd2404_wifi_system_will_sleep();
             __atomic_store_n(&gWifiSuspendStatus, status, __ATOMIC_RELEASE);
+            if (status) {
+                gClientsReady = false;
+                if (&opd2404_wifi_system_did_wake) opd2404_wifi_system_did_wake(false);
+            }
             if (status) IOLog("OPD2404 sleep: wireless suspend %s\n",
                               status < 0 ? "timed out" : "failed");
         }
@@ -460,7 +478,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (gDisplayWasAwake && &opd2404_gop_asleep && opd2404_gop_asleep() && &opd2404_display_sleep_request) {
             opd2404_display_sleep_request(false);
         }
-        if (&opd2404_wifi_system_did_wake) {
+        if (&opd2404_wifi_system_did_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
             opd2404_wifi_system_did_wake(false);
         }
         break;
@@ -491,7 +509,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (&opd2404_display_sleep_request && (!&opd2404_gop_asleep || opd2404_gop_asleep())) {
             opd2404_display_sleep_request(false);
         }
-        if (&opd2404_wifi_system_did_wake) {
+        if (&opd2404_wifi_system_did_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
             opd2404_wifi_system_did_wake(true);
         }
         if (root) {
@@ -612,7 +630,8 @@ void initWorker(void *, wait_result_t)
     if (!gIpcc || !&armcpu_sleep_is_enabled || !armcpu_sleep_is_enabled() ||
         !&opd2404_ufs_sleep_park || !&opd2404_ufs_sleep_unpark || !&opd2404_ufs_sleep_ready ||
         !opd2404_ufs_sleep_ready() || !opd2404_rpmh_sleep_ready() ||
-        !&opd2404_rpmh_program_sleep_wake || !&opd2404_wdt_sleep_tick || !&opd2404_wdt_sleep_resume) {
+        !&opd2404_rpmh_program_sleep_wake || !&opd2404_wdt_sleep_ready || !&opd2404_wdt_sleep_prepare ||
+        !&opd2404_wdt_sleep_tick || !&opd2404_wdt_sleep_resume) {
         __atomic_store_n(&gStage, -5, __ATOMIC_RELEASE);
         thread_terminate(current_thread());
         return;
@@ -652,7 +671,7 @@ void initWorker(void *, wait_result_t)
 // Never drop CX with a live link, a failed Wi-Fi suspend or missing restore hooks.
 extern "C" bool opd2404_deep_sleep_ready(void)
 {
-    if (gDeepSleepMode == 1U && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
+    if (!gParked && !gUfsParked && gDeepSleepMode == 1U && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
         &opd2404_rpmh_program_sleep_wake && &opd2404_ufs_park && &opd2404_ufs_unpark && opd2404_ufs_park()) {
         const int commands = opd2404_rpmh_program_sleep_wake(true);
         __atomic_store_n(&gLastRpmhTcsCmds, commands, __ATOMIC_RELEASE);
@@ -660,8 +679,11 @@ extern "C" bool opd2404_deep_sleep_ready(void)
             gUfsParked = true;
             return true;
         }
-        (void)opd2404_rpmh_program_sleep_wake(false);
-        (void)opd2404_ufs_unpark();
+        const int cleared = opd2404_rpmh_program_sleep_wake(false);
+        if (!opd2404_ufs_unpark() || cleared < 0) {
+            ++gDiskFailures;
+            __atomic_store_n(&opd2404_sleep_ready, 0, __ATOMIC_RELEASE);
+        }
     }
     __atomic_fetch_add(&gDeepRefused, 1U, __ATOMIC_RELAXED);
     return false;
@@ -844,4 +866,4 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
 }
 
 extern "C" bool opd2404_sleep_can_wait() { return gPrepared; }
-extern "C" bool opd2404_sleep_can_collapse() { return gPrepared && gRtcArmed; }
+extern "C" bool opd2404_sleep_can_collapse() { return gPrepared && gParked && gRtcArmed; }

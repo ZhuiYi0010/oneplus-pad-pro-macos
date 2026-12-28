@@ -1048,8 +1048,9 @@ def build_direct(ctx, base, checkpoint, panic_bounds=None, graphics_console=Fals
         if bluetooth_ready:
             from build_pad_bluetooth import add_bluetooth_properties
             add_bluetooth_properties(encoded, encoding=bluetooth_encoding, use_stock_address=stock_bt_address)
-        encoded = bytes(encoded)
-        return encoded
+        from installer.assemble import audit_text_fixups
+        audit_text_fixups(encoded, ctx.board)
+        return bytes(encoded)
 
     def check_direct_data(_ctx, ramdisk):
         if ramdisk is not None:

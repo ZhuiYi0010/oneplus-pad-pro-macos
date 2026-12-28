@@ -372,16 +372,18 @@ int opd2404_ath12k_awdl_peer(const u8 mac[6], int present)
     return err;
 }
 
-static void pad_awdl_stop_locked(struct ath12k *ar)
+static int pad_awdl_stop_locked(struct ath12k *ar)
 {
-    if (awdl.up) ath12k_wmi_vdev_down(ar, PAD_AWDL_VDEV);
+    int err = awdl.up ? ath12k_wmi_vdev_down(ar, PAD_AWDL_VDEV) : 0;
     awdl.up = false;
     if (awdl.started) {
         reinit_completion(&ar->vdev_setup_done);
-        if (!ath12k_wmi_vdev_stop(ar, PAD_AWDL_VDEV))
-            ath12k_mac_vdev_setup_sync(ar);
+        int stop = ath12k_wmi_vdev_stop(ar, PAD_AWDL_VDEV);
+        if (!stop) stop = ath12k_mac_vdev_setup_sync(ar);
+        if (stop) return stop;
     }
     awdl.started = false;
+    return err;
 }
 
 static void pad_awdl_delete_locked(struct ath12k *ar)
@@ -497,6 +499,7 @@ int opd2404_ath12k_awdl_start(const u8 mac[6], u32 freq)
     err = opd2404_wifi_set_ps_policy(1);
     if (err) goto restore;
     wiphy_lock(hw->wiphy);
+    if (!pad_awdl_allowed(ar, ch)) { err = -EINVAL; goto out; }
     if (awdl.ar && !ether_addr_equal(mac, awdl.vif->addr)) pad_awdl_delete_locked(ar);
     if (!awdl.ar) {
         err = pad_awdl_create_locked(ar, mac);
@@ -505,7 +508,8 @@ int opd2404_ath12k_awdl_start(const u8 mac[6], u32 freq)
     if (awdl.up && awdl.freq == freq) goto out;
     /* Do not send a beacon template or change the station's channel context. */
     if (awdl.started) {
-        pad_awdl_stop_locked(ar);
+        err = pad_awdl_stop_locked(ar);
+        if (err) goto out;
         while (awdl.count > 1) pad_awdl_drop_peer(ar, awdl.peers[--awdl.count]);
     }
     start.vdev_id = PAD_AWDL_VDEV;
@@ -839,13 +843,15 @@ void opd2404_wifi_country(char cc[3]) {
 int opd2404_wifi_set_country(const char cc[2]) {
   if (!g_hw || !g_hw->wiphy || !cc) return -ENODEV;
   if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return -EINVAL;
-  __atomic_store_n(&opd2404_country_pending, (u32)cc[0] | ((u32)cc[1] << 8), __ATOMIC_RELEASE);
+  const u32 country = (u32)cc[0] | ((u32)cc[1] << 8);
+  __atomic_store_n(&opd2404_country_requested, country, __ATOMIC_RELEASE);
+  __atomic_store_n(&opd2404_country_pending, country, __ATOMIC_RELEASE);
   return 0;
 }"""
 old_link_state_head = "void nw_wifi_link_state(char *text, int size) {"
 new_link_state_head = r"""
 #include "nw_cfg80211_control.h"
-static u32 opd2404_country_pending;
+static u32 opd2404_country_pending, opd2404_country_requested;
 static u32 opd2404_phy_flags, opd2404_phy_bw, opd2404_phy_nss, opd2404_phy_mcs, opd2404_phy_gi;
 int opd2404_awdl_awake, opd2404_ps_programmed;
 int opd2404_wifi_set_ps_policy(int awake);
@@ -908,6 +914,9 @@ wifi_c_source = replace_once(wifi_c_source, "  static u64 next_signal;", """
 wifi_c_source = replace_once(wifi_c_source, "  g_hw = NULL; nw_wifi_buffer_pool_configure(0);", """
   extern void opd2404_awdl_after_remove(void);
   opd2404_awdl_after_remove();
+  /* 重建无线设备后仅重放已校验的显式请求，实际限制仍由固件和监管域决定。 */
+  __atomic_store_n(&opd2404_country_pending,
+                   __atomic_load_n(&opd2404_country_requested, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
   WRITE_ONCE(opd2404_ps_programmed, 0);
   WRITE_ONCE(opd2404_awdl_awake, 0);
   g_hw = NULL; nw_wifi_buffer_pool_configure(0);""")

@@ -154,6 +154,12 @@ static inline uint8_t opd2404_charge_request_code(int deci_c) {
     return 61;
 }
 
+// 原机在 5 V 识别期间最多取 10 W，保留较低的适配器限额。
+static inline uint32_t padIdentifyIclUa(int32_t maxUa, int32_t measuredUa) {
+    int32_t limit = maxUa > 0 ? maxUa : measuredUa;
+    if (limit <= 0) return 0;
+    return limit > 2000000 ? 2000000u : (uint32_t)limit;
+}
 static inline const char *opd2404_charge_protocol_name(uint8_t proto) {
     switch (proto) {
     case PAD_CHARGE_PROTO_SDP:      return "sdp";

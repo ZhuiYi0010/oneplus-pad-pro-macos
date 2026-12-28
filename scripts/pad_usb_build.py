@@ -11,18 +11,14 @@ def build_pad_usb(device: Path, tree: Path, namespace: dict, root_image, pointer
     """Generate XDCI/XHCI ABI headers, compile PadUsbDwc3 + PadUsbProbe, and PAC-verify every slot."""
     out = tree / "build/opd2404-usb"
     out.mkdir(parents=True, exist_ok=True)
-    sheng_scripts = device / "sources/UniXNU-sheng/scripts"
     sheng_dwc3 = device / "sources/UniXNU-sheng/drivers/QcomDwc3"
     shared_pkg = device / "sources/UniXNU-sheng/package"
-    build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+    build = os.environ.get("UNIXNU_IPSW_BUILD", "26C62")
+    if build != "26C62":
+        raise SystemExit("本板 USB 驱动仅核对过 26C62 的 ABI")
     abi_dir = device / f"scripts/abi-{build}"
     xdci_path = abi_dir / f"usb-xdci-{build}.json"
     xhci_path = abi_dir / f"usb-xhci-{build}.json"
-    if not xdci_path.is_file():
-        xdci_path = sheng_scripts / f"usb-xdci-{build}.json"
-    if not xhci_path.is_file():
-        xhci_path = sheng_scripts / f"usb-xhci-{build}.json"
-
     xdci_abi = json.loads(xdci_path.read_text())
     xhci_abi = json.loads(xhci_path.read_text())
     for kext in ("com.apple.driver.AppleUSBXDCI", "com.apple.driver.usb.AppleUSBXHCI"):
@@ -49,7 +45,7 @@ def build_pad_usb(device: Path, tree: Path, namespace: dict, root_image, pointer
     usb_methods = {int(k): v for k, v in xdci_abi["methods"].items()}
     usb_pure = {i for i, (t, _) in enumerate(usb_slots) if t == pure_target}
     usb_names = {int(k): v for k, v in xdci_abi["macros"].items()}
-    usb_header = "// Generated from usb-xdci-26C5035r.json; opaque AppleUSBXDCI ABI only.\n#pragma once\n#include <IOKit/IOService.h>\n"
+    usb_header = "// 由 usb-xdci-26C62.json 生成。\n#pragma once\n#include <IOKit/IOService.h>\n"
     for slot, macro in usb_names.items():
         usb_header += f'#define {macro} {usb_methods[slot]["name"]}\n'
     usb_header += f"""class AppleUSBXDCI : public IOService {{
@@ -81,7 +77,7 @@ public:
     xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi["slots"]]
     xhci_methods = {int(k): v for k, v in xhci_abi["methods"].items()}
     xhci_names = {int(k): v for k, v in xhci_abi["macros"].items()}
-    xhci_header = "// Generated from usb-xhci-26C5035r.json; opaque AppleUSBXHCI ABI only.\n#pragma once\n#include <IOKit/IOService.h>\n"
+    xhci_header = "// 由 usb-xhci-26C62.json 生成。\n#pragma once\n#include <IOKit/IOService.h>\n"
     for slot, macro in xhci_names.items():
         xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
     xhci_header += f"""class AppleUSBXHCI : public IOService {{
@@ -126,7 +122,7 @@ public:
     compile_cpp(device / "package/PadUsbDwc3.cpp", dwc3_obj, usb_flags)
     compile_cpp(device / "package/PadUsbProbe.cpp", probe_obj, usb_flags)
 
-    # 4. Strictly PAC-verify both QcomDwc3Xdci and QcomDwc3Xhci vtables against 26C5035r
+    # 逐槽核对 26C62 两个虚表的指针认证参数。
     usb_raw = dwc3_obj.read_bytes()
     usb_found = object_symbols(usb_raw)
 

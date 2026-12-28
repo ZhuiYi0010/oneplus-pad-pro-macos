@@ -3347,10 +3347,14 @@ bool opd2404_wcd_pump_owned(void) {
            !__atomic_load_n(&gDp.altHpd, __ATOMIC_ACQUIRE);
 }
 
-bool opd2404_wcd_route_dpdm(bool pump) {
+static bool wcdRouteDpdm(bool pump, bool host) {
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
-    bool ok = !pump && !gDp.pumpOwned;
+    if (host && (gDp.pumpOwned || gDp.audioOwned)) {
+        IOLockUnlock(gDp.lock);
+        return false;
+    }
+    bool ok = !host && !pump && !gDp.pumpOwned;
     if (!ok && !gDp.audioOwned && (!pump || (!gDp.altHpd && !gDp.trained &&
         !gDp.phyAuxReady && !gDp.wcdLastOri))) {
         uint8_t enables = 0, select = 0;
@@ -3365,14 +3369,17 @@ bool opd2404_wcd_route_dpdm(bool pump) {
                        wcdReadReg(0x0403,a) && wcdReadReg(0x0404,b) &&
                        a == r.enable && b == r.select;
             };
-            ok = apply(pump);
+            ok = (host && (enables & 0x18) == 0x18 && (select & 0x3c) == 0x14) || apply(pump);
             const bool released = ok ? !pump : apply(false);
-            __atomic_store_n(&gDp.pumpOwned, !released, __ATOMIC_RELEASE);
+            if (!host) __atomic_store_n(&gDp.pumpOwned, !released, __ATOMIC_RELEASE);
         }
     }
     IOLockUnlock(gDp.lock);
     return ok;
 }
+
+bool opd2404_wcd_route_dpdm(bool pump) { return wcdRouteDpdm(pump, false); }
+bool opd2404_wcd_usb_host(void) { return wcdRouteDpdm(false, true); }
 
 bool opd2404_wcd_usbss_set_audio(bool enable, bool reverse) {
     if (!gDp.lock) return false;

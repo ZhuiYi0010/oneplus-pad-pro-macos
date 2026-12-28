@@ -97,6 +97,7 @@ int  opd2404_ath12k_awdl_peer(const uint8_t mac[6], int present);
 int  opd2404_ath12k_awdl_tx(const uint8_t *raw, size_t len, uint32_t freq_mhz);
 int  opd2404_ath12k_awdl_rx(const uint8_t *raw, size_t len, uint32_t freq_mhz, int rssi);
 void opd2404_ath12k_awdl_tsf(uint64_t tsf_us);
+bool opd2404_wifi_awdl_running(void);
 bool opd2404_wifi_awdl_step(uint64_t now_ms);
 void opd2404_wifi_awdl_wake(void);
 

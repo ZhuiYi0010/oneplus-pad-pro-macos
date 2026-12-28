@@ -98,7 +98,7 @@ int main(void) { return 0; }
         glink_src = (ROOT / "package/PadPmicGlink.cpp").read_text(encoding="utf-8")
         glink_slice = glink_src[
             glink_src.index("void evaluateFastCharge(Session *s, const PadBatteryReading &r) {"):
-            glink_src.index("void state(void *ctx, QcomGlinkChannel *, int up) {")
+            glink_src.index("void otgAck(Session *s, bool ok)")
         ]
 
         harness = (
@@ -119,6 +119,11 @@ int opd2404_charge_limit_pct = 80;
 volatile int32_t opd2404_thermal_now[5] = {30000, 30000, 30000, 30000, 30000};
 }
 static int fastchgEnabled = 1;
+static uint64_t now = 100;
+constexpr unsigned kMillisecondScale = 1;
+uint64_t mach_absolute_time() { return now; }
+void clock_interval_to_deadline(unsigned t, unsigned, uint64_t *d) { *d = now+t; }
+bool opd2404_svooc_stopped(bool) { return true; }
 static int gClamshellReevalCalls = 0;
 
 extern "C" void opd2404_clamshell_reevaluate(void) { ++gClamshellReevalCalls; }
@@ -126,7 +131,7 @@ extern "C" bool opd2404_sc8547_set_pdqc_config(void) { return true; }
 
 struct Sc8547State {
     IOLock *lock = nullptr;
-    bool ready = true;
+    bool ready = true, pumps = false;
     bool present[2] = {true, true};
     PadChargeLimitState limitState = {false, OPD2404_CHARGE_LIMIT_DEFAULT_PCT};
     PadChargePolicyDecision lastPolicy = {};
@@ -150,6 +155,9 @@ constexpr uint8_t kHvIdle = 0u, kHvDropIcl = 1u, kHvWait9V = 2u, kHvActive9V = 3
 
 struct Session {
     uint32_t attachPolls = 0, hvWaitPolls = 0, fastPollMs = 2000u;
+    uint64_t classifyUntil = 0, retryAt = 0;
+    bool otgInitPending = false;
+    unsigned hvRequests = 0;
     bool weSuspendedCharger = false, bypassActive = false, fccInitialized = false, fastPollNeeded = false;
     PadChargerState chg{};
     uint32_t lastOp = 0, lastId = 0, lastVal = 0;
@@ -163,6 +171,7 @@ static void resetFastChargeSession(Session *s) {
 
 static bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t val) {
     s->lastOp = op; s->lastId = id; s->lastVal = val;
+    if ((id == kBattPropPdConfig || id == kBattPropQcConfig) && val == 9000) ++s->hvRequests;
     if (op == kBatterySet && id == kBattPropChgEnable) {
         ++s->chgEnableWrites;
         s->lastChgEnableVal = val;
@@ -237,6 +246,33 @@ int main() {
     assert(opd2404_sc8547_policy_report(report, sizeof(report)) > 0u);
     assert(strstr(report, "last_peak_mw=10000") != nullptr);
     if (gClamshellReevalCalls == 0) return 19;
+    // 识别期、已识别的快充头和重试等待期均不能抢先请求 9 V。
+    s = {};
+    r.valid |= (1u<<AdapterSubtype) | (1u<<UsbLimit);
+    r.value[Online] = 1;
+    r.value[UsbLimit] = 500000;
+    evaluateFastCharge(&s,r);
+    now += 1999;
+    evaluateFastCharge(&s,r);
+    assert(s.chg.hvStage == kHvIdle && !s.hvRequests);
+    now += 10;
+    r.value[AdapterSubtype] = 2;
+    evaluateFastCharge(&s,r);
+    assert(s.chg.hvStage == kHvIdle && !s.hvRequests && s.chg.targetIclUa <= 2000000);
+    r.value[AdapterSubtype] = 0;
+    s.retryAt = now + 1000;
+    evaluateFastCharge(&s,r);
+    assert(s.chg.hvStage == kHvIdle && !s.hvRequests);
+    s.retryAt = 0;
+    evaluateFastCharge(&s,r);
+    assert(s.chg.hvStage == kHvDropIcl);
+    auto failed = s;
+    r.value[UsbLimit] = 1500000;
+    evaluateFastCharge(&failed,r);
+    assert(!failed.hvRequests && failed.chg.hvStage == kHvFallback5V);
+    r.value[UsbLimit] = 500000;
+    evaluateFastCharge(&s,r);
+    assert(s.hvRequests == 1 && s.chg.hvStage == kHvWait9V);
     return 0;
 }
 """
