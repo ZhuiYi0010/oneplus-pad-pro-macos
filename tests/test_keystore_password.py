@@ -32,8 +32,8 @@ class KeyStorePasswordTests(unittest.TestCase):
         for key, value in OPTIONS.items():
             self.assertIn(f'PE_get_default("{key}"', probe)
             self.assertIn(f'PE_parse_boot_argn("{key}"', probe)
-        for key, value in {**OPTIONS, "acm_fastsim": 1}.items():
-            self.assertEqual([t for t in args if t.partition("=")[0] == key], [f"{key}={value}"])
+        self.assertFalse(DEFAULTS.keys() & {t.partition("=")[0] for t in args})
+        self.assertEqual(args.count("acm_fastsim=1"), 1)
         build = (ROOT / "scripts/build_pad_display.py").read_text(encoding="utf-8")
         self.assertIn('-DOPD2404_PER_UID_KEYBAGS=1', build)
         self.assertIn('ks_pkg / "PadKeyStoreStandIn.cpp"', build)
@@ -66,6 +66,10 @@ class KeyStorePasswordTests(unittest.TestCase):
         entries = {path: (data, mode, uid, gid) for path, data, mode, uid, gid
                    in macos_seed.generate_seed_entries(settings)}
         self.assertNotIn("private/etc/kcpassword", entries)
+        identity, *attrs = entries["private/var/.unixnu-aks-identity-v1"]
+        self.assertEqual((len(identity), attrs), (32, [0o600, 0, 0]))
+        self.assertEqual(entries["private/var/.unixnu-aks-source-v1"],
+                         (b"opd2404-aks-data-identity-v1".ljust(32, b"\0"), 0o600, 0, 0))
         raw, mode, uid, gid = entries[f"{macos_seed.USERS}/testuser.plist"]
         self.assertEqual((mode, uid, gid), (0o600, 0, 0))
         record = plistlib.loads(raw)
@@ -92,7 +96,7 @@ class KeyStorePasswordTests(unittest.TestCase):
             src.write_text(_IDENTITY + routine + _IDENTITY_MAIN, encoding="utf-8")
             subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(binary)],
                            check=True)
-            for mode in ("file", "missing"):
+            for mode in ("new", "migrated", "legacy", "legacy-with-file"):
                 subprocess.run([str(binary), mode], check=True)
 
     @unittest.skipUnless(shutil.which("c++"), "需要 C++17 编译器")
@@ -228,6 +232,7 @@ int main() {
 
 _IDENTITY = r"""
 #include <cassert>
+#include <initializer_list>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -247,12 +252,19 @@ void PE_get_default(const char *key, unsigned *v, size_t) {
     assert(strcmp(key, "aks-data-identity") == 0);
     *v = 1;
 }
-int fileError = EIO, reads = 0;
+int fileError = EIO, reads = 0, markerError = EIO, markers = 0;
+bool marked = false;
 uint8_t content = 0;
 namespace unixnu::aks_identity {
     constexpr size_t kIdentityBytes = 32;
-    int loadOrCreateDataIdentity(int dev, uint8_t *p, bool create) {
+    int loadOrCreateDataIdentity(int dev, uint8_t *p, bool create, const char *path = nullptr) {
         assert(lk.held && dev == 42 && !create);
+        if (path) {
+            ++markers;
+            assert(!strcmp(path, "/private/var/.unixnu-aks-source-v1"));
+            if (marked) strcpy(reinterpret_cast<char *>(p), "opd2404-aks-data-identity-v1");
+            return markerError;
+        }
         ++reads;
         memset(p, content, kIdentityBytes);
         return fileError;
@@ -276,15 +288,26 @@ int main(int argc, char **argv) {
     assert(native_aks_device_id(out, sizeof(out)) == 0 && reads == 0);
     native_owner_data_stage = 4;
     assert(native_aks_device_id(out, sizeof(out)) == 0 && !lk.held);
-    fileError = 0;
+    markerError = 0;
     assert(native_aks_device_id(out, sizeof(out)) == 0 && !lk.held);
-    const bool absent = strcmp(argv[1], "missing") == 0;
-    fileError = absent ? ENOENT : 0;
+    const bool legacy = !strncmp(argv[1], "legacy", 6);
+    marked = !legacy;
+    markerError = legacy ? ENOENT : 0;
+    if (!legacy) {
+        for (int err : {EIO, ENOENT, 0}) {
+            fileError = err;
+            assert(native_aks_device_id(out, sizeof(out)) == 0 && !lk.held);
+        }
+    }
+    fileError = !strcmp(argv[1], "legacy") ? ENOENT : 0;
     content = 7;
     for (int i = 0; i < 2; ++i) {
-        assert(native_aks_device_id(out, sizeof(out)) == (absent ? 8 : 32));
-        assert(out[0] == (absent ? '1' : 7) && !lk.held && reads == 3);
-        fileError = 0;
+        assert(native_aks_device_id(out, sizeof(out)) == (legacy ? 8 : 32));
+        if (legacy) assert(!memcmp(out, "12345678", 8) && !reads && markers == 3);
+        else assert(out[0] == 7 && reads == 4 && markers == 6);
+        assert(!lk.held);
+        fileError = markerError = 0;
+        marked = true;
         content = 11;
     }
 }

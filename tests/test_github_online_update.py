@@ -273,10 +273,14 @@ class OnlineUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "公钥"):
                 ota._verify_root_policy(policy, kernel)
 
-    def _release_and_zipapp(self):
+    def _release_and_zipapp(self, *, wrong_offset=False):
         boot, kernel, userland = [self.base / name for name in ("boot", "kernel", "userland")]
         boot.mkdir()
-        (boot / "kernel.macho.adt").write_bytes(make_valid_adt_template()[0])
+        template, offsets = make_valid_adt_template()
+        if wrong_offset:
+            offsets["unique_chip_id"][0] += 1
+        (boot / "kernel.macho.adt").write_bytes(template)
+        (boot / "identity-offsets.json").write_text(json.dumps(offsets))
         (boot / "unixnu.toml").write_bytes(BOOT_TOML + b'path = "Payloads/kernel.macho"\n')
         make_board_userland(userland)
         # Exercise the production wrapper, including the pinned kit, ABI flags
@@ -414,6 +418,29 @@ class OnlineUpdateTests(unittest.TestCase):
 
     def test_zipapp_upgrade_flat(self):
         self._upgrade("", download=True)
+
+    def test_wrong_adt_offset_rejected_before_prelink(self):
+        command = self._release_and_zipapp(wrong_offset=True)
+        self._old_payloads(self.current / "Payloads")
+        result = subprocess.run(command, cwd=self.base, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ADT", result.stderr)
+        self.assertNotIn("PROGRESS 68 prelink", result.stdout)
+        self.assertEqual((self.current / "Payloads/kernel.macho").read_bytes(), b"v0.6.60")
+
+    def test_inherited_adt_rechecked_after_identity(self):
+        template, _ = make_valid_adt_template()
+        old, _ = make_valid_adt_template(chip_id_bytes=b"OPD2404!")
+        apply = assemble.apply_board_identity
+        for path, key, value in ((("defaults",), "aks-sls", bytes(4)),
+                                 (("chosen",), "text-fixups", b"unexpected\0")):
+            def corrupt(tree):
+                apply(tree)
+                assemble._set_adt_property(tree, path, key, value)
+
+            with self.subTest(key=key), patch.object(assemble, "apply_board_identity", corrupt):
+                with self.assertRaises(prebuilt.ComplianceError):
+                    ota.inherit_adt_from_previous(template, old)
 
     def test_tampered_archive_never_commits(self):
         command = self._release_and_zipapp()

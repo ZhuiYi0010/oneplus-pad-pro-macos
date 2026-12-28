@@ -168,17 +168,9 @@ class OnlineUpdateAndPushMacosTests(unittest.TestCase):
             },
             old_bt,
         )
-        tpl_adt = _make_minimal_adt(
-            {
-                "unique-chip-id": bytes(8),
-                "dram-base": bytes(8),
-                "dram-size": bytes(8),
-                "darwinboot-memory-size": bytes(8),
-                "random-seed": bytes(256),
-                "new-template-prop": b"NEW\0",
-            },
-            bytes(6),
-        )
+        from tests.synthetic_fixtures import make_valid_adt_template
+        tpl_adt = bytearray(make_valid_adt_template()[0])
+        assemble._set_adt_property(tpl_adt, ("chosen",), "new-template-prop", b"NEW\0")
         merged = macos_online_update.inherit_adt_from_previous(tpl_adt, old_adt)
         nodes = {}
         self.assertEqual(assemble._walk_adt(merged, 0, (), nodes)[0], len(merged))

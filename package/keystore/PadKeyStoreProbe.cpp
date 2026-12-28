@@ -315,7 +315,22 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
 #endif
         if (fileStatus == EAGAIN) {
             uint8_t loaded[sizeof(cachedFileId)] = {};
+#if defined(OPD2404_PER_UID_KEYBAGS)
+            // 旧版每用户记录由系统管理，不能靠枚举已挂载的用户目录判断是否存在。
+            // 仅新装或受控迁移完成后写入来源标记，复用身份文件的卷、权限和链接校验。
+            static constexpr char source[sizeof(loaded)] = "opd2404-aks-data-identity-v1";
+            int err = unixnu::aks_identity::loadOrCreateDataIdentity(
+                native_owner_data_device, loaded, false, "/private/var/.unixnu-aks-source-v1");
+            if (!err) {
+                if (memcmp(loaded, source, sizeof(loaded))) err = EINVAL;
+                else {
+                    err = unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, false);
+                    if (err == ENOENT) err = EINVAL; // 已绑定文件的卷缺失身份时禁止改用 ECID。
+                }
+            }
+#else
             int err = unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, fileMode == 2);
+#endif
             if (!err) {
                 uint8_t nonzero = 0;
                 for (size_t i = 0; i < sizeof(loaded); ++i) nonzero |= loaded[i];
@@ -324,7 +339,7 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
             }
             volatile uint8_t *vp = loaded;
             for (size_t i = 0; i < sizeof(loaded); ++i) vp[i] = 0;
-            // 仅文件确实不存在时沿用原有 ECID。读取错误不允许换用另一把钥匙。
+            // 仅来源标记确实不存在时沿用原有 ECID。读取错误不允许换用另一把钥匙。
             if (!err || err == ENOENT) fileStatus = err;
         }
         const int status = fileStatus;

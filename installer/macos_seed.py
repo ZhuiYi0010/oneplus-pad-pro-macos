@@ -231,6 +231,9 @@ def generate_seed_entries(settings, originals=None, *, now=None):
                   authentication_authority=[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
                   ShadowHashData=[shadow], _writers_passwd=[name], _writers_realname=[name], _writers_hint=[name])
     yield f"{USERS}/{name}.plist", _binary(record), 0o600, 0, 0
+    # 仅格式化新 Data 时随账户写入。旧卷即使已有身份文件也不自动切换钥匙包来源。
+    yield "private/var/.unixnu-aks-identity-v1", os.urandom(32), 0o600, 0, 0
+    yield "private/var/.unixnu-aks-source-v1", b"opd2404-aks-data-identity-v1".ljust(32, b"\0"), 0o600, 0, 0
     for path, group, gid in ((STAFF, "staff", 20), (ADMIN, "admin", 80)):
         members = original(path) or dict(name=[group], gid=[str(gid)])
         for key, member in (("users", name), ("groupmembers", guid)):

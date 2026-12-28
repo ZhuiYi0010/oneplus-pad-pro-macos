@@ -271,7 +271,9 @@ class OtaResilientDownloadAndUITests(unittest.TestCase):
 
         boot, kernel, userland = [self.base / n for n in ("boot", "kernel", "userland")]
         boot.mkdir()
-        (boot / "kernel.macho.adt").write_bytes(make_valid_adt_template()[0])
+        template, offsets = make_valid_adt_template()
+        (boot / "kernel.macho.adt").write_bytes(template)
+        (boot / "identity-offsets.json").write_text(json.dumps(offsets))
         (boot / "unixnu.toml").write_bytes(BOOT_TOML + b'path = "Payloads/kernel.macho"\n')
         make_board_userland(userland)
 

@@ -27,7 +27,7 @@ from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _g
                            decode_kernelcache, unwrap_im4p)
 from .baseline import normalize_slot
 from .layout import BOARD, CFG, SECTOR
-from .prebuilt import audit_boot_config, extract_archive, require_board_userland, verify_release_dir, wifi_kernel_identity
+from .prebuilt import audit_adt_runtime, audit_boot_config, extract_archive, require_board_userland, verify_release_dir, wifi_kernel_identity
 from .state import atomic_write, file_sha256, work_lock
 
 MIB = 1 << 20
@@ -992,7 +992,7 @@ def _stamp(plan, stage, *, verified_fw=None):
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
     if valid_adt:
         codes = apply_board_identity(adt)
-        audit_text_fixups(adt)
+        audit_adt_runtime(adt)
     (stage / "board.adt").write_bytes(adt)
     objects = root_policy.load(policy, check_tables=not plan.preserve_previous_efi,
                                kernel=stage / "kernel.macho")

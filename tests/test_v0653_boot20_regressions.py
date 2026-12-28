@@ -1,33 +1,95 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """v0.6.53 启动 20% 进度条重启根因修复与 NVRAM 崩溃持久化回归测试。"""
 
+import argparse
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
+from types import SimpleNamespace
 import unittest
 
-from installer import prebuilt
+from installer import _toml, prebuilt
 from tests.synthetic_fixtures import BOOT_TOML
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def desktop_args(*flags):
+    """执行构建脚本的实际参数分支，省去硬件采集、内核检查与镜像写入。"""
+    source = (ROOT / "scripts/build_pad_storage_payload.py").read_text(encoding="utf-8")
+    board = _toml.loads((ROOT / "board.toml").read_text(encoding="utf-8"))
+    env = dict(argparse=argparse, os=os, Path=Path, ctx=SimpleNamespace(board=board),
+               display=True, trace=True, ufs_poll=False, graphics_console=True,
+               checkpoint="graphics-console-trace", payload=SimpleNamespace(check_args=" ".join))
+
+    def run(start, stop):
+        pos = source.index(start)
+        exec(dedent(source[pos:source.index(stop, pos)]), env)
+
+    run("    parser = argparse.ArgumentParser(", "    opts = parser.parse_args()")
+    env["opts"] = env["parser"].parse_args([
+        "--direct-ufs", "--graphics-console-trace", "--cpu-count", "8", "--spi-ipis",
+        "--a750-graphics", "--a750-metal-runtime", "addon.json", "--panel-120hz", "--dpu-scanout", "2",
+        *flags])
+    run("    if opts.stay_in_macos:", "    args = cli.parser()")
+    run('    ctx.board["payload"]["kernel_args"] += ["native-source-storage=1"', "        direct_args = ")
+    run('    ctx.board["payload"]["kernel_args"] += ["data-persist=2"]', "    runtime_dir = ")
+    run('        ctx.board["payload"]["kernel_args"].append("gpu-addon=1")', "    check_kernel_args(ctx.board)")
+    run("def check_kernel_args(", "CHECK_LIVE_MMU =")
+    return board, env["check_kernel_args"]
+
+
 class Boot20RegressionTests(unittest.TestCase):
-    def test_boot_config_requires_aks_and_acm_fastsim_args(self):
+    def test_boot_config_requires_acm_but_accepts_aks_from_adt(self):
         base = BOOT_TOML.decode("utf-8")
         self.assertEqual(prebuilt.audit_boot_config(base), base)
-        for token in ("offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1", "acm_fastsim=1"):
-            with self.subTest(missing=token), self.assertRaises(prebuilt.ComplianceError):
-                prebuilt.audit_boot_config(base.replace(token, "").replace("  ", " "))
-            with self.subTest(duplicate=token), self.assertRaises(prebuilt.ComplianceError):
-                prebuilt.audit_boot_config(base.replace(token, f"{token} {token}"))
+        for token in ("offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1"):
             key = token.split("=", 1)[0]
+            with self.subTest(duplicate=key), self.assertRaises(prebuilt.ComplianceError):
+                prebuilt.audit_boot_config(base.replace(token, f"{token} {token}"))
             with self.subTest(conflict=key), self.assertRaises(prebuilt.ComplianceError):
                 prebuilt.audit_boot_config(base.replace(token, f"{key}=0"))
+            base = base.replace(token + " ", "")
+        self.assertEqual(prebuilt.audit_boot_config(base), base)
+        for replacement in ("", "acm_fastsim=0", "acm_fastsim=1 acm_fastsim=1"):
+            with self.assertRaises(prebuilt.ComplianceError):
+                prebuilt.audit_boot_config(base.replace("acm_fastsim=1", replacement))
+
+    def test_firmware_handoff_budget(self):
+        template = BOOT_TOML.decode()
+        args = _toml.loads(template)["entry"][0]["args"]
+        full = args + " " + "x" * (999 - len(args))
+        self.assertEqual(len(full.encode()), 1000)
+        self.assertLess(len((full + " pad-attempt=1").encode()), 1024)
+        prebuilt.audit_boot_config(template.replace(args, full))
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "1000"):
+            prebuilt.audit_boot_config(template.replace(args, full + "x"))
+
+    def test_resident_desktop_boot_budget(self):
+        for stay in ((), ("--stay-in-macos",)):
+            for ca in ((), ("--triple-buffer",), ("--triple-buffer", "--free-wakeup")):
+                with self.subTest(stay=stay, ca=ca):
+                    board, check = desktop_args(*stay, *ca)
+                    line = check(board)
+                    self.assertLessEqual(len(line.encode()), 1000)
+                    self.assertLess(len((line + " pad-attempt=1").encode()), 1024)
+                    for arg in ("serial=3", "exec-log=1", "opd2404-page-diag=1", "opd2404-boot-trace=1"):
+                        self.assertEqual(line.split().count(arg), 1)
+                    if stay:
+                        self.assertIn("opd2404-desktop-window=1", line.split())
+                        self.assertTrue("opd2404-scanout-capture=1" in line.split() or
+                                        board["adt"]["defaults"]["u32"].get("opd2404-scanout-capture") == 1)
+                    template = BOOT_TOML.decode()
+                    prebuilt.audit_boot_config(template.replace(_toml.loads(template)["entry"][0]["args"], line))
+                    board["payload"]["kernel_args"].append("x" * 100)
+                    with self.assertRaisesRegex(SystemExit, "1000"):
+                        check(board)
 
     def test_direct_ufs_data_nvram_panic_write_and_bounded_volume_wait(self):
         src = (ROOT / "package/DirectUfsData.inc").read_text(encoding="utf-8")

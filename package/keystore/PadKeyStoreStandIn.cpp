@@ -247,10 +247,10 @@ bool isSystemBag(uint64_t raw)
 
 bool deviceKey(uint8_t key[SHA256_DIGEST_LENGTH])
 {
-    uint8_t id[32];
-    // 与探测层共用同一身份来源，保留原有的设备域和按用户分离的派生方式。
+    uint8_t id[32]{};
+    // 探测层按安装代次固定来源。所有用户与记录都使用同一来源，读取失败不可换源重试。
     const size_t n = native_aks_device_id(id, sizeof(id));
-    if (n < kMinChipIdBytes || n > sizeof(id)) {
+    if (n != kMinChipIdBytes && n != sizeof(id)) {
         wipe(id, sizeof(id));
         return false;
     }

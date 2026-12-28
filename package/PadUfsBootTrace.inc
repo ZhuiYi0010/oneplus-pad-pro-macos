@@ -2624,7 +2624,8 @@ static void padWriteBootTrace(void *context, wait_result_t result)
     const uint64_t start = PadGunyahWatchdog::counter();
     unsigned capture = 0;
     const bool captureEnabled = window && opd2404_capture_scanout &&
-        PE_parse_boot_argn("opd2404-scanout-capture", &capture, sizeof(capture)) && capture == 1;
+        (PE_parse_boot_argn("opd2404-scanout-capture", &capture, sizeof(capture)) ||
+         PE_get_default("opd2404-scanout-capture", &capture, sizeof(capture))) && capture == 1;
     auto *chunk = captureEnabled ? static_cast<PadBootFrameChunk *>(IOMalloc(kPadFrameBufferBytes)) : nullptr;
     auto *pixels = chunk ? static_cast<uint16_t *>(IOMalloc(kPadFrameCapacity)) : nullptr;
     const uint32_t lastSector = window ? kPadDpuSector - 1 : 160;
@@ -2701,7 +2702,8 @@ static void padWatchDisplayWait(void *, wait_result_t)
     IOSleep(32000);
     const unsigned window = PadGunyahWatchdog::diagnosticWindowSeconds();
     unsigned capture = 0;
-    PE_parse_boot_argn("opd2404-scanout-capture", &capture, sizeof(capture));
+    if (!PE_parse_boot_argn("opd2404-scanout-capture", &capture, sizeof(capture)))
+        PE_get_default("opd2404-scanout-capture", &capture, sizeof(capture));
     if (capture || window > 90 || PadGunyahWatchdog::desktopKeepaliveRequested()) {
         for (unsigned elapsed = 32; elapsed < window + 25; elapsed += 16) {
             opd2404_display_wait_snapshot(true);

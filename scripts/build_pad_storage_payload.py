@@ -20,6 +20,14 @@ from unixnu import bootimg, cli, devicetree, firmware, payload
 from unixnu.config import Context, parse_config
 
 
+def check_kernel_args(board):
+    args = board["payload"]["kernel_args"]
+    size = len(" ".join(args).encode("utf-8"))
+    if size > 1000:
+        raise SystemExit(f"XNU kernel arguments are {size} bytes; limit is 1000 bytes")
+    return payload.check_args(args)
+
+
 CHECK_LIVE_MMU = """
   mrs x4, sctlr_el1
   tbz x4, #0, 2f
@@ -1087,6 +1095,7 @@ def build_direct(ctx, base, checkpoint, panic_bounds=None, graphics_console=Fals
                     raise SystemExit(f"The staged Linux Metal {artifact} differs from its build record")
             setattr(ctx.args, argument, str(path))
         ctx.board["payload"]["kernel_args"].append("gpu-addon=1")
+    check_kernel_args(ctx.board)
     devicetree.generate = direct_adt
     payload.check_data_input = check_direct_data
     def write_direct_volume(stage, image, label, size_mib):
@@ -1448,7 +1457,11 @@ def main():
                 defaults = ctx.board.setdefault("adt", {}).setdefault("defaults", {})
                 defaults.setdefault("u32", {})["opd2404-desktop-window-seconds"] = opts.desktop_window
         if opts.scanout_capture:
-            ctx.board["payload"]["kernel_args"].append("opd2404-scanout-capture=1")
+            # 常驻桌面同时开启两项 CA 选项时将截帧开关与截帧时刻一起放入 ADT。
+            if opts.stay_in_macos and opts.free_wakeup:
+                ctx.board["adt"]["defaults"]["u32"]["opd2404-scanout-capture"] = 1
+            else:
+                ctx.board["payload"]["kernel_args"].append("opd2404-scanout-capture=1")
             if opts.capture_at:
                 defaults = ctx.board.setdefault("adt", {}).setdefault("defaults", {})
                 defaults.setdefault("u32", {})["opd2404-capture-second"] = opts.capture_at
@@ -1585,6 +1598,7 @@ def main():
                        payload_record.get("bluetooth_transport_encoding", saved.get("bluetooth_transport_encoding", 1)))
             build_direct(*direct_args, kernel=kernel, bluetooth_encoding=encoding)
         return
+    check_kernel_args(ctx.board)
     args.data_ramdisk = str(base / "runtime/data-linux-candidate.dbr")
     ctx.board["bootimg"]["image"]["ramdisk_compression"] = "uefi-chunks"
     cli.cmd_build(ctx)

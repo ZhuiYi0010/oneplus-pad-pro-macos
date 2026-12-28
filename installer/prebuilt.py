@@ -694,7 +694,7 @@ def require_board_userland(directory, *, require_audio_hal=False, require_video_
 
 _AKS_OPTIONS = {"offline-key-events": 1, "aks": 1, "aks-sls": 3, "aks-data-identity": 1, "aks-keybag": 1}
 _AKS_DEFAULTS = {"no-effaceable-storage": 1, **_AKS_OPTIONS}
-_AUTH_BOOT_OPTIONS = {**_AKS_OPTIONS, "acm_fastsim": 1}
+_AUTH_BOOT_OPTIONS = {"acm_fastsim": 1}
 
 
 def audit_kernel_args(value):
@@ -757,6 +757,9 @@ def audit_boot_config(text):
             req_tok = f"{key}={value}"
             if tokens.count(req_tok) != 1:
                 raise ComplianceError(f"正式引导入口必须且只能包含一次 {req_tok}")
+        for key, value in _AKS_OPTIONS.items():
+            if tokens.count(f"{key}={value}") > 1:
+                raise ComplianceError(f"正式引导入口重复指定 {key}")
         if tokens.count("wifi-fw=1") > 1:
             raise ComplianceError("无线固件选择参数重复")
         if "opd2404-a750-bo=1" in tokens and "opd2404-a750-client-vm=1" in tokens:
@@ -767,15 +770,42 @@ def audit_boot_config(text):
             cpu_vals = [t.partition("=")[2] for t in tokens if t.startswith("cpus=")]
             if cpu_vals and (len(cpu_vals) != 1 or not cpu_vals[0].isdecimal() or int(cpu_vals[0]) < 2):
                 raise ComplianceError("启用 armcpu-spi-ipi=1 的多核引导不能将 cpus 限制在单核")
+        if len(args.encode("utf-8")) > 1000:
+            raise ComplianceError("XNU 启动参数超过 1000 字节")
         if not args.isascii() or len(args) + len(" pad-attempt=1") >= 1024 or any(
                 ord(c) < 32 for c in args):
             raise ComplianceError("Darwin 启动参数无效或没有为固件交接标志预留空间")
     return text
 
 
+def audit_adt_runtime(data, *, nodes=None):
+    """空白模板和继承本机身份后的设备树必须使用相同的启动策略。"""
+    from .assemble import _walk_adt, audit_text_fixups
+
+    if nodes is None:
+        nodes = {}
+        if _walk_adt(data, 0, (), nodes)[0] != len(data):
+            raise ComplianceError("ADT 长度不匹配")
+    try:
+        audit_text_fixups(data, nodes=nodes)
+    except ValueError as exc:
+        raise ComplianceError(str(exc)) from exc
+    defaults = nodes.get(("defaults",), (None, None, None, {}))[3]
+    required = {"sleep-disabled": 1, **_AKS_DEFAULTS, "opd2404-wifi-pcie": 4}
+    pos, size = defaults.get("opd2404-panel-120hz", (0, 0))
+    if ("product",) in nodes and size == 4 and int.from_bytes(data[pos:pos + size], "little") == 1:
+        required["opd2404-dpu-scanout"] = 2
+    for key, value in required.items():
+        off, size = defaults.get(key, (0, 0))
+        if size != 4 or int.from_bytes(data[off:off + size], "little") != value:
+            raise ComplianceError(f"正式 ADT 需要 /defaults/{key}={value}（u32）")
+    if "kern.maxvnodes" in defaults:
+        raise ComplianceError("正式 ADT 禁止覆盖 XNU 动态 vnode 缓存大小")
+
+
 def audit_adt_template(data: bytes, offsets: dict) -> None:
     """强制验证模板 kernel.macho.adt 为完整结构化 Apple Device Tree，且身份/内存/蓝牙属性精确对齐。"""
-    from .assemble import _encode_identity_field, _walk_adt, audit_text_fixups, derive_device_identity
+    from .assemble import _encode_identity_field, _walk_adt, derive_device_identity
 
     fields = derive_device_identity("template")
     if not isinstance(offsets, dict) or offsets.keys() != fields.keys():
@@ -801,24 +831,8 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
     if consumed != len(data) or () not in nodes or ("chosen",) not in nodes or ("arm-io", "bluetooth") not in nodes:
         raise ComplianceError("模板 kernel.macho.adt 未被完整消费或缺少根节点、/chosen、/arm-io/bluetooth 必需节点")
 
-    try:
-        audit_text_fixups(data, nodes=nodes)
-    except ValueError as exc:
-        raise ComplianceError(str(exc)) from exc
+    audit_adt_runtime(data, nodes=nodes)
     chosen_props = nodes[("chosen",)][3]
-    defaults = nodes.get(("defaults",), (None, None, None, {}))[3]
-    off, size = defaults.get("sleep-disabled", (0, 0))
-    if size != 4 or int.from_bytes(data[off:off + size], "little") != 1:
-        raise ComplianceError("正式 ADT 必须保持 sleep-disabled=1")
-    for key, required in _AKS_DEFAULTS.items():
-        off, size = defaults.get(key, (0, 0))
-        if size != 4 or int.from_bytes(data[off:off + size], "little") != required:
-            raise ComplianceError(f"正式 ADT 需要 /defaults/{key}={required}（u32）")
-    if "kern.maxvnodes" in defaults:
-        raise ComplianceError("正式 ADT 禁止覆盖 XNU 动态 vnode 缓存大小")
-    off, size = defaults.get("opd2404-wifi-pcie", (0, 0))
-    if size != 4 or int.from_bytes(data[off:off + size], "little") != 4:
-        raise ComplianceError("正式 ADT 需要 /defaults/opd2404-wifi-pcie=4")
     if any("wifi-aj" in node[3] for node in nodes.values()):
         raise ComplianceError("正式 ADT 禁止启用诊断自动加入 wifi-aj")
     for node in nodes.values():
@@ -860,11 +874,6 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
         prod_props = nodes[("product",)][3]
         if "fdr-product-type" not in prod_props or "artwork-device-idiom" not in prod_props:
             raise ComplianceError("模板 ADT /product 缺少 macOS 产品标识属性（需合并 OS profile）")
-        p120_off, p120_len = defaults.get("opd2404-panel-120hz", (0, 0))
-        if p120_len == 4 and int.from_bytes(data[p120_off:p120_off + 4], "little") == 1:
-            sc_off, sc_len = defaults.get("opd2404-dpu-scanout", (0, 0))
-            if sc_len != 4 or int.from_bytes(data[sc_off:sc_off + 4], "little") != 2:
-                raise ComplianceError("启用 120Hz 面板的正式模板 ADT 需要 /defaults/opd2404-dpu-scanout=2")
 
     expected_targets = {
         "board_serial": ([ ((), ("serial-number",)) ], False),

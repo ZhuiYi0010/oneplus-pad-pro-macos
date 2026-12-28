@@ -713,16 +713,11 @@ def main() -> None:
                     if t not in tokens:
                         tokens.append(t)
             new_args = " ".join(tokens)
-            if len(new_args.encode("ascii")) > 1020:
-                # Reclaim non-essential diagnostic args while preserving opd2404-boot-trace=1!
-                new_args = new_args.replace(" armcpu-diagnostics=1", "")
-                new_args = new_args.replace(" exec-log=0", "")
-                new_args = new_args.replace(" opd2404-page-diag=1", "")
-            if len(new_args.encode("ascii")) > 1023:
-                raise ValueError(f"kernel_args too long: {len(new_args)}")
+            if len(new_args.encode("ascii")) > 1000:
+                raise ValueError(f"kernel_args too long: {len(new_args)} (limit 1000)")
             config.write_text(raw.replace(old_args, new_args, 1))
             payload["kernel_args"] = new_args
-        elif len(payload["kernel_args"].encode("ascii")) > 1023:
+        elif len(payload["kernel_args"].encode("ascii")) > 1000:
             raise ValueError(f"kernel_args too long: {len(payload['kernel_args'])}")
 
         after = inventory(tree)

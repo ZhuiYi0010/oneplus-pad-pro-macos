@@ -260,6 +260,7 @@ def inherit_adt_from_previous(template_adt_bytes: bytes, previous_adt_bytes: byt
     if "random-seed" in final_chosen and final_chosen["random-seed"][1] == 256:
         seed_off = final_chosen["random-seed"][0]
         adt[seed_off:seed_off + 256] = secrets.token_bytes(256)
+    prebuilt.audit_adt_runtime(adt, nodes=final_nodes)
     return bytes(adt)
 
 
@@ -1125,6 +1126,9 @@ def perform_online_update(
 
             # 校验用户态与内核完整性
             prebuilt.require_board_userland(stage / "userland")
+            template_adt = (stage / "boot/kernel.macho.adt").read_bytes()
+            offsets = json.loads((stage / "boot/identity-offsets.json").read_bytes())
+            prebuilt.audit_adt_template(template_adt, offsets)
             unixnu_toml_text = prebuilt.audit_boot_config(
                 (stage / "boot/unixnu.toml").read_text(encoding="utf-8")
             )
@@ -1139,7 +1143,7 @@ def perform_online_update(
             progress(78, "inherit")
             _emit_detail(detail_cb, phase="inherit", version=target_version, exact=78, msg="正在继承本机硬件身份与固件")
             merged_adt = inherit_adt_from_previous(
-                (stage / "boot/kernel.macho.adt").read_bytes(),
+                template_adt,
                 (prev_payloads / "kernel.macho.adt").read_bytes(),
             )
             (stage / "board.adt").write_bytes(merged_adt)
