@@ -136,7 +136,12 @@ class Track2BtAudioTests(unittest.TestCase):
 
         vmm_patch = ROOT / "patches/xnu/upstream-macos-vmm-present-proc-filter.patch"
         _verify_unified_diff_hunks(vmm_patch)
+        active_vmm_patch = ROOT / "patches/xnu/opd2404-vmm-hide-apple-bt-airdrop.patch"
+        _verify_unified_diff_hunks(active_vmm_patch)
+        xnu_series = (ROOT / "patches/xnu/series").read_text(encoding="utf-8").splitlines()
+        self.assertIn("opd2404-vmm-hide-apple-bt-airdrop.patch", xnu_series)
         vmm_txt = vmm_patch.read_text(encoding="utf-8")
+        active_vmm_txt = active_vmm_patch.read_text(encoding="utf-8")
         for proc in (
             "bluetoothd", "BlueTool", "bluetoothaudiod", "coreaudiod",
             "audiomxd", "audioaccessoryd", "avconferenced", "callservicesd",
@@ -144,6 +149,7 @@ class Track2BtAudioTests(unittest.TestCase):
             "AirPlayXPCHelper", "AirPlayUIAgent",
         ):
             self.assertIn(proc, vmm_txt)
+            self.assertIn(proc, active_vmm_txt)
 
         # 确认板级 NVM 护栏未被触动
         dev_fw = (ROOT / "installer/device_firmware.py").read_text(encoding="utf-8")

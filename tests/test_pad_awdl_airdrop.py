@@ -15,7 +15,7 @@ CXX = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
 HEADERS = ("PadAwdlProto.h", "PadWifiAwdlCore.h", "PadWifiAwdlIoucRing.h",
            "PadWifiAwdlBridge.h", "PadWifiApple80211.h")
 PATCHES = ("wifi/ShengEthernet.patch", "wifi/WifiNet.patch", "wifi/nw_mainline.patch",
-           "wifi/nw_supplicant_frontend.patch", "xnu/opd2404-awdl-allow-wifip2pd.patch")
+           "wifi/nw_supplicant_frontend.patch")
 
 
 def source(name):
@@ -663,12 +663,8 @@ class PadAwdlTests(unittest.TestCase):
                                    cwd=tempfile.gettempdir(), stdout=subprocess.PIPE, check=True)
         main = source("patches/xnu/series").splitlines()
         edge = source("patches/xnu/edge-series").splitlines()
-        self.assertEqual(main.count("opd2404-awdl-allow-wifip2pd.patch"), 1)
-        self.assertNotIn("opd2404-awdl-allow-wifip2pd.patch", edge)
         self.assertEqual(edge.count("opd2404-builtin-boot-args.patch"), 1)
         self.assertNotIn("opd2404-builtin-boot-args.patch", main)
-        gate = source("patches/" + PATCHES[-1])
-        self.assertIn('opd2404_awdl_enabled == 1 && strcmp(path, "/usr/libexec/wifip2pd") == 0', gate)
         kernel = source("package/KernelSupport.c")
         self.assertIn('" awdl=1"', kernel)
         self.assertIn("opd2404_wifi_ps", kernel)

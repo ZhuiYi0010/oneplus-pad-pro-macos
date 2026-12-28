@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Always hide kern.hv_vmm_present from Apple ID/App Store, Bluetooth Audio and AirDrop/Continuity daemons
+# whenever vmm-hide is active (not "0"/"none"), without overflowing the 256-byte boot-arg buffer.
+diff --git a/bsd/kern/hvg_sysctl.c b/bsd/kern/hvg_sysctl.c
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c
+@@ -200,8 +200,15 @@ sysctl_vmm_present(__unused struct sysctl_oid *oidp,
+ 		if (state == 3) {
+ 			active_list = vmm_hide;
+ 		}
+-		if (active_list != NULL &&
+-		    native_vmm_present_hidden_in_list(active_list, proc_best_name(req->p))) {
++		const char *pname = proc_best_name(req->p);
++		static const char kAppleAuthVmmHide[] =
++		    "akd,adid,fairplayd,fairplaydeviceidentityd,commerce,storeaccountd,storedownloadd,"
++		    "bluetoothd,BlueTool,bluetoothaudiod,coreaudiod,audiomxd,audioaccessoryd,"
++		    "avconferenced,callservicesd,ControlCenter,sharingd,rapportd,"
++		    "wifip2pd,AirPlayXPCHelper,AirPlayUIAgent";
++		if (active_list != NULL && strcmp(active_list, "0") != 0 && strcmp(active_list, "none") != 0 &&
++		    (native_vmm_present_hidden_in_list(active_list, pname) ||
++		    native_vmm_present_hidden_in_list(kAppleAuthVmmHide, pname))) {
+ 			vmm_present = 0;
+ 			__atomic_fetch_add(&native_vmm_hide_hits, 1, __ATOMIC_RELAXED);
+ 		}
