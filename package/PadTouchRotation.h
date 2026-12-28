@@ -22,6 +22,7 @@ extern "C" {
 #endif
 
 #define OPD2404_TOUCH_ROTATION_PROPERTY "opd2404-touch-rotation"
+#define OPD2404_KERNEL_TOUCH_ROTATE_ARG "opd2404-kernel-touch-rotate"
 #define OPD2404_PANEL_LOGICAL_W         30000
 #define OPD2404_PANEL_LOGICAL_H         21200
 

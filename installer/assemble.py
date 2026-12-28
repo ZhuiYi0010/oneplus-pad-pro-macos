@@ -4,6 +4,7 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import base64
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
+import zlib
 
 from . import device_firmware, macos_seed, maintenance, root_policy
 from .apple_inputs import (CHUNK, MAX_RAM_STAGING_MIB, ROOT, ROOT_COMPONENTS, _guard_target,
@@ -33,6 +35,11 @@ COMMON_STEPS = ("extract_vendor_firmware", "prelink_kernel", "compose_addon_and_
                 "stamp_adt_and_vroot")
 INSTALL_STEPS = ("stage_root_windows", "seed_data_volume")
 FINAL_STEPS = ("build_boot_fat", "hook_boot_a")
+
+APPLE_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_APPLE_TRANSLATION = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", APPLE_BASE32)
+NVRAM_V3_BANK_SIZE = 0x10000
+NVRAM_APPLE_GUID = bytes.fromhex("4D1EDE0538C74A6A9CC64BCCA8B38C14")
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,18 @@ class AssemblyResult:
     outputs: dict = field(default_factory=dict)
 
 
+def apple_identity_from_ecid(ecid: bytes) -> dict[str, str]:
+    """安装、离线暂存和 OTA 都能取得原始 8 字节 ECID，无需另外持久化随机身份。"""
+    if len(ecid) != 8 or not any(ecid):
+        raise ValueError("需要有效的 8 字节 unique-chip-id")
+
+    def code(label, length):
+        digest = hashlib.sha256(b"caihong/" + label + b"\0" + ecid).digest()
+        return base64.b32encode(digest).decode("ascii")[:length].translate(_APPLE_TRANSLATION)
+
+    return {"board_serial": code(b"serial", 10), "mlb": code(b"mlb", 17)}
+
+
 def derive_device_identity(tablet_serial):
     if not isinstance(tablet_serial, str) or not tablet_serial.strip():
         raise ValueError("缺少平板序列号")
@@ -93,11 +112,29 @@ def derive_device_identity(tablet_serial):
 
     ecid = bytearray(derive(b"ecid")[:8])
     ecid[0] |= 1  # 确保非零确定性 64 位芯片标识
+    codes = apple_identity_from_ecid(bytes(ecid))
+    # prebuilt.audit_adt_template 使用此保留名称查询已发布的槽宽。直到所有
+    # 固定偏移完成写入前，保留 12 字节序列号槽和原有可选 NUL。
+    if tablet_serial == "template":
+        codes["board_serial"] = codes["board_serial"].ljust(12, "\0")
     return dict(wifi_mac=mac(b"wifi"), bt_mac=mac(b"bluetooth"),
                 unique_chip_id=ecid.hex().upper(),
-                board_serial="OPD" + derive(b"serial").hex()[:9].upper(),
-                mlb=derive(b"mlb").hex()[:17].upper(),
+                **codes,
                 system_uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, "org.unixnu.caihong:" + seed.hex())).upper())
+
+
+def v3_nvram_bank(mlb: str, rom: bytes) -> bytes:
+    """IODTNVRAM NVV3，16 KiB system 和 48 KiB common，变量按字节连续排列。"""
+    if not re.fullmatch(f"[{APPLE_BASE32}]{{17}}", mlb) or len(rom) != 6 or not any(rom):
+        raise ValueError("无效的 MLB 或 ROM")
+    bank = bytearray(struct.pack("<IIIBBBBII", 0x4E565633, NVRAM_V3_BANK_SIZE, 1,
+                                 0, 0, 1, 0, 0x4000, 0xC000))
+    for name, value in ((b"MLB\0", mlb.encode("ascii")), (b"ROM\0", rom)):
+        bank.extend(struct.pack("<HBBIII16sI", 0x55AA, 0x7F, 0, 0, len(name), len(value),
+                                NVRAM_APPLE_GUID, zlib.crc32(value)))
+        bank.extend(name)
+        bank.extend(value)
+    return bytes(bank).ljust(NVRAM_V3_BANK_SIZE, b"\xff")
 
 
 def _check_module(data):
@@ -542,8 +579,6 @@ def _compose(plan, stage):
 
 def _compose_components(inputs, stage, *, install_id=None):
     """校验组件签名，流式写 NGPUADD2 并合并对应的 trustcache。"""
-    import zlib
-
     entries = {}
     for base in (stage / "userland/addon", stage / "vendor/addon"):
         for source in base.rglob("*"):
@@ -554,7 +589,7 @@ def _compose_components(inputs, stage, *, install_id=None):
                 entries[name] = source
     hashes = json.loads((stage / "userland/cdhashes.json").read_bytes())
     listed = {h.lower() for h in hashes}
-    from scripts.stage_pad_dualmode import (stage_boot_switch_into_addon, stage_companion_into_addon,
+    from scripts.stage_pad_dualmode import (COREOS_MARKER, stage_boot_switch_into_addon, stage_companion_into_addon,
                                             stage_osk_into_addon, stage_powerd_into_addon,
                                             stage_rotated_into_addon, stage_torch_into_addon,
                                             stage_wifi_service_into_addon)
@@ -580,6 +615,16 @@ def _compose_components(inputs, stage, *, install_id=None):
                 modes[name] = mode
     if not entries:
         raise ValueError("缺少插件目录")
+    # NGPUADD2 只存放文件。仅建立 coreos 目录，启动时从只读系统卷复制真实版本信息。
+    # 兼容预置固定目录标记文件（供旧版在线升级器首次升级携带），严格拒绝任何其他 coreos/* 条目。
+    for name in list(entries):
+        if name.startswith("coreos/"):
+            if name != COREOS_MARKER or entries[name].read_bytes() != b"1\n":
+                raise ValueError("coreos 视图必须由本机系统卷生成")
+    coreos_marker = stage / "os-name-view"
+    coreos_marker.write_bytes(b"1\n")
+    entries[COREOS_MARKER] = coreos_marker
+    modes[COREOS_MARKER] = 0o644
     # Upgrade keeps Data. Always replace the boot-side marker, including
     # when this installation carries no first-boot Wi-Fi profile.
     if install_id is not None:
@@ -715,6 +760,40 @@ def _encode_identity_field(name: str, value: str) -> bytes:
     return value.encode("ascii")
 
 
+def apply_board_identity(adt: bytearray) -> dict[str, str]:
+    """仅在模板偏移写入和旧 ECID 继承后执行，绝不改写 unique-chip-id。"""
+    if not isinstance(adt, bytearray):
+        raise TypeError("Expected mutable bytearray ADT")
+    nodes = {}
+    if _walk_adt(adt, 0, (), nodes)[0] != len(adt) or ("chosen",) not in nodes or () not in nodes:
+        raise ValueError("无效的板级 ADT")
+    chosen = nodes[("chosen",)][3]
+    off, length = chosen.get("unique-chip-id", (0, 0))
+    ecid = bytes(adt[off:off + length])
+    codes = apple_identity_from_ecid(ecid)
+    off, length = chosen.get("mac-address-wifi0", (0, 0))
+    rom = bytes(adt[off:off + length])
+    if not any(rom):
+        # 早期直启 ADT 没有显式 Wi-Fi 地址，采用板级驱动同样的 FNV-1a 映射。
+        value = 0xCBF29CE484222325
+        for byte in ecid:
+            value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        address = bytearray(value.to_bytes(8, "little")[:6])
+        address[0] = (address[0] & 0xFE) | 2
+        rom = bytes(address)
+    bank = v3_nvram_bank(codes["mlb"], rom)
+    mlb = codes["mlb"].encode("ascii") + b"\0"
+    _set_adt_property(adt, (), "serial-number", codes["board_serial"].encode("ascii") + b"\0")
+    _set_adt_property(adt, (), "mlb-serial-number", mlb)
+    _set_adt_property(adt, ("chosen",), "mlb" if "mlb" in chosen else "mlb-serial-number", mlb)
+    _set_adt_property(adt, ("chosen",), "mac-address-wifi0", rom)
+    for key, value in (("nvram-bank-size", len(bank)), ("nvram-bank-count", 1),
+                       ("nvram-current-bank", 0), ("nvram-raw", 0)):
+        _set_adt_property(adt, ("chosen",), key, struct.pack("<I", value))
+    _set_adt_property(adt, ("chosen",), "nvram-proxy-data", bank)
+    return codes
+
+
 def _apply_live_memory_envelope(adt: bytearray, chosen_props: dict, *, require_hw: bool = False) -> None:
     """按目标平板本机 /sys/firmware/fdt 真实 DDR 段更新启动设备树内存跨度；真机组装时拒绝静默回退模板值。"""
     fdt_path = Path(os.environ.get("CAIHONG_LIVE_FDT_PATH", "/sys/firmware/fdt"))
@@ -815,7 +894,6 @@ def _stamp(plan, stage, *, verified_fw=None):
             seed_off = chosen_props["random-seed"][0]
             adt[seed_off:seed_off + 256] = secrets.token_bytes(256)
         _apply_live_memory_envelope(adt, chosen_props, require_hw=require_hw)
-        _set_adt_property(adt, (), "serial-number", plan.identity["board_serial"].encode("ascii") + b"\x00")
         _set_adt_property(adt, ("chosen",), "unique-chip-id", bytes.fromhex(plan.identity["unique_chip_id"]))
         if verified_fw is not None:
             fw_blobs = dict(verified_fw)
@@ -849,6 +927,7 @@ def _stamp(plan, stage, *, verified_fw=None):
             device_firmware.verify_live_fdt_zap_compatibility(live.read_bytes(), fw_blobs["opd2404-a750-zap-fw"])
 
     policy = plan.apple_cache_dir / "root-policies.bin"
+    existing_ecid = None
     if plan.preserve_previous_efi:
         previous = stage / "previous"
         previous.mkdir()
@@ -865,6 +944,8 @@ def _stamp(plan, stage, *, verified_fw=None):
             raise ValueError("已安装的旧版 EFI 缺少 UniXNU/Payloads/kernel.macho.adt，无法核实既有设备身份")
         # 升级不改根窗口，保留与当前窗口匹配的策略。
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
+    if valid_adt:
+        codes = apply_board_identity(adt)
     (stage / "board.adt").write_bytes(adt)
     objects = root_policy.load(policy, check_tables=not plan.preserve_previous_efi,
                                kernel=stage / "kernel.macho")
@@ -873,6 +954,9 @@ def _stamp(plan, stage, *, verified_fw=None):
             if objects[window.name][0] != window.size:
                 raise ValueError(f"{window.name} 长度与根策略不匹配")
     shutil.copyfile(policy, stage / "root.vroot")
+    if valid_adt and existing_ecid:
+        # 仅在成功生成匹配的 ADT 和根策略后，让组装结果反映实际继承的身份。
+        plan.identity.update(unique_chip_id=existing_ecid, **codes)
 
 
 def _seed_data(plan, target):

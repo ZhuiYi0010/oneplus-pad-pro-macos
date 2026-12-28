@@ -17,7 +17,15 @@ else:
     import build_pad_boot_switch as build
 
 SRC = build.ROOT / "userland/osk/pad-osk.m"
-TOUCH_SRC = build.ROOT / "userland/osk/TouchKeyboard.m"
+TOUCH_APP_DIR = build.ROOT / "userland/osk/app"
+TOUCH_SRCS = (
+    TOUCH_APP_DIR / "PadHidInjector.mm",
+    TOUCH_APP_DIR / "PadLiquidGlass.mm",
+    TOUCH_APP_DIR / "PadTopBarView.mm",
+    TOUCH_APP_DIR / "PadMultiTouchView.mm",
+    TOUCH_APP_DIR / "PadFocusMonitor.mm",
+    TOUCH_APP_DIR / "TouchKeyboardMain.mm",
+)
 IDENT = "org.opd2404.osk"
 BINARY = "bin/pad-osk"
 PLIST = "Library/LaunchAgents/org.opd2404.osk.plist"
@@ -141,13 +149,15 @@ def main():
     touch_bin.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
-            tools / "clang", "-target", "arm64e-apple-macos27.0", "-isysroot", sdk,
-            "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks",
-            "-I" + str(SRC.parent), "-Wno-unused-parameter", "-Wno-deprecated-declarations", *common_defs,
-            "-framework", "AppKit", "-framework", "Carbon", "-framework", "CoreGraphics",
+            tools / "clang++", "-target", "arm64e-apple-macos27.0", "-isysroot", sdk,
+            "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fobjc-arc", "-fblocks",
+            "-I" + str(SRC.parent), "-I" + str(SRC.parent / "engine"), "-I" + str(TOUCH_APP_DIR),
+            "-Wno-unused-parameter", "-Wno-deprecated-declarations", *common_defs,
+            "-framework", "AppKit", "-framework", "ApplicationServices",
+            "-framework", "Carbon", "-framework", "CoreGraphics",
             "-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "IOKit",
             "-framework", "InputMethodKit", "-framework", "QuartzCore",
-            "-o", touch_bin, TOUCH_SRC,
+            "-o", touch_bin, *TOUCH_SRCS,
         ],
         env=env,
         check=True,

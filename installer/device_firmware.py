@@ -429,29 +429,35 @@ def parse_fdt_zap_reservation(fdt_bytes: bytes) -> tuple[int, int]:
 
 def memory_envelope(banks, *, require_hw=True):
     """Validate the DDR window used by online shrink and DarwinBoot (with excluded carveout slots)."""
-    upper_segments = [(max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32)]
+    upper_segments = sorted((max(b, 1 << 32), b + s) for b, s in banks if b + s > (1 << 32))
     if not upper_segments:
         if require_hw:
             raise ValueError("本机设备树未报告 4 GiB 以上的高地址物理内存段")
         return
     total_ram = sum(s for _b, s in banks)
     upper_ram = sum(end - start for start, end in upper_segments)
-    if require_hw and (total_ram < (10 << 30) or upper_ram < (8 << 30)):
-        raise ValueError(f"本机设备树可用物理内存总量不足 12 GiB 档位要求: {total_ram / (1 << 30):.2f} GiB")
+    if require_hw and (total_ram < (6 << 30) or upper_ram < (5 << 30)):
+        raise ValueError(f"本机设备树可用物理内存总量不足 8 GiB 档位要求: {total_ram / (1 << 30):.2f} GiB")
     low = min(b for b, _s in banks)
     upper_start = min(seg[0] for seg in upper_segments)
     high = max(seg[1] for seg in upper_segments)
+    if high > 0x1000000000:
+        raise ValueError(
+            f"本机高地址物理内存终点 ({high:#x}) 超出 SM8650 36-bit SMMU 寻址上限 (0x1000000000)"
+        )
     window = high - upper_start
     # SM8650 原厂固件在高地址 DDR 窗口内保留约 170 MiB 系统预留区（如 14.00 GiB 跨度中 13.83 GiB 可用），
+    # 24 GB 扩容双 Rank 颗粒间亦可能存在 <= 4 GiB 对齐空洞；
     # DarwinBoot 通过 /chosen/darwinboot-memory-excluded（64 槽位）自动排除间隙与固件占用页；
-    # 仍严格校验间隙总大小（<= 1 GiB）、间隙段数（<= 32）及首段连续头部满足内核装载与页表预留要求。
+    # 仍严格校验间隙总大小（常规 <= 1 GiB，24 GB 档 <= 4 GiB）、间隙段数（<= 32）及首段连续头部满足内核装载与页表预留要求。
     holes = [
         upper_segments[idx][0] - upper_segments[idx - 1][1]
         for idx in range(1, len(upper_segments))
         if upper_segments[idx][0] > upper_segments[idx - 1][1]
     ]
     hole_bytes = window - upper_ram
-    if hole_bytes < 0 or hole_bytes > (1 << 30) or len(holes) > 32:
+    max_hole_bytes = (4 << 30) if upper_ram >= (18 << 30) else (1 << 30)
+    if hole_bytes < 0 or hole_bytes > max_hole_bytes or len(holes) > 32:
         raise ValueError(
             f"本机高地址物理内存窗口跨度 ({window / (1 << 30):.2f} GiB) 与实际物理容量 "
             f"({upper_ram / (1 << 30):.2f} GiB) 存在异常空洞，无法安全生成连续 DarwinBoot 窗口"
@@ -464,7 +470,7 @@ def memory_envelope(banks, *, require_hw=True):
                 f"本机高地址首段连续物理内存 ({first_run / (1 << 20):.1f} MiB) 小于 DarwinBoot 头部预留要求 "
                 f"({min_head_bytes / (1 << 20):.1f} MiB)"
             )
-    if not (0x10000000 <= window <= 0x600000000 and (window & 0x1FFFFF) == 0 and high > low):
+    if not (0x10000000 <= window <= 0x780000000 and (window & 0x1FFFFF) == 0 and high > low):
         raise ValueError(f"本机物理内存窗口超出 DarwinBoot 支持范围: {window:#x}")
     if require_hw and (upper_start & 0x1FFFFF or high - low >= 1 << 64):
         raise ValueError("DarwinBoot 高地址内存起点未对齐或地址跨度溢出")

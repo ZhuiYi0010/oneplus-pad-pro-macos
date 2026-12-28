@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
+#include <math.h>
 #include <net/if.h>
 #include <notify.h>
 #include <stdio.h>
@@ -51,18 +52,42 @@ static NSString *PadCurrentProjectVersion(void) {
 #define PAD_UPDATE_BIN_PATH "/private/var/ngpu/bin/pad-update"
 #define PAD_COMPANION_ID    "org.opd2404.companion"
 
-/* 私有 CoreGraphics/IOKit 符号通过 dlsym 动态解析，保证仅依赖标准 AppKit/Foundation/IOKit */
+/* 私有 CoreGraphics/IOKit 与 ApplicationServices AX 符号通过 dlsym 动态解析，保证仅依赖标准 AppKit/Foundation/IOKit */
 typedef const void *(*PadCGEventCopyIOHIDEventFn)(CGEventRef event);
 typedef uint64_t (*PadIOHIDEventGetSenderIDFn)(const void *hidEvent);
 typedef double (*PadIOHIDEventGetFloatValueFn)(const void *hidEvent, uint32_t field);
 typedef void (*PadIOHIDEventSetFloatValueFn)(const void *hidEvent, uint32_t field, double value);
-typedef Boolean (*PadAXIsProcessTrustedFn)(void);
 
-static PadCGEventCopyIOHIDEventFn   gCopyHidEvent = NULL;
-static PadIOHIDEventGetSenderIDFn   gGetSenderID = NULL;
-static PadIOHIDEventGetFloatValueFn gGetHidFloat = NULL;
-static PadIOHIDEventSetFloatValueFn gSetHidFloat = NULL;
-static PadAXIsProcessTrustedFn      gAxTrusted = NULL;
+typedef const void *PadAXUIElementRef;
+typedef const void *PadAXValueRef;
+typedef int32_t PadAXError;
+enum {
+    kPadAXErrorSuccess = 0,
+    kPadAXValueCGPointType = 1,
+    kPadAXValueCGSizeType = 2,
+};
+
+typedef Boolean (*PadAXIsProcessTrustedFn)(void);
+typedef PadAXUIElementRef (*PadAXUIElementCreateApplicationFn)(pid_t pid);
+typedef PadAXError (*PadAXUIElementSetMessagingTimeoutFn)(PadAXUIElementRef element, float timeoutInSeconds);
+typedef PadAXError (*PadAXUIElementCopyAttributeValueFn)(PadAXUIElementRef element, CFStringRef attribute, CFTypeRef *value);
+typedef PadAXError (*PadAXUIElementSetAttributeValueFn)(PadAXUIElementRef element, CFStringRef attribute, CFTypeRef value);
+typedef PadAXError (*PadAXUIElementIsAttributeSettableFn)(PadAXUIElementRef element, CFStringRef attribute, Boolean *settable);
+typedef Boolean (*PadAXValueGetValueFn)(PadAXValueRef value, uint32_t theType, void *valuePtr);
+typedef PadAXValueRef (*PadAXValueCreateFn)(uint32_t theType, const void *valuePtr);
+
+static PadCGEventCopyIOHIDEventFn           gCopyHidEvent = NULL;
+static PadIOHIDEventGetSenderIDFn           gGetSenderID = NULL;
+static PadIOHIDEventGetFloatValueFn         gGetHidFloat = NULL;
+static PadIOHIDEventSetFloatValueFn         gSetHidFloat = NULL;
+static PadAXIsProcessTrustedFn              gAxTrusted = NULL;
+static PadAXUIElementCreateApplicationFn    gAxCreateApp = NULL;
+static PadAXUIElementSetMessagingTimeoutFn  gAxSetTimeout = NULL;
+static PadAXUIElementCopyAttributeValueFn   gAxCopyAttr = NULL;
+static PadAXUIElementSetAttributeValueFn    gAxSetAttr = NULL;
+static PadAXUIElementIsAttributeSettableFn  gAxIsSettable = NULL;
+static PadAXValueGetValueFn                 gAxValueGet = NULL;
+static PadAXValueCreateFn                   gAxValueCreate = NULL;
 
 static void PadLoadDynamicSymbols(void) {
     static dispatch_once_t onceToken;
@@ -81,8 +106,27 @@ static void PadLoadDynamicSymbols(void) {
                           RTLD_LAZY | RTLD_LOCAL);
         if (as) {
             gAxTrusted = (PadAXIsProcessTrustedFn)dlsym(as, "AXIsProcessTrusted");
+            gAxCreateApp = (PadAXUIElementCreateApplicationFn)dlsym(as, "AXUIElementCreateApplication");
+            gAxSetTimeout = (PadAXUIElementSetMessagingTimeoutFn)dlsym(as, "AXUIElementSetMessagingTimeout");
+            gAxCopyAttr = (PadAXUIElementCopyAttributeValueFn)dlsym(as, "AXUIElementCopyAttributeValue");
+            gAxSetAttr = (PadAXUIElementSetAttributeValueFn)dlsym(as, "AXUIElementSetAttributeValue");
+            gAxIsSettable = (PadAXUIElementIsAttributeSettableFn)dlsym(as, "AXUIElementIsAttributeSettable");
+            gAxValueGet = (PadAXValueGetValueFn)dlsym(as, "AXValueGetValue");
+            gAxValueCreate = (PadAXValueCreateFn)dlsym(as, "AXValueCreate");
         }
     });
+}
+
+static NSImage *PadSymbolImage(NSString *symbolName) {
+    if (!symbolName.length) return nil;
+    if (@available(macOS 11.0, *)) {
+        NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:nil];
+        if (img) {
+            img.template = YES;
+            return img;
+        }
+    }
+    return nil;
 }
 
 static BOOL PadPrefersChinese(void) {
@@ -532,12 +576,64 @@ static BOOL PadAutoRotateIsLocked(void) {
     return !valid || locked;
 }
 
-static void PadSetAutoRotateLocked(BOOL locked) {
+static int PadAutoRotateLockedDegrees(void) {
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    Boolean valid = false;
+    CFIndex deg = CFPreferencesGetAppIntegerValue(CFSTR(OPD2404_ROTATE_PREFS_DEGREES_KEY),
+                                                  CFSTR(OPD2404_ROTATE_PREFS_DOMAIN), &valid);
+    if (valid && opd2404_rotate_deg_is_valid((int)deg)) {
+        return (int)deg;
+    }
+    return -1;
+}
+
+static int PadCurrentBuiltinRotationDegrees(void) {
+    CGDirectDisplayID ids[16];
+    uint32_t count = 0;
+    CGDirectDisplayID target = kCGNullDirectDisplay;
+    if (CGGetOnlineDisplayList(16, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (CGDisplayIsBuiltin(ids[i])) {
+                target = ids[i];
+                break;
+            }
+        }
+    }
+    if (target == kCGNullDirectDisplay) target = CGMainDisplayID();
+    int deg = (((int)(CGDisplayRotation(target) + 0.5)) % 360 + 360) % 360;
+    return opd2404_rotate_deg_is_valid(deg) ? deg : 0;
+}
+
+static void PadSetAutoRotateMode(BOOL locked, int lockedDegrees) {
     CFPreferencesSetAppValue(CFSTR(OPD2404_ROTATE_PREFS_KEY),
                              locked ? kCFBooleanTrue : kCFBooleanFalse,
                              CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    if (locked && opd2404_rotate_deg_is_valid(lockedDegrees)) {
+        CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &lockedDegrees);
+        if (num) {
+            CFPreferencesSetAppValue(CFSTR(OPD2404_ROTATE_PREFS_DEGREES_KEY), num,
+                                     CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+            CFRelease(num);
+        }
+    } else {
+        CFPreferencesSetAppValue(CFSTR(OPD2404_ROTATE_PREFS_DEGREES_KEY), NULL,
+                                 CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    }
     CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
     notify_post(OPD2404_ROTATE_NOTIFY_NAME);
+}
+
+static void PadPostOskLayoutMode(NSString *modeKey) {
+    if (!modeKey.length) return;
+    uint64_t cmd = opd2404_osk_command_for_mode_key(modeKey.UTF8String);
+    int token = -1;
+    if (notify_register_check(OPD2404_OSK_MODE_NOTIFY_NAME, &token) == NOTIFY_STATUS_OK && token >= 0) {
+        notify_set_state(token, cmd);
+        notify_post(OPD2404_OSK_MODE_NOTIFY_NAME);
+        notify_cancel(token);
+    } else {
+        notify_post(OPD2404_OSK_MODE_NOTIFY_NAME);
+    }
 }
 
 /* 滚动事件发送者分类缓存（16 槽环形缓存，避免每次滚轮都遍历 IORegistry） */
@@ -713,6 +809,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, copy) NSString *lastCheckedUrl;
 @property (nonatomic, assign) BOOL lastCheckedPrerelease;
 @property (nonatomic, assign) BOOL allowPrereleaseUpdates;
+@property (nonatomic, assign) BOOL autoFitRotatedWindows;
+@property (nonatomic, copy) NSString *oskLayoutMode;
+@property (nonatomic, strong) dispatch_queue_t axQueue;
 @end
 
 @implementation PadCompanionController {
@@ -798,6 +897,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     PadLoadDynamicSymbols();
     memset(&_scrollCtx, 0, sizeof(_scrollCtx));
     memset(&_latestSnapshot, 0, sizeof(_latestSnapshot));
+    self.axQueue = dispatch_queue_create("org.opd2404.companion.ax", DISPATCH_QUEUE_SERIAL);
     self.lastCpuPercent = -1;
     self.lastCpuTicks = PadReadCpuTicks();
 
@@ -832,6 +932,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
     [self loadBarDisplayPreferences];
     self.allowPrereleaseUpdates = [defaults boolForKey:@OPD2404_COMPANION_PREF_BETA_CHANNEL];
+    if ([defaults objectForKey:@OPD2404_COMPANION_PREF_FIT_WINDOWS] != nil) {
+        self.autoFitRotatedWindows = [defaults boolForKey:@OPD2404_COMPANION_PREF_FIT_WINDOWS];
+    } else {
+        self.autoFitRotatedWindows = YES;
+    }
+    NSString *savedOskLayout = [defaults stringForKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
+    self.oskLayoutMode = savedOskLayout.length > 0 ? savedOskLayout : @"docked";
     _scrollCtx.reverseMouse = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
     _scrollCtx.reverseTrackpad = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
     if ((_scrollCtx.reverseMouse || _scrollCtx.reverseTrackpad) && ![self syncScrollTapWithPrompt:NO]) {
@@ -840,6 +947,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 
     [self registerLifecycleObservers];
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(handleDisplayRotatedNotification:)
+               name:@OPD2404_ROTATE_DID_CHANGE_NOTIFY
+             object:nil];
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
     [self rebuildMenu];
@@ -1193,6 +1305,12 @@ static NSImage *PadCreateMenuBarIcon(void) {
     return item;
 }
 
+- (NSMenuItem *)toggleItem:(NSString *)title symbol:(NSString *)symbol action:(SEL)action checked:(BOOL)checked {
+    NSMenuItem *item = [self toggleItem:title action:action checked:checked];
+    item.image = PadSymbolImage(symbol);
+    return item;
+}
+
 - (void)rebuildMenu {
     [self refreshBootStatus];
     [self sampleCpu];
@@ -1320,12 +1438,76 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self.menu addItem:[NSMenuItem separatorItem]];
 
     [self.menu addItem:[self toggleItem:PadL(@"保持唤醒（防自动休眠）", @"Keep Awake (Prevent Sleep)")
+                                 symbol:@"cup.and.saucer"
                                  action:@selector(actionToggleKeepAwake:)
                                 checked:self.keepAwakeActive]];
 
-    [self.menu addItem:[self toggleItem:PadL(@"自动旋转屏幕", @"Auto-Rotate Screen")
-                                 action:@selector(actionToggleAutoRotate:)
-                                checked:!PadAutoRotateIsLocked()]];
+    /* 屏幕方向分组控制（100% 原生 SF Symbols，中英文双语对称） */
+    [self.menu addItem:[NSMenuItem separatorItem]];
+    BOOL rotLocked = PadAutoRotateIsLocked();
+    int lockedDeg = PadAutoRotateLockedDegrees();
+    int shownDeg = PadCurrentBuiltinRotationDegrees();
+    int effectiveLockedDeg = (lockedDeg >= 0) ? lockedDeg : shownDeg;
+
+    NSMenuItem *orientHeader = [self disabledInfoItem:
+        [NSString stringWithFormat:PadL(@"屏幕方向（当前 %d°）", @"Screen Orientation (%d°)"), shownDeg]];
+    orientHeader.image = PadSymbolImage(@"display");
+    [self.menu addItem:orientHeader];
+
+    [self.menu addItem:[self toggleItem:PadL(@"自动旋转（跟随重力）", @"Auto-Rotate (Follow Gravity)")
+                                 symbol:@"arrow.triangle.2.circlepath"
+                                 action:@selector(actionSetRotateAuto:)
+                                checked:!rotLocked]];
+
+    NSMenuItem *lock0 = [self toggleItem:PadL(@"锁定横屏 (0°)", @"Lock Landscape (0°)")
+                                  symbol:@"rectangle"
+                                  action:@selector(actionSetRotateLockedDegrees:)
+                                 checked:(rotLocked && effectiveLockedDeg == 0)];
+    lock0.representedObject = @(0);
+    [self.menu addItem:lock0];
+
+    NSMenuItem *lock90 = [self toggleItem:PadL(@"切换并锁定竖屏 (90° · 接口朝下)", @"Lock Portrait (90° · Port Down)")
+                                   symbol:@"rectangle.portrait"
+                                   action:@selector(actionSetRotateLockedDegrees:)
+                                  checked:(rotLocked && effectiveLockedDeg == 90)];
+    lock90.representedObject = @(90);
+    [self.menu addItem:lock90];
+
+    NSString *moreOrientTitle = PadL(@"更多方向与窗口适应", @"More Orientations & Window Fit");
+    NSMenuItem *moreOrientRoot = [[NSMenuItem alloc] initWithTitle:moreOrientTitle action:nil keyEquivalent:@""];
+    moreOrientRoot.image = PadSymbolImage(@"rotate.right");
+    NSMenu *moreOrientSub = [[NSMenu alloc] initWithTitle:moreOrientTitle];
+
+    NSMenuItem *lock180 = [self toggleItem:PadL(@"倒置横屏 (180°)", @"Inverted Landscape (180°)")
+                                    symbol:@"rectangle"
+                                    action:@selector(actionSetRotateLockedDegrees:)
+                                   checked:(rotLocked && effectiveLockedDeg == 180)];
+    lock180.representedObject = @(180);
+    [moreOrientSub addItem:lock180];
+
+    NSMenuItem *lock270 = [self toggleItem:PadL(@"反向竖屏 (270° · 接口朝上)", @"Reverse Portrait (270° · Port Up)")
+                                    symbol:@"rectangle.portrait"
+                                    action:@selector(actionSetRotateLockedDegrees:)
+                                   checked:(rotLocked && effectiveLockedDeg == 270)];
+    lock270.representedObject = @(270);
+    [moreOrientSub addItem:lock270];
+
+    [moreOrientSub addItem:[NSMenuItem separatorItem]];
+    [moreOrientSub addItem:[self toggleItem:PadL(@"旋屏后自动收拢越界窗口", @"Auto-Fit Off-Screen Windows After Rotation")
+                                     symbol:@"macwindow.on.rectangle"
+                                     action:@selector(actionToggleAutoFitWindows:)
+                                    checked:self.autoFitRotatedWindows]];
+
+    NSMenuItem *fitNowItem = [[NSMenuItem alloc] initWithTitle:PadL(@"立即收拢越界窗口", @"Fit Off-Screen Windows Now")
+                                                        action:@selector(actionFitWindowsNow:)
+                                                 keyEquivalent:@""];
+    fitNowItem.target = self;
+    fitNowItem.image = PadSymbolImage(@"rectangle.compress.vertical");
+    [moreOrientSub addItem:fitNowItem];
+
+    moreOrientRoot.submenu = moreOrientSub;
+    [self.menu addItem:moreOrientRoot];
+    [self.menu addItem:[NSMenuItem separatorItem]];
 
     /* 后置手电筒图形开关与多档亮度子菜单 */
     NSString *torchTitle = torchPct > 0
@@ -1371,11 +1553,43 @@ static NSImage *PadCreateMenuBarIcon(void) {
                                                        action:@selector(actionToggleOsk:)
                                                 keyEquivalent:@""];
     toggleOsk.target = self;
+    toggleOsk.image = PadSymbolImage(@"keyboard");
     [self.menu addItem:toggleOsk];
 
     [self.menu addItem:[self toggleItem:PadL(@"软键盘按需升降（点输入框唤出）", @"Auto-Show Keyboard on Text Focus")
+                                 symbol:@"text.cursor"
                                  action:@selector(actionToggleOskFocusMode:)
                                 checked:PadOskFocusModeEnabled()]];
+
+    NSString *oskModeTitle = PadL(@"软键盘快捷形态切换", @"On-Screen Keyboard Mode");
+    NSMenuItem *oskModeRoot = [[NSMenuItem alloc] initWithTitle:oskModeTitle action:nil keyEquivalent:@""];
+    oskModeRoot.image = PadSymbolImage(@"rectangle.3.group");
+    NSMenu *oskModeSub = [[NSMenu alloc] initWithTitle:oskModeTitle];
+    NSString *curOskLayout = self.oskLayoutMode ?: @"docked";
+
+    NSMenuItem *oskDocked = [self toggleItem:PadL(@"停靠模式", @"Docked")
+                                      symbol:@"dock.rectangle"
+                                      action:@selector(actionSelectOskLayoutMode:)
+                                     checked:[curOskLayout isEqualToString:@"docked"]];
+    oskDocked.representedObject = @"docked";
+    [oskModeSub addItem:oskDocked];
+
+    NSMenuItem *oskFloating = [self toggleItem:PadL(@"悬浮迷你", @"Floating Mini")
+                                        symbol:@"pip"
+                                        action:@selector(actionSelectOskLayoutMode:)
+                                       checked:[curOskLayout isEqualToString:@"floating"]];
+    oskFloating.representedObject = @"floating";
+    [oskModeSub addItem:oskFloating];
+
+    NSMenuItem *oskPortrait = [self toggleItem:PadL(@"竖屏自适应", @"Portrait Adaptive")
+                                        symbol:@"rectangle.portrait"
+                                        action:@selector(actionSelectOskLayoutMode:)
+                                       checked:[curOskLayout isEqualToString:@"portrait"]];
+    oskPortrait.representedObject = @"portrait";
+    [oskModeSub addItem:oskPortrait];
+
+    oskModeRoot.submenu = oskModeSub;
+    [self.menu addItem:oskModeRoot];
 
     int macKeysVal = 0;
     if (PadReadSysctlInt(OPD2404_SYSCTL_POGO_MAC_KEYS, &macKeysVal)) {
@@ -1664,8 +1878,239 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)actionToggleAutoRotate:(id)sender {
     (void)sender;
     BOOL currentlyLocked = PadAutoRotateIsLocked();
-    PadSetAutoRotateLocked(!currentlyLocked);
+    PadSetAutoRotateMode(!currentlyLocked, currentlyLocked ? -1 : PadCurrentBuiltinRotationDegrees());
     [self rebuildMenu];
+}
+
+- (void)actionSetRotateAuto:(id)sender {
+    (void)sender;
+    PadSetAutoRotateMode(NO, -1);
+    [self rebuildMenu];
+}
+
+- (void)actionSetRotateLockedDegrees:(id)sender {
+    NSMenuItem *item = [sender isKindOfClass:[NSMenuItem class]] ? (NSMenuItem *)sender : nil;
+    NSNumber *num = [item.representedObject isKindOfClass:[NSNumber class]] ? item.representedObject : nil;
+    if (!num) return;
+    int deg = num.intValue;
+    if (!opd2404_rotate_deg_is_valid(deg)) return;
+    PadSetAutoRotateMode(YES, deg);
+    [self rebuildMenu];
+}
+
+- (void)promptAccessibilityForWindowFit {
+    [NSApp activateIgnoringOtherApps:YES];
+    NSString *appPath = [NSProcessInfo processInfo].arguments.firstObject ?: @"/private/var/ngpu/bin/pad-companion";
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = PadL(@"旋屏后自动收拢越界窗口需要辅助功能权限",
+                             @"Accessibility Permission Required for Window Auto-Fit");
+    alert.informativeText = [NSString stringWithFormat:
+        PadL(@"收拢超出屏幕边界的应用窗口需要辅助功能权限。\n\n操作步骤：\n1. 点击下方“打开系统设置”进入“隐私与安全性 > 辅助功能”；\n2. 勾选列表中的 PadCompanion（若未出现，点左下角“+”添加：%@）；\n3. 授权完成后，每次旋屏将自动整理越界窗口。",
+             @"Fitting off-screen application windows after display rotation requires Accessibility permission.\n\nSteps:\n1. Click Open Settings to go to Privacy & Security > Accessibility;\n2. Enable PadCompanion (if missing, click '+' and add: %@);\n3. Off-screen windows will automatically fit on future rotations."),
+        appPath];
+    [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
+    [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+        if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+}
+
+- (void)actionToggleAutoFitWindows:(id)sender {
+    (void)sender;
+    BOOL next = !self.autoFitRotatedWindows;
+    self.autoFitRotatedWindows = next;
+    [[NSUserDefaults standardUserDefaults] setBool:next forKey:@OPD2404_COMPANION_PREF_FIT_WINDOWS];
+    if (next && (!gAxTrusted || !gAxTrusted())) {
+        [self promptAccessibilityForWindowFit];
+    }
+    [self rebuildMenu];
+}
+
+- (void)actionFitWindowsNow:(id)sender {
+    (void)sender;
+    if (!gAxTrusted || !gAxTrusted()) {
+        [self promptAccessibilityForWindowFit];
+        return;
+    }
+    [self scheduleFitOffscreenWindowsAfterDelay:0.05];
+}
+
+- (void)actionSelectOskLayoutMode:(id)sender {
+    NSMenuItem *item = [sender isKindOfClass:[NSMenuItem class]] ? (NSMenuItem *)sender : nil;
+    NSString *modeKey = [item.representedObject isKindOfClass:[NSString class]] ? item.representedObject : nil;
+    if (!modeKey.length) return;
+    self.oskLayoutMode = modeKey;
+    [[NSUserDefaults standardUserDefaults] setObject:modeKey forKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
+    PadPostOskLayoutMode(modeKey);
+    [self rebuildMenu];
+}
+
+- (void)handleDisplayRotatedNotification:(NSNotification *)notification {
+    (void)notification;
+    if (!self.autoFitRotatedWindows) return;
+    if (!gAxTrusted || !gAxTrusted()) return;
+    [self scheduleFitOffscreenWindowsAfterDelay:0.35];
+}
+
+- (void)scheduleFitOffscreenWindowsAfterDelay:(NSTimeInterval)delaySec {
+    if (!self.axQueue || !gAxTrusted || !gAxTrusted()) return;
+    if (!gAxCreateApp || !gAxSetTimeout || !gAxCopyAttr || !gAxSetAttr ||
+        !gAxIsSettable || !gAxValueGet || !gAxValueCreate) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * (double)NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        /* 在主线程采集当前内屏可见区（换算为 AX 左上角坐标系）及常规前台应用 PID 列表 */
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (screens.count == 0) return;
+
+        double primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+        if (primaryHeight <= 1.0) primaryHeight = screens[0].frame.size.height;
+
+        NSScreen *builtinScreen = nil;
+        NSMutableArray<NSValue *> *externalRects = [NSMutableArray array];
+        for (NSScreen *scr in screens) {
+            NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+            CGDirectDisplayID did = num ? (CGDirectDisplayID)num.unsignedIntValue : kCGNullDirectDisplay;
+            if (did != kCGNullDirectDisplay && CGDisplayIsBuiltin(did)) {
+                builtinScreen = scr;
+            } else {
+                NSRect f = scr.frame;
+                NSRect axExt = NSMakeRect(f.origin.x, primaryHeight - (f.origin.y + f.size.height),
+                                          f.size.width, f.size.height);
+                [externalRects addObject:[NSValue valueWithRect:axExt]];
+            }
+        }
+        if (!builtinScreen) builtinScreen = [NSScreen mainScreen] ?: screens[0];
+
+        NSRect vis = builtinScreen.visibleFrame;
+        PadRectD visAx = {
+            .x = vis.origin.x,
+            .y = primaryHeight - (vis.origin.y + vis.size.height),
+            .width = vis.size.width,
+            .height = vis.size.height,
+        };
+        if (visAx.width <= 100.0 || visAx.height <= 100.0) return;
+
+        pid_t selfPid = getpid();
+        NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+        for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+            if (app.terminated || app.hidden) continue;
+            if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            if (app.processIdentifier <= 0 || app.processIdentifier == selfPid) continue;
+            [pids addObject:@(app.processIdentifier)];
+        }
+        if (pids.count == 0) return;
+
+        NSArray<NSValue *> *extSnapshot = [externalRects copy];
+        NSArray<NSNumber *> *pidSnapshot = [pids copy];
+
+        /* 所有 AX IPC 均在后台串行 axQueue 执行，并设置超时防止卡顿应用死锁主线程 */
+        dispatch_async(strongSelf.axQueue, ^{
+            @autoreleasepool {
+                for (NSNumber *pidNum in pidSnapshot) {
+                    PadAXUIElementRef appElem = gAxCreateApp((pid_t)pidNum.intValue);
+                    if (!appElem) continue;
+                    gAxSetTimeout(appElem, 0.35f);
+
+                    CFTypeRef winsRef = NULL;
+                    PadAXError rc = gAxCopyAttr(appElem, CFSTR("AXWindows"), &winsRef);
+                    if (rc == kPadAXErrorSuccess && winsRef && CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+                        CFArrayRef wins = (CFArrayRef)winsRef;
+                        CFIndex count = CFArrayGetCount(wins);
+                        for (CFIndex i = 0; i < count; ++i) {
+                            PadAXUIElementRef win = (PadAXUIElementRef)CFArrayGetValueAtIndex(wins, i);
+                            if (!win) continue;
+                            gAxSetTimeout(win, 0.35f);
+
+                            /* 仅调整标准窗口（跳过弹窗、面板与最小化窗口） */
+                            CFTypeRef subroleRef = NULL;
+                            BOOL isStandard = NO;
+                            if (gAxCopyAttr(win, CFSTR("AXSubrole"), &subroleRef) == kPadAXErrorSuccess && subroleRef) {
+                                if (CFGetTypeID(subroleRef) == CFStringGetTypeID() &&
+                                    CFStringCompare((CFStringRef)subroleRef, CFSTR("AXStandardWindow"), 0) == kCFCompareEqualTo) {
+                                    isStandard = YES;
+                                }
+                                CFRelease(subroleRef);
+                            }
+                            if (!isStandard) continue;
+
+                            CFTypeRef minRef = NULL;
+                            BOOL minimized = NO;
+                            if (gAxCopyAttr(win, CFSTR("AXMinimized"), &minRef) == kPadAXErrorSuccess && minRef) {
+                                if (CFGetTypeID(minRef) == CFBooleanGetTypeID()) {
+                                    minimized = CFBooleanGetValue((CFBooleanRef)minRef) ? YES : NO;
+                                }
+                                CFRelease(minRef);
+                            }
+                            if (minimized) continue;
+
+                            Boolean posSettable = false, sizeSettable = false;
+                            if (gAxIsSettable(win, CFSTR("AXPosition"), &posSettable) != kPadAXErrorSuccess || !posSettable) continue;
+                            if (gAxIsSettable(win, CFSTR("AXSize"), &sizeSettable) != kPadAXErrorSuccess || !sizeSettable) continue;
+
+                            CFTypeRef posRef = NULL, sizeRef = NULL;
+                            CGPoint pos = CGPointZero;
+                            CGSize size = CGSizeZero;
+                            BOOL gotPos = (gAxCopyAttr(win, CFSTR("AXPosition"), &posRef) == kPadAXErrorSuccess &&
+                                           posRef && gAxValueGet(posRef, kPadAXValueCGPointType, &pos));
+                            BOOL gotSize = (gAxCopyAttr(win, CFSTR("AXSize"), &sizeRef) == kPadAXErrorSuccess &&
+                                            sizeRef && gAxValueGet(sizeRef, kPadAXValueCGSizeType, &size));
+                            if (posRef) CFRelease(posRef);
+                            if (sizeRef) CFRelease(sizeRef);
+                            if (!gotPos || !gotSize || size.width <= 1.0 || size.height <= 1.0) continue;
+
+                            /* 若窗口中心已落在外接显示器内，则保留在原显示器不误挪 */
+                            NSPoint center = NSMakePoint(pos.x + size.width * 0.5, pos.y + size.height * 0.5);
+                            BOOL onExternal = NO;
+                            for (NSValue *v in extSnapshot) {
+                                if (NSPointInRect(center, v.rectValue)) {
+                                    onExternal = YES;
+                                    break;
+                                }
+                            }
+                            if (onExternal) continue;
+
+                            PadRectD curRect = { pos.x, pos.y, size.width, size.height };
+                            PadRectD fitted = { 0, 0, 0, 0 };
+                            if (!opd2404_fit_window_rect(visAx, curRect, &fitted)) continue;
+
+                            CGSize newSize = CGSizeMake(fitted.width, fitted.height);
+                            CGPoint newPos = CGPointMake(fitted.x, fitted.y);
+
+                            if (newSize.width < size.width - 1.0 || newSize.height < size.height - 1.0) {
+                                PadAXValueRef szVal = gAxValueCreate(kPadAXValueCGSizeType, &newSize);
+                                if (szVal) {
+                                    gAxSetAttr(win, CFSTR("AXSize"), szVal);
+                                    CFRelease(szVal);
+                                }
+                            }
+                            PadAXValueRef posVal = gAxValueCreate(kPadAXValueCGPointType, &newPos);
+                            if (posVal) {
+                                gAxSetAttr(win, CFSTR("AXPosition"), posVal);
+                                CFRelease(posVal);
+                            }
+                            if (fabs(newSize.width - size.width) > 1.0 || fabs(newSize.height - size.height) > 1.0) {
+                                PadAXValueRef szVal2 = gAxValueCreate(kPadAXValueCGSizeType, &newSize);
+                                if (szVal2) {
+                                    gAxSetAttr(win, CFSTR("AXSize"), szVal2);
+                                    CFRelease(szVal2);
+                                }
+                            }
+                        }
+                    }
+                    if (winsRef) CFRelease(winsRef);
+                    CFRelease(appElem);
+                }
+            }
+        });
+    });
 }
 
 - (void)actionToggleReverseMouse:(id)sender {

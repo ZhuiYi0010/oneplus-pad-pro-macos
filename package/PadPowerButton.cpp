@@ -31,7 +31,7 @@ unsigned liveMask = 0;
 volatile int32_t gKeepAwake = 0;
 volatile uint32_t *gRawObs = nullptr;
 br_arbiter gRawArb = {};
-volatile uint32_t gRawReady = 0;
+volatile uint32_t gRawReady = 0, gSwallow = 0;
 
 OSSharedPtr<IOMemoryMap> mapRegion(uint64_t address, size_t bytes, bool observer = false)
 {
@@ -91,7 +91,7 @@ void monitor(IOService *display)
     int prevPwr = -1, prevUp = -1, prevDown = -1;
     bool pwrArmed = false, hidPwrDown = false;
     bool upArmed = false, downArmed = false;
-    bool sentUp = false, sentDown = false;
+    bool sentUp = false, sentDown = false, withPower = false;
     unsigned keepAwake = 1;
     PE_parse_boot_argn("opd2404-keepawake", &keepAwake, sizeof(keepAwake));
     __atomic_store_n(&gKeepAwake, keepAwake ? 1 : 0, __ATOMIC_RELEASE);
@@ -134,6 +134,18 @@ void monitor(IOService *display)
         __atomic_store_n(&liveMask,
             (pwrDown ? 1u : 0u) | (upDown ? 2u : 0u) | ((vdOk && downDown) ? 4u : 0u),
             __ATOMIC_RELAXED);
+
+        // The press that ended a system sleep is used up; the next one counts once the key was up.
+        if (__atomic_exchange_n(&gSwallow, 0u, __ATOMIC_ACQ_REL)) {
+            pwrArmed = false;
+            prevPwr = -1;
+            // macOS wakes dark and turns the screen on only when somebody asks, which took 10 s here. The cover asks in PadSensors.cpp.
+            if (opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
+                IOSleep(150);
+                opd2404_display_sleep_request(false);
+                __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+            }
+        }
 
         // Power key handling (wake + HID System Wake)
         if (prevPwr == pwrDown) {
@@ -198,6 +210,12 @@ void monitor(IOService *display)
             }
         }
         if (vdOk) prevDown = downDown;
+
+        // Power with a volume key held is the hardware's forced restart or the way to fastboot. macOS repeats a held key, so the volume ran
+        // to 100 % or 0 before the tablet went off. Until both volume keys are up again none is reported.
+        if (pwrDown) withPower = true;
+        else if (!upDown && (vd < 0 || (vdOk && !downDown))) withPower = false;
+        if (withPower) nextUp = nextDown = false;
 
         if ((nextUp != sentUp || nextDown != sentDown) && opd2404_volume_keys_send) {
             if (opd2404_volume_keys_send(nextUp, nextDown) == kIOReturnSuccess) {
@@ -275,6 +293,62 @@ extern "C" int opd2404_power_button_pressed_raw(void)
     uint8_t st = 0;
     if (br_read8(gRawObs, &gRawArb, static_cast<unsigned>(pon), 0x10, &st)) return 0;
     return (st >> 7) & 1;
+}
+
+// The button's interrupt for PadSleep.cpp, after UniXNU-sheng's ButtonProbe.cpp: peripheral 0x13 of the PMK8550, interrupt 7, through the
+// arbiter's own line (PDC pin 1, INTID 513). The PDC belongs to the hypervisor here; the boot firmware left the pin on. Returns 0, or how far it got.
+namespace {
+volatile uint32_t *gChannel, *gRaised;
+unsigned gApidWords;
+constexpr uint32_t kAccEnable = 0x100 / 4, kIrqStatus = 0x104 / 4, kIrqClear = 0x108 / 4;
+}
+extern "C" int opd2404_power_button_irq_arm(void)
+{
+    if (!__atomic_load_n(&gRawReady, __ATOMIC_ACQUIRE)) return -1;
+    const unsigned apid = static_cast<unsigned>(__atomic_load_n(&ponApid, __ATOMIC_ACQUIRE));
+    const unsigned map = gRawArb.core[BR_APID_MAP / 4 + apid];
+    if (!(map & (1u << 24)) || (gRawArb.cnfg[BR_CNFG_OWNER / 4 + apid] & 7u) != gRawArb.ee) return -2;   // somebody else's
+    if (!gChannel) {
+        static OSSharedPtr<IOMemoryMap> channel, raised;
+        channel = mapRegion(0x0c500000ull + uint64_t(BR_CHNL_APID_STRIDE) * apid, 0x1000, true);
+        raised = mapRegion(0x0c4c0000, 0x1000);
+        if (!channel || !raised) return -3;
+        gApidWords = ((gRawArb.core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK) + 31u) / 32u;
+        gRaised = registers(raised);
+        gChannel = registers(channel);
+    }
+    constexpr uint8_t bit = 1u << 7;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        if (attempt) IOSleep(25);     // the peripheral refuses while its power state settles
+        uint8_t type = 0, high = 0, low = 0;
+        if (br_read8(gRawObs, &gRawArb, int(apid), 0x11, &type) || br_read8(gRawObs, &gRawArb, int(apid), 0x12, &high) ||
+            br_read8(gRawObs, &gRawArb, int(apid), 0x13, &low)) continue;
+        if (br_write8(gChannel, 0, 0x11, type | bit) || br_write8(gChannel, 0, 0x12, high | bit) || br_write8(gChannel, 0, 0x13, static_cast<uint8_t>(low & ~bit)) ||
+            br_write8(gChannel, 0, 0x14, bit) || br_write8(gChannel, 0, 0x15, bit)) continue;
+        gChannel[kAccEnable] = 1;
+        __asm__ volatile("dsb sy" ::: "memory");
+        return 0;
+    }
+    return -4;
+}
+// Capture a short press even when RT_STS has gone low before the boot CPU resumes.
+// Only acknowledge PON bit 7. Volume and other peripherals share the line.
+extern "C" bool opd2404_power_button_irq_clear(void)
+{
+    if (!gChannel) return false;
+    const unsigned pon = static_cast<unsigned>(ponApid);
+    constexpr uint32_t bit = 1u << 7;
+    if (pon / 32 >= gApidWords || !(gRaised[pon / 32] & (1u << (pon % 32))) ||
+        !(gChannel[kIrqStatus] & bit)) return false;
+    gChannel[kIrqClear] = bit;
+    (void)br_write8(gChannel, 0, 0x14, bit);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return true;
+}
+
+extern "C" void opd2404_power_button_swallow(void)
+{
+    __atomic_store_n(&gSwallow, 1u, __ATOMIC_RELEASE);
 }
 
 extern "C" unsigned opd2404_power_button_report(char *out, size_t size)

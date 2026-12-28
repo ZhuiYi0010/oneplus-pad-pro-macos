@@ -28,6 +28,9 @@ extern "C" void sheng_wifi_net_start(const uint8_t *);
 extern "C" void sheng_wifi_wake(void);
 extern "C" void nwk_nw_wifi_rx_state(char *, int);
 extern "C" void nwk_nw_wifi_ring_state(char *, int);
+extern "C" void nw_wifi_power_save(int);
+extern "C" int nw_wifi_power_save_state(unsigned *, int *);
+extern "C" unsigned nw_wifi_restarts(bool *);
 extern "C" int opd2404_wifi_get_ready(void) __attribute__((weak_import));
 extern "C" int opd2404_wifi_stall_result(uint32_t, bool);
 extern "C" bool opd2404_wifi_stall_power(bool, uint32_t *);
@@ -94,6 +97,9 @@ volatile uint32_t gSleepAck;     // same generation, low bit signals failure
 static bool sleepRequested() {
     return (__atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE) & 1u) != 0;
 }
+// Only the worker can touch ath12k across PCIe teardown. Readers get a snapshot.
+int powerSaveState = -1, powerSaveResult, powerSaveRequest = -1;
+unsigned powerSaveLost, firmwareRestarts;
 unsigned sleepCycles, suspendFailures, wakeRecoveries, wakeAuthOk, wakeDhcpOk, fwFaultRecoveries;
 unsigned reconnectTimeouts;
 // Allow all four scan slots (22 s), three joins (30 s), worker polling
@@ -158,6 +164,12 @@ void snapshotDpState(const nw_wifi_status &station) {
     nw_wifi_tx_reasons(tx, sizeof(tx));
     nwk_nw_wifi_ring_state(ring, sizeof(ring));
     nw_wifi_link_state(link, sizeof(link));
+    unsigned lost = 0;
+    int result = 0;
+    const int saving = nw_wifi_power_save_state(&lost, &result);
+    __atomic_store_n(&powerSaveLost, lost, __ATOMIC_RELAXED);
+    __atomic_store_n(&powerSaveResult, result, __ATOMIC_RELAXED);
+    __atomic_store_n(&powerSaveState, saving, __ATOMIC_RELEASE);
     // Only the worker may acquire the driver's locks across teardown.
     nw_control_stats control{};
     nw_wifi_control_stats_get(&control);
@@ -368,6 +380,17 @@ extern "C" int opd2404_wifi_is_up(void) {
     if (__atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE) < 4) return 0;
     return opd2404_wifi_get_ready && opd2404_wifi_get_ready() && leaseSnapshot().up ? 1 : 0;
 }
+extern "C" int opd2404_wifi_ps_get(void) {
+    return __atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE) >= 4
+        ? __atomic_load_n(&powerSaveState, __ATOMIC_ACQUIRE) : -1;
+}
+extern "C" int opd2404_wifi_ps_set(int on) {
+    if (on != 0 && on != 1) return EINVAL;
+    if (__atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE) < 4) return ENODEV;
+    __atomic_store_n(&powerSaveRequest, on, __ATOMIC_RELEASE);
+    sheng_wifi_wake();
+    return 0;
+}
 // The power thread owns the radio before the driver can publish its endpoint.
 // Pair the two sequentially consistent checks so sleep cannot miss that handoff.
 extern "C" bool opd2404_wifi_begin_power(void) {
@@ -455,6 +478,7 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         " last_renew_ms=%llu last_ack_ms=%llu input_handed=%u input_accounted=%llu input_stalls=%u stall_rec=%u boot_retries=%u"
         " msi=(att=%u mode=%u cnt=%u bits=%#x rc=%d storm=%u)"
         " sleep=(cyc=%u susp_err=%u wake_ok=%u wake_auth=%u wake_dhcp_ack=%u ipv4_configured=%u fw_rec=%u retry_expired=%u)\n"
+        "OPD2404 ath12k link: power_save=%d lost=%u result=%d restarts=%u\n"
         "OPD2404 ath12k dp: rx=[%s] tx=[%s] ring=[%s] link=[%s]\n"
         "%s%s"
         "OPD2404 ath12k startup: %s\n", stage, runtimeResult, nw_wifi_stats.stage, nw_wifi_stats.last_err,
@@ -491,6 +515,8 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         configuredIPv4,
         __atomic_load_n(&fwFaultRecoveries, __ATOMIC_RELAXED),
         __atomic_load_n(&reconnectTimeouts, __ATOMIC_RELAXED),
+        opd2404_wifi_ps_get(), __atomic_load_n(&powerSaveLost, __ATOMIC_RELAXED),
+        __atomic_load_n(&powerSaveResult, __ATOMIC_RELAXED), __atomic_load_n(&firmwareRestarts, __ATOMIC_RELAXED),
         rx, tx, ring, link, failDump, stallDump, message);
     if (n <= 0 || size_t(n) >= room) return 0;
     unsigned used = n;
@@ -606,6 +632,10 @@ extern "C" void opd2404_wifi_start(bool trained) {
         opd2404_wifi_awdl_wake();
         resetWindow = physicalWake = false;
     };
+    int powerSave = 1;
+    PE_parse_boot_argn("opd2404-wifi-ps", &powerSave, sizeof(powerSave));
+    unsigned restartsSeen = 0;
+    uint64_t restartSince = 0;
     auto bringUpRadio = [&](bool isResume) -> bool {
         // Mapping, LTSSM and GDSC failures all require another teardown
         // pass. Reuse the existing worker's backoff, never retrain first.
@@ -688,6 +718,11 @@ extern "C" void opd2404_wifi_start(bool trained) {
                       bootRegs[(bhiOffset + 0x28) / 4], bootRegs[(bhiOffset + 0x2c) / 4]);
                 continue;
             }
+            // nw_mainline_init clears its settings on each cold start and S2idle resume.
+            nw_wifi_power_save(powerSave != 0);
+            __atomic_store_n(&powerSaveState, -1, __ATOMIC_RELEASE);
+            restartsSeen = 0;
+            restartSince = 0;
             setStage(4);
             nw_wifi_irq_mode(0);
             const uint64_t bootStartMs = pNow();
@@ -885,11 +920,39 @@ extern "C" void opd2404_wifi_start(bool trained) {
         }
 
         maybeActivateMsiMode();
+        const int requested = __atomic_exchange_n(&powerSaveRequest, -1, __ATOMIC_ACQ_REL);
+        if (requested >= 0) {
+            powerSave = requested;
+            nw_wifi_power_save(powerSave);
+        }
         const bool awdlActive = published && netAttached && opd2404_wifi_awdl_step(pNow());
         const int busy = nw_wifi_step();
         if (published) {
             const uint64_t nowSnap = pNow();
-            if (nowSnap >= nextControlCheck) {
+            bool restarting = false;
+            const unsigned restarts = nw_wifi_restarts(&restarting);
+            if (restarts != restartsSeen || (restarting && !restartSince)) {
+                restartsSeen = restarts;
+                __atomic_store_n(&firmwareRestarts, restarts, __ATOMIC_RELAXED);
+                restartSince = nowSnap;
+                linkedSince = 0;
+                stallStage = 0;
+            }
+            // Let ath12k pump its own recovery before probing peer tables or
+            // touching the network. A wedged restart uses the existing PCIe backoff.
+            if (restarting && nowSnap - restartSince < kBootTimeoutMs) {
+                waitForRadio(10);
+                continue;
+            }
+            if (restartSince && !restarting) {
+                restartSince = 0;
+                nextControlCheck = 0;
+                if (netAttached && controlSession && opd2404_wifi_net_will_sleep) {
+                    opd2404_wifi_net_will_sleep();
+                    controlSession = 0; // re-adopt via the bounded session recovery below
+                }
+            }
+            if (!restarting && nowSnap >= nextControlCheck) {
                 nextControlCheck = nowSnap + 500;
                 const uint64_t session = controlReady();
                 if (session != controlSession) {
@@ -915,7 +978,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 if (!session) controlKickClient();
                 else if (netAttached && !stallStage) opd2404_wifi_net_service();
             }
-            if (controlSession && !netAttached && nextNetAttachAt && nowSnap >= nextNetAttachAt) {
+            if (!restarting && controlSession && !netAttached && nextNetAttachAt && nowSnap >= nextNetAttachAt) {
                 if (tryAttachNetwork()) {
                     nextNetAttachAt = 0;
                 } else {
@@ -928,7 +991,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 __atomic_add_fetch(&reconnectTimeouts, 1u, __ATOMIC_RELAXED);
                 IOLog("OPD2404 ath12k: reconnect deadline expired\n");
             }
-            if (controlSession && netAttached && !stallStage && postWakeReconnectAt &&
+            if (!restarting && controlSession && netAttached && !stallStage && postWakeReconnectAt &&
                 nowSnap >= postWakeReconnectAt) {
                 const int step = opd2404_wifi_net_wake_reconnect_step ?
                     opd2404_wifi_net_wake_reconnect_step() : kOpdWifiWakeDone;
@@ -955,7 +1018,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 __atomic_store_n(&reportEe, liveEe, __ATOMIC_RELEASE);
                 if (liveEe < 8u && liveEe != 4u)
                     __atomic_store_n(&reportBhi, bootRegs[(bhiOffset + 0x2c) / 4], __ATOMIC_RELEASE);
-                if (liveEe == 4u || liveEe >= 8u) {
+                if (restarting || liveEe == 4u || liveEe >= 8u) {
                     if (++consecutiveDeadEe >= 2u) {
                         IOLog("OPD2404 ath12k: runtime firmware/link fault (ee=0x%x), self-healing\n", liveEe);
                         consecutiveDeadEe = 0;

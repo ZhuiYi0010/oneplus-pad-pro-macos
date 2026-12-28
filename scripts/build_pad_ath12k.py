@@ -3,6 +3,7 @@
 """Build sheng's locked portable wireless module with caihong's Linux compiler."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -202,7 +203,29 @@ new_dp_peer_find = """\tif (peer_id >= ATH12K_DP_PEER_ID_INVALID)
 if dp_peer_source.count(old_dp_peer_find) != 1:
     raise SystemExit("Review ath12k dp_peer.c peer_id == 0 lookup check")
 board_dp_peer = output / "opd2404" / dp_peer_path.name
-board_dp_peer.write_text(dp_peer_source.replace(old_dp_peer_find, new_dp_peer_find, 1))
+dp_peer_source = dp_peer_source.replace(old_dp_peer_find, new_dp_peer_find, 1)
+
+# Peer tables while the firmware starts again: ath12k_core_reconfigure_on_crash() frees them and then waits for the firmware. The shim
+# runs other work in that wait, and a station removed in it (ath12k_mac_op_sta_statistics) read the freed table: panic of 2026-12-27.
+# patches/wifi/module/40-restart.patch keeps requests out of that time; mac80211's own timers can still come.
+def without_table(source, table, name, places):
+    for before, after in places:
+        if source.count(before) != 1:
+            raise SystemExit(f"Review ath12k {name}: {before.strip().splitlines()[0]}")
+        source = source.replace(before, f"\tif (!{table})\n\t\treturn {after};\n\n" + before)
+    return source
+board_dp_peer.write_text(without_table(dp_peer_source, "dp->rhead_peer_addr", "dp_peer.c", (
+    ("\treturn rhashtable_lookup_fast(dp->rhead_peer_addr, addr,", "NULL"),
+    ("\ttmp = rhashtable_lookup_get_insert_fast(dp->rhead_peer_addr,", "-ESHUTDOWN"),
+    ("\tret = rhashtable_remove_fast(dp->rhead_peer_addr,", "0"),
+)))
+peer_path = Path("out/ath12k-src/peer.c")
+board_peer = output / "opd2404" / peer_path.name
+board_peer.write_text(without_table((module / peer_path).read_text(), "ab->rhead_sta_addr", "peer.c", (
+    ("\treturn rhashtable_lookup_fast(ab->rhead_sta_addr, addr,", "NULL"),
+    ("\ttmp = rhashtable_lookup_get_insert_fast(ab->rhead_sta_addr,", "-ESHUTDOWN"),
+    ("\tret = rhashtable_remove_fast(ab->rhead_sta_addr,", "0"),
+)))
 
 dp_rx_path = Path("out/ath12k-src/dp_rx.c")
 dp_rx_source = (module / dp_rx_path).read_text()
@@ -657,10 +680,22 @@ board_wmi.write_text(wmi)
 # selection to pin ui.frequency to 2.4 GHz 20 MHz. Apply a +20 dB preference for
 # strong 5 GHz BSSes (>= -78 dBm) so mac80211/ath12k negotiates 5 GHz 11ac/11ax 80/160 MHz.
 mainline_path = Path("src/nw_mainline.c")
-mainline_source = subprocess.check_output([
-    "patch", "--silent", "--batch", "--fuzz=0", "--output=-",
-    module / mainline_path, root / "patches/wifi/nw_mainline.patch",
-], text=True)
+control_path = Path("src/nw_cfg80211_control.c")
+endpoint_path = Path("src/nw_control.c")
+wifi_c_path = Path("src/nw_wifi.c")
+# Apply the radio changes on top of this board's scan cookies, session
+# ownership and SAE selection. Never patch the shared Ath12kWifi checkout.
+patched = output / "opd2404"
+for path in (mainline_path, control_path, endpoint_path, wifi_c_path):
+    shutil.copyfile(module / path, patched / path.name)
+for name in ("nw_mainline.patch", "nw_cfg80211_control.patch",
+             "module/30-power-save.patch", "module/40-restart.patch"):
+    subprocess.run(["patch", "--silent", "--batch", "--forward", "--fuzz=0",
+                    "--no-backup-if-mismatch", "-p1", "-i", root / "patches/wifi" / name],
+                   cwd=patched, check=True)
+board_control = patched / control_path.name
+board_endpoint = patched / endpoint_path.name
+mainline_source = (patched / mainline_path.name).read_text()
 old_join_pick = """  int best_signal = -200;
   for (unsigned i = 0; i < bss_count; i++) {
     const struct nw_bss_info *bss = &bsses[i];
@@ -724,8 +759,7 @@ board_mhi = output / "opd2404" / mhi_path.name
 board_mhi.write_text(mhi_source.replace(old_mhi_pre_load, new_mhi_pre_load, 1))
 
 # OPD2404 / WCN7850 live PHY mode, channel width, GI, wiphy channels & country code (nw_wifi.c):
-wifi_c_path = Path("src/nw_wifi.c")
-wifi_c_source = (module / wifi_c_path).read_text()
+wifi_c_source = (patched / wifi_c_path.name).read_text()
 old_link_state_tail = """  struct nw_wifi_status updated; nw_wifi_status_get(&updated);
   snprintf(text, size, "freq %u rssi %d tx %u.%u Mbps flags %x mcs %u nss %u bw-code %u gi %u",
            state.freq_mhz, updated.signal_dbm, rate / 10, rate % 10, info.txrate.flags, info.txrate.mcs,
@@ -884,14 +918,10 @@ board_wifi_c.write_text(
     wifi_c_source.replace(old_link_state_head, new_link_state_head, 1)
                  .replace(old_link_state_tail, new_link_state_tail, 1)
 )
-control_path = Path("src/nw_cfg80211_control.c")
-board_control = output / "opd2404" / control_path.name
-control_source = subprocess.check_output([
-    "patch", "--silent", "--batch", "--fuzz=0", "--output=-",
-    module / control_path, root / "patches/wifi/nw_cfg80211_control.patch",
-], text=True)
 # Capture the actual AKM after the supplicant has selected the AP, while the
 # cfg80211 BSS reference still belongs to the association request.
+# Build directly on top of `board_control` already patched with all four board patches.
+control_source = board_control.read_text()
 assoc = "    memcpy(primary->ieee80211_ptr->disconnect_bssid, assoc_request.bss->bssid, ETH_ALEN);"
 control_source = replace_once(control_source, assoc, assoc + """
     extern void opd2404_wifi_record_assoc(const struct cfg80211_bss *, u32);
@@ -922,7 +952,7 @@ int opd2404_wifi_set_ps_policy(int awake) {
   return err;
 }
 """)
-
+source = recipe.read_text()
 replacements = {
     "subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()": repr(str(compiler)),
     "Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'": repr(llvm.as_posix()),
@@ -947,6 +977,10 @@ overrides = (
     f"        src = Path({str(board_dp_peer)!r})\n"
     f"    elif src == module / {dp_rx_path.as_posix()!r}:\n"
     f"        src = Path({str(board_dp_rx)!r})\n"
+    f"    elif src == module / {peer_path.as_posix()!r}:\n"
+    f"        src = Path({str(board_peer)!r})\n"
+    f"    elif src == module / {endpoint_path.as_posix()!r}:\n"
+    f"        src = Path({str(board_endpoint)!r})\n"
     f"    elif src == module / {control_path.as_posix()!r}:\n"
     f"        src = Path({str(board_control)!r})\n"
     f"    elif src == module / {mainline_path.as_posix()!r}:\n"
@@ -959,7 +993,8 @@ overrides = (
 source = source.replace(job, overrides + job)
 source = replace_once(source, "jobs = []", f"flags += ['-I', {str(root / 'package')!r}]\njobs = []")
 board_symbols = (
-    '_nw_wifi_set_platform', '_opd2404_ath12k_awdl_start', '_opd2404_ath12k_awdl_stop',
+    '_nw_wifi_set_platform', '_nw_wifi_restarts', '_nw_wifi_power_save', '_nw_wifi_power_save_state',
+    '_opd2404_ath12k_awdl_start', '_opd2404_ath12k_awdl_stop',
     '_opd2404_ath12k_awdl_peer', '_opd2404_ath12k_awdl_tx', '_opd2404_ath12k_awdl_tsf',
     '_opd2404_ath12k_awdl_rx', '_opd2404_wifi_get_ps', '_opd2404_wifi_assoc_info',
     '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs',

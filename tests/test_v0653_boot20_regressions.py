@@ -119,7 +119,8 @@ class Boot20RegressionTests(unittest.TestCase):
         self.assertIn("opd2404_nvram_panic_write(&sample);", src)
         self.assertNotIn("hostWrite4k(0, gPadNvramFirst + 3ULL", src)
         self.assertIn("const bool cfgMatched =", src)
-        self.assertIn("const bool stillEnabled = (gPmicWdtCurEn & 0x80u) != 0u;", src)
+        self.assertIn("return stage == 1 || stage == -9;", src)
+        self.assertIn("if (padPmicWdtUsable()) padPmicWdtSleepEnable(false);", src)
         self.assertIn("armcpu_wdt_cpu0_cnt, __ATOMIC_ACQUIRE) > initCpu0Cnt", src)
 
     def test_gpu_state_machine_and_dpu_clock_and_error_code_contracts(self):

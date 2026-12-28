@@ -12,13 +12,34 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define OPD2404_ROTATE_PREFS_DOMAIN "org.opd2404.rotated"
-#define OPD2404_ROTATE_PREFS_KEY    "Locked"
-#define OPD2404_ROTATE_NOTIFY_NAME  "org.opd2404.rotated.prefs"
+#define OPD2404_ROTATE_PREFS_DOMAIN      "org.opd2404.rotated"
+#define OPD2404_ROTATE_PREFS_KEY         "Locked"
+#define OPD2404_ROTATE_PREFS_DEGREES_KEY "LockedDegrees"
+#define OPD2404_ROTATE_NOTIFY_NAME       "org.opd2404.rotated.prefs"
+#define OPD2404_ROTATE_DID_CHANGE_NOTIFY "org.opd2404.rotated.didChange"
 
-#define OPD2404_OSK_PREFS_DOMAIN    "org.opd2404.osk"
-#define OPD2404_OSK_PREFS_MODE_KEY  "OskMode"
-#define OPD2404_OSK_NOTIFY_NAME     "org.opd2404.osk.prefs"
+#define OPD2404_OSK_PREFS_DOMAIN         "org.opd2404.osk"
+#define OPD2404_OSK_PREFS_MODE_KEY       "OskMode"
+#define OPD2404_OSK_NOTIFY_NAME          "org.opd2404.osk.prefs"
+#define OPD2404_OSK_MODE_NOTIFY_NAME     "org.opd2404.osk.mode"
+
+/* 与 userland/osk/OskPolicy.h 中 PadOskPresentationCommand 数值严格保持一致 */
+enum PadCompanionOskPresentationCommand {
+    OPD2404_OSK_CMD_TOGGLE_PRESENTATION = 0,
+    OPD2404_OSK_CMD_DOCKED = 1,
+    OPD2404_OSK_CMD_FLOATING = 2,
+    OPD2404_OSK_CMD_TOGGLE_LAYOUT_STYLE = 3,
+    OPD2404_OSK_CMD_TOGGLE_VISIBILITY = 4
+};
+
+static inline uint64_t opd2404_osk_command_for_mode_key(const char *mode_key) {
+    if (!mode_key || !*mode_key) return OPD2404_OSK_CMD_DOCKED;
+    if (strcmp(mode_key, "floating") == 0) return OPD2404_OSK_CMD_FLOATING;
+    if (strcmp(mode_key, "layout") == 0) return OPD2404_OSK_CMD_TOGGLE_LAYOUT_STYLE;
+    if (strcmp(mode_key, "toggle") == 0) return OPD2404_OSK_CMD_TOGGLE_PRESENTATION;
+    /* "docked" 与 "portrait" 均切回停靠自适应态（竖屏自动底部全宽、横屏底部停靠） */
+    return OPD2404_OSK_CMD_DOCKED;
+}
 
 #define OPD2404_TORCH_BIN_PATH          "/private/var/ngpu/bin/pad-torch"
 #define OPD2404_SYSCTL_POGO_MAC_KEYS    "hw.opd2404_pogo_mac_mods"
@@ -47,6 +68,8 @@
 #define OPD2404_COMPANION_PREF_BAR_NET_DUAL    "BarNetDualRow"
 #define OPD2404_COMPANION_PREF_EXPAND_DETAILS  "PanelExpandDetails"
 #define OPD2404_COMPANION_PREF_REFRESH_SEC     "RefreshIntervalSec"
+#define OPD2404_COMPANION_PREF_FIT_WINDOWS     "AutoFitRotatedWindows"
+#define OPD2404_COMPANION_PREF_OSK_LAYOUT      "OskPreferredLayout"
 
 #define OPD2404_SPARKLINE_CAP                  28u
 
@@ -1363,4 +1386,42 @@ static inline double opd2404_popover_max_height(double visible_screen_height) {
     return avail;
 }
 
+/* 屏幕方向角度校验与旋屏后越界窗口几何收拢计算（AX 左上角坐标系） */
+typedef struct {
+    double x;
+    double y;
+    double width;
+    double height;
+} PadRectD;
+
+static inline bool opd2404_rotate_deg_is_valid(int deg) {
+    return deg == 0 || deg == 90 || deg == 180 || deg == 270;
+}
+
+static inline bool opd2404_fit_window_rect(PadRectD vis, PadRectD win, PadRectD *out) {
+    if (!out || vis.width <= 1.0 || vis.height <= 1.0 || win.width <= 1.0 || win.height <= 1.0) {
+        return false;
+    }
+    double nw = win.width > vis.width ? vis.width : win.width;
+    double nh = win.height > vis.height ? vis.height : win.height;
+    double nx = win.x;
+    double ny = win.y;
+    if (nx + nw > vis.x + vis.width) nx = vis.x + vis.width - nw;
+    if (nx < vis.x) nx = vis.x;
+    if (ny + nh > vis.y + vis.height) ny = vis.y + vis.height - nh;
+    if (ny < vis.y) ny = vis.y;
+
+    double dx = nx - win.x; if (dx < 0.0) dx = -dx;
+    double dy = ny - win.y; if (dy < 0.0) dy = -dy;
+    double dw = nw - win.width; if (dw < 0.0) dw = -dw;
+    double dh = nh - win.height; if (dh < 0.0) dh = -dh;
+    if (dx <= 1.0 && dy <= 1.0 && dw <= 1.0 && dh <= 1.0) {
+        return false;
+    }
+    out->x = nx;
+    out->y = ny;
+    out->width = nw;
+    out->height = nh;
+    return true;
+}
 #endif /* OPD2404_COMPANION_POLICY_H */

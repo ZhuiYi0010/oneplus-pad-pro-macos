@@ -16,10 +16,19 @@
 
 #define OPD2404_OSK_PREF_MODE "OskMode"
 #define OPD2404_OSK_NOTIFY_PREFS "org.opd2404.osk.prefs"
+#define OPD2404_OSK_MODE_NOTIFY "org.opd2404.osk.mode"
+#define OPD2404_ROTATED_DID_CHANGE_NOTIFY "org.opd2404.rotated.didChange"
 #define OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY "org.opd2404.touchkeyboard.toggle"
 
 enum PadOskAction { PAD_OSK_NONE = 0, PAD_OSK_SHOW = 1, PAD_OSK_HIDE = 2 };
 enum PadOskMode { PAD_OSK_MODE_ALWAYS = 0, PAD_OSK_MODE_FOCUS = 1 };
+enum PadOskPresentationCommand {
+    PAD_OSK_CMD_TOGGLE_PRESENTATION = 0,
+    PAD_OSK_CMD_DOCKED = 1,
+    PAD_OSK_CMD_FLOATING = 2,
+    PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE = 3,
+    PAD_OSK_CMD_TOGGLE_VISIBILITY = 4
+};
 enum PadOskFocusQuery {
     PAD_OSK_FOCUS_NOT_TEXT = 0,
     PAD_OSK_FOCUS_TEXT_INPUT = 1,

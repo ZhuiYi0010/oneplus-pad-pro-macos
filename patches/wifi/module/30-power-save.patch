@@ -1,0 +1,116 @@
+--- a/nw_cfg80211_control.c
++++ b/nw_cfg80211_control.c
+@@ -434,6 +434,19 @@
+   if (enabled) radio_enabled = result == 0;
+   rtnl_unlock(); return result;
+ }
++/* Lets the radio sleep between the beacons while nothing is sent, as nl80211_set_power_save does. cfg80211 applies wdev->ps again
++ * each time the interface is opened, so it holds for later joins too. */
++int nw_cfg80211_set_power_save(int enabled) {
++  if (!primary) return -ENODEV;
++  struct wireless_dev *wdev = primary->ieee80211_ptr;
++  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
++  if (!rdev->ops->set_power_mgmt) return -EOPNOTSUPP;
++  rtnl_lock(); wiphy_lock(wdev->wiphy);
++  int result = rdev->ops->set_power_mgmt(wdev->wiphy, primary, enabled != 0, wdev->ps_timeout);
++  if (!result) wdev->ps = enabled != 0;
++  wiphy_unlock(wdev->wiphy); rtnl_unlock();
++  return result;
++}
+ static void ready(struct work_struct *work) {
+   (void)work;
+   if (primary && observer.ready) observer.ready(primary);
+--- a/nw_mainline.c
++++ b/nw_mainline.c
+@@ -166,6 +166,49 @@
+   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
+   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
+ }
++/* Power saving of the radio. Three links lost within ten minutes of use turn it off until the next start: an access point that
++ * cannot serve a sleeping station must not cost the connection. A link lost right after a wake is the sleep's doing and not counted. */
++#define SAVING_LOST_MAX 3
++#define SAVING_LOST_MS 600000
++#define SAVING_WAKE_MS 15000
++static struct { bool wanted, applied, given_up; unsigned lost; int result; u64 since, retry_at; } saving;
++int nw_cfg80211_set_power_save(int enabled);
++static void saving_link_lost(void) { /* boundary_lock held */
++  u64 now = lx_now_ms();
++  if (!saving.applied || saving.given_up) return;
++  if (wake_count && now - wakes[wake_count - 1].since < SAVING_WAKE_MS) return;
++  if (!saving.lost || now - saving.since > SAVING_LOST_MS) { saving.lost = 0; saving.since = now; }
++  if (++saving.lost >= SAVING_LOST_MAX) saving.given_up = true;
++}
++void nw_wifi_power_save(int enabled) {
++  lx_shared_spin_lock(&boundary_lock);
++  saving.wanted = enabled != 0; saving.given_up = false; saving.lost = 0; saving.result = 0; saving.retry_at = 0;
++  lx_shared_spin_unlock(&boundary_lock);
++}
++/* 0 off, 1 on, 2 given up; lost: links lost in the present ten minutes; result: what the driver answered last. */
++int nw_wifi_power_save_state(unsigned *lost, int *result) {
++  lx_shared_spin_lock(&boundary_lock);
++  int state = saving.given_up ? 2 : saving.applied;
++  if (lost) *lost = saving.lost;
++  if (result) *result = saving.result;
++  lx_shared_spin_unlock(&boundary_lock); return state;
++}
++static void saving_apply(void) { /* wireless worker */
++  lx_shared_spin_lock(&boundary_lock);
++  bool want = saving.wanted && !saving.given_up, change = want != saving.applied && !stopping && radio.enabled && !radio.pending;
++  bool lost = saving.given_up;
++  if (saving.retry_at && lx_now_ms() < saving.retry_at) change = false;
++  lx_shared_spin_unlock(&boundary_lock);
++  if (!change || !nw_cfg80211_primary()) return;
++  int result = nw_cfg80211_set_power_save(want);
++  lx_shared_spin_lock(&boundary_lock);
++  saving.result = result;
++  saving.retry_at = !want && result ? lx_now_ms() + 5000 : 0;
++  if (!result) saving.applied = want;
++  if (want && result) saving.given_up = true; /* not asked again by itself */
++  lx_shared_spin_unlock(&boundary_lock);
++  lx_log(result ? 4 : 6, "wifi: power saving %s%s: %d", want ? "on" : "off", lost ? " after lost links" : "", result);
++}
+ /* Flush the previous owner before the next process can dequeue a command. */
+ static void change_control(bool online) {
+   lx_shared_spin_lock(&boundary_lock);
+@@ -275,7 +318,7 @@
+       lx_shared_spin_unlock(&boundary_lock); complete_join(operation_id, NW_RES_OK); return;
+     }
+     if (!result && status.state == NW_STA_UP) {
+-      clear_connection(NW_STA_IDLE); epoch++;
++      saving_link_lost(); clear_connection(NW_STA_IDLE); epoch++;
+       lx_shared_spin_unlock(&boundary_lock);
+       if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_UNSPECIFIED);
+       return;
+@@ -283,7 +326,7 @@
+     break;
+   case NW_CONTROL_SET_OPERSTATE:
+     if (!result && status.state == NW_STA_UP) {
+-      clear_connection(NW_STA_IDLE); epoch++;
++      saving_link_lost(); clear_connection(NW_STA_IDLE); epoch++;
+       lx_shared_spin_unlock(&boundary_lock);
+       if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_UNSPECIFIED);
+       return;
+@@ -291,6 +334,7 @@
+     break;
+   case NW_CONTROL_DISCONNECTED: {
+     bool notify = status.state == NW_STA_UP;
++    if (notify) saving_link_lost();
+     bool failed_join = join_waiting; join_waiting = false;
+     clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;
+     lx_shared_spin_unlock(&boundary_lock);
+@@ -327,6 +371,7 @@
+   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
+   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack = scan_id = scan_on_air = join_id = 0;
+   adopted = scan_started = false; cache_floor = 0; page_count = 0; tx_accepted = NULL;
++  memset(&saving, 0, sizeof(saving));
+   memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;
+   join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
+   INIT_WORK(&transmit_work, transmit_run);
+@@ -536,6 +581,7 @@
+       lx_log(4, "wifi: radio request failed: %d", result);
+     }
+   }
++  saving_apply();
+   struct ui_request pending;
+   lx_shared_spin_lock(&boundary_lock);
+   if (scan_waiting && lx_now_ms() >= scan_deadline) {

@@ -63,8 +63,8 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<Q", plan.new_backup, 4 * l.SECTOR + 72)[0], end + 1)
 
     def test_dynamic_sizes(self):
-        for total, gib in ((60_817_408, 64), (123_786_240, 128), (l.MIN_SECTORS, 64),
-                           (400*l.GIB//4096, 128)):
+        for total, gib in ((60_817_408, 64), (123_786_240, 128), (l.MIN_SECTORS, 32),
+                           (30_000_000, 32), (400*l.GIB//4096, 128), (250_000_000, 128)):
             with self.subTest(total=total):
                 gpt = l.parse_gpt(*l.build_synthetic_gpt(total), total)
                 self.assertEqual(l.detect_layout(gpt), "stock")
@@ -237,8 +237,10 @@ class BaselineTest(unittest.TestCase):
                     b.inspect_payload_bin(path)
 
     def test_blocking(self):
-        for overrides, status in ((dict(ram_gib=8), "BLOCKED_UNSUPPORTED_HW"),
-                                  (dict(storage_gib=199), "BLOCKED_UNSUPPORTED_HW"),
+        for overrides, status in ((dict(ram_gib=6), "BLOCKED_UNSUPPORTED_HW"),
+                                  (dict(storage_gib=99), "BLOCKED_UNSUPPORTED_HW"),
+                                  (dict(ram_gib=8, storage_gib=112), "READY"),
+                                  (dict(ram_gib=24, storage_gib=950), "READY"),
                                   (dict(model="other"), "BLOCKED_UNSUPPORTED_HW"),
                                   (dict(current_slot="b"), "READY"),
                                   (dict(current_slot="unknown"), "BLOCKED_SLOT"),

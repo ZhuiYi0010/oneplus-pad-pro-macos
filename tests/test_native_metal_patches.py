@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Board patch staging and A750 vertex fetches, without a GPU or a macOS runtime."""
+from contextlib import redirect_stdout
+import io
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import build_pad_native_metal_r3 as metal
+
+
+OBJC = Path("objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm")
+PATCHES = (
+    "01-raw-integer-vfd-conversion.patch",
+    "02-a750-fs-prefetch-and-fp16.patch",
+    "03-shared-8bpp-linear-and-view-swizzle.patch",
+    "04-hdr-opengl-iosurface-sync.patch",
+)
+
+
+def change(name, old, new):
+    return f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-{old}\n+{new}\n"
+
+
+class PatchPipeline(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.patches = self.root / "patches"
+        self.patches.mkdir()
+
+    def test_inventory_and_format(self):
+        stack = metal.list_native_metal_patches()
+        self.assertEqual(tuple(p.name for p in stack), PATCHES)
+        for p in [*stack, metal.MESA_QUIRKS]:
+            with self.subTest(patch=p.name):
+                self.assertNotIn("\r", p.read_bytes().decode("utf-8"))
+                stat = subprocess.check_output(["git", "apply", "--numstat", p], cwd=self.root)
+                self.assertTrue(stat.strip())
+        mesa = metal.MESA_QUIRKS.read_text(encoding="utf-8")
+        for flag in ("alias_predication_quirk", "prefetch_sam_helpers_quirk", "flat_ei_quirk"):
+            self.assertIn(f"{flag} = True", mesa)
+            self.assertIn(f"props.{flag}", mesa)
+
+    def test_private_copy_order_and_cleanup(self):
+        (self.source / ".git").mkdir()
+        (self.source / "target").mkdir()
+        (self.source / "driver").write_bytes(b"original\n")
+        (self.patches / "02.patch").write_bytes(change("driver", "middle", "patched").encode())
+        (self.patches / "01.patch").write_bytes(change("driver", "original", "middle").encode())
+        with patch.object(metal, "NATIVE_PATCH_DIR", self.patches), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "compile failed"):
+                with metal.staged_native_metal(self.source) as stage:
+                    self.assertFalse((stage / ".git").exists())
+                    self.assertFalse((stage / "target").exists())
+                    self.assertEqual((stage / "driver").read_bytes(), b"patched\n")
+                    raise ValueError("compile failed")
+        self.assertFalse(stage.exists())
+        self.assertEqual((self.source / "driver").read_bytes(), b"original\n")
+
+    def test_check_only_partial_and_already_patched(self):
+        # A nested staging directory must not cause git to silently skip paths.
+        subprocess.run(["git", "init", "-q", self.root], check=True)
+        a, b = self.source / "a", self.source / "b"
+        a.write_bytes(b"old\n")
+        b.write_bytes(b"old\n")
+        p = self.patches / "two.patch"
+        p.write_bytes((change("a", "old", "new") + change("b", "old", "new")).encode())
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(metal.apply_patch_once(self.source, p, check_only=True))
+            self.assertEqual(a.read_bytes(), b"old\n")
+            self.assertTrue(metal.apply_patch_once(self.source, p))
+            self.assertFalse(metal.apply_patch_once(self.source, p))
+            self.assertEqual(b.read_bytes(), b"new\n")
+            a.write_bytes(b"old\n")
+            with self.assertRaisesRegex(RuntimeError, "two.patch"):
+                metal.apply_patch_once(self.source, p)
+            self.assertEqual((a.read_bytes(), b.read_bytes()), (b"old\n", b"new\n"))
+
+    def test_mesa_retries_interrupted_archive_build(self):
+        (self.root / "build.ninja").touch()
+        with (patch.object(metal, "MESA_MAC", self.root),
+              patch.object(metal, "apply_patch_once", side_effect=[True, False]) as apply,
+              patch.object(subprocess, "run", side_effect=[subprocess.CalledProcessError(1, "ninja"), None]) as run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                metal.prepare_mesa({})
+            metal.prepare_mesa({})
+            apply.assert_called_with(metal.MESA_SRC, metal.MESA_QUIRKS)
+            self.assertEqual(run.call_count, 2)
+            for call in run.call_args_list:
+                cmd = call.args[0]
+                self.assertEqual(cmd[:3], ["ninja", "-C", self.root])
+                self.assertIn("src/freedreno/ir3/libfreedreno_ir3.a", cmd)
+                self.assertIn("src/freedreno/common/libfreedreno_common.a", cmd)
+                self.assertTrue(call.kwargs["check"])
+
+
+@unittest.skipUnless((metal.DRV / OBJC).is_file(), "set UNIXNU_NATIVE_METAL to the NativeMetal checkout")
+class NativeMetal(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with redirect_stdout(io.StringIO()):
+            cls.tree = cls.enterClassContext(metal.staged_native_metal(metal.DRV))
+        cls.objc = (cls.tree / OBJC).read_text(encoding="utf-8")
+
+    def test_idempotent_on_real_source(self):
+        with redirect_stdout(io.StringIO()):
+            for p in metal.list_native_metal_patches():
+                with self.subTest(patch=p.name):
+                    self.assertFalse(metal.apply_patch_once(self.tree, p))
+
+    def test_shader_and_surface_routes(self):
+        self.assertIn("if (![self _ensureGlirCompiled:nil]) return @[];", self.objc)
+        self.assertIn("if (si.attributeIndex != a || !si.isActive) continue;", self.objc)
+        self.assertIn("parsedAttrs[ai].dst_regid & 0x1000u", self.objc)
+        self.assertIn("ij_write_disable = (r.fs_ij_regid[0]", self.objc)
+        self.assertIn("srBpp >= 2u", self.objc.split("const BOOL isSharedSrTiled =", 1)[1].split(";")[0])
+        self.assertIn("parentFmt == NM_FMT_R8_UNORM && viewFmt == NM_FMT_A8_UNORM", self.objc)
+        self.assertIn("parentFmt == NM_FMT_A8_UNORM && viewFmt == NM_FMT_R8_UNORM", self.objc)
+        self.assertIn("rawMtlFmt == 540u", self.objc)
+        self.assertIn("rawMtlFmt == 543u", self.objc)
+        self.assertEqual(self.objc.count("if (dispatchCsc)"), 2)  # direct and shadow
+        self.assertIn("!wrapRgb && !rawHdr420", self.objc)
+        self.assertIn("vsFn->_glirBitcodeType == 3u", self.objc)
+        self.assertIn("!_hasExternalIosurfaceWrite || presents || _gpuFenceRetired", self.objc)
+        air = (self.tree / "cpp/air-to-nir/src/air_to_nir_cabi.cpp").read_text(encoding="utf-8")
+        self.assertIn("scan_consts(fn.local_constants)", air)
+        self.assertEqual(air.count("+ir3quirks+f16subnorm+mesa-"), 8)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang++"), "Linux clang++ required")
+    def test_real_vfd_packets(self):
+        # Use the driver's format classifiers and actual PM4 writer. The stub
+        # supplies the Metal type constants normally provided by the macOS SDK.
+        start = self.objc.index("static inline bool nm_v2_float_stage_input(")
+        end = self.objc.index("static inline uint32_t nm_v2_map_vertex_format(", start)
+        code = r"""
+#include <cassert>
+#include "pm4_a740/ib_writer.hpp"
+using namespace nm::pm4;
+using MTLDataType = unsigned;
+enum { MTLDataTypeFloat=3, MTLDataTypeFloat4=6, MTLDataTypeHalf=16, MTLDataTypeHalf4=19 };
+""" + self.objc[start:end] + r"""
+int main() {
+    for (unsigned t = 0; t <= 32; ++t)
+        assert(nm_v2_float_stage_input(t) == ((t >= 3 && t <= 6) || (t >= 16 && t <= 19)));
+    for (auto fmt : {NM_VTX_FMT_SHORT2, NM_VTX_FMT_USHORT2, NM_VTX_FMT_USHORT4,
+                     NM_VTX_FMT_UINT, NM_VTX_FMT_CHAR4, NM_VTX_FMT_USHORT2_NORM,
+                     NM_VTX_FMT_FLOAT2, NM_VTX_FMT_HALF2}) {
+        const bool raw = fmt != NM_VTX_FMT_USHORT2_NORM && fmt != NM_VTX_FMT_FLOAT2 && fmt != NM_VTX_FMT_HALF2;
+        assert(nm_v2_raw_vertex_integer(fmt) == raw);
+        for (unsigned flag : {0u, 0x1000u, 0x2000u}) {
+            IbLimits lim{};
+            lim.chip_id = NM_ADRENO750_CHIP_ID;
+            lim.emit_ib1_preamble = false;
+            IbWriter w(lim);
+            assert(w.ensure_budget(256, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
+            NmVertexInputPayload vi{};
+            vi.binding_count = vi.attr_count = 1;
+            vi.bindings[0] = {0x105000000ULL, 256, 16, 0};
+            vi.attrs[0] = {0, 0, unsigned(fmt), 0x304u | flag};
+            auto rc = emit_vertex_input_state(w, vi);
+            if (flag == 0x2000u || (flag && !raw)) {
+                assert(rc == NM_EMIT_ERR_INVALID_ARGUMENT);
+                continue;
+            }
+            assert(rc == NM_EMIT_OK);
+            SegmentedBatch out;
+            assert(w.finish(out) == NM_EMIT_OK);
+            unsigned seen = 0;
+            for (size_t i = 0; i < out.words.size();) {
+                const uint32_t h = out.words[i++];
+                if ((h >> 28) != 4) break;
+                const uint32_t reg = (h >> 8) & 0x3ffffu;
+                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) {
+                    assert(bool(out.words.at(i) & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) == (flag || !raw));
+                    seen |= 1;
+                }
+                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) {
+                    const auto dest = A6XX_VFD_DEST_CNTL_INSTR(0, .writemask = 3u, .regid = 4u);
+                    assert(out.words.at(i) == dest.value);
+                    seen |= 2;
+                }
+                i += h & 0x7fu;
+            }
+            assert(seen == 3);
+        }
+    }
+}
+"""
+        pm4 = self.tree / "cpp/pm4-a740"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "fetch"
+            subprocess.run(["clang++", "-std=c++20", "-ffunction-sections", "-Wl,--gc-sections",
+                            "-I", self.tree / "schema/include", "-I", pm4 / "include",
+                            "-isystem", pm4 / "third_party/mesa-registers/generated",
+                            pm4 / "src/ib_writer.cpp", pm4 / "src/sysmem_3d.cpp",
+                            "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
+            subprocess.run([exe], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    unittest.main()

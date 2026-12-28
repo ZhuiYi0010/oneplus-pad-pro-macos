@@ -23,10 +23,33 @@ DARWIN_PATCHES = (
 UNIXNU_PATCH = "unixnu-opd2404-boot-guard.patch"
 MU_PATCH = "mu-entry-fdt.patch"
 SHIM_PATCH = "bootshim-image-size.patch"
+GIC_PATCH = "opd2404-gic-unhandled-interrupt.patch"
+GIC_SOURCE = Path("ArmPkg/Drivers/ArmGicDxe/GicV3/ArmGicV3Dxe.c")
 
 
 def list_firmware_patches():
-    return [PATCHES / name for name in (*DARWIN_PATCHES, UNIXNU_PATCH, MU_PATCH, SHIM_PATCH)]
+    return [PATCHES / name for name in (*DARWIN_PATCHES, UNIXNU_PATCH, MU_PATCH, SHIM_PATCH, GIC_PATCH)]
+
+
+def apply_gic_patch(basecore, *, verify_only=False):
+    """仅规范化副本，完整匹配正向或已应用的补丁后才更新 Mu_Basecore。"""
+    source = basecore / GIC_SOURCE
+    original = source.read_bytes()
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        target = work / GIC_SOURCE
+        target.parent.mkdir(parents=True)
+        target.write_bytes(original.replace(b"\r\n", b"\n"))
+        cmd = ["git", "-c", "core.autocrlf=false", "apply"]
+        patch = str(PATCHES / GIC_PATCH)
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(work.parent))
+        applied = subprocess.run([*cmd, "--reverse", "--check", patch], cwd=work,
+                                 env=env, stderr=subprocess.DEVNULL)
+        if applied.returncode != 0:
+            subprocess.run([*cmd, patch], cwd=work, env=env, check=True)
+        result = target.read_bytes()
+        if not verify_only and result != original:
+            source.write_bytes(result)
 
 
 def apply_package(source, dest, patches):
@@ -101,6 +124,12 @@ def verify_patches():
             _say(f"{source.name} 已完整应用 {len(series)} 个补丁")
         else:
             _say(f"{source.name} 未检出，仅检查补丁格式")
+    basecore = ROOT / "sources/uefi-caihong/Mu_Basecore"
+    if (basecore / GIC_SOURCE).is_file():
+        apply_gic_patch(basecore, verify_only=True)
+        _say("Mu_Basecore GIC 补丁上下文已校验")
+    else:
+        _say("Mu_Basecore 未检出，仅检查补丁格式")
 
 
 def package_series():
@@ -157,6 +186,7 @@ def main():
     shim = uefi / "BootShim/BootShim.S"
     if "FD_SIZE + (_Payload - _Head)" not in shim.read_text():
         subprocess.run(["git", "apply", str(PATCHES / SHIM_PATCH)], cwd=uefi, check=True)
+    apply_gic_patch(uefi / "Mu_Basecore")
     subprocess.run([sys.executable, ROOT / "scripts/import_pad_firmware.py", "--uefi", uefi], check=True)
     subprocess.run([sys.executable, ROOT / "scripts/compose_pad_dtb.py"], check=True)
     print("caihong platform, stock firmware and shared initrd/FDT integration prepared.")

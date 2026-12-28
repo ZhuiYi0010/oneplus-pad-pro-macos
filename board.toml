@@ -103,7 +103,7 @@ kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edg
 [payload.adt]
 chip_id = "6050"
 unique_chip_id = "required"
-owned_memory_size = "0x200000000"
+owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 root_match_volume_uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
@@ -199,7 +199,8 @@ macos_nvram_mib = 8
 root_gib = 17
 min_data_gib = 32
 min_android_gib = 24
-min_ram_gib = 12
+min_ram_gib = 8
+min_storage_gib = 100
 supported_models = ["OPD2404", "OPD2403"]
 # Stock caihong FDT (nt36532@0 platform_support_project = <0x5d76 0x5d77 0x5da8 0x5daa>):
 # 23926 (0x5d76 baseline), 23927 (0x5d77 CN retail OPD2404 / OP5D77L1),

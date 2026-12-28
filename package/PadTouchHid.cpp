@@ -7,6 +7,7 @@
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "PadTouchRotation.h"
 
@@ -49,6 +50,20 @@ unsigned stationaryFrames;
 uint64_t heldReportDeadline;
 int32_t startResult;
 PadTouchRotationState touchRot = {0u, 0u, 0u};
+int kernelTouchRotateFlag = -1;
+
+// macOS 27 SkyLight 已根据 displayUUID 与 CGDisplayRotation 原生旋转 DisplayIntegrated
+// 触控坐标；内核侧二次旋转默认关闭（0），仅在显式配置 opd2404-kernel-touch-rotate=1 时启用兜底。
+bool kernelTouchRotateEnabled()
+{
+    int cached = __atomic_load_n(&kernelTouchRotateFlag, __ATOMIC_ACQUIRE);
+    if (cached < 0) {
+        unsigned flag = 0;
+        cached = (PE_parse_boot_argn(OPD2404_KERNEL_TOUCH_ROTATE_ARG, &flag, sizeof(flag)) && flag == 1u) ? 1 : 0;
+        __atomic_store_n(&kernelTouchRotateFlag, cached, __ATOMIC_RELEASE);
+    }
+    return cached != 0;
+}
 }
 
 extern "C" int opd2404_touch_get_rotation(void)
@@ -302,9 +317,9 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&lastValidFrame, now, __ATOMIC_RELAXED);
     const uint32_t shown = opd2404_touch_rot_latch(&touchRot, !pointerId && !native_touch_count);
-    if (shown != 0u) {
-        // CG rotates the image onto the panel. Map the panel back to the desktop
-        // once for both Direct Touch and the pointer. At 90° the USB-C edge is y=0.
+    const bool kernelRotate = kernelTouchRotateEnabled();
+    if (shown != 0u && kernelRotate) {
+        // 仅当显式启用 opd2404-kernel-touch-rotate=1 兜底开关时，才在内核侧逆旋面板坐标。
         const uint32_t inverse = (360u - shown) % 360u;
         for (unsigned i = 0; i < count; ++i) {
             uint32_t rx, ry;
@@ -318,7 +333,23 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
         __atomic_store_n(&lastContact, now, __ATOMIC_RELAXED);
         if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 0);
     }
-    trackPointer(count, ids, xs, ys, now);
+    // 无 displayUUID 的诊断鼠标 PadTouchPointer 仍需内核侧坐标逆旋；
+    // 原生 PadTouchDigitizer（带 Built-In + DisplayIntegrated + displayUUID）默认保持 0° 面板物理坐标。
+    IOService *const padPointer = __atomic_load_n(&pointerSource, __ATOMIC_ACQUIRE);
+    if (padPointer != nullptr && shown != 0u && !kernelRotate) {
+        int ptrXs[10], ptrYs[10];
+        const uint32_t inverse = (360u - shown) % 360u;
+        for (unsigned i = 0; i < count; ++i) {
+            uint32_t rx, ry;
+            opd2404_touch_map_scaled(inverse, xs[i], ys[i], OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H,
+                                     29999u, 21199u, &rx, &ry);
+            ptrXs[i] = static_cast<int>(rx);
+            ptrYs[i] = static_cast<int>(ry);
+        }
+        trackPointer(count, ids, ptrXs, ptrYs, now);
+    } else {
+        trackPointer(count, ids, xs, ys, now);
+    }
     if (!count && !native_touch_count) return;
     // Some panel modes repeat an unchanged multitouch report at scan rate.
     // Preserve every ID/position transition and continue reporting a held

@@ -56,6 +56,8 @@ struct PadBtVscShim {
     uint16_t vscOpcodes[24];
     uint32_t stdErrors;
     uint32_t lastStdError;
+    // Set by the controller's answer, not by the command: it refuses 0x2005 (0x0C) while it scans or a connection request is pending
+    // (Core Spec 7.8.4). Taken as set, the next scan kept its random address, failed with 0x12 and bluetoothd exited at a wake.
     bool hasRandomAddress;
     uint32_t leSanitizeLogs;
     uint32_t leSanitizedCount;
@@ -112,8 +114,6 @@ struct PadBtVscShim {
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
         if (opcode == 0x0c03u) {
             hasRandomAddress = false;
-        } else if (opcode == 0x2005u && plen == 6u) {
-            hasRandomAddress = true;
         } else if (opcode == 0x200bu && plen == 7u) {
             // HCI_LE_Set_Scan_Parameters：设置随机地址前禁止使用 Own_Address_Type 0x01/0x03
             const uint8_t origOat = params[5];

@@ -98,7 +98,8 @@ public:
         setProperty("Voltage", mv, 32);
         setProperty("AverageCurrent", static_cast<uint64_t>(static_cast<int64_t>(ma)), 32);
         // PMIC GLINK 未上报独立电芯循环次数时省略 CycleCount，避免将已损耗电芯伪造为 0 次循环
-        removeProperty("CycleCount");
+        if (valid & (1u << CycleCount)) setProperty("CycleCount", static_cast<uint32_t>(v[CycleCount]), 32);
+        else removeProperty("CycleCount");
         setProperty("BatteryInstalled", v[Present] == 1);
         setProperty("FullyCharged", v[Present] == 1 && v[Status] == 4);
         removeProperty("PermanentFailureStatus");
@@ -108,6 +109,7 @@ public:
             };
             if (OSString *s = OSString::withCString(battSerial)) { bd->setObject("Serial", s); s->release(); }
             if (OSString *src = OSString::withCString("board-derived")) { bd->setObject("SerialSource", src); src->release(); }
+            if (valid & (1u << CycleCount)) putU32("CycleCount", static_cast<uint32_t>(v[CycleCount]));
             if (designCap) putU32("DesignCapacity", designCap);
             if (fullCap) {
                 putU32("AppleRawMaxCapacity", fullCap);
@@ -126,6 +128,7 @@ OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
 class CaihongBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(CaihongBattery)
     AppleSmartBatteryPack *pack0 = nullptr;
+    PadBatteryTimes times;
     void flag(const char *name, bool value) {
         const OSSymbol *key = OSSymbol::withCString(name);
         if (key) setPSProperty(key, value ? kOSBooleanTrue : kOSBooleanFalse);
@@ -157,7 +160,9 @@ public:
         setProperty("PMICSampleValid", current);
         if (pack0) pack0->setProperty("PMICSampleValid", current);
         if (!current) {
-            const char *const fields[] = {"Voltage", "Amperage", "InstantAmperage", "AverageCurrent",
+            times = {};
+            const char *const fields[] = {"TimeRemaining", "AvgTimeToEmpty", "AvgTimeToFull", "CycleCount",
+                "Voltage", "Amperage", "InstantAmperage", "AverageCurrent",
                 "Temperature", "AdapterDetails", "PowerTelemetryData", "BatteryData", "CaihongCharger",
                 "CurrentCapacity", "AppleRawCurrentCapacity", "RemainingCapacity", "AppleRawMaxCapacity",
                 "NominalChargeCapacity", "DesignCapacity", "MaximumCapacityPercent", "ExternalConnected",
@@ -202,6 +207,10 @@ public:
         // OnePlus reports negative battery current into the cell; IOKit expects positive.
         setAmperage(-(v[Current] / 1000));
         number("InstantAmperage", static_cast<uint32_t>(-(v[Current] / 1000)));
+        const PadBatteryTimes::Estimate left = times.update(v, valid);
+        setTimeRemaining(left.remaining);
+        number("AvgTimeToEmpty", static_cast<uint32_t>(left.toEmpty));
+        number("AvgTimeToFull", static_cast<uint32_t>(left.toFull));
         number("AppleRawCurrentCapacity", v[Charge] / 1000);
         const uint32_t fullCap = (valid & (1u << Full)) && v[Full] > 0 ? static_cast<uint32_t>(v[Full] / 1000) : 0;
         const uint32_t designCap = (valid & (1u << DesignCapacity)) && v[DesignCapacity] > 0
@@ -228,6 +237,8 @@ public:
         setExternalChargeCapable(online && (valid & (1u << UsbLimit)) && v[UsbLimit] > 0);
         // IOPM counts the logical power source exposed by this driver.
         number("BatteryPackCount", 1);
+        if (valid & (1u << CycleCount)) number("CycleCount", static_cast<uint32_t>(v[CycleCount]));
+        else clearReading("CycleCount");
         const char *battSerial = padBatterySerial();
         string("Serial", battSerial);
         string("BatterySerialNumber", battSerial);
@@ -238,6 +249,7 @@ public:
             };
             if (OSString *s = OSString::withCString(battSerial)) { bd->setObject("Serial", s); s->release(); }
             if (OSString *src = OSString::withCString("board-derived")) { bd->setObject("SerialSource", src); src->release(); }
+            if (valid & (1u << CycleCount)) putU32("CycleCount", static_cast<uint32_t>(v[CycleCount]));
             if (designCap) putU32("DesignCapacity", designCap);
             if (fullCap) {
                 putU32("AppleRawMaxCapacity", fullCap);

@@ -98,7 +98,19 @@
    Args->DeviceTreeLength = (UINT32)TreeSize;
    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
    CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
-@@ -1361,8 +1369,8 @@
+@@ -1293,8 +1293,10 @@
+     Print (L"DARWINBOOT: payload disk not located; disabling outside-bs for safety\n");
+     OutsideBootServices = FALSE;
+   }
++  // OPD2404 PadDpuScanout.inc maps the full 0x2b00000 Display_Reserved region
++  // (0xD5100000..0xD7C00000) for its second BGR scanout buffer.
+   ReleaseOutsideSplashTail = (OutsideOffset != MAX_UINTN) &&
+-                             !DarwinBootArgDisabled (CommandLine, "outside-splash-tail=0");
++                             DarwinBootArgDisabled (CommandLine, "outside-splash-tail=1");
+   ReleaseOutsideUnusedPil = (OutsideOffset != MAX_UINTN) &&
+                             DarwinBootArgDisabled (CommandLine, "outside-unused-pil=1");
+   VideoBytes = ((Video[0] != 0) && (Video[2] != 0) && (Video[4] != 0) && (Video[2] <= MAX_UINT64 / Video[4])) ?
+@@ -1361,8 +1363,8 @@
                         DarwinReleaseOutsideReservedRanges (Map, &MapSize, Capacity, Stride, Address, WindowSize, UnusedPil, UnusedPilCount) : 0;
        OutsideCount = DarwinOutsideRangesEx (
                         Map, MapSize, Stride, Address, WindowSize,
@@ -109,7 +121,7 @@
                         OutsideBootServices,
                         InputEx, InputExCount,
                         (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
-@@ -1410,8 +1418,17 @@
+@@ -1410,8 +1420,17 @@
    // screen first. This is what stays visible if the kernel never draws.
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
@@ -129,7 +141,7 @@
    DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
    if (Excluded != NULL) {
      DEBUG ((DEBUG_ERROR, "memory   usable 0x%lx  excluded ranges %lu\n", Args->MemorySizeActual, (UINT64)ExcludedCount));
-@@ -1424,10 +1441,10 @@
+@@ -1424,10 +1443,10 @@
    }
    DEBUG ((DEBUG_ERROR, "video    base 0x%lx  %lux%lu  row %lu bytes  %lu bpp\n", Video[0], Video[3], Video[4], Video[2], Video[5]));
    DEBUG ((DEBUG_ERROR, "entry words %08x %08x %08x %08x\n",
@@ -144,7 +156,7 @@
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    {
      UINT64  Mmfr0 = READ_SYSREG (id_aa64mmfr0_el1);
-@@ -1480,8 +1497,8 @@
+@@ -1480,8 +1499,8 @@
          }
          OutsideCount = DarwinOutsideRangesEx (
                           Map, MapSize, Stride, Address, WindowSize,
@@ -155,7 +167,7 @@
                           OutsideBootServices,
                           InputEx, InputExCount,
                           (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), OutsideCapacity, &OutsideBytes);
-@@ -1497,7 +1514,7 @@
+@@ -1497,7 +1516,7 @@
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
        if (Excluded == NULL) {
@@ -164,7 +176,7 @@
          CpuDeadLoop ();
        }
        // The usable memory behind the head leaves the data cache as the head does in DarwinEnter. An excluded
-@@ -1508,7 +1525,7 @@
+@@ -1508,7 +1527,7 @@
          Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
        }
        if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }

@@ -1,11 +1,9 @@
-Allow VerifiedRoot owner-authenticated read-only Apple IPSW APFS volumes
-(OS, SystemOS, and AppCryptex) to pass mac_proc_check_launch_constraints when
-AMFI rejects them solely for the missing iBoot Cryptex validation category.
+OPD2404: retry a missing XPC service launch type on verified read-only APFS.
 
-Every block of these read-only volumes is cryptographically verified by
-native_verified_block_root_authorized() in SourceRootBinding.cpp, matching
-opd2404-verified-authapfs.patch. Writable or unverified volumes (including Data)
-remain 100% Launch Constraint enforcing.
+After darwin26-launch-constraint-kpi.patch, XNU uses MAC_POLICY_ITERATE
+instead of the generic MAC_CHECK here. Each hook has its own spawn attributes
+and fatal description. Retry that hook once with the original caller, parent,
+responsible process and attributes. Do not mask a different policy's error.
 
 --- a/security/mac_process.c
 +++ b/security/mac_process.c
@@ -17,49 +15,89 @@ remain 100% Launch Constraint enforcing.
  #include <sys/proc.h>
  #include <sys/proc_internal.h>
  #include <sys/kauth.h>
-@@ -964,6 +965,45 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+@@ -914,6 +915,29 @@ mac_proc_check_settid(proc_t curp, uid_t uid, gid_t gid)
+ 	return error;
+ }
+ 
++static bool
++opd2404_is_verified_ro_apfs_vnode(vnode_t vp)
++{
++#if XNU_TARGET_OS_OSX
++	extern int native_verified_block_root_authorized(dev_t);
++	mount_t mp = vp != NULLVP ? vnode_mount(vp) : NULL;
++	if (mp == NULL || (vfs_flags(mp) & MNT_RDONLY) == 0 ||
++	    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") != 0) {
++		return false;
++	}
++	vnode_t devvp = vfs_devvp(mp);
++	if (devvp == NULLVP) {
++		return false;
++	}
++	dev_t dev = vnode_specrdev(devvp);
++	vnode_put(devvp);
++	return dev != NODEV && native_verified_block_root_authorized(dev);
++#else
++	(void)vp;
++	return false;
++#endif
++}
++
+ // Board bring-up: a system service the original AMFI gates on a platform binary is refused with "Launch Constraint
+ // Violation" when the binary is an App cryptex daemon or an owner-trusted one, although its signature and trust-cache
+ // entry are valid: the constraint category of an owner or cryptex binary is not the platform one. The original release
+@@ -934,6 +958,8 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+ 	pid_t responsible_pid = curp->p_responsible_pid;
+ 
+ 	int error = 0;
++	bool retried = false;
++	bool retry_fatal = false;
+ 
+ 	/* Vnode of the file */
+ 	struct vnode *vp = imgp->ip_vp;
+@@ -967,10 +993,26 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+ 		        lcd.launch_type = psa->psa_launch_type;
+ 		}
+ 
++		const int prior_error = error;
+ 		error = mac_error_select(
+ 			hook(curp, original_parent_id, responsible_pid,
+ 			spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len), error);
+ 
++		if (error != 0 && prior_error == 0 && !retried &&
++		    lcd.launch_type == CS_LAUNCH_TYPE_NONE &&
++		    imgp->ip_caller_is_xpc_launcher != 0 && opd2404_is_verified_ro_apfs_vnode(vp)) {
++			if (fatal_failure_desc != NULL && fatal_failure_desc_len > 0) {
++				kfree_data(fatal_failure_desc, fatal_failure_desc_len);
++			}
++			fatal_failure_desc = NULL;
++			fatal_failure_desc_len = 0;
++			retried = true;
++			lcd.launch_type = CS_LAUNCH_TYPE_SYSTEM_SERVICE;
++			error = hook(curp, original_parent_id, responsible_pid,
++			    spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len);
++			retry_fatal = fatal_failure_desc_len != 0;
++		}
++
+ 		/*
+ 		 * Early exit in case of failure in case we have multiple registered callers.
+ 		 * This is to avoid other MACF policies from stomping on each other's failure description
+@@ -981,6 +1023,19 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
  	});
  
  policy_fail:
-+#if XNU_TARGET_OS_OSX
-+	if (error != 0 && vp != NULLVP &&
-+	    fatal_failure_desc != NULL && fatal_failure_desc_len > 0) {
-+		/*
-+		 * Only exempt self-constraint missing iBoot Cryptex validation category
-+		 * (c[1] ... e[2] with vc:/validation-category). Preserve all caller,
-+		 * parent (c[2]), responsible (c[3]), and environment (c[4]) constraints.
-+		 */
-+		const bool is_missing_cryptex_vc =
-+		    strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL &&
-+		    strnstr(fatal_failure_desc, "e[2]", fatal_failure_desc_len) != NULL &&
-+		    strnstr(fatal_failure_desc, "c[2]", fatal_failure_desc_len) == NULL &&
-+		    strnstr(fatal_failure_desc, "c[3]", fatal_failure_desc_len) == NULL &&
-+		    strnstr(fatal_failure_desc, "c[4]", fatal_failure_desc_len) == NULL &&
-+		    (strnstr(fatal_failure_desc, "vc:", fatal_failure_desc_len) != NULL ||
-+		     strnstr(fatal_failure_desc, "validation-category", fatal_failure_desc_len) != NULL ||
-+		     strnstr(fatal_failure_desc, "validation category", fatal_failure_desc_len) != NULL);
-+		if (is_missing_cryptex_vc) {
-+			mount_t mp = vnode_mount(vp);
-+			if (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) != 0 &&
-+			    strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0) {
-+				extern int native_verified_block_root_authorized(dev_t);
-+				vnode_t devvp = vfs_devvp(mp);
-+				dev_t dev = devvp ? vnode_specrdev(devvp) : NODEV;
-+				if (devvp != NULLVP) {
-+					vnode_put(devvp);
-+				}
-+				if (dev != NODEV && native_verified_block_root_authorized(dev)) {
-+					if (fatal_failure_desc_len > 0 && fatal_failure_desc != NULL) {
-+						kfree_data(fatal_failure_desc, fatal_failure_desc_len);
-+						fatal_failure_desc = NULL;
-+					}
-+					fatal_failure_desc_len = 0;
-+					error = 0;
-+				}
-+			}
-+		}
++	/* Only this retry's self constraint may be waived. */
++	if (error != 0 && retry_fatal && imgp->ip_caller_is_xpc_launcher != 0 &&
++	    fatal_failure_desc != NULL && fatal_failure_desc_len > 0 &&
++	    strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL &&
++	    strnstr(fatal_failure_desc, "c[2]", fatal_failure_desc_len) == NULL &&
++	    strnstr(fatal_failure_desc, "c[3]", fatal_failure_desc_len) == NULL &&
++	    strnstr(fatal_failure_desc, "c[4]", fatal_failure_desc_len) == NULL &&
++	    opd2404_is_verified_ro_apfs_vnode(vp)) {
++		kfree_data(fatal_failure_desc, fatal_failure_desc_len);
++		fatal_failure_desc = NULL;
++		fatal_failure_desc_len = 0;
++		error = 0;
 +	}
-+#endif
  	if (fatal_failure_desc_len) {
  		/*
  		 * A fatal code signature validation failure occured, formulate a crash

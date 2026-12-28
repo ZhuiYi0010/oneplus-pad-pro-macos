@@ -205,7 +205,7 @@ class AppleTests(unittest.TestCase):
         self.assertEqual(one, a.derive_device_identity("mock-alpha"))
         two = a.derive_device_identity("mock-beta")
         self.assertTrue(all(one[k] != two[k] for k in one))
-        self.assertEqual(len(one["board_serial"]), 12)
+        self.assertEqual(len(one["board_serial"]), 10)
         self.assertEqual(len(one["mlb"]), 17)
         self.assertEqual(len(bytes.fromhex(one["unique_chip_id"])), 8)
         self.assertNotEqual(bytes.fromhex(one["unique_chip_id"]), bytes(8))

@@ -22,9 +22,11 @@ CC = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
 
 HARNESS = r'''
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include "package/PadTouchRotation.h"
 #include "userland/rotate/AutoRotatePolicy.h"
+#include "userland/pad-companion/CompanionPolicy.h"
 
 int main(void) {
     /* 1. 触控坐标四向旋转与逆变换严格可逆 */
@@ -40,7 +42,7 @@ int main(void) {
         }
     }
 
-    /* 2. 坐标工具自身的顺时针变换与锁存。OPD2404 的面板到桌面使用逆角。 */
+    /* 2. 坐标工具自身的顺时针变换与锁存。诊断鼠标 PadTouchPointer 使用逆角。 */
     uint32_t mx = 0, my = 0;
     opd2404_touch_map_scaled(90u, 0, 21199, 30000, 21200, 32767u, 32767u, &mx, &my);
     assert(mx == 0u && my == 0u);
@@ -59,56 +61,90 @@ int main(void) {
     opd2404_pen_rotate_tilt(90u, 15, -20, &tx, &ty);
     assert(tx == 20 && ty == 15);
 
-    /* 3. sensors_status 文本解析（加速度计 + ALS HID） */
+    /* 3. ICM4x607 原始竖屏轴逆时针转 90° 到 macOS 原生横屏面板轴 */
+    int32_t px = 0, py = 0, pz = 0;
+    opd2404_accel_raw_to_panel(9600, -120, 450, &px, &py, &pz);
+    assert(px == 120 && py == 9600 && pz == 450);
+    opd2404_accel_raw_to_panel(-120, -9600, 300, &px, &py, &pz);
+    assert(px == 9600 && py == -120 && pz == 300);
+
+    /* sensors_status 文本解析（加速度计 + ALS HID），原始竖屏轴自然横屏为 +X≈+9600 */
     const char *sample =
         "OPD2404 sensors: stage=3 hall_gpio66=(cfg=0x1)\n"
         "  als(tcs3701): suid=1 ev=12 mlux=240000 raw=120 st=0\n"
-        "  accel(icm4x607): suid=1 ev=88 m_s2_milli=(120,9600,450) st=0\n"
+        "  accel(icm4x607): suid=1 ev=88 m_s2_milli=(9600,-120,450) st=0\n"
         "  als_hid: started=1 reports=12 errors=0 feat_get=2 feat_set=1 last_mlux=240000\n";
     PadAccelReading ar;
     assert(opd2404_parse_accel_status(sample, &ar));
-    assert(ar.events == 88u && ar.x_milli == 120 && ar.y_milli == 9600 && ar.z_milli == 450);
+    assert(ar.events == 88u && ar.x_milli == 9600 && ar.y_milli == -120 && ar.z_milli == 450);
     assert(opd2404_classify_gravity_edge(ar.x_milli, ar.y_milli, ar.z_milli) == PAD_EDGE_TOP);
 
     PadAlsReading als;
     assert(opd2404_parse_als_hid_status(sample, &als));
     assert(als.started == 1u && als.reports == 12u && als.last_mlux == 240000u);
 
-    /* 4. 平放、对角死区、防抖、冷却、磁吸键盘回 0° 与拆下 1.5s 防抖（OPD2404 实测重力轴向） */
+    /* 4. 失重/剧烈摇晃门限 [0.70g, 1.35g]、平放、对角死区与一阶 IIR 低通滤波 */
+    assert(!opd2404_accel_norm_valid(1000, 1000, 1000));   /* 失重 < 0.70g */
+    assert(!opd2404_accel_norm_valid(15000, 4000, 1000));  /* 剧烈摇晃 > 1.35g */
+    assert(opd2404_accel_norm_valid(9700, 100, 200));      /* 正常 1g */
+    assert(opd2404_classify_gravity_edge(2000, 0, 0) == PAD_EDGE_NONE);
+    assert(opd2404_classify_gravity_edge(16000, 0, 0) == PAD_EDGE_NONE);
     assert(opd2404_classify_gravity_edge(300, -200, 9800) == PAD_EDGE_NONE);
-    assert(opd2404_classify_gravity_edge(6700, 100, 7150) == PAD_EDGE_NONE);
-    assert(opd2404_classify_gravity_edge(0, -7400, -7000) == PAD_EDGE_NONE);
-    assert(opd2404_classify_gravity_edge(6999, 0, 6500) == PAD_EDGE_NONE);
-    assert(opd2404_classify_gravity_edge(7200, 6500, 500) == PAD_EDGE_NONE);
-    assert(opd2404_classify_gravity_edge(0, 7000, 6800) == PAD_EDGE_TOP);
+    assert(opd2404_classify_gravity_edge(100, -6700, 7150) == PAD_EDGE_NONE);
+    assert(opd2404_classify_gravity_edge(-7400, 0, -7000) == PAD_EDGE_NONE);
+    assert(opd2404_classify_gravity_edge(0, -6999, 6500) == PAD_EDGE_NONE);
+    assert(opd2404_classify_gravity_edge(6500, -7200, 500) == PAD_EDGE_NONE);
+    assert(opd2404_classify_gravity_edge(7000, 0, 6800) == PAD_EDGE_TOP);
 
+    PadAccelFilter filt;
+    opd2404_accel_filter_init(&filt);
+    int32_t fx = 0, fy = 0, fz = 0;
+    assert(!opd2404_accel_filter_update(&filt, 100, 100, 100, &fx, &fy, &fz));
+    assert(opd2404_accel_filter_update(&filt, 9800, 0, 0, &fx, &fy, &fz));
+    assert(fx == 9800 && fy == 0 && fz == 0);
+    /* 剧烈摇晃样本被拒绝且不污染当前滤波值 */
+    assert(!opd2404_accel_filter_update(&filt, 0, -22000, 0, &fx, &fy, &fz));
+    assert(filt.x_milli == 9800 && filt.y_milli == 0);
+    /* 切到右侧朝上（原始 -Y）时平滑收敛 */
+    assert(opd2404_accel_filter_update(&filt, 0, -9800, 0, &fx, &fy, &fz));
+    assert(fx == 4900 && fy == -4900);
+    assert(opd2404_accel_filter_update(&filt, 0, -9800, 0, &fx, &fy, &fz));
+    assert(fx == 2450 && fy == -7350);
+    assert(opd2404_classify_gravity_edge(fx, fy, fz) == PAD_EDGE_RIGHT);
+
+    /* 5. 四向原始轴分类、380ms 防抖、冷却、指定角度锁定与 Pogo 磁吸键盘最高优先 0° */
     PadRotateConfig cfg;
     opd2404_rotate_default_config(&cfg);
-    const int axes[][3] = {
-        {100, 9700, PAD_EDGE_TOP}, {9700, 100, PAD_EDGE_RIGHT},
-        {100, -9700, PAD_EDGE_BOTTOM}, {-9700, 100, PAD_EDGE_LEFT}
+    assert(cfg.settle_ms == 380ULL);
+    /* 原始竖屏传感器读数四向 -> 0° TOP, 90° LEFT（接口朝下）, 180° BOTTOM, 270° RIGHT（接口朝上） */
+    const int raw_axes[][3] = {
+        {9700, -100, PAD_EDGE_TOP},
+        {-100, 9700, PAD_EDGE_LEFT},
+        {-9700, 100, PAD_EDGE_BOTTOM},
+        {100, -9700, PAD_EDGE_RIGHT}
     };
     for (int a = 0; a < 4; ++a) {
-        int edge = opd2404_classify_gravity_edge(axes[a][0], axes[a][1], 200);
-        assert(edge == axes[a][2] && cfg.edge_degrees[edge] == angles[a]);
+        int edge = opd2404_classify_gravity_edge(raw_axes[a][0], raw_axes[a][1], 200);
+        assert(edge == raw_axes[a][2] && cfg.edge_degrees[edge] == angles[a]);
 
         /* 首次锁定启动，等到有真实回读才归位，不受重力或重映射影响。 */
         PadRotateState boot;
         opd2404_rotate_init(&boot);
-        assert(boot.locked);
+        assert(boot.locked && boot.locked_degrees == -1);
         assert(opd2404_rotate_step(&boot, &cfg, edge, 0) == -1);
-        opd2404_rotate_note_shown(&boot, angles[a]);
+        opd2404_rotate_note_shown(&boot, (int)angles[a]);
         assert(opd2404_rotate_step(&boot, &cfg, edge, 10) == (a ? 0 : -1));
         opd2404_rotate_note_shown(&boot, 0);
         assert(opd2404_rotate_step(&boot, &cfg, edge, 2000) == -1);
         assert(opd2404_rotate_step(&boot, &cfg, edge, 3000) == -1);
 
-        /* 偏好明确为 false 时不强制横屏，四个方向均可正常旋转。 */
+        /* 偏好明确为 false 时不强制横屏，四个方向经 380ms 防抖均可正常旋转。 */
         opd2404_rotate_init(&boot);
         opd2404_rotate_set_locked(&boot, false);
-        opd2404_rotate_note_shown(&boot, angles[(a + 1) % 4]);
+        opd2404_rotate_note_shown(&boot, (int)angles[(a + 1) % 4]);
         assert(opd2404_rotate_step(&boot, &cfg, edge, 10) == -1);
-        assert(opd2404_rotate_step(&boot, &cfg, edge, 610) == (int)angles[a]);
+        assert(opd2404_rotate_step(&boot, &cfg, edge, 380) == -1);
+        assert(opd2404_rotate_step(&boot, &cfg, edge, 390) == (int)angles[a]);
     }
 
     PadRotateState st;
@@ -116,17 +152,17 @@ int main(void) {
     opd2404_rotate_note_shown(&st, 0);
     opd2404_rotate_set_locked(&st, false);
 
-    /* 600ms 驻留防抖（LEFT=270°, RIGHT=90°） */
+    /* 380ms 驻留防抖（LEFT=90°, RIGHT=270°） */
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1000ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1500ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1600ULL) == 270);
-    opd2404_rotate_note_shown(&st, 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1370ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 1380ULL) == 90);
+    opd2404_rotate_note_shown(&st, 90);
 
     /* 1000ms 冷却期内不立刻反转 */
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 1700ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2400ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2600ULL) == 90);
-    opd2404_rotate_note_shown(&st, 90);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 1500ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2200ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 2380ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
 
     /* 吸上键盘强制归 0° */
     opd2404_rotate_set_cover(&st, true, &cfg, 3000ULL);
@@ -136,17 +172,33 @@ int main(void) {
     /* 拆下键盘后 1500ms 内防误转，之后恢复 */
     opd2404_rotate_set_cover(&st, false, &cfg, 4000ULL);
     assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 5400ULL) == -1);
-    int upright = opd2404_classify_gravity_edge(120, 9600, 450);
+    int upright = opd2404_classify_gravity_edge(9600, -120, 450);
+    assert(upright == PAD_EDGE_TOP);
     assert(opd2404_rotate_step(&st, &cfg, upright, 5600ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, upright, 6200ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6300ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6900ULL) == 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6000ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_LEFT, 6380ULL) == 90);
+    opd2404_rotate_note_shown(&st, 90);
+
+    /* 锁定至指定角度（90° / 180° / 270°），且磁吸键盘吸合仍最高优先归 0° */
+    opd2404_rotate_set_locked_degrees(&st, true, 270);
+    assert(st.locked && st.locked_degrees == 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 7000ULL) == 270);
+    opd2404_rotate_note_shown(&st, 270);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 8000ULL) == -1);
+    /* 吸合键盘覆盖指定竖屏锁定，强制回到 0° */
+    opd2404_rotate_set_cover(&st, true, &cfg, 9000ULL);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_RIGHT, 9000ULL) == 0);
+    opd2404_rotate_note_shown(&st, 0);
+    /* 拆下键盘并过 1500ms 防抖后恢复用户锁定的 270° */
+    opd2404_rotate_set_cover(&st, false, &cfg, 10000ULL);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_TOP, 11400ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_TOP, 11600ULL) == 270);
     opd2404_rotate_note_shown(&st, 270);
 
-    /* 旋转锁开启后忽略重力变化 */
+    /* 旋转锁开启（未指定角度）后忽略重力变化 */
     opd2404_rotate_set_locked(&st, true);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 8000ULL) == -1);
-    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 9000ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 13000ULL) == -1);
+    assert(opd2404_rotate_step(&st, &cfg, PAD_EDGE_BOTTOM, 14000ULL) == -1);
 
     /* 自定义角度映射解析 */
     uint16_t mapped[4];
@@ -180,6 +232,17 @@ int main(void) {
         "  accel(icm4x607): suid=1 ev=88 m_s2_milli=(-9600,120,450) st=0\n";
     PadAccelReading arOff;
     assert(!opd2404_parse_accel_status(offlineSample, &arOff));
+
+    /* 6. PadCompanion 旋屏越界窗口几何收拢计算 */
+    PadRectD vis = {0.0, 25.0, 1060.0, 1475.0}; /* 竖屏可见区 */
+    PadRectD inside = {100.0, 100.0, 800.0, 600.0};
+    PadRectD outRect = {0};
+    assert(!opd2404_fit_window_rect(vis, inside, &outRect));
+
+    PadRectD tooWideAndOff = {900.0, 1200.0, 1200.0, 700.0};
+    assert(opd2404_fit_window_rect(vis, tooWideAndOff, &outRect));
+    assert(fabs(outRect.width - 1060.0) < 0.5 && fabs(outRect.height - 700.0) < 0.5);
+    assert(fabs(outRect.x - 0.0) < 0.5 && fabs(outRect.y - 800.0) < 0.5);
     return 0;
 }
 '''
@@ -192,28 +255,35 @@ class AutoRotatePolicyTests(unittest.TestCase):
         src = (ROOT / "userland/rotate/pad-rotated.m").read_text(encoding="utf-8")
         probe = src[src.index("static int run_probe("):src.index("static int run_set_degrees(")]
         self.assertIn("read_lock_pref(false)", probe)
-        self.assertIn("opd2404_rotate_set_locked(&gState, read_lock_pref(true))", src[src.index("int main("):])
+        self.assertIn("read_locked_degrees_pref()", probe)
+        self.assertIn("opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref())",
+                      src[src.index("int main("):])
         functions = []
-        for signature in ("static bool read_lock_pref(", "static bool sync_shown_rotation(",
-                          "static void step_rotation_once("):
+        for signature in ("static bool read_lock_pref(", "static int read_locked_degrees_pref(",
+                          "static bool sync_shown_rotation(", "static void step_rotation_once("):
             start = src.index(signature)
             functions.append(src[start:src.index("\n}", start) + 2])
         harness = r"""
 #include <assert.h>
 #include "userland/rotate/AutoRotatePolicy.h"
 typedef bool Boolean;
+typedef long CFIndex;
 typedef unsigned CGDirectDisplayID;
-static bool validPref, pref, service, asleep, gTouchSyncReady, gAllowUnrotatedTouch;
+static bool validPref, pref, validDegPref, service, asleep, gTouchSyncReady, gAllowUnrotatedTouch;
+static CFIndex prefDeg = -1;
 static int shown = 90, lastTarget = -1, pushes[16], pushCount, gLastSyncedTouchDeg = -1;
+static int notifyCount, lastNotifiedDeg = -1;
 static int refused = -1;
 static uint64_t timeNow;
 static PadRotateConfig gCfg;
 static PadRotateState gState;
 static PadAccelFreshness gAccelFresh;
+static PadAccelFilter gAccelFilter;
 #define CFSTR(s) (s)
 #define kCFBooleanTrue true
 static bool CFPreferencesAppSynchronize(const char *app) { return strcmp(app, "org.opd2404.rotated") == 0; }
 #define CFPreferencesGetAppBooleanValue(key, app, valid) (*(valid) = validPref, pref)
+#define CFPreferencesGetAppIntegerValue(key, app, valid) (*(valid) = validDegPref, prefDeg)
 #define CFPreferencesSetAppValue(key, value, app) (pref = (value), validPref = true)
 #define os_log(...) ((void)0)
 #define os_log_error(...) ((void)0)
@@ -232,23 +302,30 @@ static bool push_touch_rotation_once(int deg) {
     pushes[pushCount++] = gLastSyncedTouchDeg = deg;
     return true;
 }
+static void post_rotation_did_change(int deg) {
+    ++notifyCount;
+    lastNotifiedDeg = deg;
+}
 static bool read_sensors_status_text(char *s, size_t size) {
     assert(size > 100);
-    strcpy(s, "accel(icm4x607): suid=1 ev=88 m_s2_milli=(-9600,120,450) st=0\n");
+    /* 原始竖屏轴 -Y≈-9600 -> 逆时针转 90° 到面板 +X -> PAD_EDGE_RIGHT (270°) */
+    strcpy(s, "accel(icm4x607): suid=1 ev=88 m_s2_milli=(120,-9600,450) st=0\n");
     return true;
 }
 static bool apply_display_rotation(unsigned d, int target, char *err, size_t cap) {
     assert(d && err && cap);
     lastTarget = target;
-    if (timeNow >= 1000) shown = target; // 首次请求延迟生效
+    if (timeNow >= 1000) shown = target; /* 首次请求延迟生效 */
     return true;
 }
 """ + "\n".join(functions) + r"""
 int main(void) {
     opd2404_rotate_default_config(&gCfg);
     opd2404_rotate_init(&gState);
-    assert(read_lock_pref(false) && !validPref); // --probe 只读
-    opd2404_rotate_set_locked(&gState, read_lock_pref(true));
+    opd2404_accel_filter_init(&gAccelFilter);
+    assert(read_lock_pref(false) && !validPref); /* --probe 只读 */
+    assert(read_locked_degrees_pref() == -1);
+    opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
     assert(validPref && pref && gState.locked);
     asleep = true;
     step_rotation_once(true);
@@ -262,32 +339,44 @@ int main(void) {
     assert(pushCount == 1);
     timeNow = 1000;
     step_rotation_once(false);
-    assert(shown == 0 && pushCount == 2 && pushes[1] == 0);
+    assert(shown == 0 && pushCount == 2 && pushes[1] == 0 && notifyCount == 1 && lastNotifiedDeg == 0);
     step_rotation_once(false);
-    shown = 180; // 外部改变显示角度，锁定也同步
+    shown = 180; /* 外部改变显示角度，锁定也同步 */
     step_rotation_once(false);
     assert(shown == 180 && pushCount == 3 && pushes[2] == 180);
+
+    /* 通过 LockedDegrees=90 直接锁定到竖屏 90° */
+    validDegPref = true;
+    prefDeg = 90;
+    opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
+    timeNow = 1500;
+    step_rotation_once(true);
+    assert(shown == 90 && lastNotifiedDeg == 90);
+
+    /* 解锁后自动跟随重力旋转至 270°（380ms 防抖） */
     pref = false;
-    opd2404_rotate_set_locked(&gState, read_lock_pref(true));
+    validDegPref = false;
+    prefDeg = -1;
+    opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
     assert(!pref && !gState.locked);
     timeNow = 2000;
     step_rotation_once(true);
-    timeNow = 2600;
+    timeNow = 2400;
     refused = 270;
     step_rotation_once(false);
-    assert(shown == 180 && pushes[pushCount - 1] == 180); // 写入失败，回退并重新同步
+    assert(shown == 90 && pushes[pushCount - 1] == 90); /* 写入失败，回退并重新同步 */
     refused = -1;
-    timeNow = 3000;
+    timeNow = 3500;
     step_rotation_once(false);
-    timeNow = 3600;
+    timeNow = 3900;
     step_rotation_once(false);
-    assert(shown == 270 && pushes[pushCount - 1] == 270);
+    assert(shown == 270 && pushes[pushCount - 1] == 270 && lastNotifiedDeg == 270);
 
     opd2404_rotate_init(&gState);
     service = false;
     refresh_touch_service();
     step_rotation_once(true);
-    assert(shown == 0); // 无旋转属性仍可安全归位
+    assert(shown == 0); /* 无旋转属性仍可安全归位 */
     int before = pushCount;
     service = true;
     step_rotation_once(false);
@@ -310,7 +399,7 @@ int main(void) {
             exe = Path(tmp) / "test_auto_rotate"
             src.write_text(HARNESS, encoding="utf-8")
             subprocess.run(
-                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-lm", "-o", str(exe)],
                 check=True,
             )
             subprocess.run([str(exe)], check=True)
@@ -355,7 +444,7 @@ int main(void) {
             opt_labels = {label for label, _ in build_pad_release.OPTIONAL_USERLAND_PACKAGES}
             self.assertIn("pad-rotated", opt_labels)
 
-        # 验证内核触控/手写笔旋转属性、sysctl 与旧内核防错位安全门禁
+        # 验证内核触控/手写笔旋转属性、默认停止二次旋转（Issue #7-2 根治）与 GPI DMA / 跨底包通用固件保护
         digitizer_inc = (ROOT / "package/PadTouchDigitizer.inc").read_text(encoding="utf-8")
         self.assertIn("OPD2404_TOUCH_ROTATION_PROPERTY", digitizer_inc)
         self.assertIn("setProperties(", digitizer_inc)
@@ -363,17 +452,62 @@ int main(void) {
         self.assertIn("num->unsigned64BitValue() > 270u", digitizer_inc)
         self.assertIn("opd2404_touch_rot_valid(deg)", digitizer_inc)
         self.assertIn("opd2404_touch_set_rotation(static_cast<int>(deg))", digitizer_inc)
+
         touch_cpp = (ROOT / "package/PadTouchHid.cpp").read_text(encoding="utf-8")
         self.assertIn("opd2404_touch_set_rotation", touch_cpp)
+        self.assertIn("OPD2404_KERNEL_TOUCH_ROTATE_ARG", touch_cpp)
+        self.assertIn("kernelTouchRotateEnabled()", touch_cpp)
+        self.assertIn("padPointer != nullptr", touch_cpp)
+
         pen_inc = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
         self.assertIn("displayUUID", pen_inc)
         self.assertIn("panelPenTipDown", pen_inc)
+        self.assertIn("padPanelPenKernelRotateEnabled()", pen_inc)
+
+        gpio_inc = (ROOT / "package/PadTouchGpio.inc").read_text(encoding="utf-8")
+        self.assertIn("PadTouchGpiWire.inc", gpio_inc)
+        self.assertIn("isb\\n\\tmrs", gpio_inc)
+        self.assertNotIn("isb; mrs", gpio_inc)
+        self.assertIn("padTouchReloadsSpared", gpio_inc)
+        self.assertIn("fw->count >= 2 && fw->count <= NVT_MAX_PARTITIONS", gpio_inc)
+        self.assertNotIn("version = 0x1d", gpio_inc)
+
         kernel_c = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
         self.assertIn("opd2404_touch_rotation", kernel_c)
+
         rotated_m = (ROOT / "userland/rotate/pad-rotated.m").read_text(encoding="utf-8")
-        self.assertIn("OPD2404_TOUCH_ROTATION_PROPERTY", rotated_m)
-        self.assertIn("gTouchSyncReady", rotated_m)
-        self.assertIn("org.opd2404.rotated", (ROOT / "userland/pad-companion/CompanionPolicy.h").read_text(encoding="utf-8"))
+        for token in (
+            "OPD2404_TOUCH_ROTATION_PROPERTY",
+            "gTouchSyncReady",
+            "SLSSetDisplayRotation",
+            "MonitorPanel",
+            "restore_display_hidpi_mode",
+            "guard_external_displays",
+            "OPD2404_ROTATE_DEGREES_KEY",
+            "OPD2404_ROTATE_DID_CHANGE",
+        ):
+            self.assertIn(token, rotated_m)
+
+        companion_h = (ROOT / "userland/pad-companion/CompanionPolicy.h").read_text(encoding="utf-8")
+        for token in (
+            "org.opd2404.rotated",
+            "OPD2404_ROTATE_PREFS_DEGREES_KEY",
+            "OPD2404_COMPANION_PREF_FIT_WINDOWS",
+            "OPD2404_OSK_MODE_NOTIFY_NAME",
+            "opd2404_fit_window_rect",
+        ):
+            self.assertIn(token, companion_h)
+
+        companion_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        for token in (
+            "imageWithSystemSymbolName:",
+            "OPD2404_ROTATE_DID_CHANGE_NOTIFY",
+            "AXUIElementSetMessagingTimeout",
+            "axQueue",
+            "OPD2404_OSK_MODE_NOTIFY_NAME",
+            "OPD2404_COMPANION_PREF_BETA_CHANNEL",
+        ):
+            self.assertIn(token, companion_m)
 
 
 if __name__ == "__main__":

@@ -64,8 +64,14 @@ diff -ruN a/kernel/IrisMedia.cpp b/kernel/IrisMedia.cpp
 diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 --- a/kernel/VtHost.cpp	2026-12-11 10:48:22.126157557 +0900
 +++ b/kernel/VtHost.cpp	2026-12-11 10:49:48.310766939 +0900
-@@ -0,0 +1,1 @@
+@@ -47,6 +47,7 @@
+ #include <libkern/c++/OSString.h>
+ #include <kern/thread.h>
 +#include "PadIrisAccessUnit.h"
+ #include <stdarg.h>
+ #include "VtWire.h"
+ #include "IrisMedia.h"
+ #include <pexpert/pexpert.h>
 @@ -703,6 +704,29 @@
          }
          return true;

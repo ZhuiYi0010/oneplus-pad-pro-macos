@@ -37,6 +37,13 @@ Source only; build outputs must not be distributed
     boot/installer/init
     tools/apple_aea.py
 
+  The following host-only GPL-2.0-only video unit test sources are used solely
+  for local regression testing and are never compiled into the kernel or
+  shipped in release artifacts:
+    tests/pad_video_close.c
+    tests/pad_video_size_change_media.cpp
+    tests/pad_video_size_change_session.c
+
   The following files carry MIT SPDX headers:
     package/PadA750CacheRanges.inc
     package/PadA750Segments.inc
@@ -117,7 +124,25 @@ yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, with standalone GPL-2.0-only
 limingerf/UniXNU-tb710fu (BSD-2-Clause-Patent)
   https://github.com/limingerf/UniXNU-tb710fu
   Cross-reference for Snapdragon 8 Gen 3 (SM8650) macOS 27.3 peripheral
-  bring-up (sensors, WCN7850 Wi-Fi/BT and power modes).
+  bring-up (sensors, WCN7850 Wi-Fi/BT, power modes, and NativeMetal VFD/FP16
+  rendering patches).
+
+olivezane/UniXNU-caihong (BSD-2-Clause-Patent, with per-file SPDX tags)
+  https://github.com/olivezane/UniXNU-caihong
+  Commit bcb858d (forked from v519 83d6ea5):
+  Upstream open-source fixes integrated for macOS 27.3 compatibility, UFS
+  timeout reset/recovery and Hibern8 gating, sleep/power-button/Hall wakeup
+  and PMIC watchdog hardening, Pogo/BT/Wi-Fi stability, GENI GPI DMA touch
+  transport, IRIS33 video decoder hardening, Mesa A750 IR3 quirks, NativeMetal
+  HDR/OpenGL/IOSurface sync, offline RTC offset, battery gauge estimation,
+  and UEFI GIC unhandled-interrupt masking.
+
+GuangYiDing/OPPO-Pad-Mini-macOS-Release (BSD-2-Clause-Patent)
+  https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release
+  Commit b89d078:
+  Reference architecture for four-way display rotation with HiDPI mode
+  retention, out-of-bounds window recovery, and the three-mode Liquid Glass
+  multitouch virtual keyboard (docked, floating mini, and portrait full-width).
 
 Axiang-dev/UniXNU-caihong (BSD-2-Clause-Patent)
   https://github.com/Axiang-dev/UniXNU-caihong
