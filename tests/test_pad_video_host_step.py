@@ -61,6 +61,8 @@ class HostStep(unittest.TestCase):
 
     def test_sessions(self):
         program = self.build("new")
+        realtime = self.run_case(program, "realtime")
+        self.assertEqual(realtime[:2], (0, "ok"), realtime)
         joined = self.run_case(program, "pieces")
         self.assertEqual(joined[:2], (0, "ok"), joined)
         with ThreadPoolExecutor(8) as pool:

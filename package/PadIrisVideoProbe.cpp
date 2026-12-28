@@ -3,6 +3,8 @@
 // Implements QcomIrisDevice.h using the board's verified SM8650 RPMh votes, 588 MHz VideoCC
 // clocks, QCOM_SCM_WAITQ_WAKE-capable PAS authentication, and live Apps SMMU domain.
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/thread.h>
@@ -726,6 +728,13 @@ void probeWorker(void *, wait_result_t)
     unsigned enabled = 1;
     PE_parse_boot_argn("opd2404-iris33", &enabled, sizeof enabled);
     if (enabled && startPlatform() && vt_paravirt_attach) {
+        // VCP 通过该前缀识别虚拟编码接口，保留设备树原有的兼容属性。
+        if (auto *armIO = IORegistryEntry::fromPath("/arm-io", gIODTPlane)) {
+            static const char compat[] = "arm-io,vmapple";
+            if (!armIO->getProperty("compatible"))
+                armIO->setProperty("compatible", (void *)compat, sizeof compat);
+            armIO->release();
+        }
         opd2404_vtpv_attach_rc = vt_paravirt_attach() ? -1 : 1;
     }
     __atomic_store_n(&startPhase, 2u, __ATOMIC_RELEASE);

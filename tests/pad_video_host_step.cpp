@@ -257,7 +257,10 @@ static int32_t splitFrame(int64_t frame, uint32_t bytes) {
 }
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s; %d given, %d pictures, %u device sessions, slowest %.0f ms, %d crashes\n", __LINE__, #x, given, shown(), opened, slowest, crashes); fflush(stdout); _Exit(1); } } while (0)
+#include "pad_video_realtime.inc"
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "realtime")) return testRealtime();
     const std::string what = argc > 1 ? argv[1] : ""; verbose = argc > 2; closeMs = 60;
     host = vt_host_client_open(nullptr, fromHost, nullptr, 1); std::thread(mailman).detach();
     if (what == "pieces") inputBytes = 3u << 20;

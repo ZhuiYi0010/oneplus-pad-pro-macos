@@ -28,6 +28,7 @@ IRIS_PATCHES = (
     "opd2404-close-wait.patch",
     "opd2404-surface-size.patch",
     "opd2404-step-decode.patch",
+    "opd2404-realtime-encode.patch",
 )
 
 
