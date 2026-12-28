@@ -488,20 +488,44 @@ static void migrateCapsLockSwitchPreferenceOnce(void) {
     note("已执行简体中文 Caps Lock 默认大小写切换一次性偏好迁移");
 }
 
+static void postPresentationCommand(uint64_t cmd) {
+    int token = -1;
+    if (notify_register_check(OPD2404_OSK_MODE_NOTIFY, &token) == NOTIFY_STATUS_OK && token >= 0) {
+        notify_set_state(token, cmd);
+        notify_post(OPD2404_OSK_MODE_NOTIFY);
+        notify_cancel(token);
+    } else {
+        notify_post(OPD2404_OSK_MODE_NOTIFY);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         bool probe = false, once = false, toggle = false;
         const char *setModeArg = NULL;
+        const char *presentArg = NULL;
         for (int i = 1; i < argc; ++i) {
             if (!strcmp(argv[i], "--stderr")) gStderr = true;
             else if (!strcmp(argv[i], "--probe")) probe = true;
             else if (!strcmp(argv[i], "--once")) once = true;
             else if (!strcmp(argv[i], "--toggle")) toggle = true;
             else if (!strcmp(argv[i], "--mode") && i + 1 < argc) setModeArg = argv[++i];
+            else if (!strcmp(argv[i], "--present") && i + 1 < argc) presentArg = argv[++i];
             else return 2;
         }
-        if (probe + once + toggle + (setModeArg != NULL) > 1) return 2;
+        if (probe + once + toggle + (setModeArg != NULL) + (presentArg != NULL) > 1) return 2;
         gLog = os_log_create(APP_ID, "agent");
+
+        if (presentArg) {
+            uint64_t cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
+            if (!strcmp(presentArg, "docked")) cmd = PAD_OSK_CMD_DOCKED;
+            else if (!strcmp(presentArg, "floating")) cmd = PAD_OSK_CMD_FLOATING;
+            else if (!strcmp(presentArg, "layout")) cmd = PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE;
+            else if (!strcmp(presentArg, "toggle")) cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
+            else return 2;
+            postPresentationCommand(cmd);
+            return 0;
+        }
 
         if (setModeArg) {
             if (strcmp(setModeArg, "always") != 0 && strcmp(setModeArg, "focus") != 0 &&
