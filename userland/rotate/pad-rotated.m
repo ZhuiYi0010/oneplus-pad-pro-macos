@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * 一加平板 Pro（OPD2404 / OPD2403）四向自动旋屏与触控坐标同步守护进程（pad-rotated）。
- * - 读取内核传感器状态（hw.opd2404_sensors_status）中的 ICM4x607 加速度计数据，结合滞回防抖与
- *   磁吸键盘保护套状态（PadPogoKeyboard）自动决策屏幕方向（0° / 90° / 180° / 270°）。
- * - 通过运行时动态加载 MonitorPanel.framework 并校验全部方法类型编码后调用 MPDisplay -setOrientation:，
- *   每次旋转后均通过公开 CGDisplayRotation() 回读实际生效角度，再无特权同步至 PadTouchDigitizer 的
- *   opd2404-touch-rotation 属性，确保画面、触控与手写笔坐标始终一致。
- * - 旧内核未导出 opd2404-touch-rotation 时，只允许归位到无需坐标变换的 0°。
- * - 响应 PadCompanion 写入的 org.opd2404.rotated / Locked 偏好与 org.opd2404.rotated.prefs 通知。
+ * - 读取内核传感器状态（hw.opd2404_sensors_status）中的 ICM4x607 加速度计数据，先经
+ *   一阶 IIR 低通滤波与 [0.70g, 1.35g] 模长门限过滤，再由 opd2404_accel_raw_to_panel
+ *   逆时针转 90° 对齐 macOS 横屏面板轴，结合 380 ms 滞回防抖与物理有线磁吸键盘保护套
+ *   状态（PadPogoKeyboard）决策屏幕方向（0° / 90° / 180° / 270°）。
+ * - 支持 SkyLight（SLSSetDisplayRotation）与 MonitorPanel（MPDisplay -setOrientation:）
+ *   双通道执行旋转，旋转前后自动快照并重绑匹配的 HiDPI 高刷显示模式，并守护所有
+ *   USB-C 外接显示器不被连带误旋。
+ * - 响应 PadCompanion 写入的 org.opd2404.rotated / Locked 与 LockedDegrees 偏好键，
+ *   旋转生效后通过分布式通知 org.opd2404.rotated.didChange 通知 PadCompanion 与虚拟键盘。
  */
 #import <Foundation/Foundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -15,6 +17,7 @@
 #include <IOKit/IOMessage.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -26,6 +29,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "AutoRotatePolicy.h"
 #include "../../package/PadTouchRotation.h"
@@ -34,6 +38,12 @@
 #define PAD_COVER_ATTACH_KEY      "opd2404-keyboard-attached"
 #define PAD_COVER_ATTACH_FALLBACK "pad-cover-attached"
 #define PAD_TOUCH_CLASS           "PadTouchDigitizer"
+
+/* 一加平板 Pro 内屏原生像素分辨率（3000 × 2120） */
+#define OPD2404_NATIVE_LONG_PX    3000.0
+#define OPD2404_NATIVE_SHORT_PX   2120.0
+
+typedef CGError (*PadSLSSetDisplayRotationFn)(CGDirectDisplayID display, uint32_t rotation);
 
 typedef struct {
     bool ready;
@@ -47,14 +57,42 @@ typedef struct {
     SEL setOrient;
 } MonitorPanelBackend;
 
+typedef struct {
+    bool ready;
+    char reason[128];
+    PadSLSSetDisplayRotationFn setRotation;
+} SkyLightBackend;
+
+typedef struct {
+    bool valid;
+    bool is_hidpi;
+    double eff_scale;
+    double refresh_hz;
+} PadDisplayModeSnapshot;
+
+typedef struct {
+    unsigned count;
+    CGDirectDisplayID ids[16];
+    int rotations[16];
+} PadExternalDisplaysSnapshot;
+
+typedef enum {
+    PAD_ROT_API_AUTO = 0,
+    PAD_ROT_API_SLS  = 1,
+    PAD_ROT_API_MP   = 2,
+} PadRotateApiMode;
+
 static os_log_t gLog;
 static MonitorPanelBackend gMp;
+static SkyLightBackend gSls;
+static PadRotateApiMode gApiMode = PAD_ROT_API_AUTO;
 static PadRotateConfig gCfg;
 static PadRotateState gState;
 static bool gAllowUnrotatedTouch = false;
 static bool gTouchSyncReady = false;
 static int gLastSyncedTouchDeg = -1;
 static PadAccelFreshness gAccelFresh;
+static PadAccelFilter gAccelFilter;
 
 static IONotificationPortRef gIoPort = NULL;
 static io_iterator_t gCoverMatchIter = IO_OBJECT_NULL;
@@ -80,6 +118,22 @@ static bool method_encoding_matches(Method m, const char *expected) {
     }
     stripped[k] = '\0';
     return strcmp(stripped, expected) == 0;
+}
+
+static void init_skylight_backend(void) {
+    memset(&gSls, 0, sizeof(gSls));
+    void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) {
+        snprintf(gSls.reason, sizeof(gSls.reason), "无法加载 SkyLight 框架");
+        return;
+    }
+    gSls.setRotation = (PadSLSSetDisplayRotationFn)dlsym(h, "SLSSetDisplayRotation");
+    if (!gSls.setRotation) {
+        snprintf(gSls.reason, sizeof(gSls.reason), "未找到 SLSSetDisplayRotation 符号");
+        return;
+    }
+    gSls.ready = true;
+    snprintf(gSls.reason, sizeof(gSls.reason), "已就绪");
 }
 
 static void init_monitor_panel_backend(void) {
@@ -114,9 +168,9 @@ static void init_monitor_panel_backend(void) {
 }
 
 static CGDirectDisplayID builtin_panel_display(void) {
-    CGDirectDisplayID ids[8];
+    CGDirectDisplayID ids[16];
     uint32_t count = 0;
-    if (CGGetOnlineDisplayList(8, ids, &count) != kCGErrorSuccess) return kCGNullDirectDisplay;
+    if (CGGetOnlineDisplayList(16, ids, &count) != kCGErrorSuccess) return kCGNullDirectDisplay;
     for (uint32_t i = 0; i < count; ++i) {
         if (CGDisplayIsBuiltin(ids[i])) return ids[i];
     }
@@ -142,29 +196,235 @@ static bool session_is_on_console(void) {
     return active;
 }
 
-static bool apply_display_rotation(CGDirectDisplayID d, int deg, char *errBuf, size_t errCap) {
-    if (!gMp.ready) {
-        snprintf(errBuf, errCap, "%s", gMp.reason);
+/* 旋转前快照内屏等效逻辑缩放因子、HiDPI 状态与当前刷新率（144/120/60 Hz） */
+static void snapshot_display_mode(CGDirectDisplayID d, PadDisplayModeSnapshot *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!d) return;
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
+    if (!cur) return;
+    size_t w = CGDisplayModeGetWidth(cur);
+    size_t h = CGDisplayModeGetHeight(cur);
+    size_t pw = CGDisplayModeGetPixelWidth(cur);
+    size_t ph = CGDisplayModeGetPixelHeight(cur);
+    double hz = CGDisplayModeGetRefreshRate(cur);
+    CGDisplayModeRelease(cur);
+    size_t shortPt = (w < h) ? w : h;
+    if (shortPt > 0) {
+        out->eff_scale = OPD2404_NATIVE_SHORT_PX / (double)shortPt;
+        out->is_hidpi = ((w > 0 && pw == w * 2) || (h > 0 && ph == h * 2));
+        out->refresh_hz = (hz > 0.0 && isfinite(hz)) ? hz : 0.0;
+        out->valid = (out->eff_scale > 0.5 && out->eff_scale <= 6.0);
+    }
+}
+
+/* 旋转后检测并重绑与旋转前等效缩放和刷新率最匹配的 HiDPI 高刷显示模式 */
+static void restore_display_hidpi_mode(CGDirectDisplayID d, const PadDisplayModeSnapshot *snap, int actualDeg) {
+    if (!d || !snap || !snap->valid || snap->eff_scale <= 0.5) return;
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
+    if (!cur) return;
+    size_t cw = CGDisplayModeGetWidth(cur);
+    size_t ch = CGDisplayModeGetHeight(cur);
+    size_t cpw = CGDisplayModeGetPixelWidth(cur);
+    double curHz = CGDisplayModeGetRefreshRate(cur);
+    CGDisplayModeRelease(cur);
+
+    bool landscape = (actualDeg == 0 || actualDeg == 180);
+    double desiredHz = (snap->refresh_hz > 0.0 && isfinite(snap->refresh_hz))
+        ? snap->refresh_hz
+        : ((curHz > 0.0 && isfinite(curHz)) ? curHz : 0.0);
+
+    size_t shortTarget = (size_t)llround(OPD2404_NATIVE_SHORT_PX / snap->eff_scale);
+    size_t longTarget  = (size_t)llround(OPD2404_NATIVE_LONG_PX / snap->eff_scale);
+    size_t tw = landscape ? longTarget : shortTarget;
+    size_t th = landscape ? shortTarget : longTarget;
+
+    bool curIsHiDpi = (cw > 0 && cpw == cw * 2);
+    double curDiff = fabs((double)cw - (double)tw) + fabs((double)ch - (double)th);
+    bool hzMatches = (desiredHz <= 0.0) || (curHz > 0.0 && isfinite(curHz) && fabs(curHz - desiredHz) <= 0.5);
+    if ((!snap->is_hidpi || curIsHiDpi) && curDiff <= 4.0 && hzMatches) {
+        return;
+    }
+
+    NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, (__bridge CFDictionaryRef)opts);
+    if (!modes) return;
+
+    CGDisplayModeRef best = NULL;
+    double bestDiff = 1e9;
+    double bestHzDiff = 1e9;
+    double bestHz = -1.0;
+
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        size_t w = CGDisplayModeGetWidth(m);
+        size_t h = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        if (snap->is_hidpi && pw != w * 2) continue;
+        if ((landscape && w <= h) || (!landscape && h <= w)) continue;
+        double diff = fabs((double)w - (double)tw) + fabs((double)h - (double)th);
+        double hz = CGDisplayModeGetRefreshRate(m);
+        double hzDiff = (desiredHz > 0.0 && hz > 0.0 && isfinite(hz)) ? fabs(hz - desiredHz) : 0.0;
+        bool better = false;
+        if (!best || diff < bestDiff - 0.01) {
+            better = true;
+        } else if (fabs(diff - bestDiff) <= 0.01) {
+            if (desiredHz > 0.0) {
+                if (hzDiff < bestHzDiff - 0.01 ||
+                    (fabs(hzDiff - bestHzDiff) <= 0.01 && hz > bestHz)) {
+                    better = true;
+                }
+            } else if (hz > bestHz) {
+                better = true;
+            }
+        }
+        if (better) {
+            bestDiff = diff;
+            bestHzDiff = hzDiff;
+            bestHz = hz;
+            best = m;
+        }
+    }
+
+    if (best && bestDiff <= 8.0) {
+        CGDisplayConfigRef cfg = NULL;
+        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
+            CGConfigureDisplayWithDisplayMode(cfg, d, best, NULL);
+            CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            if (err == kCGErrorSuccess) {
+                os_log(gLog, "旋屏后已重绑 HiDPI 模式：%zux%zu pt @ %.1f Hz",
+                       CGDisplayModeGetWidth(best), CGDisplayModeGetHeight(best),
+                       CGDisplayModeGetRefreshRate(best));
+            } else {
+                os_log_error(gLog, "旋屏后重绑 HiDPI 模式失败：err=%d", (int)err);
+            }
+        }
+    }
+    CFRelease(modes);
+}
+
+static bool apply_rotation_via_sls(CGDirectDisplayID d, int deg, char *errBuf, size_t errCap) {
+    if (!gSls.ready || !gSls.setRotation) {
+        snprintf(errBuf, errCap, "%s", gSls.reason[0] ? gSls.reason : "SkyLight 不可用");
         return false;
     }
-    if (!d || !opd2404_rot_valid_deg(deg)) {
-        snprintf(errBuf, errCap, "无效的显示器或目标角度 %d", deg);
+    CGError err = gSls.setRotation(d, (uint32_t)deg);
+    if (err != kCGErrorSuccess) {
+        snprintf(errBuf, errCap, "SLSSetDisplayRotation 返回错误 %d", (int)err);
+        return false;
+    }
+    snprintf(errBuf, errCap, "已通过 SkyLight 提交旋转");
+    return true;
+}
+
+static bool apply_rotation_via_mp(CGDirectDisplayID d, int deg, char *errBuf, size_t errCap) {
+    if (!gMp.ready) {
+        snprintf(errBuf, errCap, "%s", gMp.reason);
         return false;
     }
     id mgr = ((id (*)(Class, SEL))objc_msgSend)(gMp.mgrClass, gMp.sharedMgr);
     id disp = mgr ? ((id (*)(id, SEL, int))objc_msgSend)(mgr, gMp.displayWithID, (int)d) : nil;
     if (!disp) {
-        snprintf(errBuf, errCap, "未在 MonitorPanel 中找到内屏对象");
+        snprintf(errBuf, errCap, "未在 MonitorPanel 中找到显示器对象 0x%x", d);
         return false;
     }
     BOOL can = ((BOOL (*)(id, SEL))objc_msgSend)(disp, gMp.canChange);
     if (!can) {
-        snprintf(errBuf, errCap, "当前内屏不支持旋转（canChangeOrientation=NO）");
+        snprintf(errBuf, errCap, "当前显示器不支持旋转（canChangeOrientation=NO）");
         return false;
     }
     ((void (*)(id, SEL, int))objc_msgSend)(disp, gMp.setOrient, deg);
-    snprintf(errBuf, errCap, "已提交旋转请求");
+    snprintf(errBuf, errCap, "已通过 MonitorPanel 提交旋转");
     return true;
+}
+
+static bool apply_display_rotation_raw(CGDirectDisplayID d, int deg, char *errBuf, size_t errCap) {
+    if (!d || !opd2404_rot_valid_deg(deg)) {
+        snprintf(errBuf, errCap, "无效的显示器或目标角度 %d", deg);
+        return false;
+    }
+    if (gApiMode == PAD_ROT_API_SLS) {
+        return apply_rotation_via_sls(d, deg, errBuf, errCap);
+    }
+    if (gApiMode == PAD_ROT_API_MP) {
+        return apply_rotation_via_mp(d, deg, errBuf, errCap);
+    }
+    /* 双通道自动回退：优先 SkyLight SLSSetDisplayRotation，失败或不可用时回退 MonitorPanel */
+    char slsErr[128] = {0};
+    if (gSls.ready && apply_rotation_via_sls(d, deg, slsErr, sizeof(slsErr))) {
+        snprintf(errBuf, errCap, "%s", slsErr);
+        return true;
+    }
+    if (gMp.ready && apply_rotation_via_mp(d, deg, errBuf, errCap)) {
+        return true;
+    }
+    snprintf(errBuf, errCap, "双通道旋转均失败（SLS: %s; MP: %s）",
+             slsErr[0] ? slsErr : gSls.reason, gMp.reason);
+    return false;
+}
+
+/* 快照所有非内屏（USB-C 外接显示器）的当前旋转角度 */
+static void snapshot_external_displays(PadExternalDisplaysSnapshot *snap) {
+    if (!snap) return;
+    memset(snap, 0, sizeof(*snap));
+    CGDirectDisplayID ids[16];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(16, ids, &count) != kCGErrorSuccess) return;
+    for (uint32_t i = 0; i < count && snap->count < 16; ++i) {
+        if (CGDisplayIsBuiltin(ids[i])) continue;
+        int rot = read_display_degrees(ids[i]);
+        if (rot >= 0) {
+            snap->ids[snap->count] = ids[i];
+            snap->rotations[snap->count] = rot;
+            snap->count++;
+        }
+    }
+}
+
+/* 旋屏后核查所有非内屏外接显示器，防止被连带误旋 */
+static void guard_external_displays(const PadExternalDisplaysSnapshot *snap) {
+    if (!snap || snap->count == 0) return;
+    for (unsigned i = 0; i < snap->count; ++i) {
+        int cur = read_display_degrees(snap->ids[i]);
+        if (cur >= 0 && cur != snap->rotations[i]) {
+            char fixErr[160] = {0};
+            os_log(gLog, "检测到外接显示器 0x%x 被连带旋转（%d° -> %d°），正在恢复原方向",
+                   snap->ids[i], snap->rotations[i], cur);
+            (void)apply_display_rotation_raw(snap->ids[i], snap->rotations[i], fixErr, sizeof(fixErr));
+        }
+    }
+}
+
+static bool apply_display_rotation(CGDirectDisplayID d, int deg, char *errBuf, size_t errCap) {
+    PadDisplayModeSnapshot modeSnap;
+    PadExternalDisplaysSnapshot extSnap;
+    snapshot_display_mode(d, &modeSnap);
+    snapshot_external_displays(&extSnap);
+
+    if (!apply_display_rotation_raw(d, deg, errBuf, errCap)) {
+        return false;
+    }
+
+    /* 等待 WindowServer 完成方向切换后再重绑 HiDPI 高刷模式与核查外接显示器 */
+    int actual = read_display_degrees(d);
+    for (int i = 0; i < 6 && actual != deg; ++i) {
+        usleep(25000);
+        actual = read_display_degrees(d);
+    }
+    if (actual == deg) {
+        restore_display_hidpi_mode(d, &modeSnap, actual);
+    }
+    guard_external_displays(&extSnap);
+    return true;
+}
+
+static void post_rotation_did_change(int degrees) {
+    if (!opd2404_rot_valid_deg(degrees)) return;
+    [[NSDistributedNotificationCenter defaultCenter]
+        postNotificationName:@OPD2404_ROTATE_DID_CHANGE
+                      object:nil
+                    userInfo:@{ @"degrees": @(degrees) }
+          deliverImmediately:YES];
 }
 
 static void refresh_touch_service(void) {
@@ -267,6 +527,17 @@ static bool read_lock_pref(bool initialize) {
     return true;
 }
 
+static int read_locked_degrees_pref(void) {
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_APP_ID));
+    Boolean valid = false;
+    CFIndex deg = CFPreferencesGetAppIntegerValue(CFSTR(OPD2404_ROTATE_DEGREES_KEY),
+                                                  CFSTR(OPD2404_ROTATE_APP_ID), &valid);
+    if (valid && opd2404_rot_valid_deg((int)deg)) {
+        return (int)deg;
+    }
+    return -1;
+}
+
 static bool query_cover_attached_from_service(io_service_t svc) {
     if (svc == IO_OBJECT_NULL) return false;
     bool hasAttach = false;
@@ -334,8 +605,9 @@ static void step_rotation_once(bool forceReadSensor) {
     uint64_t now = monotonic_ms();
     CGDirectDisplayID disp = builtin_panel_display();
     if (!disp || CGDisplayIsAsleep(disp) || !session_is_on_console()) {
-        /* 唤醒或切回本会话时，其他会话可能已经改写触控服务。 */
+        /* 唤醒或切回本会话时，其他会话可能已经改写触控服务；同时重置低通滤波状态。 */
         gLastSyncedTouchDeg = -1;
+        opd2404_accel_filter_init(&gAccelFilter);
         return;
     }
     int shown = read_display_degrees(disp);
@@ -351,7 +623,11 @@ static void step_rotation_once(bool forceReadSensor) {
             if (opd2404_parse_accel_status(status, &accel) &&
                 opd2404_accel_sample_is_fresh(&gAccelFresh, accel.events, now, OPD2404_ACCEL_STALE_MS)) {
                 (void)forceReadSensor;
-                edge = opd2404_classify_gravity_edge(accel.x_milli, accel.y_milli, accel.z_milli);
+                int32_t fx = 0, fy = 0, fz = 0;
+                if (opd2404_accel_filter_update(&gAccelFilter, accel.x_milli, accel.y_milli, accel.z_milli,
+                                                &fx, &fy, &fz)) {
+                    edge = opd2404_classify_gravity_edge(fx, fy, fz);
+                }
             }
         }
     }
@@ -384,7 +660,12 @@ static void step_rotation_once(bool forceReadSensor) {
         opd2404_rotate_notify_failed(&gState, monotonic_ms());
         return;
     }
-    if (actual != target) opd2404_rotate_notify_failed(&gState, monotonic_ms());
+    if (actual != target) {
+        opd2404_rotate_notify_failed(&gState, monotonic_ms());
+    }
+    if (actual != shown) {
+        post_rotation_did_change(actual);
+    }
     os_log(gLog, "自动旋屏：目标 %d° -> 实际 %d°", target, actual);
 }
 
@@ -457,6 +738,8 @@ static int run_probe(void) {
     refresh_touch_service();
 
     bool coverAttached = scan_any_docked_cover();
+    bool lockedPref = read_lock_pref(false);
+    int lockedDeg = read_locked_degrees_pref();
 
     char status[2048];
     bool hasStatus = read_sensors_status_text(status, sizeof(status));
@@ -464,19 +747,28 @@ static int run_probe(void) {
     PadAlsReading als;
     bool hasAccel = hasStatus && opd2404_parse_accel_status(status, &accel);
     bool hasAls = hasStatus && opd2404_parse_als_hid_status(status, &als);
+    int32_t px = 0, py = 0, pz = 0;
+    if (hasAccel) {
+        opd2404_accel_raw_to_panel(accel.x_milli, accel.y_milli, accel.z_milli, &px, &py, &pz);
+    }
     int edge = hasAccel ? opd2404_classify_gravity_edge(accel.x_milli, accel.y_milli, accel.z_milli) : PAD_EDGE_NONE;
 
     printf("一加平板 Pro 自动旋屏与传感器自检：\n");
-    printf("  内屏显示：ID=0x%x，当前角度=%d°，MonitorPanel=%s\n",
-           disp, shown, gMp.reason);
+    printf("  内屏显示：ID=0x%x，当前角度=%d°，SkyLight=%s，MonitorPanel=%s\n",
+           disp, shown, gSls.reason, gMp.reason);
     printf("  触控坐标同步：%s\n",
            gTouchSyncReady ? "已支持（内核已导出 opd2404-touch-rotation）"
                            : "未就绪（旧内核或驱动未启动，仅允许归位横屏）");
-    printf("  旋转锁定偏好：%s\n", read_lock_pref(false) ? "已锁定" : "未锁定（允许自动旋转）");
+    if (lockedPref && lockedDeg >= 0) {
+        printf("  旋转锁定偏好：已锁定至 %d°\n", lockedDeg);
+    } else {
+        printf("  旋转锁定偏好：%s\n", lockedPref ? "已锁定" : "未锁定（允许自动旋转）");
+    }
     printf("  磁吸键盘状态：%s\n", coverAttached ? "已吸合（强制横屏 0°）" : "未吸合");
     if (hasAccel) {
-        printf("  加速度计：事件=%u，重力=(%d, %d, %d) mm/s^2，判定朝上边=%s\n",
-               accel.events, accel.x_milli, accel.y_milli, accel.z_milli, opd2404_edge_name(edge));
+        printf("  加速度计：事件=%u，原始=(%d, %d, %d)，面板轴=(%d, %d, %d) mm/s^2，判定朝上边=%s\n",
+               accel.events, accel.x_milli, accel.y_milli, accel.z_milli,
+               px, py, pz, opd2404_edge_name(edge));
     } else {
         printf("  加速度计：暂未读取到有效样本\n");
     }
@@ -522,17 +814,21 @@ static int run_set_degrees(int deg) {
         fprintf(stderr, "错误：触控坐标旋转同步失败，已回退内屏方向以防坐标错位。\n");
         return 1;
     }
+    if (actual == deg && actual != prevDeg) {
+        post_rotation_did_change(actual);
+    }
     printf("屏幕当前旋转角度：%d°\n", actual);
     return (actual == deg) ? 0 : 1;
 }
 
 static void print_usage(FILE *out) {
     fprintf(out,
-            "用法: pad-rotated [--probe] [--set <0|90|180|270>] [--allow-unrotated-touch]\n"
+            "用法: pad-rotated [--probe] [--set <0|90|180|270>] [--api=auto|sls|mp] [--allow-unrotated-touch]\n"
             "\n"
             "选项:\n"
             "  --probe                 只读输出显示器、加速度计、ALS 自动亮度与触控同步状态\n"
             "  --set <0|90|180|270>    手动将内屏旋转到指定角度并同步触控坐标\n"
+            "  --api=auto|sls|mp       指定旋屏后端通道（默认 auto：SkyLight 优先并回退 MonitorPanel）\n"
             "  --allow-unrotated-touch 允许在未检测到触控旋转属性时仍执行屏幕旋转（仅调试用）\n"
             "  -h, --help              显示此帮助信息\n");
 }
@@ -546,6 +842,12 @@ int main(int argc, char **argv) {
                 probe = true;
             } else if (strcmp(argv[i], "--allow-unrotated-touch") == 0) {
                 gAllowUnrotatedTouch = true;
+            } else if (strcmp(argv[i], "--api=sls") == 0) {
+                gApiMode = PAD_ROT_API_SLS;
+            } else if (strcmp(argv[i], "--api=mp") == 0) {
+                gApiMode = PAD_ROT_API_MP;
+            } else if (strcmp(argv[i], "--api=auto") == 0) {
+                gApiMode = PAD_ROT_API_AUTO;
             } else if (strcmp(argv[i], "--set") == 0 && i + 1 < argc) {
                 char *end = NULL;
                 long v = strtol(argv[++i], &end, 10);
@@ -569,12 +871,14 @@ int main(int argc, char **argv) {
         load_boot_arg_map();
         opd2404_rotate_init(&gState);
         opd2404_accel_freshness_init(&gAccelFresh);
+        opd2404_accel_filter_init(&gAccelFilter);
+        init_skylight_backend();
         init_monitor_panel_backend();
 
         if (probe) return run_probe();
         if (setDeg >= 0) return run_set_degrees(setDeg);
 
-        opd2404_rotate_set_locked(&gState, read_lock_pref(true));
+        opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
 
         gIoPort = IONotificationPortCreate(kIOMainPortDefault);
         if (gIoPort) {
@@ -595,7 +899,7 @@ int main(int argc, char **argv) {
         int prefsToken = NOTIFY_TOKEN_INVALID;
         (void)notify_register_dispatch(OPD2404_ROTATE_NOTIFY, &prefsToken, dispatch_get_main_queue(), ^(int token) {
             (void)token;
-            opd2404_rotate_set_locked(&gState, read_lock_pref(true));
+            opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
             step_rotation_once(true);
         });
 
@@ -603,7 +907,7 @@ int main(int argc, char **argv) {
         install_signal_source(SIGTERM, &sigTerm);
         install_signal_source(SIGINT, &sigInt);
 
-        NSTimer *pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+        NSTimer *pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
                                                              repeats:YES
                                                                block:^(NSTimer * _Nonnull t) {
             (void)t;

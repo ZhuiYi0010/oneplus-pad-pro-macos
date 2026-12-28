@@ -18,14 +18,19 @@ extern "C" {
 
 #define OPD2404_ROTATE_APP_ID        "org.opd2404.rotated"
 #define OPD2404_ROTATE_LOCK_KEY      "Locked"
+#define OPD2404_ROTATE_DEGREES_KEY   "LockedDegrees"
 #define OPD2404_ROTATE_NOTIFY        "org.opd2404.rotated.prefs"
+#define OPD2404_ROTATE_DID_CHANGE    "org.opd2404.rotated.didChange"
 
-#define OPD2404_ROTATE_SETTLE_MS     600ULL
+#define OPD2404_ROTATE_SETTLE_MS     380ULL
 #define OPD2404_ROTATE_INTERVAL_MS   1000ULL
 #define OPD2404_ROTATE_DETACH_MS     1500ULL
 #define OPD2404_ACCEL_STALE_MS       3000ULL
 
 /* 重力方向分类阈值（毫 m/s^2，1g ≈ 9810） */
+#define OPD2404_ACCEL_G_MILLI        9810
+#define OPD2404_ACCEL_NORM_MIN_MILLI 6867   /* 0.70g：过滤失重/自由落体 */
+#define OPD2404_ACCEL_NORM_MAX_MILLI 13244  /* 1.35g：过滤剧烈摇晃/撞击 */
 #define OPD2404_ACCEL_FLAT_Z_MILLI   7000   /* 接近水平时，即使桌面敲击增大平面分量也不旋转 */
 #define OPD2404_ACCEL_MIN_AXIS_MILLI 7000   /* 静止时需从水平抬起约 46°，主轴才足以触发 */
 #define OPD2404_ACCEL_HYST_RATIO_NUM 14     /* 主轴需大于次轴的 1.4 倍（45° 对角死区防抖） */
@@ -93,6 +98,13 @@ static inline bool opd2404_accel_sample_is_fresh(PadAccelFreshness *f, unsigned 
 }
 
 typedef struct {
+    bool initialized;
+    int32_t x_milli;
+    int32_t y_milli;
+    int32_t z_milli;
+} PadAccelFilter;
+
+typedef struct {
     int current_degrees;        /* 当前已显示角度（0/90/180/270），未知为 -1 */
     int last_requested;         /* 最近一次请求切换的角度，未知为 -1 */
     int pending_edge;           /* 正在防抖确认的边缘 */
@@ -103,6 +115,7 @@ typedef struct {
     bool detach_hold_active;
     uint64_t detach_until_ms;
     bool locked;
+    int locked_degrees;         /* 锁定时指定的目标角度（0/90/180/270），未指定为 -1 */
     bool startup_landscape_pending;
 } PadRotateState;
 
@@ -150,6 +163,7 @@ static inline void opd2404_rotate_init(PadRotateState *st) {
     st->last_requested = -1;
     st->pending_edge = PAD_EDGE_NONE;
     st->locked = true;
+    st->locked_degrees = -1;
     st->startup_landscape_pending = true;
 }
 
@@ -276,28 +290,101 @@ static inline bool opd2404_parse_als_hid_status(const char *report, PadAlsReadin
 }
 
 /*
- * 由三轴毫 m/s^2 重力加速度分类哪条边朝上（返回 PAD_EDGE_*）。
- * 面板处于水平平放或 45° 对角过渡带时返回 PAD_EDGE_NONE，调用方应维持当前屏幕方向。
+ * 校验加速度矢量模长是否处于静止/平稳握持门限 [0.70g, 1.35g] 内，
+ * 自动过滤自由落体失重与剧烈摇晃引起的瞬间加速度畸变。
  */
-static inline int opd2404_classify_gravity_edge(int32_t x_milli, int32_t y_milli, int32_t z_milli) {
-    int32_t ax = opd2404_abs_i32(x_milli);
-    int32_t ay = opd2404_abs_i32(y_milli);
-    int32_t az = opd2404_abs_i32(z_milli);
+static inline bool opd2404_accel_norm_valid(int32_t x_milli, int32_t y_milli, int32_t z_milli) {
+    int64_t x = (int64_t)x_milli;
+    int64_t y = (int64_t)y_milli;
+    int64_t z = (int64_t)z_milli;
+    int64_t norm2 = x * x + y * y + z * z;
+    const int64_t min2 = (int64_t)OPD2404_ACCEL_NORM_MIN_MILLI * (int64_t)OPD2404_ACCEL_NORM_MIN_MILLI;
+    const int64_t max2 = (int64_t)OPD2404_ACCEL_NORM_MAX_MILLI * (int64_t)OPD2404_ACCEL_NORM_MAX_MILLI;
+    return norm2 >= min2 && norm2 <= max2;
+}
+
+/*
+ * 将 ICM4x607 原始竖屏传感器轴逆时针旋转 90° 映射至 macOS 原生横屏面板轴：
+ *   panel_x = -raw_y （+X 指向右侧 USB-C 边）
+ *   panel_y =  raw_x （+Y 指向顶部前摄边）
+ *   panel_z =  raw_z （+Z 垂直屏幕向外）
+ */
+static inline void opd2404_accel_raw_to_panel(int32_t raw_x, int32_t raw_y, int32_t raw_z,
+                                              int32_t *panel_x, int32_t *panel_y, int32_t *panel_z) {
+    int32_t px = (raw_y == INT32_MIN) ? INT32_MAX : -raw_y;
+    int32_t py = raw_x;
+    int32_t pz = raw_z;
+    if (panel_x) *panel_x = px;
+    if (panel_y) *panel_y = py;
+    if (panel_z) *panel_z = pz;
+}
+
+static inline void opd2404_accel_filter_init(PadAccelFilter *f) {
+    if (!f) return;
+    memset(f, 0, sizeof(*f));
+}
+
+/*
+ * 一阶 IIR 低通滤波（alpha = 0.5）：
+ * 仅接受模长位于 [0.70g, 1.35g] 的有效重力样本；失重或剧烈摇晃直接丢弃且不污染滤波状态。
+ */
+static inline bool opd2404_accel_filter_update(PadAccelFilter *f,
+                                               int32_t raw_x, int32_t raw_y, int32_t raw_z,
+                                               int32_t *out_x, int32_t *out_y, int32_t *out_z) {
+    if (!f) return false;
+    if (!opd2404_accel_norm_valid(raw_x, raw_y, raw_z)) {
+        return false;
+    }
+    if (!f->initialized) {
+        f->x_milli = raw_x;
+        f->y_milli = raw_y;
+        f->z_milli = raw_z;
+        f->initialized = true;
+    } else {
+        f->x_milli = (int32_t)(((int64_t)f->x_milli + (int64_t)raw_x) / 2);
+        f->y_milli = (int32_t)(((int64_t)f->y_milli + (int64_t)raw_y) / 2);
+        f->z_milli = (int32_t)(((int64_t)f->z_milli + (int64_t)raw_z) / 2);
+    }
+    if (out_x) *out_x = f->x_milli;
+    if (out_y) *out_y = f->y_milli;
+    if (out_z) *out_z = f->z_milli;
+    return true;
+}
+
+/*
+ * 由已对齐到 macOS 原生横屏面板轴的三轴重力加速度分类朝上边缘（PAD_EDGE_*）。
+ */
+static inline int opd2404_classify_panel_gravity_edge(int32_t panel_x, int32_t panel_y, int32_t panel_z) {
+    if (!opd2404_accel_norm_valid(panel_x, panel_y, panel_z)) return PAD_EDGE_NONE;
+
+    int32_t ax = opd2404_abs_i32(panel_x);
+    int32_t ay = opd2404_abs_i32(panel_y);
+    int32_t az = opd2404_abs_i32(panel_z);
 
     if (az >= OPD2404_ACCEL_FLAT_Z_MILLI) return PAD_EDGE_NONE;
 
-    /* ADSP SEE 已应用 icm4x607 的横屏轴向，+Y 指向前摄，+X 指向 USB-C。 */
     if (ay >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
         (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_NUM) {
-        return y_milli > 0 ? PAD_EDGE_TOP : PAD_EDGE_BOTTOM;
+        return panel_y > 0 ? PAD_EDGE_TOP : PAD_EDGE_BOTTOM;
     }
 
     if (ax >= OPD2404_ACCEL_MIN_AXIS_MILLI &&
         (int64_t)ax * OPD2404_ACCEL_HYST_RATIO_DEN >= (int64_t)ay * OPD2404_ACCEL_HYST_RATIO_NUM) {
-        return x_milli > 0 ? PAD_EDGE_RIGHT : PAD_EDGE_LEFT;
+        return panel_x > 0 ? PAD_EDGE_RIGHT : PAD_EDGE_LEFT;
     }
 
     return PAD_EDGE_NONE;
+}
+
+/*
+ * 由 ICM4x607 原始三轴毫 m/s^2 重力加速度分类哪条边朝上（返回 PAD_EDGE_*）。
+ * 分类前统一通过 opd2404_accel_raw_to_panel 逆时针转 90° 到 macOS 横屏面板轴，
+ * 并校验 [0.70g, 1.35g] 模长门限、水平平放及 45° 对角死区。
+ */
+static inline int opd2404_classify_gravity_edge(int32_t raw_x, int32_t raw_y, int32_t raw_z) {
+    int32_t px = 0, py = 0, pz = 0;
+    opd2404_accel_raw_to_panel(raw_x, raw_y, raw_z, &px, &py, &pz);
+    return opd2404_classify_panel_gravity_edge(px, py, pz);
 }
 
 static inline void opd2404_rotate_set_cover(PadRotateState *st, bool attached,
@@ -316,15 +403,31 @@ static inline void opd2404_rotate_set_cover(PadRotateState *st, bool attached,
     st->cover_attached = attached;
 }
 
-static inline void opd2404_rotate_set_locked(PadRotateState *st, bool locked) {
+static inline void opd2404_rotate_set_locked_degrees(PadRotateState *st, bool locked, int locked_degrees) {
     if (!st) return;
     st->locked = locked;
     if (locked) {
         st->pending_edge = PAD_EDGE_NONE;
+        if (opd2404_rot_valid_deg(locked_degrees)) {
+            st->locked_degrees = locked_degrees;
+            st->startup_landscape_pending = false;
+            st->detach_hold_active = false;
+            if (st->current_degrees != locked_degrees) {
+                st->last_requested = -1;
+                st->has_changed = false;
+            }
+        } else {
+            st->locked_degrees = -1;
+        }
     } else {
         /* 解锁后再手动锁定时保留当前方向，不重复执行启动归位。 */
+        st->locked_degrees = -1;
         st->startup_landscape_pending = false;
     }
+}
+
+static inline void opd2404_rotate_set_locked(PadRotateState *st, bool locked) {
+    opd2404_rotate_set_locked_degrees(st, locked, -1);
 }
 
 static inline void opd2404_rotate_note_shown(PadRotateState *st, int shown_deg) {
@@ -339,11 +442,11 @@ static inline int opd2404_rotate_step(PadRotateState *st, const PadRotateConfig 
                                       int edge, uint64_t now_ms) {
     if (!st || !cfg) return -1;
 
-    /* 1. 启动时锁定则归位至 0°。和磁吸键盘共用回读确认及失败重试冷却。 */
+    /* 1. 最高优先：物理有线 Pogo 磁吸键盘吸合时始终保持 0° 横屏；或首次启动锁定归位 0°。 */
     if (st->current_degrees == 0) st->startup_landscape_pending = false;
-    if (st->startup_landscape_pending || st->cover_attached) {
+    if (st->cover_attached || st->startup_landscape_pending) {
         if (st->current_degrees < 0) return -1;
-        int dock_deg = st->startup_landscape_pending ? 0 : (int)cfg->edge_degrees[PAD_EDGE_TOP];
+        int dock_deg = st->cover_attached ? (int)cfg->edge_degrees[PAD_EDGE_TOP] : 0;
         if (st->current_degrees != dock_deg && st->last_requested != dock_deg) {
             if (st->has_changed && now_ms >= st->last_change_ms &&
                 (now_ms - st->last_change_ms) < cfg->min_interval_ms) {
@@ -365,12 +468,25 @@ static inline int opd2404_rotate_step(PadRotateState *st, const PadRotateConfig 
         st->detach_hold_active = false;
     }
 
-    /* 3. 用户在状态栏锁定了自动旋屏 */
+    /* 3. 用户在状态栏锁定了自动旋屏：若指定了目标角度（0/90/180/270）则主动对齐，否则维持当前方向 */
     if (st->locked) {
+        if (opd2404_rot_valid_deg(st->locked_degrees) && st->current_degrees >= 0) {
+            int want = st->locked_degrees;
+            if (st->current_degrees != want && st->last_requested != want) {
+                if (st->has_changed && now_ms >= st->last_change_ms &&
+                    (now_ms - st->last_change_ms) < cfg->min_interval_ms) {
+                    return -1;
+                }
+                st->last_requested = want;
+                st->has_changed = true;
+                st->last_change_ms = now_ms;
+                return want;
+            }
+        }
         return -1;
     }
 
-    /* 4. 平放或对角死区保持当前方向 */
+    /* 4. 平放、失重/摇晃或对角死区保持当前方向 */
     if (edge < PAD_EDGE_TOP || edge > PAD_EDGE_RIGHT) {
         st->pending_edge = PAD_EDGE_NONE;
         return -1;
@@ -383,7 +499,7 @@ static inline int opd2404_rotate_step(PadRotateState *st, const PadRotateConfig 
         return -1;
     }
 
-    /* 5. 连续稳定驻留防抖（默认 600 ms） */
+    /* 5. 连续稳定驻留防抖（默认 380 ms） */
     if (st->pending_edge != edge) {
         st->pending_edge = edge;
         st->pending_since_ms = now_ms;

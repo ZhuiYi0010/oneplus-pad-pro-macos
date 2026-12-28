@@ -11,13 +11,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define OPD2404_ROTATE_PREFS_DOMAIN "org.opd2404.rotated"
-#define OPD2404_ROTATE_PREFS_KEY    "Locked"
-#define OPD2404_ROTATE_NOTIFY_NAME  "org.opd2404.rotated.prefs"
+#define OPD2404_ROTATE_PREFS_DOMAIN      "org.opd2404.rotated"
+#define OPD2404_ROTATE_PREFS_KEY         "Locked"
+#define OPD2404_ROTATE_PREFS_DEGREES_KEY "LockedDegrees"
+#define OPD2404_ROTATE_NOTIFY_NAME       "org.opd2404.rotated.prefs"
+#define OPD2404_ROTATE_DID_CHANGE_NOTIFY "org.opd2404.rotated.didChange"
 
-#define OPD2404_OSK_PREFS_DOMAIN    "org.opd2404.osk"
-#define OPD2404_OSK_PREFS_MODE_KEY  "OskMode"
-#define OPD2404_OSK_NOTIFY_NAME     "org.opd2404.osk.prefs"
+#define OPD2404_OSK_PREFS_DOMAIN         "org.opd2404.osk"
+#define OPD2404_OSK_PREFS_MODE_KEY       "OskMode"
+#define OPD2404_OSK_NOTIFY_NAME          "org.opd2404.osk.prefs"
+#define OPD2404_OSK_MODE_NOTIFY_NAME     "org.opd2404.osk.mode"
 
 #define OPD2404_TORCH_BIN_PATH          "/private/var/ngpu/bin/pad-torch"
 #define OPD2404_SYSCTL_POGO_MAC_KEYS    "hw.opd2404_pogo_mac_mods"
@@ -34,6 +37,8 @@
 #define OPD2404_COMPANION_PREF_REV_TRACKPAD    "ReverseTrackpadScroll"
 #define OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT  "ShowMenuBarTelemetry"
 #define OPD2404_COMPANION_PREF_BETA_CHANNEL    "AllowPrereleaseUpdates"
+#define OPD2404_COMPANION_PREF_FIT_WINDOWS     "AutoFitRotatedWindows"
+#define OPD2404_COMPANION_PREF_OSK_LAYOUT      "OskPreferredLayout"
 
 typedef struct {
     int percent;          /* 0..100, <0 表示未知 */
@@ -857,6 +862,45 @@ static inline PadPrivExecOutcome opd2404_classify_priv_exec(
     return opd2404_classify_priv_exec_ex(
         launched, exit_status, user_cancelled,
         has_readback, has_readback, expected_val, actual_val);
+}
+
+/* 屏幕方向角度校验与旋屏后越界窗口几何收拢计算（AX 左上角坐标系） */
+typedef struct {
+    double x;
+    double y;
+    double width;
+    double height;
+} PadRectD;
+
+static inline bool opd2404_rotate_deg_is_valid(int deg) {
+    return deg == 0 || deg == 90 || deg == 180 || deg == 270;
+}
+
+static inline bool opd2404_fit_window_rect(PadRectD vis, PadRectD win, PadRectD *out) {
+    if (!out || vis.width <= 1.0 || vis.height <= 1.0 || win.width <= 1.0 || win.height <= 1.0) {
+        return false;
+    }
+    double nw = win.width > vis.width ? vis.width : win.width;
+    double nh = win.height > vis.height ? vis.height : win.height;
+    double nx = win.x;
+    double ny = win.y;
+    if (nx + nw > vis.x + vis.width) nx = vis.x + vis.width - nw;
+    if (nx < vis.x) nx = vis.x;
+    if (ny + nh > vis.y + vis.height) ny = vis.y + vis.height - nh;
+    if (ny < vis.y) ny = vis.y;
+
+    double dx = nx - win.x; if (dx < 0.0) dx = -dx;
+    double dy = ny - win.y; if (dy < 0.0) dy = -dy;
+    double dw = nw - win.width; if (dw < 0.0) dw = -dw;
+    double dh = nh - win.height; if (dh < 0.0) dh = -dh;
+    if (dx <= 1.0 && dy <= 1.0 && dw <= 1.0 && dh <= 1.0) {
+        return false;
+    }
+    out->x = nx;
+    out->y = ny;
+    out->width = nw;
+    out->height = nh;
+    return true;
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */
