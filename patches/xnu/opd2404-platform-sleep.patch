@@ -108,7 +108,7 @@ OPD2404 IOPMrootDomain platform sleep hooks (Stage C1):
 +	}
 +#endif
 +	uint32_t err = 0;
-
+ 
 @@ -8507,6 +8540,10 @@
  				}
  			}
