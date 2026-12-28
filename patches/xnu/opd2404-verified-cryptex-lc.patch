@@ -26,9 +26,9 @@ responsible process and attributes. Do not mask a different policy's error.
 +SYSCTL_UINT(_hw, OID_AUTO, opd2404_lc_dual, CTLFLAG_RD | CTLFLAG_LOCKED,
 +    &opd2404_lc_dual, 0, "自身与父进程约束同时失败次数");
 +SYSCTL_UINT(_hw, OID_AUTO, opd2404_lc_rechecks, CTLFLAG_RD | CTLFLAG_LOCKED,
-+    &opd2404_lc_rechecks, 0, "已验证应用卷系统服务复核次数");
++    &opd2404_lc_rechecks, 0, "已验证应用卷父进程约束复核次数");
 +SYSCTL_UINT(_hw, OID_AUTO, opd2404_lc_denied, CTLFLAG_RD | CTLFLAG_LOCKED,
-+    &opd2404_lc_denied, 0, "双重约束复核后仍被拒绝次数");
++    &opd2404_lc_denied, 0, "父进程约束复核后仍被拒绝次数");
 +
 +static bool
 +opd2404_app_parent(proc_t child, pid_t pid, vnode_t vp)
@@ -114,22 +114,22 @@ responsible process and attributes. Do not mask a different policy's error.
  			hook(curp, original_parent_id, responsible_pid,
  			spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len), error);
  
-+		const bool dual = error != 0 && fatal_failure_desc != NULL && fatal_failure_desc_len > 0 &&
-+		    strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL &&
++		/* 签名可同时声明两类约束，而失败描述可能只列出父进程这一项。 */
++		const bool parent_failed = error != 0 && fatal_failure_desc != NULL && fatal_failure_desc_len > 0 &&
 +		    strnstr(fatal_failure_desc, "c[2]", fatal_failure_desc_len) != NULL;
-+		if (dual) {
++		if (parent_failed && strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL) {
 +			__atomic_fetch_add(&opd2404_lc_dual, 1u, __ATOMIC_RELAXED);
 +		}
 +		/* exec 时发起者是被替换的映像，父进程要单独核实。保留原始身份和策略参数。 */
 +		if (error != 0 && prior_error == 0 && !retried &&
 +		    lcd.launch_type == CS_LAUNCH_TYPE_NONE &&
 +		    imgp->ip_caller_is_platform_binary != 0 &&
-+		    (imgp->ip_caller_is_xpc_launcher != 0 || (dual && lcd.is_exec)) &&
++		    (imgp->ip_caller_is_xpc_launcher != 0 || (parent_failed && lcd.is_exec)) &&
 +		    opd2404_is_verified_ro_apfs_vnode(vp) &&
-+		    (!dual || (strnstr(fatal_failure_desc, "c[3]", fatal_failure_desc_len) == NULL &&
++		    (!parent_failed || (strnstr(fatal_failure_desc, "c[3]", fatal_failure_desc_len) == NULL &&
 +		    strnstr(fatal_failure_desc, "c[4]", fatal_failure_desc_len) == NULL &&
 +		    opd2404_app_parent(curp, original_parent_id, vp)))) {
-+			if (dual) {
++			if (parent_failed) {
 +				__atomic_fetch_add(&opd2404_lc_rechecks, 1u, __ATOMIC_RELAXED);
 +			}
 +			if (fatal_failure_desc != NULL && fatal_failure_desc_len > 0) {
@@ -142,7 +142,7 @@ responsible process and attributes. Do not mask a different policy's error.
 +			error = hook(curp, original_parent_id, responsible_pid,
 +			    spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len);
 +			retry_fatal = fatal_failure_desc_len != 0;
-+			if (dual && (error != 0 || retry_fatal)) {
++			if (parent_failed && (error != 0 || retry_fatal)) {
 +				__atomic_fetch_add(&opd2404_lc_denied, 1u, __ATOMIC_RELAXED);
 +				retry_fatal = false;
 +			}

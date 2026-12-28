@@ -16,7 +16,7 @@ class CryptexParent(unittest.TestCase):
         self.assertIn("opd2404_verified_app_uuid = XNU_OWNER_APP_VOLUME_UUID", text)
         source = "\n".join(line[1:] for line in text.splitlines() if line.startswith("+"))
         helpers = source[source.index("static bool\nopd2404_app_parent"):source.index("bool retried =")]
-        retry = source[source.index("const bool dual"):source.index("/* 双重约束")]
+        retry = source[source.index("const bool parent_failed"):source.index("/* 双重约束")]
         harness = r"""
 #include <stdbool.h>
 #include <stdint.h>
@@ -75,6 +75,8 @@ int main(void) {
     const char *dual="c[1] c[2]";
     assert(recheck(dual,0,0,1,0)==0);
     assert(recheck(dual,0,0,0,1)==0);
+    assert(recheck("c[2]",0,0,0,1)==0);
+    assert(recheck("c[2] c[3]",0,0,0,1)!=0);
     assert(recheck(dual,0,0,0,0)!=0);
     assert(recheck(dual,0,1,1,1)!=0);
     assert(recheck(dual,1,0,1,0)!=0);
@@ -85,10 +87,10 @@ int main(void) {
     platform=0; assert(recheck(dual,0,0,1,0)!=0); platform=1;
     version=8; assert(recheck(dual,0,0,1,0)!=0); version=7;
     verified=0; assert(recheck(dual,0,0,1,0)!=0); verified=1;
-    app=0; assert(recheck(dual,0,0,1,0)!=0); app=1;
+    app=0; assert(recheck(dual,0,0,1,0)!=0); assert(recheck("c[2]",0,0,1,0)!=0); app=1;
     ro=0; assert(recheck(dual,0,0,1,0)!=0); ro=1;
     result=13; assert(recheck(dual,0,0,1,0)==13);
-    assert(opd2404_lc_rechecks==4 && opd2404_lc_denied==1);
+    assert(opd2404_lc_rechecks==5 && opd2404_lc_denied==1);
     volume.f_mntonname="/System/Cryptexes/OS";
     assert(recheck(dual,0,0,1,0)!=0);
 }
