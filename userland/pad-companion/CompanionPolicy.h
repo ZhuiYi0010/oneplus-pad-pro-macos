@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,12 +29,26 @@
 #define OPD2404_SYSCTL_CRASHLOG_STATUS      "hw.opd2404_crashlog_status"
 #define OPD2404_SYSCTL_PEN_STATUS           "hw.opd2404_pen_status"
 #define OPD2404_SYSCTL_NIGHT_SHIFT_K        "hw.opd2404_night_shift_kelvin"
+#define OPD2404_SYSCTL_PANEL_HZ             "hw.opd2404_panel_hz"
+#define OPD2404_SYSCTL_BRIGHTNESS           "hw.opd2404_brightness"
+#define OPD2404_SYSCTL_GPU_MAX_LEVEL        "hw.opd2404_gpu_max_level"
+#define OPD2404_SYSCTL_LPM                  "hw.opd2404_lpm"
 
 #define OPD2404_COMPANION_PREF_KEEP_AWAKE      "KeepAwake"
 #define OPD2404_COMPANION_PREF_REV_MOUSE       "ReverseMouseScroll"
 #define OPD2404_COMPANION_PREF_REV_TRACKPAD    "ReverseTrackpadScroll"
 #define OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT  "ShowMenuBarTelemetry"
 #define OPD2404_COMPANION_PREF_BETA_CHANNEL    "AllowPrereleaseUpdates"
+#define OPD2404_COMPANION_PREF_BAR_CPU         "BarShowCpu"
+#define OPD2404_COMPANION_PREF_BAR_MEM         "BarShowMemory"
+#define OPD2404_COMPANION_PREF_BAR_NET         "BarShowNetwork"
+#define OPD2404_COMPANION_PREF_BAR_POWER       "BarShowPower"
+#define OPD2404_COMPANION_PREF_BAR_TEMP        "BarShowTemp"
+#define OPD2404_COMPANION_PREF_BAR_NET_DUAL    "BarNetDualRow"
+#define OPD2404_COMPANION_PREF_EXPAND_DETAILS  "PanelExpandDetails"
+#define OPD2404_COMPANION_PREF_REFRESH_SEC     "RefreshIntervalSec"
+
+#define OPD2404_SPARKLINE_CAP                  28u
 
 typedef struct {
     int percent;          /* 0..100, <0 表示未知 */
@@ -582,7 +597,9 @@ typedef enum {
     PAD_CHG_PROTO_PD_5V = 5,
     PAD_CHG_PROTO_PD_9V = 6,
     PAD_CHG_PROTO_QC_5V = 7,
-    PAD_CHG_PROTO_QC_9V = 8
+    PAD_CHG_PROTO_QC_9V = 8,
+    PAD_CHG_PROTO_SUPERVOOC = 9,
+    PAD_CHG_PROTO_VOOC = 10
 } PadChargerProtocol;
 
 typedef struct {
@@ -596,14 +613,29 @@ typedef struct {
 } PadChargerDetail;
 
 static inline PadChargerProtocol opd2404_charger_protocol_from_mode(int mode) {
-    if (mode >= (int)PAD_CHG_PROTO_USB_HOST && mode <= (int)PAD_CHG_PROTO_QC_9V) {
+    if (mode >= (int)PAD_CHG_PROTO_USB_HOST && mode <= (int)PAD_CHG_PROTO_VOOC) {
         return (PadChargerProtocol)mode;
     }
     return PAD_CHG_PROTO_NONE;
 }
 
+static inline bool opd2404_charger_protocol_is_supervooc(PadChargerProtocol proto) {
+    return proto == PAD_CHG_PROTO_SUPERVOOC || proto == PAD_CHG_PROTO_VOOC;
+}
+
+static inline bool opd2404_charger_protocol_is_fast(PadChargerProtocol proto) {
+    return proto == PAD_CHG_PROTO_PD_9V ||
+           proto == PAD_CHG_PROTO_QC_9V ||
+           proto == PAD_CHG_PROTO_SUPERVOOC ||
+           proto == PAD_CHG_PROTO_VOOC;
+}
+
 static inline const char *opd2404_charger_protocol_label(PadChargerProtocol proto, bool chinese) {
     switch (proto) {
+        case PAD_CHG_PROTO_SUPERVOOC:
+            return chinese ? "SUPERVOOC 闪充" : "SUPERVOOC Fast";
+        case PAD_CHG_PROTO_VOOC:
+            return chinese ? "VOOC 闪充" : "VOOC Fast";
         case PAD_CHG_PROTO_PD_9V:
             return chinese ? "USB-C PD 9V 快充" : "USB-C PD 9V Fast";
         case PAD_CHG_PROTO_PD_5V:
@@ -857,6 +889,474 @@ static inline PadPrivExecOutcome opd2404_classify_priv_exec(
     return opd2404_classify_priv_exec_ex(
         launched, exit_status, user_cancelled,
         has_readback, has_readback, expected_val, actual_val);
+}
+
+/* ============================================================================
+ * CaihongStatus Bento 面板纯 C11 / C++17 遥测算法、格式化与渲染守卫
+ * ============================================================================ */
+
+/* 1. 内存压力等级与汇总计算 */
+typedef enum {
+    PAD_MEM_PRESSURE_NORMAL = 0,
+    PAD_MEM_PRESSURE_WARN = 1,
+    PAD_MEM_PRESSURE_CRITICAL = 2
+} PadMemoryPressureLevel;
+
+typedef struct {
+    uint64_t total_bytes;
+    uint64_t used_bytes;
+    uint64_t app_bytes;
+    uint64_t wired_bytes;
+    uint64_t compressed_bytes;
+    uint64_t swap_used_bytes;
+    int used_percent;
+    int pressure_level;   /* PadMemoryPressureLevel */
+    bool valid;
+} PadMemoryMetrics;
+
+static inline PadMemoryMetrics opd2404_compute_memory_metrics(
+    uint64_t total_bytes, uint64_t page_size,
+    uint64_t internal_pages, uint64_t purgeable_pages,
+    uint64_t active_pages, uint64_t wire_pages, uint64_t compressor_pages,
+    uint64_t swap_used_bytes, int raw_pressure) {
+    PadMemoryMetrics out;
+    memset(&out, 0, sizeof(out));
+    if (total_bytes == 0u || page_size == 0u) {
+        return out;
+    }
+
+    uint64_t app_pages = 0u;
+    if (internal_pages > 0u) {
+        app_pages = (internal_pages > purgeable_pages) ? (internal_pages - purgeable_pages) : 0u;
+    } else {
+        app_pages = active_pages;
+    }
+
+    out.total_bytes = total_bytes;
+    out.app_bytes = app_pages * page_size;
+    out.wired_bytes = wire_pages * page_size;
+    out.compressed_bytes = compressor_pages * page_size;
+    out.swap_used_bytes = swap_used_bytes;
+
+    uint64_t used = out.app_bytes + out.wired_bytes + out.compressed_bytes;
+    if (used > total_bytes) {
+        used = total_bytes;
+    }
+    out.used_bytes = used;
+
+    uint64_t pct = (used * 100u + total_bytes / 2u) / total_bytes;
+    if (pct > 100u) pct = 100u;
+    out.used_percent = (int)pct;
+
+    /* kern.memorystatus_vm_pressure_level: 1=Normal, 2=Warn, 4=Critical */
+    if (raw_pressure >= 4) {
+        out.pressure_level = (int)PAD_MEM_PRESSURE_CRITICAL;
+    } else if (raw_pressure >= 2) {
+        out.pressure_level = (int)PAD_MEM_PRESSURE_WARN;
+    } else if (raw_pressure == 1) {
+        out.pressure_level = (int)PAD_MEM_PRESSURE_NORMAL;
+    } else {
+        /* 无法读取内核压力级别时按占比阈值安全降级 */
+        if (out.used_percent >= 88) {
+            out.pressure_level = (int)PAD_MEM_PRESSURE_CRITICAL;
+        } else if (out.used_percent >= 74) {
+            out.pressure_level = (int)PAD_MEM_PRESSURE_WARN;
+        } else {
+            out.pressure_level = (int)PAD_MEM_PRESSURE_NORMAL;
+        }
+    }
+    out.valid = true;
+    return out;
+}
+
+static inline const char *opd2404_format_memory_gb(uint64_t bytes, char *buf, size_t cap) {
+    if (!buf || cap < 2u) return "";
+    double gib = (double)bytes / (1024.0 * 1024.0 * 1024.0);
+    if (gib < 0.0) gib = 0.0;
+    if (gib >= 100.0) {
+        snprintf(buf, cap, "%.0f GB", gib);
+    } else {
+        snprintf(buf, cap, "%.1f GB", gib);
+    }
+    return buf;
+}
+
+/* 2. 温度安全阈值分级与格式化 */
+typedef enum {
+    PAD_TEMP_LEVEL_NORMAL = 0,
+    PAD_TEMP_LEVEL_WARM = 1,
+    PAD_TEMP_LEVEL_HOT = 2,
+    PAD_TEMP_LEVEL_CRITICAL = 3
+} PadTempLevel;
+
+static inline PadTempLevel opd2404_classify_temp_level(int temp_deci_c, bool is_battery) {
+    if (is_battery) {
+        if (temp_deci_c >= 450) return PAD_TEMP_LEVEL_CRITICAL;
+        if (temp_deci_c >= 400) return PAD_TEMP_LEVEL_HOT;
+        if (temp_deci_c >= 350) return PAD_TEMP_LEVEL_WARM;
+        return PAD_TEMP_LEVEL_NORMAL;
+    }
+    if (temp_deci_c >= 850) return PAD_TEMP_LEVEL_CRITICAL;
+    if (temp_deci_c >= 700) return PAD_TEMP_LEVEL_HOT;
+    if (temp_deci_c >= 550) return PAD_TEMP_LEVEL_WARM;
+    return PAD_TEMP_LEVEL_NORMAL;
+}
+
+static inline const char *opd2404_format_temp_deci_c(int temp_deci_c, char *buf, size_t cap) {
+    if (!buf || cap < 2u) return "";
+    if (temp_deci_c <= -400 || temp_deci_c >= 1500) {
+        snprintf(buf, cap, "--");
+        return buf;
+    }
+    int abs_d = temp_deci_c < 0 ? -temp_deci_c : temp_deci_c;
+    snprintf(buf, cap, "%s%d.%d°C", temp_deci_c < 0 ? "-" : "", abs_d / 10, abs_d % 10);
+    return buf;
+}
+
+/* 3. 网络路由表安全步进、物理网口过滤与网速差分/格式化 */
+static inline bool opd2404_rtmsg_next(const uint8_t *buf, size_t len, size_t *offset,
+                                      uint16_t *out_msglen, uint8_t *out_type,
+                                      const uint8_t **out_payload) {
+    if (!buf || !offset || *offset + 4u > len) return false;
+    const uint8_t *p = buf + *offset;
+    uint16_t msglen = 0u;
+    memcpy(&msglen, p, sizeof(msglen));
+    if (msglen < 4u || *offset + (size_t)msglen > len) return false;
+    if (out_msglen) *out_msglen = msglen;
+    if (out_type) *out_type = p[3];
+    if (out_payload) *out_payload = p;
+    *offset += (size_t)msglen;
+    return true;
+}
+
+static inline bool opd2404_extract_rt_ifname(const uint8_t *msg, size_t msglen,
+                                             size_t hdr_size,
+                                             size_t sdl_family_off,
+                                             size_t sdl_nlen_off,
+                                             size_t sdl_data_off,
+                                             uint8_t af_link_val,
+                                             char *out_name, size_t out_cap) {
+    if (!msg || !out_name || out_cap < 2u) return false;
+    out_name[0] = '\0';
+    if (msglen <= hdr_size) return false;
+    const uint8_t *sdl = msg + hdr_size;
+    size_t rem = msglen - hdr_size;
+    if (sdl_family_off >= rem || sdl_nlen_off >= rem || sdl_data_off > rem) return false;
+    if (sdl[sdl_family_off] != af_link_val) return false;
+    size_t nlen = (size_t)sdl[sdl_nlen_off];
+    if (nlen == 0u || sdl_data_off + nlen > rem) return false;
+    size_t copy_len = nlen < (out_cap - 1u) ? nlen : (out_cap - 1u);
+    memcpy(out_name, sdl + sdl_data_off, copy_len);
+    out_name[copy_len] = '\0';
+    return copy_len > 0u;
+}
+
+static inline bool opd2404_is_counted_net_interface(const char *ifname) {
+    if (!ifname || ifname[0] == '\0') return false;
+    /* 排除环回、隧道、AirDrop 虚拟口、桥接及包捕获接口，仅统计真实物理/USB/蜂窝接口 */
+    static const char *const kExcludedPrefixes[] = {
+        "lo", "utun", "awdl", "llw", "anpi", "bridge", "gif", "stf",
+        "ap", "ipsec", "pktap", "feth", "vmenet", "XHC", "iptap", "ppp"
+    };
+    for (size_t i = 0u; i < sizeof(kExcludedPrefixes) / sizeof(kExcludedPrefixes[0]); ++i) {
+        size_t plen = strlen(kExcludedPrefixes[i]);
+        if (strncmp(ifname, kExcludedPrefixes[i], plen) == 0) {
+            return false;
+        }
+    }
+    return strncmp(ifname, "en", 2u) == 0 ||
+           strncmp(ifname, "pdp_ip", 6u) == 0 ||
+           strncmp(ifname, "usb", 3u) == 0;
+}
+
+static inline uint64_t opd2404_compute_net_rate(uint64_t prev_bytes, uint64_t cur_bytes, double dt_sec) {
+    if (dt_sec <= 0.05 || cur_bytes <= prev_bytes) return 0u;
+    double delta = (double)(cur_bytes - prev_bytes);
+    double rate = delta / dt_sec;
+    if (rate < 0.0) return 0u;
+    /* 上限防异常尖峰（> 100 GB/s 视为计数器异常） */
+    if (rate > 1e11) return 0u;
+    return (uint64_t)(rate + 0.5);
+}
+
+static inline const char *opd2404_format_net_rate(uint64_t bytes_per_sec, char *buf, size_t cap) {
+    if (!buf || cap < 2u) return "";
+    if (bytes_per_sec < 512u) {
+        snprintf(buf, cap, "0 KB/s");
+        return buf;
+    }
+    double kb = (double)bytes_per_sec / 1024.0;
+    if (kb < 999.5) {
+        snprintf(buf, cap, "%.0f KB/s", kb);
+        return buf;
+    }
+    double mb = kb / 1024.0;
+    if (mb < 99.95) {
+        snprintf(buf, cap, "%.1f MB/s", mb);
+        return buf;
+    }
+    if (mb < 999.5) {
+        snprintf(buf, cap, "%.0f MB/s", mb);
+        return buf;
+    }
+    double gb = mb / 1024.0;
+    snprintf(buf, cap, "%.2f GB/s", gb);
+    return buf;
+}
+
+static inline const char *opd2404_format_bytes_short(uint64_t bytes, char *buf, size_t cap) {
+    if (!buf || cap < 2u) return "";
+    if (bytes < 1024u) {
+        snprintf(buf, cap, "%llu B", (unsigned long long)bytes);
+        return buf;
+    }
+    double kb = (double)bytes / 1024.0;
+    if (kb < 1024.0) {
+        snprintf(buf, cap, "%.0f KB", kb);
+        return buf;
+    }
+    double mb = kb / 1024.0;
+    if (mb < 1024.0) {
+        snprintf(buf, cap, "%.1f MB", mb);
+        return buf;
+    }
+    double gb = mb / 1024.0;
+    if (gb < 1024.0) {
+        snprintf(buf, cap, "%.2f GB", gb);
+        return buf;
+    }
+    double tb = gb / 1024.0;
+    snprintf(buf, cap, "%.2f TB", tb);
+    return buf;
+}
+
+/* 4. 28 点 Sparkline 历史曲线缓冲与峰值归一化 */
+static inline void opd2404_sparkline_push(double *buf, unsigned cap, unsigned *count, double value) {
+    if (!buf || !count || cap == 0u) return;
+    if (value < 0.0) value = 0.0;
+    if (*count < cap) {
+        buf[*count] = value;
+        *count += 1u;
+    } else {
+        if (cap > 1u) {
+            memmove(buf, buf + 1u, (size_t)(cap - 1u) * sizeof(double));
+        }
+        buf[cap - 1u] = value;
+    }
+}
+
+static inline double opd2404_sparkline_peak(const double *buf, unsigned count, double floor_val) {
+    double peak = floor_val > 0.0 ? floor_val : 1.0;
+    if (!buf) return peak;
+    for (unsigned i = 0u; i < count; ++i) {
+        if (buf[i] > peak) peak = buf[i];
+    }
+    return peak;
+}
+
+/* 5. 整机功耗 / SUPERVOOC 电荷泵遥测汇总、定宽瓦数与背光/刷新率辅助 */
+typedef struct {
+    int pump_vbus_mv;             /* CaihongCharger.PumpVbusMV（毫伏） */
+    int pump_ibus_ma;             /* CaihongCharger.PumpIbusMA（毫安） */
+    int adapter_rated_watts;      /* CaihongCharger.AdapterRatedWatts（瓦） */
+    int telemetry_system_in_mw;   /* PowerTelemetryData.SystemPowerIn（毫瓦） */
+    int telemetry_system_load_mw; /* PowerTelemetryData.SystemLoad（毫瓦） */
+    int telemetry_battery_mw;     /* PowerTelemetryData.BatteryPower（毫瓦，正充负放） */
+    bool has_telemetry_dict;
+} PadChargerTelemetryEx;
+
+typedef struct {
+    int input_deci_w;       /* 外部输入功率（0.1W），<0 未知 */
+    int load_deci_w;        /* 整机实时负载功耗（0.1W），<0 未知 */
+    int battery_deci_w;     /* 电芯净功率（0.1W，绝对值），<0 未知 */
+    int rated_watts;        /* 适配器额定功率（W），<=0 未知 */
+    bool fast_charging;     /* 达到快充（>=18W 或 HV/SUPERVOOC/VOOC 协议） */
+    bool supervooc_active;  /* SUPERVOOC / VOOC 闪充协议激活 */
+    bool bypass_active;     /* 满电旁路直供或养护上限保持中 */
+} PadPowerSummary;
+
+static inline int opd2404_mw_to_deci_w(int64_t mw) {
+    int64_t abs_mw = mw < 0 ? -mw : mw;
+    if (abs_mw <= 0 || abs_mw > 250000) return -1;
+    int64_t dw = (abs_mw + 50) / 100;
+    return (dw > 0 && dw <= 2500) ? (int)dw : -1;
+}
+
+static inline int opd2404_vi_to_deci_w(int mv, int ma) {
+    if (mv <= 0 || ma == 0) return -1;
+    int64_t a = ma < 0 ? -(int64_t)ma : (int64_t)ma;
+    int64_t dw = ((int64_t)mv * a + 50000) / 100000;
+    return (dw > 0 && dw <= 2500) ? (int)dw : -1;
+}
+
+static inline PadPowerSummary opd2404_summarize_power_ex(
+    const PadBatteryMetrics *bat,
+    const PadChargerDetail *chg,
+    const PadChargerTelemetryEx *ext,
+    const PadChargePolicySummary *pol) {
+    PadPowerSummary out;
+    memset(&out, 0, sizeof(out));
+    out.input_deci_w = -1;
+    out.load_deci_w = -1;
+    out.battery_deci_w = -1;
+
+    PadBatteryDerived bd = opd2404_derive_battery(bat);
+    out.battery_deci_w = bd.power_deci_w;
+
+    if (ext && ext->adapter_rated_watts > 0) {
+        out.rated_watts = ext->adapter_rated_watts;
+    } else if (chg && chg->adapter_watts > 0) {
+        out.rated_watts = chg->adapter_watts;
+    }
+
+    bool ext_power = (bat && bat->external_power);
+    bool is_charging = (bat && bat->is_charging);
+
+    if (ext && ext->has_telemetry_dict) {
+        if (ext->telemetry_system_in_mw > 0) {
+            out.input_deci_w = opd2404_mw_to_deci_w(ext->telemetry_system_in_mw);
+        }
+        if (ext->telemetry_system_load_mw > 0) {
+            out.load_deci_w = opd2404_mw_to_deci_w(ext->telemetry_system_load_mw);
+        }
+        if (out.battery_deci_w < 0 && ext->telemetry_battery_mw != 0) {
+            out.battery_deci_w = opd2404_mw_to_deci_w(ext->telemetry_battery_mw);
+        }
+    }
+
+    if (ext_power) {
+        int pump_dw = (ext && ext->pump_vbus_mv > 0 && ext->pump_ibus_ma > 0)
+            ? opd2404_vi_to_deci_w(ext->pump_vbus_mv, ext->pump_ibus_ma) : -1;
+        int usb_dw = (chg && chg->usb_voltage_mv > 0 && chg->usb_current_ma > 0)
+            ? opd2404_vi_to_deci_w(chg->usb_voltage_mv, chg->usb_current_ma) : -1;
+        int adp_dw = (chg && chg->adapter_watts > 0) ? (chg->adapter_watts * 10) : -1;
+
+        if (pump_dw > out.input_deci_w) {
+            out.input_deci_w = pump_dw;
+        }
+        if (out.input_deci_w < 0 && usb_dw > 0) {
+            out.input_deci_w = usb_dw;
+        }
+        if (out.input_deci_w < 0 && bd.power_deci_w > 0 && is_charging) {
+            out.input_deci_w = bd.power_deci_w;
+        }
+        if (out.input_deci_w < 0 && adp_dw > 0) {
+            out.input_deci_w = adp_dw;
+        }
+        if (out.load_deci_w < 0 && out.input_deci_w > 0) {
+            if (is_charging && out.battery_deci_w > 0 && out.input_deci_w > out.battery_deci_w) {
+                out.load_deci_w = out.input_deci_w - out.battery_deci_w;
+            } else if (!is_charging) {
+                out.load_deci_w = out.input_deci_w;
+            }
+        }
+    } else {
+        /* 电池放电时，电芯功率即整机实时负载功耗 */
+        if (out.load_deci_w < 0 && out.battery_deci_w > 0) {
+            out.load_deci_w = out.battery_deci_w;
+        }
+    }
+
+    if (chg && opd2404_charger_protocol_is_supervooc(chg->protocol) && ext_power) {
+        out.supervooc_active = true;
+    }
+    if (ext_power && is_charging) {
+        if (out.supervooc_active ||
+            (chg && opd2404_charger_protocol_is_fast(chg->protocol)) ||
+            out.input_deci_w >= 180 ||
+            out.battery_deci_w >= 180) {
+            out.fast_charging = true;
+        }
+    }
+    if (ext_power && ((pol && pol->holding) || opd2404_charger_is_bypass_or_hold(bat, chg))) {
+        out.bypass_active = true;
+    }
+    return out;
+}
+
+static inline PadPowerSummary opd2404_summarize_power(
+    const PadBatteryMetrics *bat,
+    const PadChargerDetail *chg,
+    const PadChargePolicySummary *pol) {
+    return opd2404_summarize_power_ex(bat, chg, NULL, pol);
+}
+
+/* 定宽紧凑瓦数格式化：<10.0W 输出一位小数（如 "2.5 W"），>=10.0W 四舍五入取整（如 "26 W"） */
+static inline const char *opd2404_format_watts_compact(int deci_w, char *buf, size_t cap) {
+    if (!buf || cap < 2u) return "";
+    if (deci_w < 0) {
+        snprintf(buf, cap, "-- W");
+        return buf;
+    }
+    if (deci_w < 100) {
+        snprintf(buf, cap, "%d.%d W", deci_w / 10, deci_w % 10);
+    } else {
+        int rounded = (deci_w + 5) / 10;
+        snprintf(buf, cap, "%d W", rounded);
+    }
+    return buf;
+}
+
+/* 背光原始级别（hw.opd2404_brightness 0..2047）转换为 0..100% */
+static inline int opd2404_brightness_raw_to_percent(int raw_level, int max_level) {
+    if (max_level <= 0 || raw_level < 0) return -1;
+    if (raw_level > max_level) raw_level = max_level;
+    int pct = (int)(((int64_t)raw_level * 100 + max_level / 2) / max_level);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    return pct;
+}
+
+/* 屏幕刷新率自适应下限多档预设（30Hz 省电 / 60Hz / 120Hz / 144Hz） */
+static inline bool opd2404_panel_min_hz_is_valid_preset(int hz) {
+    return hz == 30 || hz == 60 || hz == 120 || hz == 144;
+}
+
+static inline int opd2404_panel_min_hz_bucket(int hz) {
+    if (hz <= 0) return 30;
+    if (hz <= 45) return 30;
+    if (hz <= 90) return 60;
+    if (hz <= 132) return 120;
+    return 144;
+}
+
+/* 6. 状态栏离屏渲染去重与弹出面板高度限幅 */
+typedef struct {
+    double width;
+    double scale;
+    bool committed;
+} PadBarRenderState;
+
+static inline bool opd2404_bar_should_render(const PadBarRenderState *st,
+                                             bool sig_equal,
+                                             bool appearance_equal,
+                                             double scale) {
+    if (!st || !st->committed) return true;
+    if (!sig_equal || !appearance_equal) return true;
+    double diff = st->scale - scale;
+    if (diff < 0.0) diff = -diff;
+    return diff > 0.01;
+}
+
+static inline bool opd2404_bar_commit_needs_resize(PadBarRenderState *st,
+                                                   double new_width_pt,
+                                                   double scale) {
+    if (!st) return true;
+    double wdiff = st->width - new_width_pt;
+    if (wdiff < 0.0) wdiff = -wdiff;
+    bool needs = (!st->committed || wdiff > 0.5);
+    st->width = new_width_pt;
+    st->scale = scale;
+    st->committed = true;
+    return needs;
+}
+
+static inline double opd2404_popover_max_height(double visible_screen_height) {
+    if (visible_screen_height <= 0.0) return 640.0;
+    double avail = visible_screen_height - 56.0;
+    if (avail < 360.0) avail = 360.0;
+    if (avail > 860.0) avail = 860.0;
+    return avail;
 }
 
 #endif /* OPD2404_COMPANION_POLICY_H */

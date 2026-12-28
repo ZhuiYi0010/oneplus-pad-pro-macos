@@ -28,6 +28,9 @@
 
 #include "CompanionPolicy.h"
 #include "PadGithubUpdateBackend.h"
+#import "CaihongMetrics.h"
+#import "CaihongMenuBarRenderer.h"
+#import "CaihongStatusPopover.h"
 
 #ifndef OPD2404_PROJECT_VERSION
 #define OPD2404_PROJECT_VERSION "0.6.60"
@@ -393,11 +396,17 @@ static PadChargerDetail PadReadChargerDetail(void) {
             NSNumber *thermSusp = [cc[@"ThermalSuspended"] isKindOfClass:[NSNumber class]] ? cc[@"ThermalSuspended"] : nil;
             NSNumber *usbMv = [cc[@"UsbVoltageMV"] isKindOfClass:[NSNumber class]] ? cc[@"UsbVoltageMV"] : nil;
             NSNumber *usbMa = [cc[@"UsbCurrentMA"] isKindOfClass:[NSNumber class]] ? cc[@"UsbCurrentMA"] : nil;
+            NSNumber *pumpMv = [cc[@"PumpVbusMV"] isKindOfClass:[NSNumber class]] ? cc[@"PumpVbusMV"] : nil;
+            NSNumber *pumpMa = [cc[@"PumpIbusMA"] isKindOfClass:[NSNumber class]] ? cc[@"PumpIbusMA"] : nil;
+            NSNumber *ratedW = [cc[@"AdapterRatedWatts"] isKindOfClass:[NSNumber class]] ? cc[@"AdapterRatedWatts"] : nil;
             if (mode) out.protocol = opd2404_charger_protocol_from_mode(mode.intValue);
             out.fast_charge_enabled = fastEn ? fastEn.boolValue : NO;
             out.thermal_suspended = thermSusp ? thermSusp.boolValue : NO;
-            if (usbMv) out.usb_voltage_mv = usbMv.intValue;
-            if (usbMa) out.usb_current_ma = usbMa.intValue;
+            if (pumpMv && pumpMv.intValue > 0) out.usb_voltage_mv = pumpMv.intValue;
+            else if (usbMv) out.usb_voltage_mv = usbMv.intValue;
+            if (pumpMa && pumpMa.intValue > 0) out.usb_current_ma = pumpMa.intValue;
+            else if (usbMa) out.usb_current_ma = usbMa.intValue;
+            if (ratedW && ratedW.intValue > 0) out.adapter_watts = ratedW.intValue;
             out.valid = (out.protocol != PAD_CHG_PROTO_NONE || out.usb_voltage_mv > 0 || out.thermal_suspended);
         }
         NSDictionary *ad = [dict[@"AdapterDetails"] isKindOfClass:[NSDictionary class]] ? dict[@"AdapterDetails"] : nil;
@@ -637,14 +646,21 @@ static NSImage *PadCreateMenuBarIcon(void) {
     return image;
 }
 
-@interface PadCompanionController : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@interface PadCompanionController : NSObject <NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate, CaihongStatusPopoverDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *menu;
+@property (nonatomic, strong) NSPopover *popover;
+@property (nonatomic, strong) CaihongStatusPopoverController *popoverController;
+@property (nonatomic, strong) CaihongMetricsCollector *metricsCollector;
+@property (nonatomic, strong) CaihongMenuBarRenderer *barRenderer;
 @property (nonatomic, copy) NSString *currentNextTarget;
 @property (nonatomic, strong) NSTimer *liveTimer;
 @property (nonatomic, assign) BOOL keepAwakeActive;
 @property (nonatomic, assign) IOPMAssertionID keepAwakeAssertion;
 @property (nonatomic, assign) BOOL showLiveTelemetry;
+@property (nonatomic, assign) BOOL expandDetails;
+@property (nonatomic, assign) double refreshIntervalSec;
+@property (nonatomic, assign) BOOL displayAsleep;
 @property (nonatomic, assign) PadCpuTicks lastCpuTicks;
 @property (nonatomic, assign) int lastCpuPercent;
 @property (nonatomic, assign) CFRunLoopSourceRef scrollRunLoopSource;
@@ -662,29 +678,119 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 @implementation PadCompanionController {
     PadScrollTapContext _scrollCtx;
+    CaihongTelemetrySnapshot _latestSnapshot;
+    CaihongBarDisplayPrefs _barPrefs;
+}
+
+- (void)loadBarDisplayPreferences {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    self.showLiveTelemetry = [d boolForKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
+    _barPrefs.liveBarEnabled = self.showLiveTelemetry ? true : false;
+    _barPrefs.showPower = ([d objectForKey:@OPD2404_COMPANION_PREF_BAR_POWER] == nil)
+        ? true : ([d boolForKey:@OPD2404_COMPANION_PREF_BAR_POWER] ? true : false);
+    _barPrefs.showTemp = ([d objectForKey:@OPD2404_COMPANION_PREF_BAR_TEMP] == nil)
+        ? true : ([d boolForKey:@OPD2404_COMPANION_PREF_BAR_TEMP] ? true : false);
+    _barPrefs.showCpu = ([d objectForKey:@OPD2404_COMPANION_PREF_BAR_CPU] == nil)
+        ? true : ([d boolForKey:@OPD2404_COMPANION_PREF_BAR_CPU] ? true : false);
+    _barPrefs.showMemory = ([d objectForKey:@OPD2404_COMPANION_PREF_BAR_MEM] == nil)
+        ? false : ([d boolForKey:@OPD2404_COMPANION_PREF_BAR_MEM] ? true : false);
+    _barPrefs.showNetwork = ([d objectForKey:@OPD2404_COMPANION_PREF_BAR_NET] == nil)
+        ? false : ([d boolForKey:@OPD2404_COMPANION_PREF_BAR_NET] ? true : false);
+    _barPrefs.netDualRow = [d boolForKey:@OPD2404_COMPANION_PREF_BAR_NET_DUAL] ? true : false;
+    self.expandDetails = [d boolForKey:@OPD2404_COMPANION_PREF_EXPAND_DETAILS];
+    double sec = [d doubleForKey:@OPD2404_COMPANION_PREF_REFRESH_SEC];
+    if (sec < 1.0 || sec > 10.0) sec = 2.0;
+    self.refreshIntervalSec = sec;
+}
+
+- (void)registerLifecycleObservers {
+    NSNotificationCenter *ws = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [ws addObserver:self selector:@selector(handleSystemSleep:)
+               name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [ws addObserver:self selector:@selector(handleSystemSleep:)
+               name:NSWorkspaceWillSleepNotification object:nil];
+    [ws addObserver:self selector:@selector(handleSystemSleep:)
+               name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [ws addObserver:self selector:@selector(handleSystemWake:)
+               name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [ws addObserver:self selector:@selector(handleSystemWake:)
+               name:NSWorkspaceDidWakeNotification object:nil];
+    [ws addObserver:self selector:@selector(handleSystemWake:)
+               name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(handleAppearanceChanged:)
+               name:@"AppleInterfaceThemeChangedNotification"
+             object:nil];
+}
+
+- (void)handleSystemSleep:(NSNotification *)note {
+    (void)note;
+    self.displayAsleep = YES;
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    }
+    [self updateLiveTimer];
+}
+
+- (void)handleSystemWake:(NSNotification *)note {
+    (void)note;
+    self.displayAsleep = NO;
+    [self.barRenderer invalidateCache];
+    [self updateLiveTimer];
+    [self refreshStatusBarTitle];
+}
+
+- (void)handleAppearanceChanged:(NSNotification *)note {
+    (void)note;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [weakSelf.barRenderer invalidateCache];
+        [weakSelf refreshStatusBarTitle];
+        if (weakSelf.popover.isShown) {
+            [weakSelf pushSnapshotToPopover];
+        }
+    });
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     PadLoadDynamicSymbols();
     memset(&_scrollCtx, 0, sizeof(_scrollCtx));
+    memset(&_latestSnapshot, 0, sizeof(_latestSnapshot));
     self.lastCpuPercent = -1;
     self.lastCpuTicks = PadReadCpuTicks();
 
+    self.metricsCollector = [[CaihongMetricsCollector alloc] init];
+    self.barRenderer = [[CaihongMenuBarRenderer alloc] init];
+
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.statusItem.button.image = PadCreateMenuBarIcon();
-    self.statusItem.button.imagePosition = NSImageLeft;
-    self.statusItem.button.toolTip = PadL(@"一加平板 Pro 控制与切换", @"OnePlus Pad Pro Control & Boot Switch");
+    NSStatusBarButton *btn = self.statusItem.button;
+    btn.image = PadCreateMenuBarIcon();
+    btn.imagePosition = NSImageOnly;
+    btn.toolTip = PadL(@"一加平板 Pro 控制面板（左键面板 / 右键菜单）",
+                       @"OnePlus Pad Pro Control Panel (Left: Panel / Right: Menu)");
+    btn.target = self;
+    btn.action = @selector(handleStatusBarClick:);
+    [btn sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
 
     self.menu = [[NSMenu alloc] initWithTitle:@""];
     self.menu.delegate = self;
-    self.statusItem.menu = self.menu;
+
+    self.popoverController = [[CaihongStatusPopoverController alloc] init];
+    self.popoverController.delegate = self;
+    self.popover = [[NSPopover alloc] init];
+    self.popover.contentViewController = self.popoverController;
+    self.popover.behavior = NSPopoverBehaviorTransient;
+    self.popover.animates = YES;
+    self.popover.delegate = self;
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     if ([defaults boolForKey:@OPD2404_COMPANION_PREF_KEEP_AWAKE]) {
         [self setKeepAwakeEnabled:YES persist:NO];
     }
-    self.showLiveTelemetry = [defaults boolForKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
+    [self loadBarDisplayPreferences];
     self.allowPrereleaseUpdates = [defaults boolForKey:@OPD2404_COMPANION_PREF_BETA_CHANNEL];
     _scrollCtx.reverseMouse = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
     _scrollCtx.reverseTrackpad = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
@@ -693,6 +799,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         _scrollCtx.reverseTrackpad = NO;
     }
 
+    [self registerLifecycleObservers];
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
     [self rebuildMenu];
@@ -706,6 +813,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [self.liveTimer invalidate];
     self.liveTimer = nil;
     [self.otaPollTimer invalidate];
@@ -818,15 +927,26 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)updateLiveTimer {
     [self.liveTimer invalidate];
     self.liveTimer = nil;
-    if (self.showLiveTelemetry) {
-        __weak typeof(self) weakSelf = self;
-        self.liveTimer = [NSTimer scheduledTimerWithTimeInterval:3.0
-                                                         repeats:YES
-                                                           block:^(NSTimer * _Nonnull timer) {
-            (void)timer;
-            [weakSelf refreshStatusBarTitle];
-        }];
+    if (self.displayAsleep) {
+        return;
     }
+    BOOL popoverOpen = self.popover.isShown;
+    if (!popoverOpen && !self.showLiveTelemetry) {
+        return;
+    }
+    /* 面板打开时 1.0s 高频刷新，关闭时降频至后台设定间隔省电 */
+    NSTimeInterval interval = popoverOpen ? 1.0 : fmax(1.0, self.refreshIntervalSec);
+    __weak typeof(self) weakSelf = self;
+    self.liveTimer = [NSTimer scheduledTimerWithTimeInterval:interval
+                                                     repeats:YES
+                                                       block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        if (weakSelf.popover.isShown) {
+            [weakSelf refreshPopoverAndBar];
+        } else {
+            [weakSelf refreshStatusBarTitle];
+        }
+    }];
 }
 
 - (void)sampleCpu {
@@ -840,24 +960,145 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
 }
 
+- (void)renderStatusBarWidgetFromSnapshot:(const CaihongTelemetrySnapshot *)snap {
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn) return;
+    CGFloat scale = btn.window.backingScaleFactor > 0.0
+        ? btn.window.backingScaleFactor
+        : ([NSScreen mainScreen].backingScaleFactor > 0.0 ? [NSScreen mainScreen].backingScaleFactor : 2.0);
+    BOOL hasUpdate = (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE && self.lastCheckedTag.length > 0);
+    CGFloat widthPt = 0.0;
+    BOOL needsResize = NO;
+    NSImage *img = [self.barRenderer renderIfNeededForSnapshot:snap
+                                                         prefs:_barPrefs
+                                                     hasUpdate:hasUpdate
+                                                    appearance:btn.effectiveAppearance
+                                                         scale:scale
+                                                      outWidth:&widthPt
+                                                   needsResize:&needsResize];
+    if (img) {
+        btn.title = @"";
+        btn.imagePosition = NSImageOnly;
+        btn.image = img;
+        if (needsResize && widthPt > 0.0) {
+            self.statusItem.length = widthPt;
+        }
+    }
+}
+
 - (void)refreshStatusBarTitle {
-    if (!self.showLiveTelemetry) {
-        self.statusItem.button.title = @"";
+    _barPrefs.liveBarEnabled = self.showLiveTelemetry ? true : false;
+    if (self.showLiveTelemetry) {
+        [self.metricsCollector sampleBarMetricsInto:&_latestSnapshot prefs:_barPrefs];
+        if (_latestSnapshot.cpuTotalPct >= 0) {
+            self.lastCpuPercent = _latestSnapshot.cpuTotalPct;
+        }
+    }
+    [self renderStatusBarWidgetFromSnapshot:&_latestSnapshot];
+}
+
+- (CaihongPanelControlState)currentPanelControlState {
+    CaihongPanelControlState ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.keepAwake = self.keepAwakeActive;
+    ctrl.autoRotateUnlocked = !PadAutoRotateIsLocked();
+    ctrl.oskFocusMode = PadOskFocusModeEnabled();
+    ctrl.reverseMouse = _scrollCtx.reverseMouse;
+    ctrl.reverseTrackpad = _scrollCtx.reverseTrackpad;
+    ctrl.allowPrerelease = self.allowPrereleaseUpdates;
+    ctrl.checkingUpdate = self.checkingUpdate;
+    ctrl.updatingOnline = self.updatingOnline;
+    ctrl.otaPercent = self.otaPercent;
+    ctrl.updateState = self.lastUpdateState;
+    ctrl.expandDetails = self.expandDetails;
+    ctrl.refreshIntervalSec = self.refreshIntervalSec;
+    ctrl.barPrefs = _barPrefs;
+    return ctrl;
+}
+
+- (void)pushSnapshotToPopover {
+    if (!self.popoverController) return;
+    NSString *ver = PadCurrentProjectVersion();
+    NSString *stageText = self.updatingOnline
+        ? PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent)
+        : @"";
+    BOOL pendingBoot = (self.currentNextTarget.length > 0 && ![self.currentNextTarget isEqualToString:@"none"]);
+    [self.popoverController updateWithSnapshot:&_latestSnapshot
+                                  controlState:[self currentPanelControlState]
+                                currentVersion:ver
+                                    checkedTag:self.lastCheckedTag
+                                      otaStage:stageText
+                                 nextBootLabel:[self displayNameForTarget:self.currentNextTarget]
+                             hasPendingBootReq:pendingBoot];
+    NSScreen *scr = self.statusItem.button.window.screen ?: [NSScreen mainScreen];
+    CGFloat h = [self.popoverController preferredPopoverHeightForScreen:scr];
+    self.popover.contentSize = NSMakeSize(kCaihongPopoverWidth, h);
+}
+
+- (void)refreshPopoverAndBar {
+    [self refreshBootStatus];
+    [self.metricsCollector sampleFullPanelInto:&_latestSnapshot includeExpanded:self.expandDetails];
+    if (_latestSnapshot.cpuTotalPct >= 0) {
+        self.lastCpuPercent = _latestSnapshot.cpuTotalPct;
+    }
+    [self renderStatusBarWidgetFromSnapshot:&_latestSnapshot];
+    [self pushSnapshotToPopover];
+}
+
+- (void)showClassicMenuAtView:(NSView *)anchorView {
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    }
+    [self rebuildMenu];
+    NSView *targetView = anchorView ?: self.statusItem.button;
+    if (!targetView) return;
+    NSPoint loc = NSMakePoint(0.0, targetView.bounds.size.height + 4.0);
+    [self.menu popUpMenuPositioningItem:nil atLocation:loc inView:targetView];
+}
+
+- (void)openPopoverInCustomizeMode:(BOOL)customize {
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn) return;
+    [self.popoverController setCustomizeMode:customize];
+    [self refreshPopoverAndBar];
+    if (!self.popover.isShown) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+    }
+    [self updateLiveTimer];
+}
+
+- (void)handleStatusBarClick:(id)sender {
+    (void)sender;
+    NSEvent *ev = [NSApp currentEvent];
+    BOOL isRightClick = (ev.type == NSEventTypeRightMouseDown ||
+                         ev.type == NSEventTypeRightMouseUp ||
+                         (ev.modifierFlags & NSEventModifierFlagControl) != 0);
+    if (isRightClick) {
+        [self showClassicMenuAtView:self.statusItem.button];
         return;
     }
-    [self sampleCpu];
-    PadBatteryMetrics bat = PadReadBatteryMetrics();
-    PadBatteryDerived d = opd2404_derive_battery(&bat);
-    NSMutableArray<NSString *> *segs = [NSMutableArray array];
-    if (d.power_deci_w > 0) {
-        [segs addObject:[NSString stringWithFormat:@"%@%.1fW", bat.is_charging ? @"+" : @"-", d.power_deci_w / 10.0]];
-    } else if (bat.percent >= 0) {
-        [segs addObject:[NSString stringWithFormat:@"%d%%", bat.percent]];
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    } else {
+        [self openPopoverInCustomizeMode:NO];
     }
-    if (self.lastCpuPercent >= 0) {
-        [segs addObject:[NSString stringWithFormat:@"%d%%", self.lastCpuPercent]];
-    }
-    self.statusItem.button.title = segs.count > 0 ? [@" " stringByAppendingString:[segs componentsJoinedByString:@" · "]] : @"";
+}
+
+- (void)popoverDidClose:(NSNotification *)notification {
+    (void)notification;
+    [self.popoverController setCustomizeMode:NO];
+    [self updateLiveTimer];
+}
+
+- (void)actionOpenPopover:(id)sender {
+    (void)sender;
+    [self openPopoverInCustomizeMode:NO];
+}
+
+- (void)actionOpenCustomize:(id)sender {
+    (void)sender;
+    [self openPopoverInCustomizeMode:YES];
 }
 
 - (NSString *)displayNameForTarget:(NSString *)target {
@@ -899,7 +1140,25 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self refreshBootStatus];
     [self sampleCpu];
     [self refreshStatusBarTitle];
+    if (self.popover.isShown) {
+        [self.metricsCollector sampleFullPanelInto:&_latestSnapshot includeExpanded:self.expandDetails];
+        [self pushSnapshotToPopover];
+    }
     [self.menu removeAllItems];
+
+    /* 零、快捷打开 Bento 面板与自定义设置 */
+    NSMenuItem *openPanelItem = [[NSMenuItem alloc] initWithTitle:PadL(@"打开 Bento 控制面板…", @"Open Bento Control Panel…")
+                                                           action:@selector(actionOpenPopover:)
+                                                    keyEquivalent:@""];
+    openPanelItem.target = self;
+    [self.menu addItem:openPanelItem];
+
+    NSMenuItem *custItem = [[NSMenuItem alloc] initWithTitle:PadL(@"自定义状态栏微件…", @"Customize Menu Bar…")
+                                                      action:@selector(actionOpenCustomize:)
+                                               keyEquivalent:@""];
+    custItem.target = self;
+    [self.menu addItem:custItem];
+    [self.menu addItem:[NSMenuItem separatorItem]];
 
     /* 一、设备与实时硬件遥测概览 */
     NSString *ver = PadCurrentProjectVersion();
@@ -1380,11 +1639,43 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)actionToggleLiveTelemetry:(id)sender {
     (void)sender;
     self.showLiveTelemetry = !self.showLiveTelemetry;
+    _barPrefs.liveBarEnabled = self.showLiveTelemetry ? true : false;
     [[NSUserDefaults standardUserDefaults] setBool:self.showLiveTelemetry
                                             forKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
+    [self.barRenderer invalidateCache];
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
     [self rebuildMenu];
+}
+
+- (void)actionSetPanelMinHz:(int)hz {
+    if (!opd2404_panel_min_hz_is_valid_preset(hz)) return;
+    [self writeKernelIntSysctl:OPD2404_SYSCTL_PANEL_AUTO_MIN
+                         value:hz
+                  featureLabel:PadL(@"屏幕刷新率档位", @"Display Refresh Limit")];
+}
+
+- (void)actionShutdownPad:(id)sender {
+    (void)sender;
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = PadL(@"确定要立即关闭一加平板 Pro 吗？", @"Shut Down OnePlus Pad Pro?");
+    alert.informativeText = PadL(@"请先保存当前工作，系统将安全关闭所有应用并断电关机。",
+                                 @"Save open documents first. macOS will close apps and power off.");
+    [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
+    [alert addButtonWithTitle:PadL(@"立即关机", @"Shut Down")];
+    if ([alert runModal] != NSAlertSecondButtonReturn) {
+        return;
+    }
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+    task.arguments = @[@"-e", @"tell application \"System Events\" to shut down"];
+    NSError *err = nil;
+    if (![task launchAndReturnError:&err]) {
+        NSString *bootErr = nil;
+        PadBootdRequest(@"shutdown", &bootErr);
+    }
 }
 
 - (void)confirmAndRestartTo:(NSString *)target title:(NSString *)title {
@@ -2256,6 +2547,73 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [fail runModal];
     }
     [self rebuildMenu];
+}
+
+#pragma mark - CaihongStatusPopoverDelegate
+
+- (void)popoverRequestRefreshNow { [self refreshPopoverAndBar]; }
+- (void)popoverRequestShowClassicMenuFromView:(NSView *)anchorView { [self showClassicMenuAtView:anchorView]; }
+- (void)popoverToggleKeepAwake { [self actionToggleKeepAwake:nil]; }
+- (void)popoverToggleAutoRotate { [self actionToggleAutoRotate:nil]; }
+- (void)popoverToggleOsk { [self actionToggleOsk:nil]; }
+- (void)popoverToggleOskFocusMode { [self actionToggleOskFocusMode:nil]; }
+- (void)popoverToggleMacKeys { [self actionToggleMacKeys:nil]; }
+- (void)popoverToggleReverseMouse { [self actionToggleReverseMouse:nil]; }
+- (void)popoverToggleReverseTrackpad { [self actionToggleReverseTrackpad:nil]; }
+- (void)popoverSetTorchPercent:(int)percent { [self applyTorchPercent:percent]; }
+- (void)popoverSetPanelAutoMinHz:(int)hz { [self actionSetPanelMinHz:hz]; }
+- (void)popoverToggleBetaChannel { [self actionToggleBetaChannel:nil]; }
+- (void)popoverCheckUpdatesNow { [self actionCheckUpdates:nil]; }
+- (void)popoverOnlineUpgradeNow { [self actionOnlineUpgradeNow:nil]; }
+- (void)popoverExportDiagnostics { [self actionExportDiagnostics:nil]; }
+- (void)popoverClearNextBootTarget { [self actionClearNext:nil]; }
+- (void)popoverRequestShutdown { [self actionShutdownPad:nil]; }
+
+- (void)popoverSetNightShiftKelvin:(int)kelvin {
+    if (!opd2404_night_shift_is_valid_preset(kelvin)) return;
+    [self writeKernelIntSysctl:OPD2404_SYSCTL_NIGHT_SHIFT_K
+                         value:kelvin
+                  featureLabel:PadL(@"夜览护眼", @"Night Shift")];
+}
+
+- (void)popoverSetChargeLimitPercent:(int)percent {
+    if (!opd2404_charge_limit_is_valid_preset(percent)) return;
+    [self writeKernelIntSysctl:OPD2404_SYSCTL_CHARGE_LIMIT_PCT
+                         value:percent
+                  featureLabel:PadL(@"电池养护上限", @"Battery Charge Limit")];
+}
+
+- (void)popoverRestartToTarget:(NSString *)target {
+    if ([target isEqualToString:@"android"]) [self actionRestartAndroid:nil];
+    else if ([target isEqualToString:@"menu"]) [self actionRestartMenu:nil];
+    else if ([target isEqualToString:@"fastboot"]) [self actionRestartFastboot:nil];
+}
+
+- (void)popoverSetExpandDetails:(BOOL)expanded {
+    self.expandDetails = expanded;
+    [[NSUserDefaults standardUserDefaults] setBool:expanded forKey:@OPD2404_COMPANION_PREF_EXPAND_DETAILS];
+    [self refreshPopoverAndBar];
+}
+
+- (void)popoverUpdateBarPrefs:(CaihongBarDisplayPrefs)prefs refreshSec:(double)refreshSec {
+    _barPrefs = prefs;
+    self.showLiveTelemetry = prefs.liveBarEnabled ? YES : NO;
+    if (refreshSec < 1.0 || refreshSec > 10.0) refreshSec = 2.0;
+    self.refreshIntervalSec = refreshSec;
+
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:self.showLiveTelemetry forKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
+    [d setBool:prefs.showPower ? YES : NO forKey:@OPD2404_COMPANION_PREF_BAR_POWER];
+    [d setBool:prefs.showTemp ? YES : NO forKey:@OPD2404_COMPANION_PREF_BAR_TEMP];
+    [d setBool:prefs.showCpu ? YES : NO forKey:@OPD2404_COMPANION_PREF_BAR_CPU];
+    [d setBool:prefs.showMemory ? YES : NO forKey:@OPD2404_COMPANION_PREF_BAR_MEM];
+    [d setBool:prefs.showNetwork ? YES : NO forKey:@OPD2404_COMPANION_PREF_BAR_NET];
+    [d setBool:prefs.netDualRow ? YES : NO forKey:@OPD2404_COMPANION_PREF_BAR_NET_DUAL];
+    [d setDouble:refreshSec forKey:@OPD2404_COMPANION_PREF_REFRESH_SEC];
+
+    [self.barRenderer invalidateCache];
+    [self updateLiveTimer];
+    [self refreshPopoverAndBar];
 }
 
 @end
