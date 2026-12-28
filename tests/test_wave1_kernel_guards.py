@@ -79,7 +79,9 @@ class Wave1KernelGuardsTests(unittest.TestCase):
         self.assertIn("if (!a || !outDataSize || (inDataSize > 0 && !outData)) return kAudioHardwareBadPropertySizeError;", hal)
         self.assertIn("if (!sampleTime || !hostTime || !seed) return kAudioHardwareBadObjectError;", hal)
         self.assertIn("if (!will || !inPlace) return kAudioHardwareBadObjectError;", hal)
-        self.assertIn("if (!gControl || !info || !main) return 0;", hal)
+        self.assertIn("if (!info || !main) return 0;", hal)
+        self.assertIn("if (!gControl || offset == UINT64_MAX ||", hal)
+        self.assertIn("memset(main, 0, (size_t)frames * inChannels() * sizeof(Float32));", hal)
         self.assertIn("if (!out) return E_POINTER;", hal)
 
     def test_3_keystore_privilege_kdf_lock_backoff_and_stack_wipes(self):

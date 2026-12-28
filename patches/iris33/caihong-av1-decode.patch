@@ -64,11 +64,14 @@ diff -ruN a/kernel/IrisMedia.cpp b/kernel/IrisMedia.cpp
 diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 --- a/kernel/VtHost.cpp	2026-12-11 10:48:22.126157557 +0900
 +++ b/kernel/VtHost.cpp	2026-12-11 10:49:48.310766939 +0900
-@@ -703,6 +703,28 @@
+@@ -0,0 +1,1 @@
++#include "PadIrisAccessUnit.h"
+@@ -703,6 +704,29 @@
          }
          return true;
      }
 +    if (d.codec == cc("av01")) {
++        s->parameterSetsSize = 0;
 +        s->nalLength = 0;
 +        if (find(d.extensions, d.extensionsSize, cc("av1C"), ext) && ext.size >= 4) {
 +            s->tenBit = ((ext.body[2] >> 6) & 1u) != 0;
@@ -93,53 +96,15 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      return false;
  }
  
-@@ -1644,6 +1666,45 @@
+@@ -1644,6 +1668,7 @@
  
  bool hevcSession(const Session *s) { return s->codec == cc("hvc1") || s->codec == cc("hev1"); }
  bool vp9Session(const Session *s) { return s->codec == cc("vp09"); }
 +bool av1Session(const Session *s) { return s->codec == cc("av01"); }
-+
-+// Scan AV1 low-overhead bitstream OBUs (obu_has_size_field=1) to detect Sequence Header, Temporal Delimiter, and keyframe.
-+void av1ScanObus(const uint8_t *p, const uint8_t *end, bool &hasSeqHdr, bool &hasTd, bool &isKey) {
-+    hasSeqHdr = false;
-+    hasTd = false;
-+    isKey = false;
-+    while (p < end) {
-+        const uint8_t hdr = *p++;
-+        if (hdr & 0x80u) break;
-+        const uint8_t obuType = (hdr >> 3) & 0x0fu;
-+        const bool hasExt = (hdr & 0x04u) != 0;
-+        const bool hasSize = (hdr & 0x02u) != 0;
-+        if (hasExt) {
-+            if (p >= end) break;
-+            ++p;
-+        }
-+        uint64_t obuSize = uint64_t(end - p);
-+        if (hasSize) {
-+            obuSize = 0;
-+            bool ok = false;
-+            for (unsigned shift = 0; shift < 56 && p < end; shift += 7) {
-+                const uint8_t b = *p++;
-+                obuSize |= uint64_t(b & 0x7fu) << shift;
-+                if (!(b & 0x80u)) { ok = true; break; }
-+            }
-+            if (!ok || obuSize > uint64_t(end - p)) break;
-+        }
-+        if (obuType == 1u) {
-+            hasSeqHdr = true;
-+        } else if (obuType == 2u) {
-+            hasTd = true;
-+        } else if ((obuType == 3u || obuType == 6u) && obuSize >= 1) {
-+            const uint8_t b0 = p[0];
-+            if ((b0 & 0x80u) == 0 && ((b0 >> 5) & 3u) == 0) isKey = true;
-+        }
-+        p += obuSize;
-+    }
-+}
  
  // The avcC or hvcC of the session's parameter sets.
  uint32_t configurationRecord(const Session *s, uint8_t *out, uint32_t capacity) {
-@@ -2454,22 +2515,34 @@
+@@ -2454,22 +2479,34 @@
      return offered != 0;
  }
  
@@ -178,7 +143,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
                  const int type = p->string(codecs[i][0]);
                  const int keys[5] = {p->string("VTCodecType"), p->string("CMClassImplementationName"), p->string("IsPreferredInternalPlugin"),
                                       p->string("VTRating"), p->string("CMClassImplementationID")};
-@@ -2606,6 +2679,17 @@
+@@ -2606,6 +2643,17 @@
          }
          return true;
      }
@@ -196,33 +161,27 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      return false;
  }
  
-@@ -2631,13 +2715,20 @@
+@@ -2631,13 +2679,14 @@
  void replayInputs(Session *s) {
      for (unsigned i = 0; i < s->replayCount; ++i) {
          const Session::Saved &saved = s->replay[i];
 -        const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
 -        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(prefix + saved.size));
-+        const bool av1 = av1Session(s);
-+        bool hasSeqHdr = false, hasTd = false, isKey = false;
-+        if (av1) av1ScanObus(saved.bytes, saved.bytes + saved.size, hasSeqHdr, hasTd, isKey);
-+        const uint32_t td = (av1 && !hasTd) ? 2u : 0u;
-+        const uint32_t prefix = (!s->parametersSent && (!av1 || !hasSeqHdr)) ? s->parameterSetsSize : 0u;
-+        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(td + prefix + saved.size));
++        pad_iris::AccessUnit unit;
++        if (!unit.plan(saved.bytes, saved.size, s->parametersSent ? 0 : s->parameterSetsSize,
++                       OutputBytes, av1Session(s), vp9Session(s), hevcSession(s), s->nalLength, true)) return;
++        uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(unit.bytes));
          if (!bytes) return;
 -        memcpy(bytes, s->parameterSets, prefix);
 -        memcpy(bytes + prefix, saved.bytes, saved.size);
-+        uint32_t at = 0;
-+        if (td) { bytes[at++] = 0x12; bytes[at++] = 0x00; }
-+        if (prefix) { memcpy(bytes + at, s->parameterSets, prefix); at += prefix; }
-+        memcpy(bytes + at, saved.bytes, saved.size);
-+        at += saved.size;
++        if (!unit.write(bytes, saved.bytes, saved.size, s->parameterSets)) { IOFree(bytes, unit.bytes); return; }
          s->parametersSent = true;
 -        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, prefix + saved.size, prefix + saved.size, saved.ptsUs, saved.tid};
-+        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, at, at, saved.ptsUs, saved.tid};
++        s->inputs[s->inputHead++ % MaxInputs] = {saved.frame, bytes, unit.bytes, unit.bytes, saved.ptsUs, saved.tid};
      }
  }
  
-@@ -2732,9 +2823,10 @@
+@@ -2732,9 +2781,10 @@
      Param fds;
      ImageDescription d;
      if (!param(m, n, cc(",fds"), fds) || !imageDescription(fds.value, fds.size, d)) return -12902;
@@ -234,7 +193,7 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      if (!decodableFormat(d)) return -12910;   // kVTVideoDecoderUnsupportedDataFormatErr
      if (!parameterSets(s, d)) {
          trace("vt configuration refused: codec %08x extensions %u copied %u capacity %u",
-@@ -2760,7 +2852,8 @@
+@@ -2760,7 +2810,8 @@
      auto refuse = [s](int error) { closeDevice(s); return error; };
      registerSession(s);
      s->fast = true;
@@ -244,61 +203,40 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
      if (!decodableSize(s, v4l2Fourcc)) { teardown(s); return -12910; }
      uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
      r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
-@@ -2838,6 +2931,11 @@
+@@ -2838,6 +2889,11 @@
          const uint8_t frameType = (b >> (2 - shift)) & 1u;
          return frameType == 0;
      }
 +    if (av1Session(s)) {
-+        bool hasSeqHdr = false, hasTd = false, isKey = false;
-+        av1ScanObus(p, end, hasSeqHdr, hasTd, isKey);
-+        return isKey;
++        pad_iris::Av1Sample info;
++        return pad_iris::scanAv1(p, uint32_t(end - p), info) && info.key;
 +    }
++    if (!s->nalLength || s->nalLength > 4) return false;
      while (uint32_t(end - p) > s->nalLength) {
          uint32_t length = 0;
          for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-@@ -2929,36 +3027,57 @@
-         s->resync = false;
+@@ -2930,36 +2986,19 @@
      }
      if (!s->outputStreaming) return -12902;
 -    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
-+    const uint32_t capacity = sdat.size + (s->nalLength > 0 && s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
-     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
-     if (!bytes) return -12904;
-     uint32_t at = 0;
-     const uint8_t start[4] = {0, 0, 0, 1};
+-    uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
+-    if (!bytes) return -12904;
+-    uint32_t at = 0;
+-    const uint8_t start[4] = {0, 0, 0, 1};
 -    if (!s->parametersSent) {
 -        memcpy(bytes, s->parameterSets, s->parameterSetsSize);
 -        at = s->parameterSetsSize;
 -        s->parametersSent = true;
 -    }
 -    const uint32_t prefix = at;
-+    uint32_t prefix = 0;
-     const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
-     // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
-     uint8_t tid = 0;
+-    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
+-    // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
+-    uint8_t tid = 0;
 -    if (vp9Session(s)) {
 -        if (sdat.size > capacity) { IOFree(bytes, capacity); return -12902; }
 -        memcpy(bytes, sdat.body, sdat.size);
 -        at = sdat.size;
-+    if (av1Session(s)) {
-+        bool hasSeqHdr = false, hasTd = false, isKey = false;
-+        av1ScanObus(p, end, hasSeqHdr, hasTd, isKey);
-+        if (!hasTd) {
-+            bytes[at++] = 0x12;   // OBU_TEMPORAL_DELIMITER (type=2, has_size_field=1)
-+            bytes[at++] = 0x00;   // obu_size=0
-+        }
-+        if (!s->parametersSent) {
-+            if (!hasSeqHdr && s->parameterSetsSize && at + s->parameterSetsSize <= capacity) {
-+                memcpy(bytes + at, s->parameterSets, s->parameterSetsSize);
-+                at += s->parameterSetsSize;
-+            }
-+            s->parametersSent = true;
-+        }
-+        prefix = at;
-+        if (at + sdat.size > capacity) { IOFree(bytes, capacity); return -12902; }
-+        memcpy(bytes + at, sdat.body, sdat.size);
-+        at += sdat.size;
-     } else {
+-    } else {
 -        bool vcl = !hevcSession(s);
 -        while (uint32_t(end - p) > s->nalLength) {
 -            uint32_t length = 0;
@@ -310,32 +248,25 @@ diff -ruN a/kernel/VtHost.cpp b/kernel/VtHost.cpp
 -            memcpy(bytes + at + 4, p, length);
 -            at += 4 + length;
 -            p += length;
-+        if (!s->parametersSent) {
-+            memcpy(bytes, s->parameterSets, s->parameterSetsSize);
-+            at = s->parameterSetsSize;
-+            s->parametersSent = true;
-+        }
-+        prefix = at;
-+        if (vp9Session(s)) {
-+            if (at + sdat.size > capacity) { IOFree(bytes, capacity); return -12902; }
-+            memcpy(bytes + at, sdat.body, sdat.size);
-+            at += sdat.size;
-+        } else {
-+            bool vcl = !hevcSession(s);
-+            while (uint32_t(end - p) > s->nalLength) {
-+                uint32_t length = 0;
-+                for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-+                p += s->nalLength;
-+                if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
-+                if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
-+                memcpy(bytes + at, start, 4);
-+                memcpy(bytes + at + 4, p, length);
-+                at += 4 + length;
-+                p += length;
-+            }
-         }
-     }
+-        }
+-    }
++    pad_iris::AccessUnit unit;
++    if (!unit.plan(sdat.body, sdat.size, s->parametersSent ? 0 : s->parameterSetsSize,
++                   OutputBytes, av1Session(s), vp9Session(s), hevcSession(s), s->nalLength)) {
++        failed(7, int32_t(sdat.size));
++        return -12909; // kVTVideoDecoderBadDataErr
++    }
++    const uint32_t capacity = unit.bytes, at = unit.bytes, prefix = unit.prefix;
++    uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
++    if (!bytes) return -12904;
++    if (!unit.write(bytes, sdat.body, sdat.size, s->parameterSets)) {
++        IOFree(bytes, capacity);
++        return -12909;
++    }
++    const uint8_t tid = unit.tid;
++    s->parametersSent = true;
      IOLockLock(s->lock);
+     const int64_t ptsUs = presentationUs(sbuf);
 diff -ruN a/src/IrisBuffers.c b/src/IrisBuffers.c
 --- a/src/IrisBuffers.c	2026-12-11 10:48:22.124495368 +0900
 +++ b/src/IrisBuffers.c	2026-12-11 10:48:51.623461767 +0900

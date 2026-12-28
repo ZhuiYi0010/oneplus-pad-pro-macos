@@ -84,9 +84,11 @@ def _stage_kernel(dest, kernel, startup_json, unixnu_root):
 
 
 def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_service=None,
-                    powerd=None, torch=None, rotated=None):
+                    powerd=None, torch=None, rotated=None, audio_hal=None, video_service=None):
     addon = Path(addon)
     prebuilt.audit_prebuilt_tree(addon, kind="userland")
+    replaced = tuple(spec.BUNDLE_REL + "/" for spec, source in
+                     ((stage.audio, audio_hal), (stage.video, video_service)) if source)
     for source in addon.rglob("*"):
         name = source.relative_to(addon).as_posix()
         _audit_name(name)
@@ -94,8 +96,10 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             raise ComplianceError(f"NGPUADD2 插件路径过长 {name}")
         if source.is_symlink() or source.is_junction():
             raise ComplianceError(f"插件含链接 {name}")
-        # 复用旧插件时，登录项和可执行文件均以本次校验的组件为准。
-        if stage.is_legacy_companion_path(name) or name in (build_pad_companion.PLIST, build_pad_companion.BINARY):
+        # 复用旧插件时，登录项、可执行文件与显式传入的媒体插件均以本次校验的组件为准。
+        if (stage.is_legacy_companion_path(name)
+                or name in (build_pad_companion.PLIST, build_pad_companion.BINARY)
+                or name.startswith(replaced)):
             continue
         if source.is_file():
             _copy(source, dest / "addon" / name)
@@ -116,6 +120,14 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
     supplicant_hash = prebuilt.supplicant_cdhash(dest / "addon")
     if supplicant_hash not in {h.lower() for h in hashes}:
         hashes.append(supplicant_hash)
+    media = {}
+    stage.stage_media_into_addon(media, hashes, audio_hal, video_service)
+    for name, (mode, data) in media.items():
+        _audit_name(name)
+        target = dest / "addon" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(mode)
     for label, package, validate in (
             ("boot-switch", boot_switch, stage.stage_boot_switch_into_addon),
             ("pad-companion", companion, stage.stage_companion_into_addon),
@@ -147,7 +159,8 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
             target.chmod(mode)
         validate({}, [], folder, required=True)
     (dest / "cdhashes.json").write_text(json.dumps(hashes) + "\n", encoding="utf-8")
-    prebuilt.require_board_userland(dest)
+    prebuilt.require_board_userland(dest, require_audio_hal=bool(audio_hal),
+                                    require_video_service=bool(video_service))
 
 
 REQUIRED_USERLAND_PACKAGES = (
@@ -225,11 +238,13 @@ def _extract_macho_cdhash(path: Path) -> str:
     raise ComplianceError(f"发布用户态归档中的 {path.name} 缺少 CodeDirectory")
 
 
-def _audit_userland_archive(archive_path, *, require_all_packages=False):
+def _audit_userland_archive(archive_path, *, require_all_packages=False,
+                            require_audio_hal=False, require_video_service=False):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
-        prebuilt.require_board_userland(dest)
+        prebuilt.require_board_userland(dest, require_audio_hal=require_audio_hal,
+                                        require_video_service=require_video_service)
         cdhashes_path = dest / "cdhashes.json"
         if not cdhashes_path.is_file():
             raise ComplianceError("发布用户态归档缺少 cdhashes.json")
@@ -274,7 +289,7 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False):
                 raise ComplianceError(f"发布用户态可选组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
 
 
-def verify_release(directory):
+def verify_release(directory, *, require_audio_hal=False, require_video_service=False):
     directory = Path(directory)
     allowed = {prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME, prebuilt.INSTALLER_NAME,
                *prebuilt.ARCHIVE_NAMES.values()}
@@ -297,6 +312,7 @@ def verify_release(directory):
     _audit_userland_archive(
         directory / manifest["archives"]["userland"]["filename"],
         require_all_packages=True,
+        require_audio_hal=require_audio_hal, require_video_service=require_video_service,
     )
     if has_installer:
         _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])
@@ -322,7 +338,7 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
                   userland_addon, cdhashes, stage0=None, build_stage0=False, cross_prefix="aarch64-linux-gnu-",
                   unixnu_root=None, boot_switch=None, companion=None, osk=None, wifi_service=None,
                   powerd=None, torch=None, rotated=None, host_tools=None, installer_img=None, version=None,
-                  output=None, publish=False):
+                  output=None, publish=False, audio_hal=None, video_service=None):
     """返回已通过目录审计的 prebuilt-manifest；默认输出到 out/release/v<版本>。"""
     version = prebuilt._version(version)
     output = Path(output) if output else ROOT / "out/release" / ("v" + version)
@@ -344,7 +360,13 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
         _stage_boot(stages["boot"], stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies)
         _stage_kernel(stages["kernel"], kernel, startup_json, unixnu_root)
         _stage_userland(stages["userland"], userland_addon, cdhashes, boot_switch, companion, osk, wifi_service,
-                        powerd=powerd, torch=torch, rotated=rotated)
+                        powerd=powerd, torch=torch, rotated=rotated, audio_hal=audio_hal,
+                        video_service=video_service)
+        addon = stages["userland"] / "addon"
+        has_audio = (addon / stage.audio.BUNDLE_REL).is_dir()
+        has_video = (addon / stage.video.BUNDLE_REL).is_dir()
+        if has_video:
+            stage.video.require_iris_host(stages["kernel"] / Path(kernel).name)
         if host_tools:
             dest = stages["host_tools"] = work / "host_tools"
             for tool in Path(host_tools).iterdir():
@@ -358,7 +380,7 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
             if kind != "kernel":
                 prebuilt.audit_prebuilt_tree(folder, kind="kernel")
         prebuilt.pack_release(stages, output, version=version, installer_img=installer_img)
-    manifest = verify_release(output)
+    manifest = verify_release(output, require_audio_hal=has_audio, require_video_service=has_video)
     if publish:
         _publish(output, version, manifest)
     return manifest
@@ -376,7 +398,7 @@ def main(argv=None):
     required = ("uefi", "adt", "identity-offsets", "unixnu-toml", "root-policies", "kernel",
                 "startup-json", "userland-addon", "cdhashes")
     for name in (*required, "output", "unixnu-root", "boot-switch", "companion", "osk", "wifi-service",
-                 "powerd", "torch", "rotated", "host-tools", "installer-img"):
+                 "powerd", "torch", "rotated", "audio-hal", "video-service", "host-tools", "installer-img"):
         parser.add_argument("--" + name, type=Path)
     options = vars(parser.parse_args(argv))
     directory = options.pop("verify_only")

@@ -68,6 +68,7 @@ constexpr uint32_t kHphBytes = kPeriodFrames * kOutChannels * 2u;         // 192
 constexpr uint32_t kBufferBytes = kHphOffset + kHphSlots * kHphSlotStride; // 320 KiB total
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES;
 constexpr uint32_t kInFlight = 4u;
+static_assert(kInFlight < kSlots, "speaker DMA must always have a spare slot");
 constexpr uint32_t kLeadFrames = PAD_AUDIO_OUT_LATENCY_FRAMES;            // 70 ms (1440 read lag + 1920 DMA pipeline)
 constexpr uint32_t kKeepMs = 5000u;
 constexpr uint32_t kMsgRing = 64u;
@@ -187,7 +188,7 @@ struct AudioState {
     int16_t *hphOut = nullptr;
 
     IOLock *lock = nullptr;
-    IOSimpleLock *ringLock = nullptr;
+    bool controlPending = false;
     struct { uint32_t length; uint64_t host; uint8_t data[kMsgMax]; } ring[kMsgRing]{};
     uint32_t ringHead = 0, ringCount = 0;
 
@@ -217,6 +218,8 @@ struct AudioState {
     bool running = false, tone = false, statusRead = false;
     uint64_t next = 0, done = 0, first = 0, stopAsked = 0;
     uint32_t inFlight = 0;
+    uint64_t lastSpeakerSubmitHost = 0;
+    uint64_t speakerPending[kSlots]{}; // sequence + 1, zero for a free slot
     int64_t baseLead = 0;
 
     // Microphone (WCD939x SoundWire TX + LPASS TX macro + AudioReach CODEC_DMA_SOURCE)
@@ -323,7 +326,9 @@ void setStage(int32_t s) { __atomic_store_n(&gAudio.stage, s, __ATOMIC_RELEASE);
 void dspReceive(void *, const uint8_t *data, uint32_t length)
 {
     const uint64_t rxHost = mach_absolute_time();
-    IOSimpleLockLock(gAudio.ringLock);
+    // Called by the GLINK polling thread. Test the queue and sleep under
+    // this same lock so a completion can't land between the two.
+    IOLockLock(gAudio.lock);
     if (gAudio.ringCount < kMsgRing) {
         auto &slot = gAudio.ring[(gAudio.ringHead + gAudio.ringCount) % kMsgRing];
         slot.length = length < kMsgMax ? length : kMsgMax;
@@ -331,18 +336,24 @@ void dspReceive(void *, const uint8_t *data, uint32_t length)
         memcpy(slot.data, data, slot.length);
         gAudio.ringCount++;
     }
-    IOSimpleLockUnlock(gAudio.ringLock);
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    IOLockUnlock(gAudio.lock);
 }
 
-bool nextAnswer(PadArAnswer &a, uint32_t ms, uint64_t *outHost = nullptr)
+bool nextAnswer(PadArAnswer &a, uint32_t ms, uint64_t *outHost = nullptr, bool serve = false)
 {
-    const uint64_t end = nowMs() + ms;
-    for (;;) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    while (mach_absolute_time() < deadline) {
         uint8_t data[kMsgMax];
         uint32_t length = 0;
         uint64_t rxHost = 0;
-        IOSimpleLockLock(gAudio.ringLock);
+        IOLockLock(gAudio.lock);
+        if (serve && gAudio.controlPending) {
+            gAudio.controlPending = false;
+            IOLockUnlock(gAudio.lock);
+            return false;
+        }
         if (gAudio.ringCount) {
             auto &slot = gAudio.ring[gAudio.ringHead];
             length = slot.length;
@@ -350,8 +361,10 @@ bool nextAnswer(PadArAnswer &a, uint32_t ms, uint64_t *outHost = nullptr)
             memcpy(data, slot.data, length);
             gAudio.ringHead = (gAudio.ringHead + 1u) % kMsgRing;
             gAudio.ringCount--;
+        } else {
+            IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
         }
-        IOSimpleLockUnlock(gAudio.ringLock);
+        IOLockUnlock(gAudio.lock);
         if (length) {
             if (pad_ar_parse(data, length, &a) == PadArBad) continue;
             gAudio.answers = gAudio.answers + 1;
@@ -359,14 +372,8 @@ bool nextAnswer(PadArAnswer &a, uint32_t ms, uint64_t *outHost = nullptr)
             if (outHost) *outHost = rxHost ? rxHost : mach_absolute_time();
             return true;
         }
-        const uint64_t now = nowMs();
-        if (now >= end) return false;
-        uint64_t deadline = 0;
-        clock_interval_to_deadline(static_cast<uint32_t>(end - now), kMillisecondScale, &deadline);
-        IOLockLock(gAudio.lock);
-        if (!gAudio.ringCount) IOLockSleepDeadline(gAudio.lock, &gAudio.ringCount, deadline, THREAD_UNINT);
-        IOLockUnlock(gAudio.lock);
     }
+    return false;
 }
 
 bool sendPacket(const uint8_t *packet, uint32_t length)
@@ -382,8 +389,16 @@ bool runCommand(uint32_t length, const uint8_t *packet, uint32_t opcode)
     PadArAnswer a{};
     uint64_t rxHost = 0;
     const uint64_t end = nowMs() + 2500;
-    while (nowMs() < end) {
-        if (!nextAnswer(a, 2500, &rxHost)) break;
+    for (;;) {
+        const uint64_t now = nowMs();
+        if (now >= end || !nextAnswer(a, static_cast<uint32_t>(end - now), &rxHost)) break;
+        if (a.opcode == PAD_AR_OP_WRITE_DONE || a.opcode == PAD_AR_OP_READ_DONE) {
+            if (gAudio.serving) handleAnswer(a, rxHost);
+            continue;
+        }
+        // PREPARE/START are issued once per subgraph. A delayed response
+        // from a previous command with the same opcode cannot satisfy this one.
+        if (a.token != gAudio.token) continue;
         if (a.opcode == PAD_AR_OP_MEM_MAP_DONE && opcode == PAD_AR_OP_MEM_MAP) {
             gAudio.handle = a.handle;
             return true;
@@ -396,9 +411,6 @@ bool runCommand(uint32_t length, const uint8_t *packet, uint32_t opcode)
         if (a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == opcode) {
             gAudio.lastStatus = static_cast<int32_t>(a.status);
             return a.status == 0;
-        }
-        if (gAudio.serving && (a.opcode == PAD_AR_OP_WRITE_DONE || a.opcode == PAD_AR_OP_READ_DONE)) {
-            handleAnswer(a, rxHost);
         }
     }
     gAudio.lastStatus = -60;
@@ -794,21 +806,15 @@ uint64_t framesNow()
     return framesSinceAt(anchor, mach_absolute_time());
 }
 
-// With timebase-hz=24000000, mach_absolute_time() runs at Apple's native 24.0 MHz
-// (exact 500 ticks/frame @ 48 kHz), so ADSP DMA wraps lock 1:1 to 4096-frame periods
-// from Wrap 1 onward with zero startup slew and zero multi-client rate mismatch.
-static inline uint64_t slewTargetHwFrames(uint64_t wrap)
-{
-    return wrap * PAD_AUDIO_ZTS_PERIOD_FRAMES;
-}
-
+// Both the request thread and DMA worker publish under gAudio.lock.
 void clkStartSession(unsigned idx)
 {
     if (!gAudio.clk || idx >= PadAudioClkCount) return;
     PadAudioClockEntry *ce = &gAudio.clk[idx];
     const uint64_t anchor = mach_absolute_time();
     const uint32_t s = __atomic_load_n(&ce->seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&ce->seq, (s & ~1u) + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&ce->seq, (s & ~1u) + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     ce->active = 0;
     ce->seed = ce->seed + 1u;
     ce->anchor_host = anchor;
@@ -822,8 +828,10 @@ void clkStartSession(unsigned idx)
 void resetOutStreamSync(unsigned idx, bool alreadyRunning)
 {
     auto &st = gAudio.outSync[idx];
+    IOLockLock(gAudio.lock);
     st.activeEpoch = __atomic_load_n(&st.reqEpoch, __ATOMIC_ACQUIRE);
     st.activeAnchor = (gAudio.clk && gAudio.clk[idx].anchor_host) ? gAudio.clk[idx].anchor_host : mach_absolute_time();
+    IOLockUnlock(gAudio.lock);
     st.readFrame = 0;
     st.lastWriteDoneHost = 0;
     st.prevDmaFrames = 0;
@@ -849,14 +857,9 @@ void onOutputDmaTick(unsigned idx, uint64_t dmaFrames, uint64_t nowHost)
         st.prevDmaHost = nowHost;
         return;
     }
-    const uint64_t nextWrap = st.wrapCount + 1u;
-    if (dmaFrames >= slewTargetHwFrames(nextWrap) && dmaFrames > st.prevDmaFrames) {
-        uint64_t wraps = nextWrap;
-        while (dmaFrames >= slewTargetHwFrames(wraps + 1u)) {
-            ++wraps;
-        }
-        const uint64_t targetHw = slewTargetHwFrames(wraps);
-        const uint64_t targetSample = wraps * PAD_AUDIO_ZTS_PERIOD_FRAMES;
+    const uint64_t wraps = dmaFrames / PAD_AUDIO_ZTS_PERIOD_FRAMES;
+    if (wraps > st.wrapCount && dmaFrames > st.prevDmaFrames) {
+        const uint64_t targetHw = wraps * PAD_AUDIO_ZTS_PERIOD_FRAMES;
         uint64_t wrapHost = nowHost;
         if (targetHw > st.prevDmaFrames && targetHw <= dmaFrames && nowHost >= st.prevDmaHost) {
             const uint64_t df = dmaFrames - st.prevDmaFrames;
@@ -880,18 +883,25 @@ void onOutputDmaTick(unsigned idx, uint64_t dmaFrames, uint64_t nowHost)
             else if (wrapHost + maxDelta < expectedHost) wrapHost = expectedHost - maxDelta;
         }
         if (wrapHost > nowHost) wrapHost = nowHost;
-        if (wrapHost <= st.lastPubHost) wrapHost = st.lastPubHost + 1u;
+        if (wrapHost <= st.lastPubHost) return;
+        IOLockLock(gAudio.lock);
+        if (st.activeEpoch != __atomic_load_n(&st.reqEpoch, __ATOMIC_ACQUIRE)) {
+            IOLockUnlock(gAudio.lock);
+            return;
+        }
         st.wrapCount = wraps;
         st.lastPubHost = wrapHost;
 
         PadAudioClockEntry *ce = &gAudio.clk[idx];
         const uint32_t s = __atomic_load_n(&ce->seq, __ATOMIC_RELAXED);
-        __atomic_store_n(&ce->seq, (s & ~1u) + 1u, __ATOMIC_RELEASE);
-        ce->sample_time = targetSample;
+        __atomic_store_n(&ce->seq, (s & ~1u) + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        ce->sample_time = targetHw;
         ce->host_time = wrapHost;
         ce->wrap_count = wraps;
         ce->active = 1u;
         __atomic_store_n(&ce->seq, (s & ~1u) + 2u, __ATOMIC_RELEASE);
+        IOLockUnlock(gAudio.lock);
     }
     st.prevDmaFrames = dmaFrames;
     st.prevDmaHost = nowHost;
@@ -900,6 +910,15 @@ void onOutputDmaTick(unsigned idx, uint64_t dmaFrames, uint64_t nowHost)
 void noteWriteDonePacing(unsigned idx, uint64_t rxHost)
 {
     auto &st = gAudio.outSync[idx];
+    // After a GLINK stall the HAL kept writing against the host clock.
+    // Re-latch only on a real completion, without restarting the HAL epoch.
+    if (st.dmaLatched && st.lastWriteDoneHost && rxHost > st.lastWriteDoneHost &&
+        framesSinceAt(st.lastWriteDoneHost, rxHost) >= 2u * PAD_AUDIO_ZTS_PERIOD_FRAMES) {
+        st.dmaLatched = false;
+        st.fadeInPending = true;
+        st.prevDmaHost = 0;
+        if (idx == PadAudioClkSpeaker) gAudio.resyncs = gAudio.resyncs + 1;
+    }
     if (st.lastWriteDoneHost != 0 && rxHost >= st.lastWriteDoneHost &&
         (rxHost - st.lastWriteDoneHost) >= gAudio.pacedMinTicks) {
         if (st.pacedStreak < 8u) st.pacedStreak++;
@@ -985,6 +1004,21 @@ static inline void mapSpeakerTdmSlots(int rotationDeg, int32_t l32, int32_t r32,
     }
 }
 
+void latchOutput(AudioState::OutStreamSync &st, int16_t *ring, uint64_t elapsed)
+{
+    // Drop skipped stereo pairs once, or the additive HAL mix replays them
+    // on wrap. Keep clear of the next half-ring owned by the producer.
+    const uint64_t first = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
+    const uint64_t safeHistory = kRingFrames / 2u;
+    uint64_t skipped = st.readFrame;
+    if (first > safeHistory && skipped < first - safeHistory) skipped = first - safeHistory;
+    for (; skipped < first; ++skipped)
+        __atomic_store_n(reinterpret_cast<uint32_t *>(&ring[2u * (skipped % kRingFrames)]),
+                         0u, __ATOMIC_RELAXED);
+    st.readFrame = first;
+    st.dmaLatched = true;
+}
+
 // Expands 480 stereo S16 frames from the shared ring into 8-slot S32 TDM frames
 // with screen-rotation stereo channel remapping and mid/low-volume loudness compensation.
 bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool fadeIn, bool fadeOut)
@@ -1054,6 +1088,8 @@ bool submitSpeakerPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool
                                     gAudio.dspAddr + slot * kSlotStride, gAudio.handle, kTdmPeriodBytes)))
         return false;
     gAudio.sentPeriods = gAudio.sentPeriods + 1;
+    gAudio.lastSpeakerSubmitHost = mach_absolute_time();
+    gAudio.speakerPending[slot] = seqId + 1u;
     gAudio.inFlight++;
     return true;
 }
@@ -1064,9 +1100,10 @@ void pumpSpeakerOutput()
     const bool requested = (__atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE) & ShengAudioOutputRunning) != 0;
     if (requested && __atomic_load_n(&st.reqEpoch, __ATOMIC_ACQUIRE) != st.activeEpoch) {
         resetOutStreamSync(PadAudioClkSpeaker, true);
-        if (gAudio.ctl) gAudio.ctl->out_written = 0;
     }
     while (gAudio.running && gAudio.inFlight < kInFlight) {
+        // A single missing completion must not cause reuse of its DMA slot.
+        while (gAudio.speakerPending[gAudio.next % kSlots]) ++gAudio.next;
         if (gAudio.tone) {
             if (!submitSpeakerPeriod(gAudio.next, gAudio.next * kPeriodFrames, false, false, false)) break;
             gAudio.next++;
@@ -1088,13 +1125,15 @@ void pumpSpeakerOutput()
             ? st.lastWriteDoneHost : mach_absolute_time();
         if (!st.dmaLatched) {
             const uint64_t elapsed = framesSinceAt(st.activeAnchor, submitHost);
-            if (elapsed < PAD_AUDIO_OUT_READ_LAG_INIT || (st.pacedStreak < 2u && elapsed < 19200u)) {
+            // Prime with silence until a real completion supplies the new
+            // pacing point. A failed prime must not advance the ring cursor.
+            if (!st.lastWriteDoneHost || elapsed < PAD_AUDIO_OUT_READ_LAG_INIT ||
+                (st.pacedStreak < 2u && elapsed < 19200u)) {
                 if (!submitSpeakerPeriod(gAudio.next, 0, true, false, false)) break;
                 gAudio.next++;
                 continue;
             }
-            st.readFrame = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
-            st.dmaLatched = true;
+            latchOutput(st, gAudio.out, elapsed);
         }
         if (!submitSpeakerPeriod(gAudio.next, st.readFrame, false, st.fadeInPending, false)) break;
         st.fadeInPending = false;
@@ -1102,6 +1141,43 @@ void pumpSpeakerOutput()
         gAudio.next++;
         onOutputDmaTick(PadAudioClkSpeaker, st.readFrame + (PAD_AUDIO_OUT_READ_LAG_INIT - kPeriodFrames), submitHost);
     }
+}
+
+void clearSpeakerQueue()
+{
+    gAudio.inFlight = 0;
+    gAudio.lastSpeakerSubmitHost = 0;
+    memset(gAudio.speakerPending, 0, sizeof(gAudio.speakerPending));
+}
+
+bool completeSpeakerPeriod(uint32_t token)
+{
+    auto &pending = gAudio.speakerPending[token % kSlots];
+    if (!pending || static_cast<uint32_t>(pending - 1u) != token) return false;
+    pending = 0;
+    --gAudio.inFlight;
+    return true;
+}
+
+void serviceSpeakerOutput()
+{
+    if (gAudio.inFlight) {
+        auto &st = gAudio.outSync[PadAudioClkSpeaker];
+        const uint64_t last = st.lastWriteDoneHost > gAudio.lastSpeakerSubmitHost
+            ? st.lastWriteDoneHost : gAudio.lastSpeakerSubmitHost;
+        // Allow 500 ms without any progress for a 40 ms DMA pipeline.
+        if (framesSinceAt(last, mach_absolute_time()) < kRate / 2u) return;
+        // Preserve the HAL epoch, published clock and next token. A late
+        // WRITE_DONE from the lost batch cannot retire a new submission.
+        clearSpeakerQueue();
+        st.lastWriteDoneHost = st.prevDmaHost = 0;
+        st.pacedStreak = 0;
+        st.dmaLatched = false;
+        st.fadeInPending = true;
+        gAudio.resyncs = gAudio.resyncs + 1;
+    }
+    // Also retry an empty queue after a failed prime.
+    pumpSpeakerOutput();
 }
 
 void updateAdspActive()
@@ -1226,14 +1302,10 @@ void startOutput()
     powerUpAmps();
 
     ShengAudioControl *c = gAudio.ctl;
-    if (!gAudio.tone) {
-        memset(gAudio.out, 0, kRingFrames * kOutChannels * 2u);
-        c->out_written = 0;
-    }
     resetOutStreamSync(PadAudioClkSpeaker, false);
-    gAudio.next = gAudio.done = gAudio.first = 0;
+    gAudio.done = gAudio.first = 0;
     c->out_frames = 0;
-    gAudio.inFlight = 0;
+    clearSpeakerQueue();
     gAudio.statusRead = false;
     gAudio.running = true;
     pumpSpeakerOutput();
@@ -1368,8 +1440,7 @@ void pumpDpOutput()
                 gAudio.dpNext++;
                 continue;
             }
-            st.readFrame = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
-            st.dmaLatched = true;
+            latchOutput(st, gAudio.dpOut, elapsed);
         }
         if (!submitDpPeriod(gAudio.dpNext, st.readFrame, false, st.fadeInPending, false)) break;
         st.fadeInPending = false;
@@ -1708,8 +1779,7 @@ void pumpHphOutput()
                 gAudio.hphNext++;
                 continue;
             }
-            st.readFrame = elapsed - PAD_AUDIO_OUT_READ_LAG_INIT;
-            st.dmaLatched = true;
+            latchOutput(st, gAudio.hphOut, elapsed);
         }
         if (!submitHphPeriod(gAudio.hphNext, st.readFrame, false, st.fadeInPending, false)) break;
         st.fadeInPending = false;
@@ -1834,10 +1904,10 @@ void handleAnswer(const PadArAnswer &a, uint64_t rxHost)
         gAudio.hphCtl->hph_out_frames = (gAudio.hphDone - gAudio.hphFirst) * kPeriodFrames;
         noteWriteDonePacing(PadAudioClkHph, rxHost);
         if (gAudio.hphRunning) pumpHphOutput();
-    } else if (a.opcode == PAD_AR_OP_WRITE_DONE) {
+    } else if (a.opcode == PAD_AR_OP_WRITE_DONE && a.src_port == PAD_AR_IID_PLAY_SHMEM) {
+        if (!completeSpeakerPeriod(a.token)) return;
         gAudio.donePeriods = gAudio.donePeriods + 1;
         if (a.status) gAudio.lastStatus = static_cast<int32_t>(a.status);
-        if (gAudio.inFlight) gAudio.inFlight--;
         gAudio.done++;
         gAudio.ctl->out_frames = (gAudio.done - gAudio.first) * kPeriodFrames;
         noteWriteDonePacing(PadAudioClkSpeaker, rxHost);
@@ -1869,10 +1939,10 @@ void serveLoop(uint32_t ms)
                 const uint32_t reqEp = __atomic_load_n(&st.reqEpoch, __ATOMIC_ACQUIRE);
                 if (!gAudio.running) {
                     startOutput();
-                } else if (reqEp != st.activeEpoch) {
+                } else {
                     // Warm restart while AW88261 amps & TDM clock are still live (zero DC pop!).
-                    resetOutStreamSync(PadAudioClkSpeaker, true);
-                    gAudio.ctl->out_written = 0;
+                    if (reqEp != st.activeEpoch) resetOutStreamSync(PadAudioClkSpeaker, true);
+                    serviceSpeakerOutput();
                 }
             } else if (gAudio.running && !gAudio.stopAsked) {
                 gAudio.stopAsked = nowMs();
@@ -1932,7 +2002,7 @@ void serveLoop(uint32_t ms)
         }
         PadArAnswer a{};
         uint64_t rxHost = 0;
-        if (nextAnswer(a, (gAudio.running || gAudio.capturing || gAudio.dpRunning || gAudio.hphRunning) ? 50 : 250, &rxHost))
+        if (nextAnswer(a, (gAudio.running || gAudio.capturing || gAudio.dpRunning || gAudio.hphRunning) ? 50 : 250, &rxHost, !ms))
             handleAnswer(a, rxHost);
         if (end && nowMs() >= end) return;
     }
@@ -2418,7 +2488,6 @@ void audioThread(void *, wait_result_t)
     setStage(56);
     if (gAudio.toneMs) playStartupTone();
 
-    if (!publishService()) { setStage(-58); return; }
     __atomic_or_fetch(&gAudio.ctl->state,
                       ShengAudioOutputReady |
                       (gAudio.micReady ? ShengAudioInputReady : 0u) |
@@ -2428,6 +2497,11 @@ void audioThread(void *, wait_result_t)
     refreshDpAvailability();
     refreshHphAvailability();
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
+    if (!publishService()) {
+        __atomic_store_n(&gAudio.serving, 0u, __ATOMIC_RELEASE);
+        setStage(-58);
+        return;
+    }
     gAudio.bootMs = static_cast<uint32_t>(nowMs() - start);
     setStage(60);
     serveLoop(0);
@@ -2452,6 +2526,14 @@ static void audioRefStart(unsigned idx, uint32_t bit, bool startClk, unsigned cl
 {
     const uint32_t prev = __atomic_fetch_add(&gAudioStreamRefs[idx], 1u, __ATOMIC_ACQ_REL);
     if (prev == 0u) {
+        if (bit == ShengAudioOutputRunning) {
+            // Clear stale pairs before acknowledging StartIO. Graph startup
+            // and amplifier lock can take longer than the first HAL writes.
+            for (uint32_t i = 0; i < kRingFrames; ++i)
+                __atomic_store_n(reinterpret_cast<uint32_t *>(&gAudio.out[2u * i]), 0u, __ATOMIC_RELAXED);
+            gAudio.ctl->out_written = 0;
+            gAudio.ctl->out_written_host = 0;
+        }
         if (startClk) clkStartSession(clkIdx);
         __atomic_or_fetch(&gAudio.want, bit, __ATOMIC_ACQ_REL);
     }
@@ -2474,6 +2556,7 @@ static void audioRefStop(unsigned idx, uint32_t bit)
 extern "C" int opd2404_audio_request(uint32_t selector)
 {
     if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return -1;
+    IOLockLock(gAudio.lock);
     switch (selector) {
     case ShengAudioStartOutput:  audioRefStart(0u, ShengAudioOutputRunning, true, PadAudioClkSpeaker); break;
     case ShengAudioStopOutput:   audioRefStop(0u, ShengAudioOutputRunning); break;
@@ -2483,9 +2566,11 @@ extern "C" int opd2404_audio_request(uint32_t selector)
     case PadAudioStopDpOutput:   audioRefStop(2u, PadAudioDpRunning); break;
     case PadAudioStartHphOutput: audioRefStart(3u, PadAudioHphRunning, true, PadAudioClkHph); break;
     case PadAudioStopHphOutput:  audioRefStop(3u, PadAudioHphRunning); break;
-    default:                     return -1;
+    default:                     IOLockUnlock(gAudio.lock); return -1;
     }
+    gAudio.controlPending = true;
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+    IOLockUnlock(gAudio.lock);
     return 0;
 }
 
@@ -2504,8 +2589,7 @@ extern "C" void opd2404_audio_start(void)
     PE_parse_boot_argn("opd2404-audio-tone", &gAudio.toneMs, sizeof(gAudio.toneMs));
     PE_parse_boot_argn("opd2404-audio-atten", &gAudio.attenDb, sizeof(gAudio.attenDb));
     gAudio.lock = IOLockAlloc();
-    gAudio.ringLock = IOSimpleLockAlloc();
-    if (!gAudio.lock || !gAudio.ringLock) { setStage(-2); return; }
+    if (!gAudio.lock) { setStage(-2); return; }
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start(audioThread, nullptr, &thread) == KERN_SUCCESS)
         thread_deallocate(thread);
@@ -2524,7 +2608,8 @@ extern "C" unsigned opd2404_audio_driver_report(char *out, size_t room)
         out, room,
         "driver: stage=%d pa=0x%llx smmu=0x%x bus0=0x%x bus1=0x%x i2c_fail=%u amps=0x%x lock=0x%x "
         "sysst=%04x,%04x,%04x,%04x,%04x,%04x handle=0x%x status=%d ans=%u sent=%u done=%u "
-        "starts=%u stops=%u resync=%u peak=%u svc=%d opens=%d reqs=%d clk=%llu/%u writes=%u vol=%u boot_ms=%u\n"
+        "starts=%u stops=%u resync=%u peak=%u svc=%d opens=%d reqs=%d clk=%llu/%u writes=%u vol=%u boot_ms=%u "
+        "inflight=%u zts_wraps=%llu frames=%llu written=%llu\n"
         "mic: ch=%u stage=%d rails=0x%x prm=0x%x swr=0x%x link=0x%x slv=0x%x dev=%u efuse=0x%02x id=0x%04x err=%u "
         "cap=%d st=%d rdy=%u probe=(pk=%u/%u,avg=%u,nz=%u) ask=%u back=%u pk=%u in_starts=%u in_stops=%u in_resync=%u in_miss=%u\n"
         "dp: stage=%d rdy=%u avail=%u run=%u st=%d sent=%u back=%u pk=%u starts=%u stops=%u resync=%u writes=%u vol=%u name='%s'\n"
@@ -2540,7 +2625,10 @@ extern "C" unsigned opd2404_audio_driver_report(char *out, size_t room)
         diag ? diag->host_clock : 0u,
         diag ? diag->writes : 0u,
         diag ? diag->volume_milli : 0u,
-        gAudio.bootMs,
+        gAudio.bootMs, gAudio.inFlight,
+        static_cast<unsigned long long>(gAudio.clk ? gAudio.clk[PadAudioClkSpeaker].wrap_count : 0),
+        static_cast<unsigned long long>(gAudio.ctl ? gAudio.ctl->out_frames : 0),
+        static_cast<unsigned long long>(gAudio.ctl ? gAudio.ctl->out_written : 0),
         PAD_AUDIO_IN_CHANNELS,
         gAudio.micStage, gAudio.micRails, gAudio.micPrm, gAudio.micSwrVer, gAudio.micLinkSt,
         gAudio.micSlaves, static_cast<unsigned>(gAudio.wcdDev), gAudio.micEfuse, gAudio.micDevId, gAudio.micSwrErr,

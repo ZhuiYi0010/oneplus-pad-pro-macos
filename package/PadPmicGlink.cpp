@@ -749,10 +749,12 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
 void audioState(void *ctx, QcomGlinkChannel *, int up) {
     auto *s = static_cast<Session *>(ctx);
     const uint32_t lastToken = s->spf.token;
-    gpr_spf_init(&s->spf, 0x2001, 3);
+    // An early "not ready" reply consumes a query too. Keep probing at
+    // 500 ms intervals for the audio worker's bounded 60 s startup window.
+    gpr_spf_init(&s->spf, 0x2001, 120);
     s->spf.token = lastToken;
     s->nextAudioAction = 0;
-    if (up) clock_interval_to_deadline(15000, kMillisecondScale, &s->audioDeadline);
+    if (up) clock_interval_to_deadline(60000, kMillisecondScale, &s->audioDeadline);
 }
 
 void audioReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {

@@ -20,6 +20,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import build_pad_audio_hal as audio
+import build_pad_video_service as video
+
 LEGACY_COMPANION_APP = "Applications/PadCompanion.app"
 
 
@@ -27,7 +30,25 @@ def is_legacy_companion_path(name):
     return (name + "/").casefold().startswith(LEGACY_COMPANION_APP.casefold() + "/")
 
 
-def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=()):
+def verify_media_bundle(spec, binary, plist, seal):
+    """Check the same signed bytes in build reports and inherited addons."""
+    from build_pad_boot_switch import verify_macho_cdhash
+    if not seal:
+        raise ValueError(f"{spec.BUNDLE_REL} 缺少 CodeResources")
+    signed = verify_macho_cdhash(binary, spec.IDENT, bundle=True, require_execseg=True,
+                                 special_slots={1: plist, 3: seal})
+    try:
+        info = plistlib.loads(plist)
+    except ExpatError as exc:
+        raise ValueError(f"{spec.BUNDLE_REL} Info.plist 无效") from exc
+    if (not isinstance(info, dict) or info.get("CFBundleIdentifier") != spec.IDENT or
+            info.get("CFBundleExecutable") != Path(spec.BINARY).name):
+        raise ValueError(f"{spec.BUNDLE_REL} 插件标识与可执行文件不匹配")
+    return signed["cdhash"]
+
+
+def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *, optional_resources=(),
+                  bundle=False):
     """校验整个构建结果后再一起写入，避免失败时留下部分文件或信任项。"""
     directory = Path(directory)
     manifest = directory / "report.json"
@@ -73,8 +94,12 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *
         staged[name] = (0o755 if is_exec else 0o644, data)
     from build_pad_boot_switch import verify_macho_cdhash
     is_companion = spec.IDENT == "org.opd2404.companion"
-    signature = verify_macho_cdhash(staged[spec.BINARY][1], spec.IDENT, require_execseg=is_companion)
-    if signature["cdhash"] != cdhash.lower():
+    binary = staged[spec.BINARY][1]
+    if bundle:
+        actual = verify_media_bundle(spec, binary, staged[spec.PLIST][1], staged[spec.SEAL][1])
+    else:
+        actual = verify_macho_cdhash(binary, spec.IDENT, require_execseg=is_companion)["cdhash"]
+    if actual != cdhash.lower():
         raise ValueError(f"{directory.name} 签名与清单不匹配")
     if is_companion:
         # boot-switch 对比并迁移随包分发的 XML plist。
@@ -123,6 +148,35 @@ def _stage_signed(files, extra_cdhashes, directory, required, spec, resources, *
         if not any(existing.lower() == h.lower() for existing in extra_cdhashes):
             extra_cdhashes.append(h)
     return report
+
+
+def stage_media_into_addon(files, hashes, audio_hal=None, video_service=None, *, payload=None):
+    """Use the same signed Data entries for direct staging and release archives."""
+    staged, trusted = {}, list(hashes)
+    metadata = {}
+    replaced_prefixes = []
+    replaced_labels = []
+    for label, spec, directory in (("audio_hal", audio, audio_hal), ("video_service", video, video_service)):
+        if directory:
+            report = _stage_signed(staged, trusted, directory, True, spec, (spec.PLIST, spec.SEAL), bundle=True)
+            metadata[label + "_cdhash"] = report["cdhash"]
+            metadata[label + "_sha256"] = report["sha256"]
+            replaced_prefixes.append(spec.BUNDLE_REL + "/")
+            replaced_labels.append(label)
+    if not replaced_prefixes:
+        return
+    # Replace only the bundles explicitly supplied in this staging call.
+    prefixes = tuple(replaced_prefixes)
+    for name in list(files):
+        if name.startswith(prefixes):
+            del files[name]
+    files.update(staged)
+    hashes[:] = trusted
+    if payload is not None:
+        for label in replaced_labels:
+            payload.pop(label + "_cdhash", None)
+            payload.pop(label + "_sha256", None)
+        payload.update(metadata)
 
 
 def stage_boot_switch_into_addon(files, extra_cdhashes, boot_switch_dir, required=False):
@@ -261,7 +315,7 @@ def remove_owner_module(path, cdhash):
         raise ValueError("Owner trust readback differs after removing the executable entry")
 
 
-def main() -> None:
+def _parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--parent", type=Path,
                     default=ROOT / "out/power-caihong/wifi-serial-iris33-input-soc-diag")
@@ -283,7 +337,11 @@ def main() -> None:
     ap.add_argument("--require-torch", action="store_true")
     ap.add_argument("--rotated", type=Path, default=ROOT / "out/power-caihong/pad-rotated")
     ap.add_argument("--require-rotated", action="store_true")
-    ap.add_argument("--audio-hal", type=Path, default=None)
+    ap.add_argument("--audio-hal", type=Path, default=ROOT / "out/power-caihong/audio-hal")
+    ap.add_argument("--require-audio-hal", action="store_true")
+    ap.add_argument("--video-service", type=Path, default=ROOT / "out/power-caihong/video-service",
+                    help="Signed IRIS33 VTDecoderXPCService plug-in")
+    ap.add_argument("--require-video-service", action="store_true")
     ap.add_argument("--corefp-helper", type=Path, default=None,
                     help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
     ap.add_argument("--music-bridge", type=Path, default=None,
@@ -304,7 +362,18 @@ def main() -> None:
                     help="Optional new OS volume UUID replacing boot-uuid / apfs-preboot-uuid / root-matching in ADT")
     ap.add_argument("--output", type=Path,
                     default=ROOT / "out/power-caihong/hid-standard-dualmode")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    for key in ("audio_hal", "video_service"):
+        directory = getattr(args, key)
+        if not (directory / "report.json").is_file():
+            if getattr(args, "require_" + key) or directory != ap.get_default(key):
+                raise FileNotFoundError(directory / "report.json")
+            setattr(args, key, None)
+    return args
+
+
+def main() -> None:
+    args = _parse_args()
 
     # 只有完整打包才需要上游工具和设备输入。
     from stage_pad_scoped_gpu import (
@@ -315,7 +384,12 @@ def main() -> None:
     from build_pad_bluetooth import add_bluetooth_properties
 
     build = read(args.kernel_build)
+    if args.video_service and not build.get("iris33_linked"):
+        raise ValueError("VideoToolbox service requires a kernel built with --iris33")
     kernel = ROOT / build["kernel"]
+    if args.video_service:
+        from build_pad_video_service import require_iris_host
+        require_iris_host(kernel)
     if not (build["selected_page_size"] == 16384 and build["mapping_complete"]
             and not build["missing"] and not build["stubbed"] and sha(kernel) == build["kernel_sha256"]):
         raise ValueError("Incomplete native 16 KiB kernel build")
@@ -398,16 +472,7 @@ def main() -> None:
                 )
             files[rl_key] = (rl_mode, rl_text.encode("utf-8"))
         extra_cdhashes = [coverd_report["cdhash"]]
-        audio_hal_report = None
-        if args.audio_hal:
-            audio_hal_report = read(args.audio_hal / "report.json")
-            for rel, expected_sha in audio_hal_report["files"].items():
-                src_file = args.audio_hal / rel
-                if sha(src_file) != expected_sha:
-                    raise ValueError(f"audio-hal file sha256 mismatch: {rel}")
-                mode = 0o755 if "/MacOS/" in rel else 0o644
-                files[rel] = (mode, src_file.read_bytes())
-            extra_cdhashes.append(audio_hal_report["cdhash"])
+        stage_media_into_addon(files, extra_cdhashes, args.audio_hal, args.video_service, payload=payload)
         if args.corefp_helper:
             corefp_report = read(args.corefp_helper / "report.json")
             for rel, expected_sha in corefp_report["files"].items():
