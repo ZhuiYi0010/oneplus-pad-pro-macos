@@ -175,29 +175,141 @@ int main() {
         code = r"""
 #include <cassert>
 #include <cstdint>
-unsigned gHostFault=5, gHost=1, attempts, walks, now, kMillisecondScale=1;
+unsigned gHostFault=5, gHostPmErrors, gHostPowerRequests, walks, now, kMillisecondScale=1;
+constexpr unsigned kIOPMPowerOn=2, kIOPMDeviceUsable=0x8000, kIOReturnSuccess=0;
+struct IOService {
+    unsigned state=0, capability=0, desired=0, attempts=0, error=0, rc=7;
+    bool inactive=false;
+    static IOService *getPMRootDomain();
+    unsigned getPowerState() {return state;}
+    unsigned getDesiredPowerState() {return desired;}
+    unsigned currentCapability() {return capability;}
+    bool isInactive() {return inactive;}
+    unsigned changePowerStateTo(unsigned long target) {
+        ++attempts;
+        if (!rc) desired=target;
+        return rc;
+    }
+    unsigned getProperty(const char *) {return error;}
+    void setProperty(const char *, unsigned value, unsigned) {error=value;}
+    void removeProperty(const char *) {error=0;}
+} root, controller, *gHost=&controller;
+IOService *IOService::getPMRootDomain() {return &root;}
 uint64_t mach_absolute_time() { return now; }
 void clock_interval_to_deadline(unsigned ms,unsigned,uint64_t *d) { *d=now+ms; }
-bool powerHostChild(unsigned,unsigned) { return ++attempts==5; }
-void ensureHostTreePower(unsigned) { ++walks; }
-""" + part(DWC, "static unsigned hostRetryMs(", "static void hostStats() {") + r"""
+void ensureHostTreePower(IOService *) { ++walks; }
+""" + part(DWC, "static bool hostDomainOn(", "static void setHostProperties(") + part(
+            DWC, "static unsigned hostRetryMs(", "static void hostStats() {") + r"""
 int main() {
     assert(hostRetryMs(1)==1000 && hostRetryMs(2)==2000 && hostRetryMs(3)==4000);
     assert(hostRetryMs(5)==16000 && hostRetryMs(1000)==16000);
     unsigned retries=0; uint64_t deadline=0;
+    unsigned &attempts=controller.attempts;
+    maintainHostPower(retries,deadline);
+    assert(!attempts && !deadline);
+    root.state=4; root.capability=kIOPMPowerOn;
     for (now=0; now<10000; ++now) maintainHostPower(retries,deadline);
-    assert(attempts==3 && !walks && gHostFault==5);
+    assert(attempts==3 && !walks && gHostFault==5 && gHostPmErrors==3 && controller.error==7);
     retries=0; deadline=0;
     maintainHostPower(retries,deadline);
     assert(attempts==3);
     now+=250; maintainHostPower(retries,deadline);
     assert(attempts==4 && !walks);
+    controller.rc=0;
     now+=500; maintainHostPower(retries,deadline);
-    assert(attempts==5 && walks==1 && !gHostFault && !retries && !deadline);
+    // 受理请求时尚未完成。延迟应答不能靠重复请求或写注册表代替。
+    assert(attempts==5 && !walks && controller.desired==3 && gHostPowerRequests==1);
+    maintainHostPower(retries,deadline);
+    controller.state=3;
+    maintainHostPower(retries,deadline);
+    assert(attempts==5 && !walks && controller.error);
+    controller.capability=kIOPMDeviceUsable;
+    maintainHostPower(retries,deadline);
+    assert(walks==1 && !gHostFault && !controller.error && !retries && !deadline);
+    root.capability=0;
+    maintainHostPower(retries,deadline);
+    assert(walks==1);
+    // MiniKing 配置完成后仍可能处于 0/0。断电后的下一次请求不能被旧成功状态吞掉。
+    IOService dev;
+    dev.rc=0;
+    assert(!powerHostChild(&dev,2) && dev.desired==2 && !dev.state && !dev.capability);
+    dev.state=2; dev.capability=kIOPMDeviceUsable;
+    assert(powerHostChild(&dev,2));
+    dev.state=dev.desired=1; dev.capability=0;
+    assert(!powerHostChild(&dev,2) && dev.attempts==1);
+    dev.state=dev.desired=0;
+    assert(!powerHostChild(&dev,2) && dev.attempts==2);
+    dev.inactive=true; dev.desired=0;
+    assert(!powerHostChild(&dev,2) && dev.attempts==2);
 }
 """
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "host"
+            subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", exe],
+                           input=code, text=True, check=True)
+            subprocess.run([exe], check=True, cwd=td)
+
+    def test_iopm_workloop_queues(self):
+        # 仅检查真正参与构建的板级补丁，不能由未列入 series 的旧副本满足。
+        path = ROOT / "patches/xnu"
+        patch = "opd2404-pm-quiesce-restart.patch"
+        self.assertIn(patch, (path / "series").read_text().splitlines())
+        active = part((path / patch).read_text(), "+++ b/iokit/Kernel/IOWorkLoop.cpp",
+                      "--- a/iokit/Kernel/IOServicePM.cpp")
+        for cls in ("IOPMRequestQueue", "IOPMWorkQueue", "IOPMCompletionQueue", "IOPMPowerStateQueue"):
+            self.assertIn(f'inEventSource->metaCast("{cls}")', active)
+        self.assertIn("XNU_PAD_DIRECT_UFS", active)
+        self.assertIn("result = true", active)
+        self.assertNotIn("opd2404-pm-forced", DWC)
+
+    @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
+    def test_root_ports_share_one_type_c_connector(self):
+        code = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+unsigned gHostBudgetMa=900;
+struct OSNumber {
+    uint32_t ma;
+    uint64_t unsigned64BitValue() {return ma;}
+};
+using OSObject=OSNumber;
+#define OSDynamicCast(type, v) static_cast<type *>(v)
+#define OSSafeReleaseNULL(v) delete v
+struct IOService {
+    std::map<std::string,uint32_t> data, numbers;
+    bool getProperty(const char *key) {return data.count(key) || numbers.count(key);}
+    OSObject *copyProperty(const char *key) {
+        return numbers.count(key) ? new OSNumber{numbers.at(key)} : nullptr;
+    }
+    void setProperty(const char *key, void *value, unsigned n) {
+        assert(n==4);
+        memcpy(&data[key],value,n);
+    }
+    void setProperty(const char *key, uint64_t value, unsigned n) {
+        assert(n==32);
+        numbers[key]=value;
+    }
+};
+""" + part(DWC, "static void setHostProperties(IOService *service) {", "static bool gHostDriverReady") + r"""
+int main() {
+    IOService hs, ss;
+    hs.numbers["kUSBWakePortCurrentLimit"]=500;
+    ss.numbers["kUSBWakePortCurrentLimit"]=1500;
+    ss.numbers["kUSBSleepPowerSupply"]=500;
+    for (auto *port : {&hs,&ss}) {
+        setHostProperties(port);
+        assert(port->data.at("port-type")==2 && port->data.at("port-number")==1);
+        assert(port->numbers.at("kUSBWakePowerSupply")==900);
+        assert(!port->numbers.at("kUSBSleepPortCurrentLimit") && !port->numbers.at("kUSBSleepPowerSupply"));
+    }
+    assert(hs.numbers.at("kUSBWakePortCurrentLimit")==500 && ss.numbers.at("kUSBWakePortCurrentLimit")==900);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "ports"
             subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", exe],
                            input=code, text=True, check=True)
             subprocess.run([exe], check=True, cwd=td)
@@ -215,7 +327,9 @@ int main() {
         self.assertIn("repeater(true, false, true)", DWC)
         self.assertIn("probing || (status & kPadRepeaterOk) != 0", DWC)
         self.assertIn("if (!repeater(true, role == kRoleHost))", role)
-        self.assertLess(DWC.index("setHostBudget(host)"), DWC.index("host->start(nub)"))
+        self.assertLess(DWC.index("setHostProperties(nub)"), DWC.index("nub->registerService()"))
+        self.assertLess(DWC.index("setHostProperties(host)"), DWC.index("host->start(nub)"))
+        self.assertIn("if (!depth) setHostProperties(svc)", DWC)
         self.assertIn("waitBits(irq,bit,bit,30)", DWC)
         self.assertIn("otgAck(s,false)", PMIC)
         self.assertIn("OPD2404RootPortPowerMask", DWC)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cassert>
 #include <cstdint>
+#include <initializer_list>
 
 using OriginalLegacySwapRequest = int;
 using Swap = const OriginalLegacySwapRequest *;
@@ -49,6 +50,7 @@ struct Display {
     bool padUseSlots = true, padReady = true, padVblankSource = true, padFenceSource = true;
     bool padHaveDirectCounter = true, padBlanked = false, padInFenceAction = false;
     bool padPending = false, gpuRequest = false, latchRequest = false, transferred = true;
+    bool padWbArmed = false, padWbDeferredKick = false;
     bool fenceCaptured = false, fenceSlow = false;
     uint32_t fenceTarget = 9;
     uint64_t fenceSince = 0;
@@ -63,7 +65,7 @@ struct Display {
     bool queryOnKick = false;
     void kickSwapQueue() {
         ++kicks;
-        if (!queryOnKick || !fenceFor) return;
+        if (!queryOnKick || !fenceFor || padDeferForWriteback()) return;
         uint32_t issued, retired;
         if (padQuerySwapFences(fenceFor, &issued, &retired) == 1 && int32_t(retired - 9) >= 0)
             padForgetSwapFence(fenceFor);
@@ -169,4 +171,29 @@ int main() {
     d.padBlanked = true;
     d.fenceTick();
     assert(!d.fenceFor && !timer.timeout && !depth && drops == 1);
+
+    // 到期时截帧占用队列，GPU 已完成但没有 IRQ 快照。排空后才查询原票据。
+    d.padBlanked = false;
+    d.pending = &head;
+    for (bool irqSource : {true, false}) {
+        d.padVblankSource = irqSource;
+        d.fenceFor = d.padReservedFor = &head;
+        d.fenceSince = now;
+        d.fenceCaptured = true;
+        complete = 8;
+        d.padWaitForGpu(&head, true, 9);
+        const auto ticket = padVblank.activeWait;
+        assert(bool(ticket) == irqSource && !padVblank.snapshotReady);
+        const int before = queries;
+        complete = 9;
+        d.padWbArmed = true;
+        now += 10000000000ull;
+        d.fenceTick();
+        assert(d.padWbDeferredKick && !d.transferred && queries == before);
+        assert(d.fenceFor == &head && d.padReservedFor == &head && padVblank.activeWait == ticket);
+        d.padWbArmed = d.padWbDeferredKick = false;
+        d.kickSwapQueue();
+        assert(queries == before + 1 && !d.fenceFor && !d.padReservedFor && !padVblank.activeWait);
+        assert(drops == 1 && padFenceTimeouts == 1 && !depth);
+    }
 }

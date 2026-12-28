@@ -504,7 +504,7 @@ def main():
         // A timer retry owns the same validated queue head and captured fence.
         // Wait before fetching surface geometry or acquiring scanout again.
         const bool retryFence = padReady && fenceFor == request && fenceSince;
-        if (padWbArmed) { padWbDeferredKick = true; padUpdateLiveDiag(6u); return; }
+        if (padDeferForWriteback()) return;
         if (!retryFence && padPresentNotDue(request)) { padUpdateLiveDiag(6u); return; }
         if (retryFence && !gpuWrote(request)) { transferred = true; padUpdateLiveDiag(7u); return; }"""),
             ("        if(!gpuBypass) {\n            if(!native_legacy_prepare_scanout())",

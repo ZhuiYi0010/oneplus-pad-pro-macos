@@ -25,6 +25,7 @@
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -67,13 +68,13 @@ uint32_t gCcOriCount = 0;
 uint32_t gAltmodeLastMux = 0;
 uint32_t gAltmodeLastSvid = 0;
 uint32_t gAltmodeW[4] = {};
-uint32_t gHostPowerForced = 0;
+uint32_t gHostPowerRequests = 0;
 uint32_t gHostFault = 0, gHostPmErrors = 0, gHostBudgetMa = 0;
 bool gHostResources = false;
 uint32_t gHostPortsPowered = 0;
 uint32_t gHostHubsPowered = 0;
 uint32_t gHostDevsPowered = 0;
-uint32_t gHostClassPmForced = 0;
+uint32_t gHostClassPowered = 0;
 uint32_t gHostDevIds[8] = {};
 uint32_t gHostDevIdCount = 0;
 uint32_t gQmpReinitCount = 0;
@@ -600,6 +601,10 @@ class QcomDwc3Nub : public IOService {
         if (gActiveNub == this) armcpu_spi_mask(kIrq, !enabled);
     }
 public:
+    void stop(IOService *provider) override {
+        PMstop();
+        IOService::stop(provider);
+    }
     static void route(QcomDwc3Nub *nub) {
         armcpu_spi_mask(kIrq, true);
         gActiveNub = nub;
@@ -888,7 +893,7 @@ static void leaveRole(int role) {
         gHostPortsPowered = 0;
         gHostHubsPowered = 0;
         gHostDevsPowered = 0;
-        gHostClassPmForced = 0;
+        gHostClassPowered = 0;
         gHostDevIdCount = 0;
         QcomDwc3Nub::route(nullptr);
     }
@@ -943,46 +948,47 @@ static void followOrientation() {
     }
 }
 
-static void attachNubPower(QcomDwc3Nub *nub) {
+static bool attachNubPower(QcomDwc3Nub *nub) {
     static IOPMPowerState kStates[2] = {
         {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {1, kIOPMDeviceUsable, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
     };
     IOService *platform = IOService::getPlatform();
-    if (!nub || !platform) return;
+    if (!nub || !platform || !IOService::getPMRootDomain()) return false;
     nub->PMinit();
     platform->joinPMtree(nub);
-    if (nub->registerPowerDriver(nub, kStates, 2) == kIOReturnSuccess) {
-        nub->makeUsable();
-        nub->changePowerStateTo(1);
-        nub->changePowerStateToPriv(1);
-    }
+    return nub->registerPowerDriver(nub, kStates, 2) == kIOReturnSuccess &&
+           nub->changePowerStateTo(1) == kIOReturnSuccess;
 }
 
-// On OPD2404, IOPMrootDomain stays at CurrentPowerState=0, so IOPM does not dispatch
-// power transitions automatically down the xHCI host tree (root ports -> hubs -> hub ports ->
-// devices -> class drivers such as Mass Storage/SCSI, USB Audio, USB Ethernet, Card Readers).
-// Recursively power on every active PM-registered IOService in the QcomDwc3Xhci subtree.
-static constexpr const char *kPadPmForcedKey = "opd2404-pm-forced";
+static bool hostDomainOn() {
+    auto *root = IOService::getPMRootDomain();
+    return root && root->getPowerState() && (root->currentCapability() & kIOPMPowerOn);
+}
 
+// 26C62 marks the controller/port (3) and device (2) usable in their on states.
+// IOPM owns the callbacks and acknowledgements. A queued request is still pending.
 static bool powerHostChild(IOService *svc, unsigned long target) {
-    if (!target) return false;
-    if (svc->getPowerState() >= target) return true;
-    if (svc->getProperty(kPadPmForcedKey)) return true;
-    const auto will = svc->powerStateWillChangeTo(kIOPMPowerOn, target, svc);
-    const auto rc = will < 0 ? will : svc->setPowerState(target, svc);
-    const auto did = rc < 0 ? rc : svc->powerStateDidChangeTo(kIOPMPowerOn, target, svc);
-    if (did < 0) {
-        ++gHostPmErrors;
-        svc->setProperty("OPD2404PowerError", uint32_t(did), 32);
-        return false;
+    if (!target || svc->isInactive()) return false;
+    const auto state = svc->getPowerState();
+    if (state >= target && (svc->currentCapability() & kIOPMDeviceUsable)) {
+        if (svc->getProperty("OPD2404PowerError")) svc->removeProperty("OPD2404PowerError");
+        return true;
     }
-    svc->removeProperty("OPD2404PowerError");
-    svc->setProperty(kPadPmForcedKey, kOSBooleanTrue);
-    return true;
+    // Leave in-flight transitions and USB's suspend/override policy alone.
+    if (state || svc->getDesiredPowerState()) return false;
+    const auto rc = svc->changePowerStateTo(target);
+    if (rc != kIOReturnSuccess) {
+        ++gHostPmErrors;
+        gHostFault = 5;
+        svc->setProperty("OPD2404PowerError", uint32_t(rc), 32);
+    } else {
+        ++gHostPowerRequests;
+    }
+    return false;
 }
 
-static void setHostBudget(IOService *service);
+static void setHostProperties(IOService *service);
 
 static void walkHostTreePower(IOService *parent, unsigned depth,
                               uint32_t &ports, uint32_t &hubs, uint32_t &devs, uint32_t &clsPm,
@@ -996,7 +1002,7 @@ static void walkHostTreePower(IOService *parent, unsigned depth,
 
         const bool hasPm = (svc->getProperty("IOPowerManagement") != nullptr);
         if (svc->metaCast("AppleUSBHostPort")) {
-            if (!depth && !svc->getProperty("kUSBWakePortCurrentLimit")) setHostBudget(svc);
+            if (!depth) setHostProperties(svc);
             if (hasPm && powerHostChild(svc, 3)) ++ports;
         } else if (svc->metaCast("IOUSBHostDevice")) {
             if (hasPm && powerHostChild(svc, 2)) ++devs;
@@ -1007,12 +1013,9 @@ static void walkHostTreePower(IOService *parent, unsigned depth,
                     devIds[devIdCount++] = (v->unsigned32BitValue() << 16) | (p->unsigned32BitValue() & 0xffffu);
                 }
             }
-        } else if (hasPm) {
-            const bool hub = svc->metaCast("AppleUSBHub") || svc->metaCast("AppleUSBHostHub");
-            if (powerHostChild(svc, svc->maxCapabilityForDomainState(kIOPMPowerOn))) {
-                if (hub) ++hubs;
-                else ++clsPm;
-            }
+        } else if (hasPm && (svc->currentCapability() & kIOPMDeviceUsable)) {
+            if (svc->metaCast("AppleUSBHub") || svc->metaCast("AppleUSBHostHub")) ++hubs;
+            else ++clsPm;
         }
         walkHostTreePower(svc, depth + 1u, ports, hubs, devs, clsPm, devIds, devIdCount);
     }
@@ -1021,10 +1024,8 @@ static void walkHostTreePower(IOService *parent, unsigned depth,
 
 static void ensureHostTreePower(QcomDwc3Xhci *host) {
     if (!host) return;
-    const uint32_t errors = gHostPmErrors;
     uint32_t ports = 0, hubs = 0, devs = 0, clsPm = 0, ids[8] = {}, idCount = 0;
     walkHostTreePower(host, 0, ports, hubs, devs, clsPm, ids, idCount);
-    if (gHostPmErrors != errors) gHostFault = 5;
     host->setProperty("OPD2404PoweredPorts", ports, 32);
     host->setProperty("OPD2404PoweredHubs", hubs, 32);
     host->setProperty("OPD2404PowerErrors", gHostPmErrors, 32);
@@ -1032,7 +1033,7 @@ static void ensureHostTreePower(QcomDwc3Xhci *host) {
     gHostPortsPowered = ports;
     gHostHubsPowered = hubs;
     gHostDevsPowered = devs;
-    if (clsPm) gHostClassPmForced += clsPm;
+    gHostClassPowered = clsPm;
     for (uint32_t i = 0; i < idCount; ++i) gHostDevIds[i] = ids[i];
     gHostDevIdCount = idCount;
     native_usb_stats[52] = devs;
@@ -1066,12 +1067,23 @@ static uint32_t hostBudget() {
     return ma;
 }
 
-static void setHostBudget(IOService *service) {
-    service->setProperty("kUSBWakePortCurrentLimit", gHostBudgetMa, 32);
-    service->setProperty("kUSBWakePowerSupply", gHostBudgetMa, 32);
-    service->setProperty("kUSBWakeExtraCurrentLimit", static_cast<uint64_t>(0), 32);
-    service->setProperty("kUSBSleepPortCurrentLimit", static_cast<uint64_t>(0), 32);
-    service->setProperty("kUSBSleepPowerSupply", static_cast<uint64_t>(0), 32);
+static void setHostProperties(IOService *service) {
+    // 26C62 IOPort::findPortPropertiesForRegistryEntry reads two 4-byte OSData
+    // values. Both root protocols share the board's single USB-C receptacle.
+    uint32_t type = 2, number = 1;
+    if (!service->getProperty("port-type")) service->setProperty("port-type", &type, sizeof(type));
+    if (!service->getProperty("port-number")) service->setProperty("port-number", &number, sizeof(number));
+    auto cap = [service](const char *key, uint32_t ma) {
+        OSObject *value = service->copyProperty(key);
+        auto *limit = OSDynamicCast(OSNumber, value);
+        if (!value || (limit && limit->unsigned64BitValue() > ma)) service->setProperty(key, ma, 32);
+        OSSafeReleaseNULL(value);
+    };
+    cap("kUSBWakePortCurrentLimit", gHostBudgetMa);
+    cap("kUSBWakePowerSupply", gHostBudgetMa);
+    cap("kUSBWakeExtraCurrentLimit", 0);
+    cap("kUSBSleepPortCurrentLimit", 0);
+    cap("kUSBSleepPowerSupply", 0);
 }
 
 static bool gHostDriverReady;
@@ -1090,28 +1102,19 @@ static void enterHost() {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
-        setHostBudget(nub);
-        if (nub->attach(IOService::getPlatform())) {
-            attachNubPower(nub);
+        setHostProperties(nub);
+        if (nub->attach(IOService::getPlatform()) && attachNubPower(nub)) {
             nub->registerService();
             QcomDwc3Nub::route(nub);
             QcomDwc3Xhci *host = OSTypeAlloc(QcomDwc3Xhci);
             if (host && host->init() && host->attach(nub)) {
-                setHostBudget(host);
+                setHostProperties(host);
                 done = host->start(nub);
                 if (!done) {
                     host->detach(nub);
                 } else {
                     gHost = host;
-                    // On OPD2404, IOPMrootDomain remains at state 0; allow brief IOPM grace,
-                    // then drive the balanced IOPM transition to kPowerStateOn (3).
-                    for (unsigned w = 0; w < 15 && host->getPowerState() < 3; ++w) IOSleep(10);
-                    if (host->getPowerState() < 3) {
-                        if (powerHostChild(host, 3)) ++gHostPowerForced;
-                        else gHostFault = 5;
-                    }
-                    IOSleep(100);
-                    if (gHostFault != 5) ensureHostTreePower(host);
+                    if (hostDomainOn() && powerHostChild(host, 3)) ensureHostTreePower(host);
                 }
             }
             OSSafeReleaseNULL(host);
@@ -1171,20 +1174,21 @@ static unsigned hostRetryMs(unsigned failures) {
 }
 
 static void maintainHostPower(unsigned &retries, uint64_t &deadline) {
+    if (!hostDomainOn()) return;
     if (gHostFault == 5) {
         if (retries >= 3) return;
         if (!deadline) clock_interval_to_deadline(250, kMillisecondScale, &deadline);
         if (mach_absolute_time() < deadline) return;
         clock_interval_to_deadline(500u << retries++, kMillisecondScale, &deadline);
-        if (!powerHostChild(gHost, 3)) return;
         gHostFault = 0;
     }
+    if (!powerHostChild(gHost, 3)) return;
     ensureHostTreePower(gHost);
     if (!gHostFault) { retries = 0; deadline = 0; }
 }
 
 static void hostStats() {
-    if (gHost && gHostFault == 5) {
+    if (gHost && (gHostFault == 5 || !hostDomainOn() || gHost->getPowerState() < 3)) {
         gHost->setProperty("OPD2404HostFault", gHostFault, 32);
         return;
     }
@@ -1426,12 +1430,16 @@ extern "C" void qcom_dwc3_publish(void) {
         nub->setProperty("configuration-string", const_cast<char *>("standardMuxOnly"), 16);
         nub->setProperty("u1-init-disable", true);
         nub->setProperty("u2-init-disable", true);
-        if (!nub->attach(platform)) { stage(-13); break; }
-        attachNubPower(nub);
-        nub->registerService();
         OSSafeReleaseNULL(ranges);
         OSSafeReleaseNULL(range);
         OSSafeReleaseNULL(zero);
+        if (!nub->attach(platform) || !attachNubPower(nub)) {
+            if (nub->getProvider()) nub->terminate(kIOServiceSynchronous);
+            nub->release();
+            stage(-13);
+            break;
+        }
+        nub->registerService();
         stage(10);
 
         QcomDwc3Xdci *controller = OSTypeAlloc(QcomDwc3Xdci);
@@ -1515,7 +1523,7 @@ extern "C" unsigned opd2404_usb_report(char *out, size_t room) {
         "  role: applied=%d wanted=%d core=%d override=%d chg=%u vbus=%d otg=%d irqs=%u(reg=%u,en=%u,dis=%u) kext=0x%x/0x%x\n"
         "  ucsi: st=%u ver=0x%x conn=%d usb=%d partner=%d status=0x%x cci=0x%x chg=%u err=%u\n"
         "  xdci: start=%u pwr_on=%u pwr_off=%u forced=%u rc=0x%x ps=%u desc=%u/%u rst=0x%x dsts=0x%x gctl=0x%x ltssm=0x%x\n"
-        "  xhci: fault=%u pm_err=%u budget_ma=%u resources=%u st=0x%x forced_pwr=%u ports=%u hubs=%u devs=%u(%s) cls_pm=%u cmd=0x%x sts=0x%x pg=0x%x rts=0x%x db=0x%x p1=0x%x p2=0x%x hcs1=0x%x iman=0x%x crcr=0x%llx erdp=0x%llx\n",
+        "  xhci: fault=%u pm_err=%u budget_ma=%u resources=%u st=0x%x pm_req=%u ports=%u hubs=%u devs=%u(%s) cls_pm=%u cmd=0x%x sts=0x%x pg=0x%x rts=0x%x db=0x%x p1=0x%x p2=0x%x hcs1=0x%x iman=0x%x crcr=0x%llx erdp=0x%llx\n",
         static_cast<int>(native_usb_stats[0]), native_usb_stats[1], gDwc3Ver, gSuperSpeed ? 1u : 0u,
         native_usb_stats[9], native_usb_stats[5], native_usb_stats[6],
         native_usb_stats[7], gSmmuIdr2, gSmmuTcr2,
@@ -1536,8 +1544,8 @@ extern "C" unsigned opd2404_usb_report(char *out, size_t room) {
         native_usb_stats[19], native_usb_stats[12], native_usb_stats[13], gXdciPowerForced,
         native_usb_stats[20], xdciPs, xdciDesc, xdciPend, native_usb_stats[14],
         dsts, gctl, ltssm,
-        gHostFault, gHostPmErrors, gHostBudgetMa, unsigned(gHostResources), native_usb_stats[46], gHostPowerForced, gHostPortsPowered, gHostHubsPowered, gHostDevsPowered, devList,
-        gHostClassPmForced,
+        gHostFault, gHostPmErrors, gHostBudgetMa, unsigned(gHostResources), native_usb_stats[46], gHostPowerRequests, gHostPortsPowered, gHostHubsPowered, gHostDevsPowered, devList,
+        gHostClassPowered,
         native_usb_stats[47], native_usb_stats[48],
         gXhciPagesize, gXhciRtsOff, gXhciDbOff,
         native_usb_stats[49], native_usb_stats[50], native_usb_stats[51],

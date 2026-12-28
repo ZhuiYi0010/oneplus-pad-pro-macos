@@ -1,16 +1,27 @@
-Skip passive IOPM work-queue quiesce wait during OPD2404 shutdown/restart.
+Run the OPD2404 IOPM queues and retain the early shutdown fallback.
 
-On OPD2404, opd2404-workloop-active-eventsource.patch keeps IOPMRequestQueue
-and IOPMWorkQueue on passiveEventChain to avoid altering early-boot IOPM
-scheduling under arm64e type-discriminated member function pointers. Because
-gIOPMWorkLoop never drains gIOPMRequestQueue, submitting
-kIOPMRequestTypeQuiescePowerTree from IOPMrootDomain::handlePlatformHaltRestart()
-blocks indefinitely until the 30-second IOShutdownNotificationsTimedOut timer
-panics ("Restart timed out in phase 'Quiescing PM'").
+UniXNU's arm64e workloop patch covers interrupts and AppleUSBRequestCompleter.
+The four PM event sources also override checkForWork without setting kActive.
+The shared dispatch thunk otherwise puts requests (including replies), work,
+completions and root domain power events on the passive chain.
 
-When gIOPMWorkQueue has never run checkForWork() and has zero busy requests,
-return kIOReturnUnsupported from IOService::quiescePowerTree() so
-handlePlatformHaltRestart() finishes cleanly and reaches PE_halt_restart().
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -709,5 +709,11 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ #if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+-	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
+-	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
+-		result = true;
++	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	    inEventSource->metaCast("IOPMRequestQueue") ||
++	    inEventSource->metaCast("IOPMWorkQueue") ||
++	    inEventSource->metaCast("IOPMCompletionQueue") ||
++	    inEventSource->metaCast("IOPMPowerStateQueue") ||
++#endif
++	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
++		result = true;
+ #endif
 
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp
@@ -19,9 +30,9 @@ handlePlatformHaltRestart() finishes cleanly and reaches PE_halt_restart().
  	}
  
 +#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS && WORK_QUEUE_STATS
-+	// On OPD2404, IOPM queues stay on passiveEventChain so gIOPMWorkQueue never
-+	// drains kIOPMRequestTypeQuiescePowerTree. If no PM work has ever executed,
-+	// skip the quiesce wait so restart/shutdown reaches PE_halt_restart cleanly.
++	// An early restart can precede the first PM work loop pass.
++	// Only skip the quiesce wait if no PM work has ever executed
++	// and there are no busy requests.
 +	if (!gIOPMWorkQueue || (gIOPMWorkQueue->fStatCheckForWork == 0 && gIOPMBusyRequestCount == 0)) {
 +		return kIOReturnUnsupported;
 +	}

@@ -1248,6 +1248,13 @@ int padQuerySwapFences(const OriginalLegacySwapRequest *request, uint32_t *issue
     return opd2404_frame_fences(issued, retired);
 }
 
+bool padDeferForWriteback() {
+    if (!padWbArmed) return false;
+    padWbDeferredKick = true;
+    padUpdateLiveDiag(6u);
+    return true;
+}
+
 // 超时也走正常队首查询，优先消费已发布的快照。查询期间到达的 IRQ
 // 和重新登记的等待均由下一次调度处理，撤销票据与最后一次检查同锁。
 bool padExpireGpuWait(const OriginalLegacySwapRequest *request) {
@@ -1261,6 +1268,8 @@ bool padExpireGpuWait(const OriginalLegacySwapRequest *request) {
         if (!ticket) return false;
     }
     transferred = false;
+    // 截帧期间队列会在查询前返回。保留原票据，由 padWbDrain 重新调度队首。
+    if (padDeferForWriteback()) return false;
     kickSwapQueue();
     if (padPending || fenceFor != request || fenceSince != since ||
         pendingSwapRequest() != request || !isValidated(request)) return false;
