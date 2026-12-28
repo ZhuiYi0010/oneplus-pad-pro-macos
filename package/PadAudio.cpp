@@ -822,7 +822,7 @@ uint64_t framesSinceAt(uint64_t anchor, uint64_t now)
     return (ns / 1000000ULL) * (kRate / 1000ULL) + ((ns % 1000000ULL) * (kRate / 1000ULL)) / 1000000ULL;
 }
 
-uint64_t framesNow()
+[[maybe_unused]] uint64_t framesNow()
 {
     const uint64_t anchor = (gAudio.clk && gAudio.clk[PadAudioClkSpeaker].anchor_host)
                                 ? gAudio.clk[PadAudioClkSpeaker].anchor_host
