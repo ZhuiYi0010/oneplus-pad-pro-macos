@@ -472,6 +472,41 @@ class StrictRecheckRegressionTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<Q", real_adt, nodes[("chosen",)][3]["darwinboot-memory-size"][0])[0],
                          14 * GIB)
 
+        # 4c) 低内存 4 GB 拒绝；真机 8 GB SM8650（低段 532 MiB + 高段 6 GiB 含 170 MiB 间隙）与 24 GB 扩容机（高段 22 GiB）通过
+        with patch.dict("os.environ", {"CAIHONG_LIVE_FDT_PATH": str(fdt_for_banks([(2, 1), (4, 3)]))}):
+            with self.assertRaisesRegex(ValueError, "8 GiB"):
+                assemble._apply_live_memory_envelope(bytearray(base_adt), nodes[("chosen",)][3], require_hw=True)
+
+        real_8g_reg = b"".join(struct.pack(">QQ", b, s) for b, s in (
+            (0x816e0000, 0x320000),
+            (0x84a00000, 0x21100000),
+            (0x880000000, 0x2f700000),
+            (0x8b0000000, 0x5f00000),
+            (0x8c0000000, 0x140000000),
+        ))
+        real_8g_fdt = self.base / "real_8g_sm8650.dtb"
+        real_8g_fdt.write_bytes(_make_fdt([("memory@80000000", {"device_type": b"memory\0", "reg": real_8g_reg})]))
+        adt_8g = bytearray(base_adt)
+        with patch.dict("os.environ", {"CAIHONG_LIVE_FDT_PATH": str(real_8g_fdt)}):
+            assemble._apply_live_memory_envelope(adt_8g, nodes[("chosen",)][3], require_hw=True)
+        self.assertEqual(struct.unpack_from("<Q", adt_8g, nodes[("chosen",)][3]["darwinboot-memory-size"][0])[0],
+                         6 * GIB)
+
+        real_24g_reg = b"".join(struct.pack(">QQ", b, s) for b, s in (
+            (0x816e0000, 0x320000),
+            (0x84a00000, 0x21100000),
+            (0x880000000, 0x2f700000),
+            (0x8b0000000, 0x5f00000),
+            (0x8c0000000, 0x540000000),
+        ))
+        real_24g_fdt = self.base / "real_24g_sm8650.dtb"
+        real_24g_fdt.write_bytes(_make_fdt([("memory@80000000", {"device_type": b"memory\0", "reg": real_24g_reg})]))
+        adt_24g = bytearray(base_adt)
+        with patch.dict("os.environ", {"CAIHONG_LIVE_FDT_PATH": str(real_24g_fdt)}):
+            assemble._apply_live_memory_envelope(adt_24g, nodes[("chosen",)][3], require_hw=True)
+        self.assertEqual(struct.unpack_from("<Q", adt_24g, nodes[("chosen",)][3]["darwinboot-memory-size"][0])[0],
+                         22 * GIB)
+
         # 5) 升级时旧 ADT 损坏或全零 unique-chip-id 必须显式报错，禁止静默换身份
         corrupt_adt = self.base / "corrupt_old.adt"
         corrupt_adt.write_bytes(b"NOT_AN_ADT")
@@ -598,17 +633,24 @@ class StrictRecheckRegressionTests(unittest.TestCase):
         self.assertEqual(connect_calls, [("中文网络", "wrongpass123"), ("中文网络", "correctpass456")])
         self.assertEqual(wiz.screen, "confirm")
 
-        # 3) Fastboot ram-size 裸 MiB（12288 / 16384 / 8192）及带单位格式识别
+        # 3) Fastboot ram-size 裸 MiB（8192 / 12288 / 16384 / 24576）及带单位格式识别
         for raw_val, expected_gib in (
+            ("8", 8),
+            ("8GB", 8),
             ("12", 12),
             ("16", 16),
+            ("24", 24),
+            ("8192", 8),
             ("12288", 12),
             ("16384", 16),
-            ("8192", 8),
+            ("24576", 24),
             ("12288MB", 12),
             ("16384 MiB", 16),
+            ("24576MB", 24),
             ("16GB", 16),
+            ("24GB", 24),
             (str(16 * GIB), 16),
+            (str(24 * GIB), 24),
         ):
             with self.subTest(raw=raw_val):
                 self.assertEqual(host.parse_fastboot_ram_gib(raw_val), expected_gib)

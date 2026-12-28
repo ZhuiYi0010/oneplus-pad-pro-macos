@@ -18,7 +18,7 @@ GIB = 1 << 30
 ALIGN = CFG["alignment_bytes"] // SECTOR
 USER = CFG["userdata_index"]
 START = CFG["userdata_first_lba"]
-MIN_SECTORS = 200 * GIB // SECTOR
+MIN_SECTORS = CFG["min_storage_gib"] * GIB // SECTOR
 if (SECTOR != 4096 or BOARD["userdata"]["lba_bytes"] != SECTOR or USER != 14
         or BOARD["userdata"]["first_lba"] != START or ALIGN != 2048):
     raise ValueError("板级分区参数不一致")
@@ -166,8 +166,18 @@ def _check_header(header, total, primary):
     return (first, last, guid, count, size, array_crc), array_lba
 
 
+def default_android_gib(total_bytes: int) -> int:
+    """按 UFS 总容量选择默认的 Android userdata 分区大小（GiB）。"""
+    if total_bytes >= 400 * GIB:
+        return 128
+    if total_bytes >= 200 * GIB:
+        return 64
+    return 32
+
+
 def parse_gpt(primary_bytes, backup_bytes, total_sectors, sector_size=4096):
-    _require(sector_size == SECTOR and total_sectors >= MIN_SECTORS, "需要 4 KiB 扇区和至少 200 GiB")
+    _require(sector_size == SECTOR and total_sectors >= MIN_SECTORS,
+             f"需要 4 KiB 扇区和至少 {CFG['min_storage_gib']} GiB")
     primary, backup = bytes(primary_bytes), bytes(backup_bytes)
     mbr = primary[:SECTOR]
     _require(len(mbr) >= 512, "保护 MBR 无效")
@@ -329,7 +339,7 @@ def plan_layout(gpt, *, macos_gib=None, android_gib=None, keep_existing=False, p
         start = (end - macos_gib * GIB // SECTOR) // ALIGN * ALIGN
     else:
         if android_gib is None:
-            android_gib = 128 if gpt.total_sectors * SECTOR >= 400 * GIB else 64
+            android_gib = default_android_gib(gpt.total_sectors * SECTOR)
         start = (u_start + android_gib * GIB // SECTOR + ALIGN - 1) // ALIGN * ALIGN
     return plan_at_esp_lba(gpt, start)
 

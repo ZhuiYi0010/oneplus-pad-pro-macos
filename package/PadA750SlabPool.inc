@@ -17,6 +17,7 @@
  */
 #include "NativeAdrenoPool.h"
 #include "NativeAdrenoMemory.h"
+#include "PadMemoryTiers.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread_call.h>
@@ -25,6 +26,7 @@
 extern "C" {
 boolean_t PE_parse_boot_argn(const char *, void *, int);
 vm_offset_t phystokv(uint64_t pa);
+extern uint64_t max_mem;
 extern volatile uint32_t native_adreno_io_coherent;
 extern volatile uint32_t native_adreno_owned_coherent;
 
@@ -41,8 +43,8 @@ volatile uint32_t pad_slab_pool_stats[8] = {};
 
 namespace {
 
-constexpr uint32_t kMaxSlabs = 1792u;           /* 3584 MiB max cap (heavy 3D/compute) */
-constexpr uint32_t kDefaultBootSlabs = 1408u;   /* 2816 MiB warm floor at boot (covers repeated AAA 3D working sets without 2 MiB grow fragmentation) */
+constexpr uint32_t kMaxSlabs = 2048u;           /* 4096 MiB static table ceiling (24 GB SKU cap) */
+constexpr uint32_t kDefaultBootSlabs = 1408u;   /* 2816 MiB default warm floor (16 GB baseline) */
 constexpr uint32_t kWarmFreeSlabs = 64u;        /* 128 MiB free 2 MiB headroom when shrinking */
 constexpr uint32_t kReclaimHighFreeSlabs = 128u;/* 256 MiB free 2 MiB hysteresis threshold */
 constexpr uint32_t kBatchLimit = 32u;           /* Max slabs grown/reaped per lock round (64 MiB) */
@@ -94,7 +96,7 @@ uint32_t gSplitList[kMaxSlabs];                 /* slot indices of split 64 KiB 
 uint32_t gSplitCount = 0;
 uint32_t gFree64kChunks = 0;
 uint32_t gMinKeepSlabs = kDefaultBootSlabs;
-uint32_t gMaxAllowedSlabs = kMaxSlabs;
+uint32_t gMaxAllowedSlabs = 1792u;
 uint64_t gMinPhys = UINT64_MAX;
 uint64_t gMaxPhysEnd = 0;
 uint64_t gAliveBytes = 0;
@@ -353,6 +355,11 @@ extern "C" void padInitA750SlabPool(void)
 {
     if (__atomic_load_n(&gPoolInitialized, __ATOMIC_ACQUIRE) != 0u) return;
     uint32_t wantBootSlabs = kDefaultBootSlabs;
+    uint32_t tierMaxSlabs = 1792u;
+    opd2404_select_a750_slab_tiers(max_mem, &wantBootSlabs, &tierMaxSlabs);
+    if (tierMaxSlabs > kMaxSlabs) tierMaxSlabs = kMaxSlabs;
+    if (wantBootSlabs > tierMaxSlabs) wantBootSlabs = tierMaxSlabs;
+    gMaxAllowedSlabs = tierMaxSlabs;
     uint32_t bootOverride = 0;
     if (PE_parse_boot_argn("gpu-slab-pool", &bootOverride, sizeof(bootOverride))) {
         if (bootOverride == 0u) {
@@ -361,7 +368,9 @@ extern "C" void padInitA750SlabPool(void)
             return;
         }
         wantBootSlabs = bootOverride > kMaxSlabs ? kMaxSlabs : bootOverride;
-        gMaxAllowedSlabs = wantBootSlabs > kDefaultBootSlabs ? wantBootSlabs : kMaxSlabs;
+        if (gMaxAllowedSlabs < wantBootSlabs) {
+            gMaxAllowedSlabs = wantBootSlabs;
+        }
     }
     if (!gSlabLock) gSlabLock = IOLockAlloc();
     if (!gSlabLock) return;

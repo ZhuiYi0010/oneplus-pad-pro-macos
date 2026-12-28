@@ -1,0 +1,15 @@
+Clamp static vm_compression_limit boot-arg to at most 50% of actual usable RAM (max_mem / PAGE_SIZE / 2) on OPD2404 so 8 GB and 12 GB tablets trigger proactive swapout before exhausting physical pages while 16 GB / 24 GB tablets remain capped by the kernel VA budget.
+
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -824,6 +824,10 @@
+ 	}
+ 
+ 	vm_compressor_swap_init_swap_file_limit();
+ 	if (vm_compression_limit) {
++		uint64_t dynamic_max_pages = (max_mem / PAGE_SIZE) / 2;
++		if (dynamic_max_pages > 0 && vm_compression_limit > dynamic_max_pages) {
++			vm_compression_limit = (uint32_t)dynamic_max_pages;
++		}
+ 		compressor_pool_size = ptoa_64(vm_compression_limit);
+ 	}

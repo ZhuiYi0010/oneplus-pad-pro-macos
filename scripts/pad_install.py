@@ -698,7 +698,8 @@ def preflight_bootstrap(args, *, adb=None, fastboot=None):
         mem_match = re.search(r"MemTotal:\s+(\d+)", shell("cat /proc/meminfo"))
         if mem_match and int(mem_match[1]) > 0:
             measured = baseline.ram_class(int(mem_match[1]) << 10)
-            ram_gib = min(ram_gib, measured) if ram_gib is not None else measured
+            if measured > 0:
+                ram_gib = measured
     slot_suffix = props.get("ro.boot.slot_suffix", "").strip().lower().removeprefix("_")
     slot_plain = props.get("ro.boot.slot", "").strip().lower().removeprefix("_")
     current_slot = "" if (slot_suffix and slot_plain and slot_suffix != slot_plain) else (slot_suffix or slot_plain)
@@ -1114,7 +1115,7 @@ def _probe_online_layout_budget(info: dict, *, keep_android_data: bool, adb=subp
     min_data_gib = valid_data_gibs[0] if valid_data_gibs else layout.CFG["min_data_gib"]
     max_data_gib = valid_data_gibs[-1] if valid_data_gibs else layout.CFG["min_data_gib"]
 
-    default_floor = 128 if table.total_sectors * layout.SECTOR >= 400 * gib else 64
+    default_floor = layout.default_android_gib(table.total_sectors * layout.SECTOR)
     if keep_android_data:
         auto_android_gib = max((minimum_bytes + gib - 1) // gib, min_android_gib, default_floor)
     else:
@@ -1162,7 +1163,7 @@ def _prompt_partition_allocation(args, plan: dict, budget: dict | None, *, promp
     else:
         print("双系统分区容量规划：")
         print(
-            "  1. 自动规划（默认推荐）：512 GB 机型默认 Android 128 GiB / 256 GB 机型默认 64 GiB"
+            "  1. 自动规划（默认推荐）：512 GB 及以上机型默认 Android 128 GiB / 256 GB 机型默认 64 GiB / 128 GB 机型默认 32 GiB"
             "（保留数据模式下按已用空间自动上浮，另划 18.01 GiB macOS 系统固定分区，其余全部分配给 macOS Data 数据区）"
         )
         print(f"  2. 自定义输入 Android 数据分区容量（整数 GiB，最小 {layout.CFG['min_android_gib']} GiB）")
@@ -1314,7 +1315,7 @@ def _print_install_partition_summary(args, plan: dict, budget: dict | None) -> N
         )
     else:
         print(
-            "Data 容量  自动规划（512 GB 机型默认 Android 128 GiB / 256 GB 机型默认 64 GiB，"
+            "Data 容量  自动规划（512 GB 及以上机型默认 Android 128 GiB / 256 GB 机型默认 64 GiB / 128 GB 机型默认 32 GiB，"
             "保留数据模式下按实际已用空间自动上浮；另划 18.01 GiB macOS 系统固定分区，其余全部分配给 macOS Data 数据区）"
         )
 
@@ -1324,9 +1325,19 @@ def _online_target_bytes(table, args, minimum):
     android = args.android_gib
     automatic = android is None and args.data_gib is None
     if automatic:
-        android = (minimum + gib - 1) // gib
+        min_needed_gib = (minimum + gib - 1) // gib
+        android = min_needed_gib
         if args.mode != "tablet-wizard":
-            android = max(android, 128 if table.total_sectors * layout.SECTOR >= 400 * gib else 64)
+            default_gib = layout.default_android_gib(table.total_sectors * layout.SECTOR)
+            max_start = (
+                (table.last_usable_lba + 1 - sum(s[2] for s in layout.TAIL) // layout.SECTOR)
+                // layout.ALIGN
+                * layout.ALIGN
+            )
+            max_android_gib = max(0, (max_start - table.userdata.first_lba) * layout.SECTOR // gib)
+            android = max(min_needed_gib, default_gib)
+            if max_android_gib >= min_needed_gib:
+                android = min(android, max_android_gib)
     planned = tablet_setup.plan_install_layout(table, args.data_gib, android)
     # 原厂分区起点未按 8 MiB 对齐，凭证向上对齐后仍须完全落在目标分区内。
     limit = planned.userdata.size_bytes // align * align
