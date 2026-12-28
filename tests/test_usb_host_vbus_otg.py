@@ -23,6 +23,12 @@ def part(source, start, end):
 class UsbHost(unittest.TestCase):
     @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
     def test_glink_and_roles(self):
+        # 只提取 OTG 路径用到的常量，避免 Clang 在 -Werror 下拒绝未使用的定义。
+        otg_constants = (
+            "constexpr uint32_t " + part(PMIC, "kUsbSet =", ";") + ";\n"
+            + part(PMIC, "constexpr uint32_t kUsbPropOtgApEnable", "constexpr uint32_t kUsbPropTypecCcOri")
+            + part(PMIC, "constexpr uint32_t kUsbPropTypecMode", "constexpr uint32_t kBcNotifyInd")
+        )
         code = r"""
 #include "PadBattery.h"
 #include <cassert>
@@ -35,7 +41,7 @@ bool opd2404_svooc_stopped(bool) {return stopped;}
 bool opd2404_wcd_pump_owned() {return owned;}
 void hint(int on) {hints=on;}
 auto qcom_dwc3_otg_hint=&hint;
-""" + part(PMIC, "constexpr uint32_t kBatteryGet", "constexpr uint8_t kHvIdle") + """
+""" + otg_constants + """
 struct SetCmd {uint32_t op,id,value;};
 struct Session {
     PadChargerState chg;
