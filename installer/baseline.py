@@ -34,8 +34,15 @@ _PROTO_OTA_ACTIVE_STATES = frozenset({1, 2, 3, 4, 6})  # Initiated=1, Unverified
 
 def ram_class(ram_bytes: int) -> int | float:
     """MemTotal may exclude reserved memory. Keep measured GiB outside known bins."""
-    return next((n for n in (8, 12, 16, 24) if (n - 2) * GIB < ram_bytes <= n * GIB),
-                ram_bytes / GIB)
+    for low, high, tier in (
+        (6 * GIB, 8 * GIB, 8),
+        (10 * GIB, 12 * GIB, 12),
+        (14 * GIB, 16 * GIB, 16),
+        (20 * GIB, 25 * GIB, 24),
+    ):
+        if low < ram_bytes <= high:
+            return tier
+    return ram_bytes / GIB
 
 
 def flash_unlocked(items) -> bool:
@@ -553,15 +560,18 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
     def get(key, default=None):
         return _get(device_state, key, default)
 
-    ram = get("ram_gib", (get("ram_bytes") or 0) / GIB)
+    ram = get("ram_gib", ram_class(get("ram_bytes") or 0))
     storage = get("storage_gib", (get("storage_bytes") or
                                   (get("total_sectors") or 0) * 4096) / GIB)
     if (get("model") not in CFG["supported_models"] or (ram or 0) < CFG["min_ram_gib"]
             or not supported_soc(get("soc"))
             or (get("source_model") and get("model") != get("source_model"))
             or (get("project_id") and get("project_id") not in CFG["supported_project_ids"])
-            or (storage or 0) < 200):
-        return BaselineResult("BLOCKED_UNSUPPORTED_HW", "需要 OPD2404/OPD2403、12 GiB 内存和 200 GiB 存储")
+            or (storage or 0) < CFG["min_storage_gib"]):
+        return BaselineResult(
+            "BLOCKED_UNSUPPORTED_HW",
+            f"需要 OPD2404/OPD2403、{CFG['min_ram_gib']} GiB 内存和 {CFG['min_storage_gib']} GiB 存储",
+        )
     try:
         normalize_slot(get("current_slot"))
     except ValueError:

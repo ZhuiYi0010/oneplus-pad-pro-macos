@@ -59,11 +59,8 @@ def parse_ram_gib(meminfo_text):
     if not m:
         return None
     kib = int(m.group(1))
-    gib = kib / (1024.0 * 1024.0)
-    for tier in (8, 12, 16, 24):
-        if abs(gib - tier) < 2.2:
-            return tier
-    return round(gib, 1)
+    tier = baseline.ram_class(kib << 10)
+    return tier if isinstance(tier, int) else round(tier, 1)
 
 
 def detect_panel_nodes(fdt_bytes):

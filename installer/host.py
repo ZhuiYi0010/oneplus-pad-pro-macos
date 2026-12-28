@@ -496,11 +496,9 @@ class HostTransport:
             slot = slot_suffix or slot_plain
         pending, ota_unknown, ota_reason = inspect_android_ota_detailed(props, shell, self.su)
         ram = int(self._text("awk '/^MemTotal:/{print $2}' /proc/meminfo", root=False)) << 10
-        # MemTotal 已扣除保留内存，优先读取标称值。
+        # 实测 MemTotal 有效时直接以其分桶结果为准，避免扩容机残留的 ro.boot.ram_size 压低容量。
         nominal = _integer(props.get("ro.boot.ram_size", ""))
-        gib = ram_class(ram)
-        if nominal in (8, 12, 16, 24):
-            gib = min(nominal, gib)
+        gib = ram_class(ram) if ram > 0 else (nominal if nominal in (8, 12, 16, 24) else 0)
         battery = _integer(self._text("cat /sys/class/power_supply/battery/capacity", root=False, check=False))
         status = self._text("cat /sys/class/power_supply/battery/status", root=False, check=False)
         sector = _integer(self._text("cat /sys/class/block/sda/queue/logical_block_size", root=False, check=False))

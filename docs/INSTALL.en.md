@@ -25,8 +25,8 @@ Choose the path that matches your goal so you do not have to read low-level buil
 | Item | Requirement |
 | --- | --- |
 | Model | **OnePlus Pad Pro China Edition (`OPD2404` / Snapdragon 8 Gen 3 `SM8650`)** is fully verified end-to-end on real silicon; global **OnePlus Pad 2 (`OPD2403`)** shares the same mainboard and is wired into hardware project-ID and RAM preflight checks (community/experimental — run `inspect` first before flashing) |
-| RAM | **12 GB or 16 GB** (8 GB SKUs lack headroom for native 16 KiB pages + desktop graphics and are rejected by the installer) |
-| Storage | **256 GB or 512 GB** UFS 4.0 (minimum 200 GiB total usable storage) |
+| RAM | **8 GB / 12 GB / 16 GB** (plus third-party **24 GB** hardware-upgraded boards; XNU compressor pool and Adreno 750 slab pool scale dynamically from usable RAM) |
+| Storage | **128 GB / 256 GB / 512 GB** (plus third-party **1 TB** upgraded) UFS 4.0 (minimum 100 GiB total usable storage) |
 | Bootloader | Unlocked (`fastboot getvar unlocked` reports `yes`) |
 | Active A/B Slot | Automatically detected and tracked (**either Slot A or Slot B** works; no unmerged Android OTA dynamic snapshots allowed) |
 | Stock OS Baseline | **OxygenOS / ColorOS 16 (Android 16, GKI v4 boot image)** recommended; compatible with Android 15 (ColorOS / OxygenOS 15) |
@@ -133,13 +133,13 @@ All manual commands in [scripts/pad_install.py](../scripts/pad_install.py) defau
 
 All partitions prior to `userdata` remain byte-for-byte untouched. Four 8 MiB-aligned macOS partitions are created after `userdata`:
 
-| Partition | Purpose | 512 GB Default | 256 GB Default |
-| --- | --- | --- | --- |
-| `userdata` | Stock Android userdata | 128 GiB (min 24 GiB) | 64 GiB (min 24 GiB) |
-| `unixnu-boot` | 1 GiB FAT32 ESP (kernel, DTB, drivers, `EFI/PREV/` fallback) | 1 GiB | 1 GiB |
-| `macos_nvram` | 8 MiB dual-copy boot-guard & RTC calibration partition | 8 MiB | 8 MiB |
-| `unixnu-root` | macOS 27.3 System volume container | 17 GiB | 17 GiB |
-| `unixnu-data` | Writable macOS APFS Data volume (min 32 GiB) | ~311 GiB | ~135 GiB |
+| Partition | Purpose | 512 GB / 1 TB Default | 256 GB Default | 128 GB Default |
+| --- | --- | --- | --- | --- |
+| `userdata` | Stock Android userdata | 128 GiB (min 24 GiB) | 64 GiB (min 24 GiB) | 32 GiB (min 24 GiB) |
+| `unixnu-boot` | 1 GiB FAT32 ESP (kernel, DTB, drivers, `EFI/PREV/` fallback) | 1 GiB | 1 GiB | 1 GiB |
+| `macos_nvram` | 8 MiB dual-copy boot-guard & RTC calibration partition | 8 MiB | 8 MiB | 8 MiB |
+| `unixnu-root` | macOS 27.3 System volume container | 17 GiB | 17 GiB | 17 GiB |
+| `unixnu-data` | Writable macOS APFS Data volume (min 32 GiB) | ~311 GiB (~790+ GiB on 1 TB) | ~135 GiB | ~48–53 GiB |
 
 ### Boot Modes & Recovery Transaction Command
 
