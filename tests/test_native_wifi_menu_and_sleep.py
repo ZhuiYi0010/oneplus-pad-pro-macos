@@ -126,13 +126,15 @@ static void test_apple80211_protocol(void)
     uint8_t caps[OPD2404_WIFI_CAPS_BYTES];
     assert(OPD2404_WIFI_CAPS_BYTES == 23u);
     opd2404_wifi_caps_fill(caps);
-    const unsigned expected[] = { 1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46, 48, 75 };
+    const unsigned expected[] = { 1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 20, 22, 29, 46, 48, 49, 75, 76 };
     for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
         assert(bit_is_set(caps, expected[i]));
     }
     assert(!bit_is_set(caps, 33));
     assert(!bit_is_set(caps, 73));
-    assert(!bit_is_set(caps, 76));
+    assert(!bit_is_set(caps, 32) && !bit_is_set(caps, 72));
+    opd2404_wifi_caps_fill_awdl(caps, true);
+    assert(bit_is_set(caps, 32) && !bit_is_set(caps, 72));
     assert(!bit_is_set(caps, 96));
 
     struct opd2404_wifi_driver_availability avail;
@@ -183,7 +185,7 @@ static void test_apple80211_protocol(void)
     memset(sae64, 'S', sizeof(sae64));
     assert(opd2404_wifi_validate_associate(1u, 0x08u, 6u, 64u, 10u, sae64, &resolved, pass, &plen) == EINVAL);
     assert(opd2404_wifi_validate_associate(1u, 0x1000u, 6u, 64u, 10u, sae64, &resolved, pass, &plen) == 0);
-    assert(resolved == 0x1000u && plen == 64u && pass[63] == 'S' && pass[64] == '\0');
+    assert(resolved == 0x0040u && plen == 64u && pass[63] == 'S' && pass[64] == '\0');
 
     /* Bounded desktop power gate + redundant POWER=1 guard */
     bool unlocked = false;

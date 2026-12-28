@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Stage WCN7850 firmware with the board's signed Metal runtime."""
 import argparse
 import hashlib
@@ -73,7 +74,7 @@ def station_service(out, owner_trust):
                RunAtLoad=True, KeepAlive=True, ThrottleInterval=1, UserName="root", Umask=0o77,
                ProcessType="Interactive")
     entries = [("bin/unixnu-wpa_supplicant", 0o755, binary.read_bytes()),
-               ("etc/wifi/wpa_supplicant.conf", 0o644, b"ap_scan=1\n"),
+               ("etc/wifi/wpa_supplicant.conf", 0o644, b"ap_scan=1\nsae_pwe=2\npmf=1\n"),
                (f"Library/LaunchDaemons/{identifier}.plist", 0o644, plistlib.dumps(job))]
     return entries, signature, {"path": str(trust.relative_to(ROOT)), "sha256": hashlib.sha256(trust.read_bytes()).hexdigest()}
 
