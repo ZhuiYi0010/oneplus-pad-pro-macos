@@ -19,7 +19,7 @@ recipes = {suffix: json.loads(path.read_text().strip().rstrip(",")) for suffix, 
 device = Path(os.environ["UNIXNU_DEVICE"])
 sys.path.insert(0, str(device / "scripts"))
 from pad_a750_bo_sources import native_bo_sources
-from pad_a750_vm_sources import native_vm_sources
+from pad_a750_vm_sources import instrument_bo_map, native_vm_sources
 
 upstream = device / "sources/UniXNU"
 smmu = upstream / "kits/ArmSmmu4K"
@@ -559,6 +559,9 @@ void fenceCall(""",
         user_client = compile_source_view(adreno / "NativeAdrenoUserClient.cpp", {
             **alias_stats,
             **ubwc_legacy_patches,
+            "            unsigned at=0;while(at<5 && native_adreno_map_fail[at][0] && native_adreno_map_fail[at][0]!=(uint32_t)status)++at;\n"
+            "            native_adreno_map_fail[at][0]=(uint32_t)status;native_adreno_map_fail[at][1]=native_adreno_map_fail[at][1]+1;":
+                "            // 状态分桶已在 mapBo 的返回点记录。",
             "        native_adreno_import_rw_coherent=on?1u:0u;":
                 "        native_adreno_import_rw_coherent=on;",
             "        (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|\n        NativeAdrenoParamsImportUncachedProbe |":
@@ -600,11 +603,14 @@ void fenceCall(""",
         entry->memory.imported() && !entry->memory.readOnly() &&
         (request->writeback != 1 || request->shareability != 3)) {
         coherent = false;
+        retry = true;
+        __atomic_fetch_add(&opd2404_map_diag.retries, 1u, __ATOMIC_RELAXED);
         status = vm_->map(&entry->memory, 0, request->iova, permissions,
                           request->writeback, request->shareability, &handle);
     }""",
             "entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;":
-                """entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
+                """opd2404_map_diag.success(retry);
+    entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
     if (coherent && entry->memory.imported()) {
         __atomic_fetch_add(&opd2404_snooped_imports[0], 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&opd2404_snooped_imports[1], entry->memory.bytes(), __ATOMIC_RELAXED);
@@ -613,7 +619,9 @@ void fenceCall(""",
     }""",
         }, '#include "PadA750NativePage.h"\n#include "NativeAdrenoMemory.h"\n'
            'extern "C" bool opd2404_dpu_ubwc_ready(void) __attribute__((weak_import));\n'
-           'extern "C" uint32_t opd2404_manifest_diag[14];\n')
+           'extern "C" uint32_t opd2404_manifest_diag[14];\n'
+           '#include "PadA750Map.h"\nextern "C" { PadA750MapDiag opd2404_map_diag{}; }\n')
+        user_client.write_text(instrument_bo_map(user_client.read_text()))
         manifest_stats = {}
         if "surfaceFenceProgress(" in publish.read_text():
             manifest_stats = {

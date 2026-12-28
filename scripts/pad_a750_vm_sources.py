@@ -1,6 +1,44 @@
 """Select OPD2404 GPU context and native CPU backing for existing client VMs."""
 
 
+def instrument_bo_map(source):
+    """只改编译副本，在具体返回点标记原因，保留上游错误码和一次性缓存策略重试。"""
+    start = source.index("IOReturn NativeAdrenoUserClient::mapBo(")
+    end = source.index("\n}", start)
+    body = source[start:end]
+    prologue = """
+    using Stage = PadA750MapDiag::Stage;
+    auto reject = [&](IOReturn rc, Stage stage) {
+        opd2404_map_diag.failure(native_adreno_map_fail, this, request, uint32_t(rc), stage);
+        return rc;
+    };
+    bool retry = false;"""
+    body = body.replace("\n{", "\n{" + prologue, 1)
+    for marker, code, stage in (
+        ("if(!request || !reply)", "kIOReturnBadArgument", "Input"),
+        ("if(!open_)", "kIOReturnNotReady", "Client"),
+        ("(request->iova&4095))", "kIOReturnBadArgument", "Input"),
+        ("if(!entry || entry->unreleasable)", "kIOReturnBadArgument", "Handle"),
+        ("if(entry->mapped_state)", "kIOReturnBusy", "AlreadyMapped"),
+        ("window_bytes_ &&", "kIOReturnBadArgument", "Window"),
+        ("if(require_uncached)", "kIOReturnBadArgument", "CacheRequest"),
+        ("if(!entry->memory.ownerUncached())", "kIOReturnUnsupported", "UncachedProbe"),
+        ("if(entry->memory.imported() && (permissions&2u) && request->writeback)", "kIOReturnBadArgument", "Writeback"),
+        ("if (wantPrivateNonCoh", "kIOReturnIOError", "PrivatePool"),
+        ("if (!coherent && entry->memory.imported()", "kIOReturnBadArgument", "Coherence"),
+        ("if(status)", "status", "Vm"),
+    ):
+        pos = body.index("return ", body.index(marker))
+        old = f"return {code};"
+        if not body.startswith(old, pos):
+            raise SystemExit(f"请复核映射失败分支 {marker}")
+        label = "retry ? Stage::VmFallback : Stage::Vm" if stage == "Vm" else "Stage::" + stage
+        body = body[:pos] + f"return reject({code}, {label});" + body[pos + len(old):]
+    if body.count("return reject(") != 12 or body.count("return ") != 14:
+        raise SystemExit("请复核映射返回路径")
+    return source[:start] + body + source[end:]
+
+
 def native_vm_sources(adreno, compile_view):
     page_header = '#include "PadA750NativePage.h"\n'
     smmu_memory = adreno / "NativeAdrenoSmmuMemory.cpp"

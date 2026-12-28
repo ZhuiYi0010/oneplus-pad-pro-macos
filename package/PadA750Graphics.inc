@@ -26,6 +26,7 @@ extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" volatile uint32_t native_adreno_wc_enabled;
 extern "C" volatile uint32_t native_adreno_cp_aperture[4], native_adreno_table_switches[8], native_adreno_cp_check[6];
 extern "C" volatile uint32_t native_adreno_bo_memory[8], native_adreno_view_diag[6], native_adreno_table_pages[4], native_adreno_kernel_alloc_fail[6];
+#include "PadA750Map.h"
 extern "C" volatile uint32_t native_adreno_map_fail[7][2], native_adreno_client_stats[5][6], native_adreno_method_stats[22][4];
 extern "C" { volatile uint32_t native_gpu_dcvs[15]; }
 extern "C" uint64_t opd2404_cache_ranges[4], opd2404_read_worker[2], opd2404_snooped_imports[3], opd2404_read_clean_bytes[2], opd2404_private_noncoh[2];
@@ -107,6 +108,14 @@ static bool padSerializeGpuMemory(void *, void *, OSSerialize *serializer)
         {"ViewCached", native_adreno_view_diag[2]},
         {"ViewFailed", native_adreno_view_diag[3]},
         {"ViewFailStatus", native_adreno_view_diag[4]},
+        {"MapFail0Stage", __atomic_load_n(&opd2404_map_diag.firstStage, __ATOMIC_RELAXED)},
+        {"MapFailLastStage", __atomic_load_n(&opd2404_map_diag.lastStage, __ATOMIC_RELAXED)},
+        {"MapFailLastStatus", __atomic_load_n(&opd2404_map_diag.lastStatus, __ATOMIC_RELAXED)},
+        {"MapFailUnderrunStage", __atomic_load_n(&opd2404_map_diag.underrunStage, __ATOMIC_RELAXED)},
+        {"MapFailConsecutive", __atomic_load_n(&opd2404_map_diag.repeats, __ATOMIC_RELAXED)},
+        {"MapFailOverflow", __atomic_load_n(&opd2404_map_diag.overflow, __ATOMIC_RELAXED)},
+        {"MapCacheRetries", __atomic_load_n(&opd2404_map_diag.retries, __ATOMIC_RELAXED)},
+        {"MapCacheRecovered", __atomic_load_n(&opd2404_map_diag.recovered, __ATOMIC_RELAXED)},
         {"MapFail0Status", native_adreno_map_fail[0][0]},
         {"MapFail0Count", native_adreno_map_fail[0][1]},
         {"MapFail1Status", native_adreno_map_fail[1][0]},
