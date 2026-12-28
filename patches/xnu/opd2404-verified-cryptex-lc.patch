@@ -7,18 +7,69 @@ responsible process and attributes. Do not mask a different policy's error.
 
 --- a/security/mac_process.c
 +++ b/security/mac_process.c
-@@ -68,6 +68,7 @@
+@@ -68,6 +68,10 @@
  #include <sys/malloc.h>
  #include <sys/sbuf.h>
  #include <sys/vnode.h>
 +#include <sys/mount.h>
++#include <sys/codesign.h>
++#include <sys/proc_private.h>
++#include <sys/sysctl.h>
  #include <sys/proc.h>
  #include <sys/proc_internal.h>
  #include <sys/kauth.h>
-@@ -914,6 +915,29 @@ mac_proc_check_settid(proc_t curp, uid_t uid, gid_t gid)
+@@ -914,6 +918,77 @@ mac_proc_check_settid(proc_t curp, uid_t uid, gid_t gid)
  	return error;
  }
  
++static unsigned int opd2404_lc_dual, opd2404_lc_rechecks, opd2404_lc_denied;
++SYSCTL_UINT(_hw, OID_AUTO, opd2404_lc_dual, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &opd2404_lc_dual, 0, "自身与父进程约束同时失败次数");
++SYSCTL_UINT(_hw, OID_AUTO, opd2404_lc_rechecks, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &opd2404_lc_rechecks, 0, "已验证应用卷系统服务复核次数");
++SYSCTL_UINT(_hw, OID_AUTO, opd2404_lc_denied, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &opd2404_lc_denied, 0, "双重约束复核后仍被拒绝次数");
++
++static bool
++opd2404_app_parent(proc_t child, pid_t pid, vnode_t vp)
++{
++#if XNU_TARGET_OS_OSX
++	/* 只按已授权的 App 卷和原始父进程身份复核，拒绝同名挂载和复用的 PID。 */
++	extern const char *const opd2404_verified_app_uuid;
++	extern int native_verified_block_manifest_sha384(dev_t, const char *, uint8_t *);
++	mount_t mp = vp != NULLVP ? vnode_mount(vp) : NULL;
++	if (opd2404_verified_app_uuid == NULL || pid <= 0 || proc_ppid(child) != pid || mp == NULL ||
++	    strcmp(vfs_statfs(mp)->f_mntonname, "/System/Volumes/Preboot/Cryptexes/App") != 0) {
++		return false;
++	}
++	vnode_t devvp = vfs_devvp(mp);
++	if (devvp == NULLVP) {
++		return false;
++	}
++	dev_t dev = vnode_specrdev(devvp);
++	vnode_put(devvp);
++	uint8_t digest[48];
++	if (dev == NODEV || !native_verified_block_manifest_sha384(dev, opd2404_verified_app_uuid, digest)) {
++		return false;
++	}
++	proc_t parent = proc_find(pid);
++	if (parent == PROC_NULL) {
++		return false;
++	}
++	bool same = proc_pidversion(parent) == proc_orig_ppidversion(child);
++	const char *identity = same && csproc_get_platform_binary(parent) ? csproc_get_identity(parent) : NULL;
++	bool launcher = identity != NULL && ((pid == 1 && strcmp(identity, "com.apple.xpc.launchd") == 0) ||
++	    strcmp(identity, "com.apple.xpc.proxy") == 0);
++	proc_rele(parent);
++	return launcher;
++#else
++	(void)child;
++	(void)pid;
++	(void)vp;
++	return false;
++#endif
++}
++
 +static bool
 +opd2404_is_verified_ro_apfs_vnode(vnode_t vp)
 +{
@@ -45,7 +96,7 @@ responsible process and attributes. Do not mask a different policy's error.
  // Board bring-up: a system service the original AMFI gates on a platform binary is refused with "Launch Constraint
  // Violation" when the binary is an App cryptex daemon or an owner-trusted one, although its signature and trust-cache
  // entry are valid: the constraint category of an owner or cryptex binary is not the platform one. The original release
-@@ -934,6 +958,8 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+@@ -934,6 +1009,8 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
  	pid_t responsible_pid = curp->p_responsible_pid;
  
  	int error = 0;
@@ -54,7 +105,7 @@ responsible process and attributes. Do not mask a different policy's error.
  
  	/* Vnode of the file */
  	struct vnode *vp = imgp->ip_vp;
-@@ -967,10 +993,26 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+@@ -967,10 +1044,45 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
  		        lcd.launch_type = psa->psa_launch_type;
  		}
  
@@ -63,9 +114,24 @@ responsible process and attributes. Do not mask a different policy's error.
  			hook(curp, original_parent_id, responsible_pid,
  			spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len), error);
  
++		const bool dual = error != 0 && fatal_failure_desc != NULL && fatal_failure_desc_len > 0 &&
++		    strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL &&
++		    strnstr(fatal_failure_desc, "c[2]", fatal_failure_desc_len) != NULL;
++		if (dual) {
++			__atomic_fetch_add(&opd2404_lc_dual, 1u, __ATOMIC_RELAXED);
++		}
++		/* exec 时发起者是被替换的映像，父进程要单独核实。保留原始身份和策略参数。 */
 +		if (error != 0 && prior_error == 0 && !retried &&
 +		    lcd.launch_type == CS_LAUNCH_TYPE_NONE &&
-+		    imgp->ip_caller_is_xpc_launcher != 0 && opd2404_is_verified_ro_apfs_vnode(vp)) {
++		    imgp->ip_caller_is_platform_binary != 0 &&
++		    (imgp->ip_caller_is_xpc_launcher != 0 || (dual && lcd.is_exec)) &&
++		    opd2404_is_verified_ro_apfs_vnode(vp) &&
++		    (!dual || (strnstr(fatal_failure_desc, "c[3]", fatal_failure_desc_len) == NULL &&
++		    strnstr(fatal_failure_desc, "c[4]", fatal_failure_desc_len) == NULL &&
++		    opd2404_app_parent(curp, original_parent_id, vp)))) {
++			if (dual) {
++				__atomic_fetch_add(&opd2404_lc_rechecks, 1u, __ATOMIC_RELAXED);
++			}
 +			if (fatal_failure_desc != NULL && fatal_failure_desc_len > 0) {
 +				kfree_data(fatal_failure_desc, fatal_failure_desc_len);
 +			}
@@ -76,16 +142,20 @@ responsible process and attributes. Do not mask a different policy's error.
 +			error = hook(curp, original_parent_id, responsible_pid,
 +			    spawnattr, spawnattrlen, &lcd, &fatal_failure_desc, &fatal_failure_desc_len);
 +			retry_fatal = fatal_failure_desc_len != 0;
++			if (dual && (error != 0 || retry_fatal)) {
++				__atomic_fetch_add(&opd2404_lc_denied, 1u, __ATOMIC_RELAXED);
++				retry_fatal = false;
++			}
 +		}
 +
  		/*
  		 * Early exit in case of failure in case we have multiple registered callers.
  		 * This is to avoid other MACF policies from stomping on each other's failure description
-@@ -981,6 +1023,19 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
+@@ -981,6 +1093,19 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_reason_t *reasonp)
  	});
  
  policy_fail:
-+	/* Only this retry's self constraint may be waived. */
++	/* 双重约束由原策略复核，保留原有单一自身约束的处理范围。 */
 +	if (error != 0 && retry_fatal && imgp->ip_caller_is_xpc_launcher != 0 &&
 +	    fatal_failure_desc != NULL && fatal_failure_desc_len > 0 &&
 +	    strnstr(fatal_failure_desc, "c[1]", fatal_failure_desc_len) != NULL &&
@@ -101,3 +171,18 @@ responsible process and attributes. Do not mask a different policy's error.
  	if (fatal_failure_desc_len) {
  		/*
  		 * A fatal code signature validation failure occured, formulate a crash
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -391,5 +391,12 @@
+ struct image_params;    /* Forward */
++/* 卷标识由构建配置只注入本编译单元。 */
++#ifdef XNU_OWNER_APP_VOLUME_UUID
++const char *const opd2404_verified_app_uuid = XNU_OWNER_APP_VOLUME_UUID;
++#else
++const char *const opd2404_verified_app_uuid = NULL;
++#endif
++
+ static int exec_activate_image(struct image_params *imgp);
+ static int exec_copyout_strings(struct image_params *imgp, user_addr_t *stackp);
+ static int load_return_to_errno(load_return_t lrtn);
+ static int execargs_alloc(struct image_params *imgp);
