@@ -5,7 +5,7 @@ OPD2404 IOPMrootDomain platform sleep hooks (Stage C1):
 2. Bound SIGPdisabled wait on boot-core wake in osfmk/arm/cpu_common.c so a lost
    self-IPI never stalls resume.
 3. Clear gSleepDisabledFlag in IOPMrootDomain.cpp when arm64_platform_sleep_hook
-   is installed (unless platform-sleep=0) and export opd2404_pmrd_sleep_disabled_get().
+   and board readiness are published (unless opd2404-no-sleep=1 or platform-sleep=0) and export opd2404_pmrd_sleep_disabled_get().
 
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
@@ -64,30 +64,57 @@ OPD2404 IOPMrootDomain platform sleep hooks (Stage C1):
  
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -565,6 +565,10 @@
+@@ -565,6 +565,34 @@
  
  static uint32_t         gNoIdleFlag = 0;
  static uint32_t         gSleepDisabledFlag = 0;
 +#if defined(__arm64__)
 +extern "C" void (*arm64_platform_sleep_hook)(boolean_t boot_cpu);
++extern "C" {
++extern int opd2404_sleep_ready;
++}
 +extern "C" uint32_t opd2404_pmrd_sleep_disabled_get(void) { return gSleepDisabledFlag; }
++
++// The storage driver can finish after SystemBootCompleted. Recheck in
++// the PM gate on demand and honor a later disk quarantine on every entry.
++static bool
++opd2404_refresh_sleep_policy(void)
++{
++	if (arm64_platform_sleep_hook != NULL &&
++	    __atomic_load_n(&opd2404_sleep_ready, __ATOMIC_ACQUIRE) != 0) {
++		if (gSleepDisabledFlag) {
++			uint32_t platformSleep = 1, noSleep = 0;
++			PE_parse_boot_argn("opd2404-no-sleep", &noSleep, sizeof(noSleep));
++			PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep));
++			if (platformSleep != 0 && noSleep == 0) {
++				gSleepDisabledFlag = 0;
++				IOLog("PMRD: sleep enabled by OPD2404 platform-sleep\n");
++			}
++		}
++		return gSleepDisabledFlag == 0;
++	}
++	return false;
++}
 +#endif
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -8507,6 +8511,17 @@
+@@ -7837,3 +7865,8 @@ IOPMrootDomain::checkSystemSleepAllowed
+ {
+-	uint32_t err = 0;
++#if defined(__arm64__)
++	if (!opd2404_refresh_sleep_policy()) {
++		return false;
++	}
++#endif
++	uint32_t err = 0;
+ 
+@@ -8507,6 +8540,10 @@
  				}
  			}
  
 +#if defined(__arm64__)
-+			if (gSleepDisabledFlag && arm64_platform_sleep_hook != NULL) {
-+				uint32_t platformSleep = 1;
-+				PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep));
-+				if (platformSleep != 0) {
-+					gSleepDisabledFlag = 0;
-+					IOLog("PMRD: sleep enabled by OPD2404 platform-sleep\n");
-+				}
-+			}
++			(void)opd2404_refresh_sleep_policy();
 +#endif
 +
  			if (lowBatteryCondition || thermalEmergencyState) {

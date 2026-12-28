@@ -26,6 +26,7 @@ enum PadChargeProtocol {
     PAD_CHARGE_PROTO_QC5V     = 7,
     PAD_CHARGE_PROTO_QC9V     = 8,
     PAD_CHARGE_PROTO_SVOOC_CP = 9,
+    PAD_CHARGE_PROTO_VOOC     = 10,
 };
 
 enum PadChargeThermalTier {
@@ -142,6 +143,17 @@ static inline void opd2404_charge_thermal_step(int temp_deci_c, uint8_t *out_tie
     if (out_cp_ok) *out_cp_ok = cp_ok;
 }
 
+// v5 request units are 100 mA on the input side. Keep the legacy
+// charger-policy estimate distinct from this negotiated PHY ceiling.
+static inline uint32_t opd2404_charge_float_mv(int deci_c) {
+    return deci_c >= 450 ? 4130u : (deci_c < 50 ? 4430u : 4455u);
+}
+static inline uint8_t opd2404_charge_request_code(int deci_c) {
+    if (deci_c <= 150 || deci_c > 430) return 0;
+    if (deci_c > 380) return 30;
+    return 61;
+}
+
 static inline const char *opd2404_charge_protocol_name(uint8_t proto) {
     switch (proto) {
     case PAD_CHARGE_PROTO_SDP:      return "sdp";
@@ -153,6 +165,7 @@ static inline const char *opd2404_charge_protocol_name(uint8_t proto) {
     case PAD_CHARGE_PROTO_QC5V:     return "qc5v";
     case PAD_CHARGE_PROTO_QC9V:     return "qc9v";
     case PAD_CHARGE_PROTO_SVOOC_CP: return "svooc-cp";
+    case PAD_CHARGE_PROTO_VOOC:     return "vooc";
     default:                        return "battery";
     }
 }

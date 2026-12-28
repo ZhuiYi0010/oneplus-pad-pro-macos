@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compose the board's macOS GOP backend and its startup providers."""
 import hashlib
 import json
@@ -1527,6 +1528,17 @@ def main():
                 sys.path.insert(0, str(DEVICE / "scripts"))
                 from compose_pad_wifi import network_source
                 net = network_source(DEVICE, "ShengEthernet.cpp")
+                # Keep the original IONetworkingFamily vtable checks for both
+                # controller instances. Only the Wi-Fi build uses the AWDL ABI.
+                include = "('-I', str(ETH_OUT / 'include'),"
+                if ethernet_source.count(include) != 1:
+                    raise SystemExit("Review ShengEthernet AWDL header search path")
+                ethernet_source = ethernet_source.replace(
+                    include, include + " '-I', " + repr(str(DEVICE / "package")) + ",")
+                for hook in ("IO80211P2PInterface", "AirLink", "opd2404_ethernet_publish_ready",
+                             "PadWifiAwdlIoucRing.h", "rapportd"):
+                    if hook not in net:
+                        raise SystemExit(f"Missing ShengEthernet AWDL hookup {hook}")
                 # In 26C5035r a country-code GET carries three bytes in the
                 # envelope and has a three-byte output. A scalar GET carries
                 # zero input bytes and uses a four-byte value slot.

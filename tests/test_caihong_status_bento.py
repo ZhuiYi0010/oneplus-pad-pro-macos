@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""CaihongStatus Bento 状态栏控制面板纯 C11/C++17 算法与 Objective-C 架构契约单元测试。"""
+
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CC = next((shutil.which(name) for name in ("gcc", "clang", "cc") if shutil.which(name)), None)
+CXX = next((shutil.which(name) for name in ("g++", "clang++", "c++") if shutil.which(name)), None)
+
+BENTO_POLICY_HARNESS = r'''
+#undef NDEBUG
+#include <assert.h>
+#include <math.h>
+#include <string.h>
+#include "userland/pad-companion/CompanionPolicy.h"
+
+int main(void) {
+    /* 1. SUPERVOOC(9) / VOOC(10) 跨轨协议映射与文案 */
+    assert(opd2404_charger_protocol_from_mode(9) == PAD_CHG_PROTO_SUPERVOOC);
+    assert(opd2404_charger_protocol_from_mode(10) == PAD_CHG_PROTO_VOOC);
+    assert(opd2404_charger_protocol_from_mode(0) == PAD_CHG_PROTO_NONE);
+    assert(opd2404_charger_protocol_from_mode(-1) == PAD_CHG_PROTO_NONE);
+    assert(opd2404_charger_protocol_from_mode(11) == PAD_CHG_PROTO_NONE);
+
+    assert(opd2404_charger_protocol_is_supervooc(PAD_CHG_PROTO_SUPERVOOC) == true);
+    assert(opd2404_charger_protocol_is_supervooc(PAD_CHG_PROTO_VOOC) == true);
+    assert(opd2404_charger_protocol_is_supervooc(PAD_CHG_PROTO_PD_9V) == false);
+    assert(opd2404_charger_protocol_is_fast(PAD_CHG_PROTO_SUPERVOOC) == true);
+    assert(opd2404_charger_protocol_is_fast(PAD_CHG_PROTO_VOOC) == true);
+    assert(opd2404_charger_protocol_is_fast(PAD_CHG_PROTO_USB_DCP) == false);
+
+    assert(strcmp(opd2404_charger_protocol_label(PAD_CHG_PROTO_SUPERVOOC, true), "SUPERVOOC 闪充") == 0);
+    assert(strcmp(opd2404_charger_protocol_label(PAD_CHG_PROTO_VOOC, true), "VOOC 闪充") == 0);
+    assert(strstr(opd2404_charger_protocol_label(PAD_CHG_PROTO_SUPERVOOC, false), "SUPERVOOC") != NULL);
+    assert(strstr(opd2404_charger_protocol_label(PAD_CHG_PROTO_VOOC, false), "VOOC") != NULL);
+
+    /* 2. 整机功耗与 Track 4 SUPERVOOC 电荷泵 + PowerTelemetryData 汇总 */
+    PadBatteryMetrics batChg = {68, true, true, false, 8900, 4500, 325};
+    PadChargerDetail chgSvooc = {true, PAD_CHG_PROTO_SUPERVOOC, true, false, 9000, 2000, 67};
+    PadChargerTelemetryEx extPump = {11000, 5800, 67, 0, 0, 0, false};
+    PadPowerSummary ps = opd2404_summarize_power_ex(&batChg, &chgSvooc, &extPump, NULL);
+    assert(ps.supervooc_active == true);
+    assert(ps.fast_charging == true);
+    assert(ps.rated_watts == 67);
+    /* 11V * 5.8A = 63.8W -> 638 deci-W */
+    assert(ps.input_deci_w == 638);
+    assert(ps.battery_deci_w == 401);
+    assert(ps.load_deci_w == 237);
+
+    /* PowerTelemetryData 优先采纳并兼容放电计算 */
+    PadBatteryMetrics batDis = {52, false, false, false, 7800, -1100, 280};
+    PadChargerTelemetryEx extPtd = {0, 0, 0, 0, 6450, -6450, true};
+    PadPowerSummary psDis = opd2404_summarize_power_ex(&batDis, NULL, &extPtd, NULL);
+    assert(psDis.supervooc_active == false);
+    assert(psDis.fast_charging == false);
+    assert(psDis.load_deci_w == 65);
+
+    /* 养护上限旁路识别 */
+    PadBatteryMetrics batHold = {80, true, false, false, 8600, 0, 290};
+    PadChargePolicySummary polHold;
+    memset(&polHold, 0, sizeof(polHold));
+    polHold.valid = true;
+    polHold.limit_pct = 80;
+    polHold.holding = true;
+    PadPowerSummary psHold = opd2404_summarize_power(&batHold, &chgSvooc, &polHold);
+    assert(psHold.bypass_active == true);
+
+    /* 普通充电无明确 AdapterRatedWatts 时不将实时 AdapterDetails.Watts 伪装为额定功率；
+     * 外接电源同时电池倒补电（BatteryPower < 0）时整机功耗累加补电功率。 */
+    PadBatteryMetrics batSupp = {60, true, false, false, 4100, -1000, 300};
+    PadChargerDetail chgPdLive;
+    memset(&chgPdLive, 0, sizeof(chgPdLive));
+    chgPdLive.valid = true;
+    chgPdLive.protocol = PAD_CHG_PROTO_PD_9V;
+    chgPdLive.usb_voltage_mv = 9000;
+    chgPdLive.usb_current_ma = 1000;
+    chgPdLive.adapter_watts = 9;
+    PadChargerTelemetryEx extSupp = {0, 0, 0, 9000, 0, -4000, true};
+    PadPowerSummary psSupp = opd2404_summarize_power_ex(&batSupp, &chgPdLive, &extSupp, NULL);
+    assert(psSupp.rated_watts == 0);
+    assert(psSupp.input_deci_w == 90);
+    assert(psSupp.load_deci_w == 130);
+
+    /* 3. 内存汇总、压缩与压力分级 */
+    uint64_t total12G = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+    PadMemoryMetrics mm = opd2404_compute_memory_metrics(
+        total12G, 16384ULL, 262144ULL, 32768ULL, 200000ULL, 131072ULL, 65536ULL, 512ULL * 1024ULL * 1024ULL, 1);
+    assert(mm.valid == true);
+    assert(mm.pressure_level == PAD_MEM_PRESSURE_NORMAL);
+    assert(mm.used_percent > 50 && mm.used_percent < 65);
+
+    PadMemoryMetrics mmCrit = opd2404_compute_memory_metrics(
+        total12G, 16384ULL, 0ULL, 0ULL, 500000ULL, 200000ULL, 100000ULL, 0ULL, 4);
+    assert(mmCrit.valid == true);
+    assert(mmCrit.pressure_level == PAD_MEM_PRESSURE_CRITICAL);
+
+    PadMemoryMetrics mmZero = opd2404_compute_memory_metrics(0ULL, 16384ULL, 0, 0, 0, 0, 0, 0, 0);
+    assert(mmZero.valid == false);
+
+    char buf[32] = {0};
+    assert(strcmp(opd2404_format_memory_gb(total12G, buf, sizeof(buf)), "12.0 GB") == 0);
+
+    /* 4. 温度安全阈值与格式化 */
+    assert(opd2404_classify_temp_level(320, true) == PAD_TEMP_LEVEL_NORMAL);
+    assert(opd2404_classify_temp_level(360, true) == PAD_TEMP_LEVEL_WARM);
+    assert(opd2404_classify_temp_level(415, true) == PAD_TEMP_LEVEL_HOT);
+    assert(opd2404_classify_temp_level(460, true) == PAD_TEMP_LEVEL_CRITICAL);
+    assert(opd2404_classify_temp_level(500, false) == PAD_TEMP_LEVEL_NORMAL);
+    assert(opd2404_classify_temp_level(620, false) == PAD_TEMP_LEVEL_WARM);
+    assert(opd2404_classify_temp_level(760, false) == PAD_TEMP_LEVEL_HOT);
+    assert(opd2404_classify_temp_level(880, false) == PAD_TEMP_LEVEL_CRITICAL);
+    assert(strcmp(opd2404_format_temp_deci_c(423, buf, sizeof(buf)), "42.3°C") == 0);
+    assert(strcmp(opd2404_format_temp_deci_c(-500, buf, sizeof(buf)), "--") == 0);
+
+    /* 5. 网络路由表安全跨步、接口过滤与网速格式化边界 */
+    uint8_t rtBuf[32];
+    memset(rtBuf, 0, sizeof(rtBuf));
+    uint16_t len1 = 20u;
+    memcpy(rtBuf, &len1, 2);
+    rtBuf[3] = 18u;
+    /* 附带伪造 sockaddr_dl: family=18 @off 1, nlen=3 @off 5, data="en0" @off 8 (8+8+3=19 <= 20) */
+    rtBuf[8 + 1] = 18u;
+    rtBuf[8 + 5] = 3u;
+    memcpy(rtBuf + 8 + 8, "en0", 3);
+    size_t off = 0u;
+    uint16_t mlen = 0u;
+    uint8_t mtype = 0u;
+    const uint8_t *payload = NULL;
+    assert(opd2404_rtmsg_next(rtBuf, 20u, &off, &mlen, &mtype, &payload) == true);
+    assert(off == 20u && mlen == 20u && mtype == 18u);
+    char ifname[16] = {0};
+    assert(opd2404_extract_rt_ifname(payload, mlen, 8u, 1u, 5u, 8u, 18u, ifname, sizeof(ifname)) == true);
+    assert(strcmp(ifname, "en0") == 0);
+    /* 截断越界防御：msglen=16 时拒绝读取越界字节 */
+    assert(opd2404_extract_rt_ifname(payload, 16u, 8u, 1u, 5u, 8u, 18u, ifname, sizeof(ifname)) == false);
+    assert(opd2404_rtmsg_next(rtBuf, 20u, &off, &mlen, &mtype, &payload) == false);
+
+    assert(opd2404_is_counted_net_interface("en0") == true);
+    assert(opd2404_is_counted_net_interface("en5") == true);
+    assert(opd2404_is_counted_net_interface("lo0") == false);
+    assert(opd2404_is_counted_net_interface("utun3") == false);
+    assert(opd2404_is_counted_net_interface("awdl0") == false);
+    assert(opd2404_is_counted_net_interface("bridge0") == false);
+    assert(opd2404_is_counted_net_interface(NULL) == false);
+
+    assert(opd2404_compute_net_rate(1000u, 3048u, 2.0) == 1024u);
+    assert(opd2404_compute_net_rate(5000u, 1000u, 1.0) == 0u);
+    assert(opd2404_compute_net_rate(0u, 1024u, 0.01) == 0u);
+
+    assert(strcmp(opd2404_format_net_rate(0u, buf, sizeof(buf)), "0 KB/s") == 0);
+    assert(strcmp(opd2404_format_net_rate(511u, buf, sizeof(buf)), "0 KB/s") == 0);
+    assert(strcmp(opd2404_format_net_rate(999u * 1024u, buf, sizeof(buf)), "999 KB/s") == 0);
+    assert(strcmp(opd2404_format_net_rate(1024u * 1024u, buf, sizeof(buf)), "1.0 MB/s") == 0);
+    assert(strcmp(opd2404_format_net_rate(100u * 1024u * 1024u, buf, sizeof(buf)), "100 MB/s") == 0);
+    assert(strcmp(opd2404_format_net_rate(1342177280ULL, buf, sizeof(buf)), "1.25 GB/s") == 0);
+    assert(strcmp(opd2404_format_bytes_short(1536u * 1024u, buf, sizeof(buf)), "1.5 MB") == 0);
+
+    /* 6. 28 点 Sparkline、定宽瓦数、背光百分比、刷新率档位与顶栏渲染守卫 */
+    double hist[OPD2404_SPARKLINE_CAP];
+    unsigned hcnt = 0u;
+    for (unsigned i = 0u; i < 35u; ++i) {
+        opd2404_sparkline_push(hist, OPD2404_SPARKLINE_CAP, &hcnt, (double)(i + 1u));
+    }
+    assert(hcnt == OPD2404_SPARKLINE_CAP);
+    assert(fabs(hist[0] - 8.0) < 1e-6);
+    assert(fabs(hist[OPD2404_SPARKLINE_CAP - 1u] - 35.0) < 1e-6);
+    assert(fabs(opd2404_sparkline_peak(hist, hcnt, 10.0) - 35.0) < 1e-6);
+    assert(fabs(opd2404_sparkline_peak(hist, hcnt, 100.0) - 100.0) < 1e-6);
+
+    assert(strcmp(opd2404_format_watts_compact(25, buf, sizeof(buf)), "2.5 W") == 0);
+    assert(strcmp(opd2404_format_watts_compact(264, buf, sizeof(buf)), "26 W") == 0);
+    assert(strcmp(opd2404_format_watts_compact(265, buf, sizeof(buf)), "27 W") == 0);
+    assert(strcmp(opd2404_format_watts_compact(-1, buf, sizeof(buf)), "-- W") == 0);
+
+    assert(opd2404_brightness_raw_to_percent(0, 2047) == 0);
+    assert(opd2404_brightness_raw_to_percent(1024, 2047) == 50);
+    assert(opd2404_brightness_raw_to_percent(2047, 2047) == 100);
+    assert(opd2404_brightness_raw_to_percent(-1, 2047) == -1);
+
+    assert(opd2404_panel_min_hz_is_valid_preset(30) == true);
+    assert(opd2404_panel_min_hz_is_valid_preset(60) == true);
+    assert(opd2404_panel_min_hz_is_valid_preset(120) == true);
+    assert(opd2404_panel_min_hz_is_valid_preset(144) == true);
+    assert(opd2404_panel_min_hz_is_valid_preset(90) == false);
+    assert(opd2404_panel_min_hz_bucket(30) == 30);
+    assert(opd2404_panel_min_hz_bucket(60) == 60);
+    assert(opd2404_panel_min_hz_bucket(120) == 120);
+    assert(opd2404_panel_min_hz_bucket(144) == 144);
+
+    PadBarRenderState rst = {0.0, 0.0, false};
+    assert(opd2404_bar_should_render(&rst, true, true, 2.0) == true);
+    assert(opd2404_bar_commit_needs_resize(&rst, 128.0, 2.0) == true);
+    assert(opd2404_bar_should_render(&rst, true, true, 2.0) == false);
+    assert(opd2404_bar_should_render(&rst, false, true, 2.0) == true);
+    assert(opd2404_bar_should_render(&rst, true, false, 2.0) == true);
+    assert(opd2404_bar_should_render(&rst, true, true, 1.0) == true);
+    assert(opd2404_bar_commit_needs_resize(&rst, 128.2, 2.0) == false);
+    assert(opd2404_bar_commit_needs_resize(&rst, 134.0, 2.0) == true);
+
+    assert(opd2404_popover_max_height(1060.0) <= 860.0);
+    assert(opd2404_popover_max_height(300.0) == 360.0);
+    return 0;
+}
+'''
+
+
+class CaihongStatusBentoTests(unittest.TestCase):
+    @unittest.skipUnless(CC, "PATH 中没有 C 编译器")
+    def test_companion_policy_bento_c11(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "bento_policy.c"
+            exe = Path(tmp) / "bento_policy"
+            src.write_text(BENTO_POLICY_HARNESS, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(CXX, "PATH 中没有 C++ 编译器")
+    def test_companion_policy_bento_cpp17(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "bento_policy.cpp"
+            exe = Path(tmp) / "bento_policy_cpp"
+            src.write_text(BENTO_POLICY_HARNESS, encoding="utf-8")
+            subprocess.run(
+                [CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_zero_swift_zero_extra_frameworks_and_lf_endings(self):
+        comp_dir = ROOT / "userland/pad-companion"
+        self.assertEqual(list(comp_dir.rglob("*.swift")), [])
+
+        build_py = (ROOT / "scripts/build_pad_companion.py").read_text(encoding="utf-8")
+        self.assertIn('"-framework", "AppKit", "-framework", "Foundation", "-framework", "IOKit"', build_py)
+        for forbidden in ("QuartzCore", "SystemConfiguration", "SwiftUI", "CoreGraphics"):
+            self.assertNotIn(f'"-framework", "{forbidden}"', build_py)
+
+        ent = plistlib.loads((comp_dir / "entitlements.plist").read_bytes())
+        self.assertEqual(ent, {})
+
+        for rel in (
+            "userland/pad-companion/CompanionPolicy.h",
+            "userland/pad-companion/CaihongMetrics.h",
+            "userland/pad-companion/CaihongMenuBarRenderer.h",
+            "userland/pad-companion/CaihongStatusPopover.h",
+            "userland/pad-companion/PadCompanion.m",
+        ):
+            raw = (ROOT / rel).read_bytes()
+            self.assertNotIn(b"\r\n", raw, f"{rel} 不得包含 CRLF 行尾")
+            text = raw.decode("utf-8")
+            self.assertIn("SPDX-License-Identifier: BSD-2-Clause-Patent", text)
+
+    def test_track4_telemetry_alignment_and_renderer_contracts(self):
+        metrics = (ROOT / "userland/pad-companion/CaihongMetrics.h").read_text(encoding="utf-8")
+        for token in (
+            '"PumpVbusMV"',
+            '"PumpIbusMA"',
+            '"AdapterRatedWatts"',
+            '"PowerTelemetryData"',
+            "CaihongCharger",
+            "getifaddrs",
+            "NET_RT_IFLIST2",
+            "opd2404_summarize_power_ex",
+            "opd2404_compute_memory_metrics",
+            "opd2404_normalize_battery_temp_deci_c",
+            "mach_port_deallocate",
+            "vm_deallocate",
+            "freeifaddrs",
+        ):
+            self.assertIn(token, metrics)
+
+        renderer = (ROOT / "userland/pad-companion/CaihongMenuBarRenderer.h").read_text(encoding="utf-8")
+        for token in (
+            "NSBitmapImageRep",
+            "performAsCurrentDrawingAppearance:",
+            "opd2404_bar_should_render",
+            "opd2404_bar_commit_needs_resize",
+            "opd2404_format_watts_compact",
+            "opd2404_format_net_rate",
+        ):
+            self.assertIn(token, renderer)
+
+    def test_bento_popover_and_dual_interaction_contracts(self):
+        popover = (ROOT / "userland/pad-companion/CaihongStatusPopover.h").read_text(encoding="utf-8")
+        for token in (
+            "kCaihongPopoverWidth = 360.0",
+            "NSVisualEffectMaterialPopover",
+            "CaihongBentoCardView",
+            "CaihongSparklineView",
+            "CaihongCapsuleBarView",
+            "CaihongQuickTileButton",
+            "CaihongPillSupervooc",
+            "全部硬件与系统参数",
+            "预览版 (Beta)",
+            "onToggleBetaChannel:",
+            "onOnlineUpgrade:",
+            "onCheckUpdates:",
+            "onSegPanelHzChanged:",
+            "onSegTorchChanged:",
+            "onSegNightShiftChanged:",
+            "onSegChargeLimitChanged:",
+            "onShowClassicMenu:",
+            "onBootAndroid:",
+            "onBootMenu:",
+            "onBootFastboot:",
+            "onShutdown:",
+        ):
+            self.assertIn(token, popover)
+
+        main_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        for token in (
+            '#import "CaihongMetrics.h"',
+            '#import "CaihongMenuBarRenderer.h"',
+            '#import "CaihongStatusPopover.h"',
+            "NSPopoverDelegate",
+            "CaihongStatusPopoverDelegate",
+            "handleStatusBarClick:",
+            "NSEventMaskRightMouseDown",
+            "showClassicMenuAtView:",
+            "NSWorkspaceScreensDidSleepNotification",
+            "NSWorkspaceWillSleepNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+            "AppleInterfaceThemeChangedNotification",
+            "actionToggleBetaChannel:",
+            "actionOnlineUpgradeNow:",
+            "actionShutdownPad:",
+            "actionSetPanelMinHz:",
+        ):
+            self.assertIn(token, main_m)
+
+
+if __name__ == "__main__":
+    unittest.main()

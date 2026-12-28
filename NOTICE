@@ -147,3 +147,20 @@ GuangYiDing/OPPO-Pad-Mini-macOS-Release (BSD-2-Clause-Patent)
 Axiang-dev/UniXNU-caihong (BSD-2-Clause-Patent)
   https://github.com/Axiang-dev/UniXNU-caihong
   Early archival OnePlus Pad Pro (caihong) UEFI bring-up reference.
+
+GuangYiDing/OPPO-Pad-Mini-macOS-Release (BSD-2-Clause-Patent)
+  https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release
+  Reference adaptations for Qualcomm WCN7x50 full 38-channel DFS / 802.11ax /
+  WPA3-SAE H2E Wi-Fi, native AWDL (awdl0) AirDrop framing/IOUC ring/Bonjour
+  recompression, native macOS Bluetooth A2DP AAC and HFP 16 kHz mSBC (0x0428 ->
+  0x043D) protocol translation, Apple 17-point audio volume curve, and UFS
+  post-sleep SMMU coherence verification.
+
+yzddmr6/ErhaiStatus & yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
+  https://github.com/yzddmr6/ErhaiStatus
+  https://github.com/yzddmr6/onepluspad-2pro-macos
+  Reference Bento status-bar hardware monitor and control panel architecture
+  (CaihongStatus), RPMh SLEEP/WAKE TCS VCD packing and SMEM sleep_stats
+  diagnostics, GPU slumber / low-power idle policies, and dual SC8547A VOOCPHY
+  fast-charge session and safety-guard state machine adapted to OPD2404 67W
+  (1S 4455 mV) limits.

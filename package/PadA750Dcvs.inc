@@ -45,6 +45,67 @@ extern "C" volatile uint32_t native_adreno_recovery[8];
 extern "C" volatile uint32_t native_adreno_recover_trace[4];
 extern "C" volatile uint32_t native_adreno_unstick[15];
 
+static uint32_t padGpuParked, padGpuParks, padGpuSleepRequest, padGpuProxyErrors;
+
+extern "C" bool opd2404_gpu_sleep_ready()
+{
+    if (!padA750GraphicsLive) return true;
+    return __atomic_load_n(&padGpuParked, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) && padA750IdleSnapshot();
+}
+
+extern "C" bool opd2404_gpu_system_sleep(bool sleep)
+{
+    if (!padA750GraphicsLive) return true;
+    __atomic_store_n(&padGpuSleepRequest, sleep ? 1u : 0u, __ATOMIC_SEQ_CST);
+    if (!sleep) {
+        // Wake a parked worker even if the display did not need a flip.
+        __atomic_store_n(&padPendingDisplayWait, mach_absolute_time(), __ATOMIC_SEQ_CST);
+        thread_wakeup(event_t(&padGovernorArmed));
+        return true;
+    }
+    // This runs on the PM workloop with interrupts enabled. Leave HFI to
+    // its single owner. The boot CPU will check both rings again at freeze.
+    if (opd2404_gpu_sleep_ready()) return true;
+    thread_wakeup(event_t(&padGovernorArmed));
+    for (unsigned i = 0; i < 100; ++i) {
+        if (__atomic_load_n(&padDcvsState, __ATOMIC_ACQUIRE) != 3u) break;
+        IOSleep(5);
+        if (opd2404_gpu_sleep_ready()) return true;
+    }
+    return false;
+}
+
+static bool padParkGpuGovernor()
+{
+    if (!padA750IdleSnapshot()) return false;
+    if (!opd2404_rpmh_gpu_vote(0x40u)) {
+        __atomic_add_fetch(&padGpuProxyErrors, 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+    // Register first, then publish and recheck pending work. This pairs
+    // with both producers' CAS-before-armed check, including a raced wake.
+    bool slept = false;
+    if (assert_wait(event_t(&padGovernorArmed), THREAD_UNINT) == THREAD_WAITING) {
+        __atomic_store_n(&padGovernorArmed, 1u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&padGpuParked, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) ||
+            __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) || !padA750IdleSnapshot()) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        } else {
+            __atomic_add_fetch(&padGpuParks, 1u, __ATOMIC_RELAXED);
+            thread_block(THREAD_CONTINUE_NULL);
+            slept = true;
+        }
+        __atomic_store_n(&padGpuParked, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&padGovernorArmed, 0u, __ATOMIC_SEQ_CST);
+    }
+    if (!opd2404_rpmh_gpu_vote(0x80u))
+        __atomic_add_fetch(&padGpuProxyErrors, 1u, __ATOMIC_RELAXED);
+    return slept;
+}
+
 // Only the governor submits HFI votes. The display workloop coalesces retries
 // for its current sampling interval and wakes the governor if it can accelerate.
 static void padSignalDisplayWait()
@@ -113,6 +174,9 @@ static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
     const bool pstValid = native_adreno_preempt_stats(pst);
     const struct { const char *name; uint64_t value; } fields[] = {
         {"DisplayWakeEnabled", uint64_t(__atomic_load_n(&opd2404_gpu_display_wake, __ATOMIC_RELAXED))},
+        {"GovernorParked", __atomic_load_n(&padGpuParked, __ATOMIC_RELAXED)},
+        {"GovernorParks", __atomic_load_n(&padGpuParks, __ATOMIC_RELAXED)},
+        {"ProxyErrors", __atomic_load_n(&padGpuProxyErrors, __ATOMIC_RELAXED)},
         {"EarlyWakes", __atomic_load_n(&padGovernorEarlyWakes, __ATOMIC_RELAXED)},
         {"EarlyRaises", __atomic_load_n(&padGovernorEarlyRaises, __ATOMIC_RELAXED)},
         {"HintSamples", __atomic_load_n(&padGovernorHintSamples, __ATOMIC_RELAXED)},
@@ -481,7 +545,7 @@ static void padGovernA750()
     PadGpuBusMeter meter{};
     uint32_t lastMeasured = 0;
     unsigned consecutiveVoteFails = 0;
-    uint64_t fullBusyNs = 0;
+    uint64_t fullBusyNs = 0, noWorkNs = 0;
     for (;;) {
         const bool manualPause = __atomic_load_n(&opd2404_gpu_ifpc_pause, __ATOMIC_RELAXED) != 0;
         const bool wantPause = manualPause || autoIfpcPause;
@@ -494,7 +558,25 @@ static void padGovernA750()
             ifpcPaused = wantPause;
             if (wantPause) ifpcSteadyTicks = 0;
         }
-        const bool early = padWaitForDisplayDemand(eligible, extended ? 12 : 32, previousTime);
+        const bool suspend = __atomic_load_n(&padGpuSleepRequest, __ATOMIC_ACQUIRE) != 0;
+        bool parked = false;
+        if (level == 1 && !ifpcPaused && (suspend || noWorkNs >= 3000000000ull) &&
+            padA750IdleSnapshot()) {
+            if (padBusMeterState == 1) {
+                meter.release();
+                __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
+            }
+            parked = padParkGpuGovernor();
+            noWorkNs = 0;
+            if (parked) {
+                // Rebase counters after an unbounded wait (possibly a CNTVCT
+                // discontinuity). Keep the pending submit for the boost below.
+                if (padReadA750HfiCore(padBusyLow, previous)) break;
+                previousTime = mach_absolute_time();
+                haveCycles = false;
+            }
+        }
+        const bool early = parked || padWaitForDisplayDemand(eligible, extended ? 12 : 32, previousTime);
         uint32_t ticks = 0;
         if (!padA750HfiHealthy() || padReadA750HfiCore(padBusyLow, ticks)) break;
         const uint64_t firstHint = __atomic_exchange_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_ACQ_REL);
@@ -512,6 +594,7 @@ static void padGovernA750()
         previous = ticks;
         previousTime = now;
         // Drop to the stock floor on a missing sensor or an anomalous counter.
+        if (parked && ns < 1000) ns = 1000;
         const bool validBusy = ns && ns <= 1000000000 && busyNs <= ns + 1000000;
         const bool observed = validBusy && padGpuTemperature(thermal->getVirtualAddress(), temperature);
         // Match stock OPD2404 Android step_wise thermal governor on thermal_zone41..48:
@@ -1116,6 +1199,9 @@ static void padGovernA750()
                 level = target;
             }
         }
+        if (observed && !busyNs && !submitWake && !firstHint && !ifpcPaused && level == 1)
+            noWorkNs += ns;
+        else noWorkNs = 0;
         // Arm early display-fence wakeup from idle/desktop clocks (<= 422 MHz, level <= 4)
         // OR whenever a recent VSync fence miss or >8 ms job occurred below ceiling so 120 Hz
         // animations wake immediately without causing an early-wake storm during steady 60 FPS gaming.

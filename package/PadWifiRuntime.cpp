@@ -18,6 +18,7 @@
 #include "nw_control_endpoint.h"
 #include "WifiFirmware.h"
 #include "PadWifiSleep.h"
+#include "PadWifiAwdlBridge.h"
 
 extern "C" uint8_t *native_ufs_extra_va;
 extern "C" volatile uint32_t native_ufs_extra_iova, native_ufs_extra_bytes;
@@ -628,6 +629,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
     auto adoptNetwork = [&]() {
         if (!netAttached || !opd2404_wifi_net_did_wake) return;
         opd2404_wifi_net_did_wake(resetWindow, physicalWake);
+        opd2404_wifi_awdl_wake();
         resetWindow = physicalWake = false;
     };
     int powerSave = 1;
@@ -845,6 +847,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
             pciReady = false;
             if (published) {
+                opd2404_wifi_awdl_sleep_quiesce(true);
                 msiSuspendAndMask();
                 nw_wifi_stop();
                 controlKickClient();
@@ -922,6 +925,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             powerSave = requested;
             nw_wifi_power_save(powerSave);
         }
+        const bool awdlActive = published && netAttached && opd2404_wifi_awdl_step(pNow());
         const int busy = nw_wifi_step();
         if (published) {
             const uint64_t nowSnap = pNow();
@@ -952,8 +956,10 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 nextControlCheck = nowSnap + 500;
                 const uint64_t session = controlReady();
                 if (session != controlSession) {
-                    if (controlSession && netAttached && opd2404_wifi_net_will_sleep)
+                    if (controlSession && netAttached && opd2404_wifi_net_will_sleep) {
+                        opd2404_wifi_awdl_sleep_quiesce(true);
                         opd2404_wifi_net_will_sleep();
+                    }
                     controlSession = session;
                     stallStage = 0;
                     linkedSince = 0;
@@ -1023,6 +1029,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         stallStage = 0;
                         if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
                         pciReady = false;
+                        opd2404_wifi_awdl_sleep_quiesce(false);
                         msiSuspendAndMask();
                         nw_wifi_stop();
                         controlKickClient();
@@ -1162,6 +1169,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 quietSince = 0;
             }
             __atomic_add_fetch(idle ? &idlePolls : &activePolls, 1u, __ATOMIC_RELAXED);
+            if (awdlActive && maxMs > 5u) maxMs = 5u;
             const unsigned timedOut = waitForRadio(maxMs);
             if (linked && timedOut)
                 __atomic_add_fetch(timedOut == 1 ? &linkedShortTimeouts : &linkedLongTimeouts, 1u, __ATOMIC_RELAXED);

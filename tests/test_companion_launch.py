@@ -55,7 +55,7 @@ static uid_t console_owner(void) { return uid; }
 static void repair_builtin_app_bundles(void) {}
 """ + agent + r"""
 int main(void) {
-    signal(SIGCHLD, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
     while (scanf("%u", &uid) == 1) {
         refresh_agent();
         puts("done");

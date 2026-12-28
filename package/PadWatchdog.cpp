@@ -2,6 +2,8 @@
 #include "OriginalWatchdogABI.h"
 #include "PadGunyahWatchdog.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSSharedPtr.h>
 #include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/thread.h>
@@ -182,4 +184,178 @@ extern "C" void opd2404_start_watchdog_service()
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start(watchdogWorker, nullptr, &thread) == KERN_SUCCESS)
         thread_deallocate(thread);
+}
+
+// Platform callbacks run on the sole online CPU with IRQs masked. Resolve
+// PMK8550 APIDs in thread context. Never borrow another EE's write channel.
+namespace {
+struct SleepWindow {
+    OSSharedPtr<IOMemoryMap> map;
+    volatile uint32_t *open(uint64_t pa, size_t len) {
+        OSSharedPtr<IOMemoryDescriptor> d(
+            IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut), OSNoRetain);
+        if (d) map = OSSharedPtr<IOMemoryMap>(d->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+        return map ? reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+    }
+};
+SleepWindow rtcObs, rtcWrite;
+volatile uint32_t *rtcReadCh, *alarmReadCh, *alarmWriteCh;
+volatile uint32_t *usbinReadCh, *typecReadCh;
+bool alarmOwned;
+uint32_t alarmCtrl, alarmEnable, alarmTime, alarmAccess, alarmType, alarmHigh, alarmLow;
+constexpr unsigned kPicEnable = 0x100/4, kPicStatus = 0x104/4, kPicClear = 0x108/4;
+
+bool rtcIo(volatile uint32_t *ch, unsigned reg, uint32_t *val, unsigned n) {
+    if (!ch) return false;
+    if (!val) return false;
+    const bool write = ch == alarmWriteCh;
+    if (write) ch[4] = *val;
+    __asm__ volatile("dsb sy" ::: "memory");
+    ch[0] = (write ? 0 : (1u<<27)) | (reg<<4) | (n-1);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 2000; ++i) {
+        uint32_t s = ch[2];
+        if (s & 1u) {
+            if (s & 14u) return false;
+            if (!write) *val = ch[6] & (n == 1 ? 255u : UINT32_MAX);
+            return true;
+        }
+        IODelay(1);
+    }
+    return false;
+}
+
+bool alarmWrite(unsigned reg, uint32_t v, unsigned n = 1) {
+    return rtcIo(alarmWriteCh, reg, &v, n);
+}
+}
+
+extern "C" bool opd2404_sleep_rtc_init() {
+    SleepWindow coreMap, cfgMap;
+    auto *core = coreMap.open(0x0c400000,0x3000);
+    auto *cfg = cfgMap.open(0x0c42d000,0x4000);
+    if (!core || !cfg || core[0] >> 28 != 7) return false;
+    unsigned count = core[1] & 0x7ffu;
+    if (!count || count > 1024) return false;
+    auto *obs = rtcObs.open(0x0c440000, 32u * count);
+    if (!obs) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned id = (core[0x800+i] >> 8) & 0xfffu;
+        if (id == 0x61) rtcReadCh = obs + i*8;
+        if (id == 0x62 && (core[0x800+i] & (1u<<24)) && !(cfg[i] & 7u)) {
+            alarmReadCh = obs + i*8;
+            alarmWriteCh = rtcWrite.open(0x0c500000ULL + i*4096ULL,4096);
+        }
+    }
+    // 只读扫描 SID 7 (PM8550B) 最低充电外设 (TYPE=0x02)，定位 USBIN (+0x300/+0x600) 与 Type-C (+0x600/+0x900)
+    // 供深睡期间（GLINK 线程暂停时）通过只读 SPMI observer 直接检测真实插电事件。
+    uint32_t bestChgBase = 0xffffu;
+    uint32_t bestChgSubtype = 0u;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t map = core[0x800 + i];
+        const unsigned ppid = (map >> 8) & 0xfffu;
+        if (!map || (ppid >> 8) != 7u) continue;
+        const uint32_t base = (ppid & 0xffu) << 8;
+        if (base >= bestChgBase) continue;
+        uint32_t kind = 0;
+        if (rtcIo(obs + i * 8, 0x04, &kind, 2)) {
+            const uint8_t ptype = uint8_t(kind & 0xffu);
+            const uint8_t psub = uint8_t((kind >> 8) & 0xffu);
+            if (ptype == 0x02u && (psub == 0x7fu || psub == 0xa8u || psub == 0xbau || (psub >= 0xbau && psub <= 0xc4u))) {
+                bestChgBase = base;
+                bestChgSubtype = psub;
+            }
+        }
+    }
+    if (bestChgBase < 0xffffu) {
+        const uint32_t shift = (bestChgSubtype >= 0xbau && bestChgSubtype <= 0xc4u) ? 0x300u : 0u;
+        const unsigned usbinPpid = (7u << 8) | (((bestChgBase + shift + 0x300u) >> 8) & 0xffu);
+        const unsigned typecPpid = (7u << 8) | (((bestChgBase + shift + 0x600u) >> 8) & 0xffu);
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned ppid = (core[0x800 + i] >> 8) & 0xfffu;
+            if (ppid == usbinPpid) usbinReadCh = obs + i * 8;
+            if (ppid == typecPpid) typecReadCh = obs + i * 8;
+        }
+    }
+    return rtcReadCh && alarmReadCh && alarmWriteCh;
+}
+
+extern "C" bool opd2404_sleep_usbin_online_raw(int *outOnline) {
+    if (!outOnline || (!usbinReadCh && !typecReadCh)) return false;
+    bool haveAny = false;
+    bool online = false;
+    uint32_t val = 0;
+    if (usbinReadCh && rtcIo(usbinReadCh, 0x10, &val, 1)) {
+        haveAny = true;
+        // SCHG USBIN INT_RT_STS (0x10): bit 4 = USBIN_PLUGIN_RT_STS
+        if (val & 0x10u) online = true;
+    }
+    if (typecReadCh && rtcIo(typecReadCh, 0x0b, &val, 1)) {
+        haveAny = true;
+        // Linux qcom_pmic_typec_port.c TYPEC_MISC_STATUS (0x0B): bit 5 = VBUS_DETECTED (0x20)
+        if (val & 0x20u) online = true;
+    }
+    if (!haveAny) return false;
+    *outOnline = online ? 1 : 0;
+    return true;
+}
+
+extern "C" void opd2404_sleep_rtc_disarm() {
+    if (!alarmOwned) return;
+    alarmWrite(0x46, alarmCtrl);
+    alarmWrite(0x48, 0);
+    if (!(alarmEnable & 2u)) alarmWrite(0x16, 2);
+    alarmWriteCh[kPicClear] = 2;
+    alarmWrite(0x14, 2);
+    alarmWrite(0x11, alarmType);
+    alarmWrite(0x12, alarmHigh);
+    alarmWrite(0x13, alarmLow);
+    alarmWrite(0x40, alarmTime, 4);
+    alarmWriteCh[kPicEnable] = alarmAccess;
+    __asm__ volatile("dsb sy" ::: "memory");
+    alarmOwned = false;
+}
+
+extern "C" bool opd2404_sleep_rtc_arm() {
+    uint32_t ctrl = 0, check = 0, now = 0, low = 0;
+    if (!alarmOwned) {
+        // Preserve any existing alarm, pending edge or other owner's IRQ.
+        if (!alarmWriteCh || !rtcIo(alarmReadCh,0x46,&alarmCtrl,1) || (alarmCtrl & 0x80) ||
+            !rtcIo(alarmReadCh,0x15,&alarmEnable,1) || (alarmEnable & 2) ||
+            !rtcIo(alarmReadCh,0x11,&alarmType,1) || !rtcIo(alarmReadCh,0x12,&alarmHigh,1) ||
+            !rtcIo(alarmReadCh,0x13,&alarmLow,1) || !rtcIo(alarmReadCh,0x40,&alarmTime,4) ||
+            !rtcIo(alarmReadCh,0x18,&check,1) || (check & 2) || (alarmWriteCh[kPicStatus] & 2))
+            return false;
+        alarmAccess = alarmWriteCh[kPicEnable];
+        if (alarmAccess & ~1u) return false;
+        alarmOwned = true;
+        alarmWriteCh[kPicEnable] = 1;
+        if (!(alarmWriteCh[kPicEnable] & 1) || !alarmWrite(0x11,alarmType | 2u) ||
+            !alarmWrite(0x12,alarmHigh | 2u) || !alarmWrite(0x13,alarmLow & ~2u)) {
+            opd2404_sleep_rtc_disarm();
+            return false;
+        }
+    }
+    alarmWriteCh[kPicClear] = 2;
+    // A decrement of the low byte during the bulk read indicates rollover.
+    if (rtcIo(rtcReadCh,0x46,&ctrl,1) && (ctrl & 0x80) &&
+        rtcIo(rtcReadCh,0x48,&now,4) && rtcIo(rtcReadCh,0x48,&low,1) &&
+        (low >= (now & 255u) || rtcIo(rtcReadCh,0x48,&now,4)) && now < UINT32_MAX - 10 &&
+        alarmWrite(0x46,alarmCtrl) && alarmWrite(0x48,0) && alarmWrite(0x14,2) &&
+        alarmWrite(0x40,now + 10,4) && alarmWrite(0x15,2) && alarmWrite(0x46,alarmCtrl | 0x80) &&
+        rtcIo(alarmReadCh,0x40,&check,4) && check == now + 10 &&
+        rtcIo(alarmReadCh,0x46,&ctrl,1) && (ctrl & 0x80)) return true;
+    opd2404_sleep_rtc_disarm();
+    return false;
+}
+
+extern "C" bool opd2404_sleep_rtc_fired() {
+    uint32_t latched = 0;
+    return alarmOwned && rtcIo(alarmReadCh,0x18,&latched,1) && (latched & 2u);
+}
+
+extern "C" void opd2404_wdt_restore_guard() {
+    (void)PadGunyahWatchdog::call(0x86000008, 28000, 30000);
+    (void)PadGunyahWatchdog::call(0x86000005, 3);
+    (void)PadGunyahWatchdog::refresh();
 }

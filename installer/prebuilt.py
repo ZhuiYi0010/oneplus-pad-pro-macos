@@ -4,7 +4,9 @@
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import errno as _errno
 import hashlib
+import http.client
 import json
 import os
 import plistlib
@@ -12,11 +14,13 @@ import tomllib
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1197,11 +1201,82 @@ def _resolve_github_token() -> str | None:
 
 
 def _build_github_api_opener(proxy=None):
+    if proxy == "direct" or proxy == "":
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _StripCrossOriginAuthRedirect(allow_loopback_http=False),
+        )
     proxies = {"http": proxy, "https": proxy} if proxy else None
     return urllib.request.build_opener(
         urllib.request.ProxyHandler(proxies),
         _StripCrossOriginAuthRedirect(allow_loopback_http=False),
     )
+
+
+def _is_retryable_download_error(exc: BaseException) -> bool:
+    """判断下载过程中的异常是否属于可安全重试的瞬时网络或服务端波动（排除本地磁盘错误）。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 425, 429) or 500 <= exc.code < 600
+    if isinstance(exc, urllib.error.URLError):
+        return not isinstance(exc.reason, ValueError)
+    if isinstance(exc, (http.client.HTTPException, TimeoutError, ConnectionError, ssl.SSLError)):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno not in (
+            _errno.ENOSPC, _errno.EDQUOT, _errno.EROFS,
+            _errno.EACCES, _errno.EPERM, _errno.EISDIR,
+            _errno.EIO, _errno.EFBIG, _errno.ENAMETOOLONG,
+        )
+    return False
+
+
+def _format_retry_reason(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        return str(exc.reason or exc)[:120]
+    text = str(exc).strip()
+    return (text or exc.__class__.__name__)[:120]
+
+
+def _retry_delay(base_delay: float, attempt: int, *, cap: float = 12.0) -> float:
+    base = max(0.0, float(base_delay))
+    if base <= 0.0:
+        return 0.0
+    return min(cap, base * (2.0 ** max(0, attempt)))
+
+
+def _load_parallel_chunk_state(meta_path: Path, *, url: str, total_size: int, step: int, digest: str) -> set[int]:
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return set()
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if (not isinstance(data, dict)
+            or data.get("url") != url
+            or data.get("total_size") != total_size
+            or data.get("step") != step
+            or data.get("digest") != digest):
+        return set()
+    done = data.get("done")
+    if not isinstance(done, list):
+        return set()
+    return {int(x) for x in done if isinstance(x, int) and 0 <= x < total_size}
+
+
+def _save_parallel_chunk_state(meta_path: Path, *, url: str, total_size: int, step: int, digest: str, done_starts: set[int]) -> None:
+    payload = {
+        "url": url,
+        "total_size": total_size,
+        "step": step,
+        "digest": digest,
+        "done": sorted(done_starts),
+    }
+    try:
+        atomic_write(meta_path, (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+    except OSError:
+        pass
 
 
 def download_file_parallel(
@@ -1217,9 +1292,12 @@ def download_file_parallel(
     min_parallel_bytes: int = 8 << 20,
     timeout: int = 60,
     progress_cb=None,
+    retry_cb=None,
+    max_retries: int = 8,
+    retry_base_delay: float = 1.0,
     extra_headers: dict[str, str] | None = None,
 ) -> Path:
-    """多路 HTTP Range 并发分块下载器，服务端不支持 Range 或文件较小时自动回退单连接流式下载。"""
+    """多路 HTTP Range 并发分块下载器，支持分块级自动重试与持久化断点续传。"""
     from .apple_inputs import build_url_opener, record_http_date_header
 
     parsed = urllib.parse.urlsplit(url)
@@ -1230,12 +1308,17 @@ def download_file_parallel(
     digest = digest.lower()
     if size is not None and (type(size) is not int or size <= 0):
         raise ValueError("声明文件大小无效")
+    retries = max(0, int(max_retries))
     dest_path = Path(dest)
     partial = dest_path.with_name(dest_path.name + ".partial")
-    if dest_path.is_symlink() or partial.is_symlink() or (partial.exists() and partial.stat().st_nlink > 1):
+    meta_path = dest_path.with_name(dest_path.name + ".partial.chunks.json")
+    if dest_path.is_symlink() or partial.is_symlink() or meta_path.is_symlink() or (partial.exists() and partial.stat().st_nlink > 1):
         raise ValueError("下载目标禁止链接")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.is_file() and file_sha256(dest_path) == digest and (size is None or dest_path.stat().st_size == size):
+        meta_path.unlink(missing_ok=True)
+        if progress_cb and size is not None:
+            progress_cb(dest_path.name, size, size)
         return dest_path
 
     active_opener = opener if opener is not None else build_url_opener(proxy)
@@ -1244,28 +1327,89 @@ def download_file_parallel(
         base_headers.update(extra_headers)
 
     def _stream_single() -> Path:
-        req = urllib.request.Request(url, headers=dict(base_headers))
-        done = 0
-        with active_opener.open(req, timeout=timeout) as reply:
-            record_http_date_header(reply.headers.get("Date"))
-            if reply.status != 200:
-                raise ValueError(f"下载响应无效: HTTP {reply.status}")
-            limit = size
-            with partial.open("wb") as stream:
-                while block := reply.read(1 << 20):
-                    done += len(block)
-                    if limit is not None and done > limit:
-                        raise ValueError(f"{dest_path.name} 超过清单大小")
-                    stream.write(block)
+        digest_reset_used = False
+        attempt = 0
+        while True:
+            offset = partial.stat().st_size if partial.is_file() else 0
+            if size is not None and offset == size:
+                if file_sha256(partial) == digest:
+                    meta_path.unlink(missing_ok=True)
+                    partial.replace(dest_path)
                     if progress_cb:
-                        progress_cb(dest_path.name, done, limit)
-        if size is not None and done != size:
-            raise ValueError(f"{dest_path.name} 下载不完整")
-        if file_sha256(partial) != digest:
-            partial.unlink(missing_ok=True)
-            raise ValueError(f"{dest_path.name} SHA-256 校验失败")
-        partial.replace(dest_path)
-        return dest_path
+                        progress_cb(dest_path.name, size, size)
+                    return dest_path
+                partial.unlink(missing_ok=True)
+                offset = 0
+            elif size is not None and offset > size:
+                partial.unlink(missing_ok=True)
+                offset = 0
+            if offset > 0 and progress_cb and size is not None:
+                progress_cb(dest_path.name, offset, size)
+            hdrs = dict(base_headers)
+            if offset:
+                hdrs["Range"] = f"bytes={offset}-"
+            req = urllib.request.Request(url, headers=hdrs)
+            try:
+                with active_opener.open(req, timeout=timeout) as reply:
+                    record_http_date_header(reply.headers.get("Date"))
+                    if reply.status == 200:
+                        offset = 0
+                    elif reply.status == 206 and offset:
+                        content_range = reply.headers.get("Content-Range", "")
+                        if size is not None and content_range != f"bytes {offset}-{size - 1}/{size}":
+                            raise ValueError(f"{dest_path.name} 续传响应范围无效")
+                    else:
+                        raise ValueError(f"下载响应无效: HTTP {reply.status}")
+                    done = offset
+                    limit = size
+                    with partial.open("ab" if offset else "wb") as stream:
+                        while block := reply.read(256 << 10):
+                            done += len(block)
+                            if limit is not None and done > limit:
+                                raise ValueError(f"{dest_path.name} 超过清单大小")
+                            stream.write(block)
+                            if progress_cb:
+                                progress_cb(dest_path.name, done, limit)
+                if size is not None and done != size:
+                    raise http.client.IncompleteRead(b"", size - done)
+                if file_sha256(partial) != digest:
+                    partial.unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
+                    if not digest_reset_used:
+                        digest_reset_used = True
+                        if retry_cb:
+                            retry_cb(dest_path.name, 1, retries, 0.0, "SHA-256 校验失败，重新下载")
+                        continue
+                    raise ValueError(f"{dest_path.name} SHA-256 校验失败")
+                meta_path.unlink(missing_ok=True)
+                partial.replace(dest_path)
+                return dest_path
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                    if exc.code == 416 and offset:
+                        if size is not None and offset == size and file_sha256(partial) == digest:
+                            meta_path.unlink(missing_ok=True)
+                            partial.replace(dest_path)
+                            return dest_path
+                        partial.unlink(missing_ok=True)
+                        if attempt < retries:
+                            attempt += 1
+                            delay = _retry_delay(retry_base_delay, attempt - 1)
+                            if retry_cb:
+                                retry_cb(dest_path.name, attempt, retries, delay, "HTTP 416，重置断点")
+                            if delay > 0:
+                                time.sleep(delay)
+                            continue
+                if _is_retryable_download_error(exc) and attempt < retries:
+                    attempt += 1
+                    delay = _retry_delay(retry_base_delay, attempt - 1)
+                    if retry_cb:
+                        retry_cb(dest_path.name, attempt, retries, delay, _format_retry_reason(exc))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
 
     effective_workers = max(1, int(workers))
     if effective_workers <= 1:
@@ -1273,21 +1417,44 @@ def download_file_parallel(
 
     total_size = size
     accepts_ranges = False
-    try:
-        head_req = urllib.request.Request(url, headers=dict(base_headers), method="HEAD")
-        with active_opener.open(head_req, timeout=timeout) as head_resp:
-            record_http_date_header(head_resp.headers.get("Date"))
-            accept_hdr = (head_resp.headers.get("Accept-Ranges") or "").lower()
-            cl_hdr = (head_resp.headers.get("Content-Length") or "").strip()
-            if "bytes" in accept_hdr and cl_hdr.isdecimal():
-                probed_size = int(cl_hdr)
-                if size is None or probed_size == size:
-                    total_size = probed_size
-                    accepts_ranges = probed_size >= max(1, int(min_parallel_bytes))
-    except (OSError, ValueError, urllib.error.URLError):
-        accepts_ranges = False
+    has_saved_chunks = False
+    if partial.is_file() and meta_path.is_file() and not meta_path.is_symlink():
+        probe_size = size if size is not None else partial.stat().st_size
+        if probe_size > 0 and partial.stat().st_size == probe_size:
+            has_saved_chunks = bool(_load_parallel_chunk_state(
+                meta_path, url=url, total_size=probe_size,
+                step=max(64 << 10, int(chunk_bytes)), digest=digest,
+            ))
+    head_err = None
+    for head_attempt in range(min(3, retries + 1)):
+        try:
+            head_req = urllib.request.Request(url, headers=dict(base_headers), method="HEAD")
+            with active_opener.open(head_req, timeout=timeout) as head_resp:
+                record_http_date_header(head_resp.headers.get("Date"))
+                accept_hdr = (head_resp.headers.get("Accept-Ranges") or "").lower()
+                cl_hdr = (head_resp.headers.get("Content-Length") or "").strip()
+                if "bytes" in accept_hdr and cl_hdr.isdecimal():
+                    probed_size = int(cl_hdr)
+                    if size is None or probed_size == size:
+                        total_size = probed_size
+                        accepts_ranges = probed_size >= max(1, int(min_parallel_bytes))
+            head_err = None
+            break
+        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException, ssl.SSLError) as exc:
+            head_err = exc
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            if _is_retryable_download_error(exc) and head_attempt + 1 < min(3, retries + 1):
+                delay = _retry_delay(retry_base_delay, head_attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            break
 
     if not accepts_ranges or total_size is None or total_size <= 0:
+        if has_saved_chunks and head_err is not None and _is_retryable_download_error(head_err):
+            # 保留已下载的有效分块断点，不因瞬时 HEAD 探测抖动退回单流销毁进度
+            raise head_err
         return _stream_single()
 
     step = max(64 << 10, int(chunk_bytes))
@@ -1295,60 +1462,88 @@ def download_file_parallel(
     if len(ranges) <= 1:
         return _stream_single()
 
-    with partial.open("wb") as init_f:
-        init_f.truncate(total_size)
+    done_starts: set[int] = set()
+    if partial.is_file() and partial.stat().st_size == total_size:
+        done_starts = _load_parallel_chunk_state(meta_path, url=url, total_size=total_size, step=step, digest=digest)
+    else:
+        meta_path.unlink(missing_ok=True)
+        with partial.open("wb") as init_f:
+            init_f.truncate(total_size)
 
     lock = threading.Lock()
-    done_total = 0
+    done_total = sum(min(total_size - 1, s + step - 1) - s + 1 for s in done_starts if s < total_size)
+    if done_total > 0 and progress_cb:
+        progress_cb(dest_path.name, done_total, total_size)
+
+    pending_ranges = [span for span in ranges if span[0] not in done_starts]
 
     def _download_range(span: tuple[int, int]) -> None:
         nonlocal done_total
         start, end = span
         expected_len = end - start + 1
-        hdrs = dict(base_headers)
-        hdrs["Range"] = f"bytes={start}-{end}"
-        req = urllib.request.Request(url, headers=hdrs)
-        with active_opener.open(req, timeout=timeout) as reply:
-            record_http_date_header(reply.headers.get("Date"))
-            if reply.status != 206:
-                raise ValueError(f"并发分块下载未返回 206: HTTP {reply.status}")
-            want_cr = f"bytes {start}-{end}/{total_size}"
-            if reply.headers.get("Content-Range") != want_cr:
-                raise ValueError(f"并发分块 Content-Range 不匹配: {reply.headers.get('Content-Range')!r}")
-            buf = bytearray()
-            while block := reply.read(min(256 << 10, expected_len - len(buf) + 1)):
-                buf.extend(block)
-                if len(buf) > expected_len:
-                    raise ValueError(f"{dest_path.name} 分块返回超长")
-            if len(buf) != expected_len:
-                raise ValueError(f"{dest_path.name} 分块长度不完整")
-        with lock:
-            with partial.open("r+b") as out_f:
-                out_f.seek(start)
-                out_f.write(buf)
-            done_total += expected_len
-            if progress_cb:
-                progress_cb(dest_path.name, done_total, total_size)
+        for attempt in range(retries + 1):
+            hdrs = dict(base_headers)
+            hdrs["Range"] = f"bytes={start}-{end}"
+            req = urllib.request.Request(url, headers=hdrs)
+            try:
+                with active_opener.open(req, timeout=timeout) as reply:
+                    record_http_date_header(reply.headers.get("Date"))
+                    if reply.status != 206:
+                        raise ValueError(f"并发分块下载未返回 206: HTTP {reply.status}")
+                    want_cr = f"bytes {start}-{end}/{total_size}"
+                    if reply.headers.get("Content-Range") != want_cr:
+                        raise ValueError(f"并发分块 Content-Range 不匹配: {reply.headers.get('Content-Range')!r}")
+                    buf = bytearray()
+                    while block := reply.read(min(256 << 10, expected_len - len(buf) + 1)):
+                        buf.extend(block)
+                        if len(buf) > expected_len:
+                            raise ValueError(f"{dest_path.name} 分块返回超长")
+                    if len(buf) != expected_len:
+                        raise http.client.IncompleteRead(bytes(buf), expected_len - len(buf))
+                with lock:
+                    with partial.open("r+b") as out_f:
+                        out_f.seek(start)
+                        out_f.write(buf)
+                    done_starts.add(start)
+                    _save_parallel_chunk_state(
+                        meta_path, url=url, total_size=total_size, step=step, digest=digest, done_starts=done_starts
+                    )
+                    done_total += expected_len
+                    if progress_cb:
+                        progress_cb(dest_path.name, done_total, total_size)
+                return
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                if _is_retryable_download_error(exc) and attempt < retries:
+                    delay = _retry_delay(retry_base_delay, attempt)
+                    if retry_cb:
+                        retry_cb(dest_path.name, attempt + 1, retries, delay, _format_retry_reason(exc))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
 
-    try:
-        with ThreadPoolExecutor(max_workers=min(effective_workers, len(ranges))) as pool:
-            list(pool.map(_download_range, ranges))
-    except Exception:
-        partial.unlink(missing_ok=True)
-        raise
+    if pending_ranges:
+        with ThreadPoolExecutor(max_workers=min(effective_workers, len(pending_ranges))) as pool:
+            list(pool.map(_download_range, pending_ranges))
 
     if partial.stat().st_size != total_size:
         partial.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
         raise ValueError(f"{dest_path.name} 并发下载总长度不符")
     if file_sha256(partial) != digest:
         partial.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
         raise ValueError(f"{dest_path.name} SHA-256 校验失败")
+    meta_path.unlink(missing_ok=True)
     partial.replace(dest_path)
     return dest_path
 
 
 def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BASE,
                      assets=None, proxy=None, timeout=60, progress_cb=None,
+                     retry_cb=None, max_retries=8, retry_base_delay=1.0,
                      parallel_workers=1, parallel_chunk_bytes=4 << 20,
                      parallel_min_bytes=8 << 20):
     from .apple_inputs import build_url_opener, record_http_date_header
@@ -1359,6 +1554,7 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
     base = f"{release_base.rstrip('/')}/v{version}/"
     if urllib.parse.urlsplit(base).scheme not in ("http", "https"):
         raise ValueError("发布地址必须使用 HTTP(S)")
+    retries = max(0, int(max_retries))
     opener = build_url_opener(proxy)
     api_assets: dict[str, str] | None = None
     api_token: str | None = None
@@ -1376,23 +1572,54 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
             return urllib.request.Request(url, headers=headers)
         return urllib.request.Request(base + name, headers=headers)
 
+    def _open_small_with_retry(name: str, active_opener, *, max_len: int = 65536) -> bytes:
+        for attempt in range(retries + 1):
+            try:
+                with active_opener.open(make_request(name), timeout=timeout) as response:
+                    record_http_date_header(response.headers.get("Date"))
+                    if response.status != 200:
+                        raise ValueError("摘要下载失败")
+                    cl_hdr = (response.headers.get("Content-Length") or "").strip()
+                    data = response.read(max_len + 1)
+                if len(data) > max_len:
+                    raise ValueError("摘要文件过大")
+                if cl_hdr.isdecimal() and len(data) != int(cl_hdr):
+                    raise http.client.IncompleteRead(data, int(cl_hdr) - len(data))
+                return data
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                if _is_retryable_download_error(exc) and attempt < retries:
+                    delay = _retry_delay(retry_base_delay, attempt)
+                    if retry_cb:
+                        retry_cb(name, attempt + 1, retries, delay, _format_retry_reason(exc))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
+
     def fetch(name, digest, size=None):
         dest = root / name
         partial = root / (name + ".partial")
-        if dest.is_symlink() or partial.is_symlink() or (partial.exists() and partial.stat().st_nlink > 1):
+        chunks_meta = root / (name + ".partial.chunks.json")
+        if (dest.is_symlink() or partial.is_symlink() or chunks_meta.is_symlink()
+                or (partial.exists() and partial.stat().st_nlink > 1)):
             raise ValueError("下载目标禁止链接")
         if dest.is_file() and file_sha256(dest) == digest and (size is None or dest.stat().st_size == size):
+            chunks_meta.unlink(missing_ok=True)
+            if progress_cb and size is not None:
+                progress_cb(name, size, size)
             return dest
         offset = partial.stat().st_size if partial.is_file() else 0
-        if offset and size is None and file_sha256(partial) == digest:
-            partial.replace(dest)
-            return dest
-        if size is not None and offset >= size:
-            if offset == size and file_sha256(partial) == digest:
-                partial.replace(dest)
-                return dest
-            offset = 0
-        if offset == 0 and parallel_workers > 1 and size is not None and api_assets is None:
+        has_chunk_resume = (
+            parallel_workers > 1
+            and size is not None
+            and api_assets is None
+            and chunks_meta.is_file()
+            and partial.is_file()
+            and offset == size
+        )
+        if has_chunk_resume or (offset == 0 and parallel_workers > 1 and size is not None and api_assets is None):
             return download_file_parallel(
                 base + name,
                 dest,
@@ -1404,48 +1631,95 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                 min_parallel_bytes=parallel_min_bytes,
                 timeout=timeout,
                 progress_cb=progress_cb,
+                retry_cb=retry_cb,
+                max_retries=retries,
+                retry_base_delay=retry_base_delay,
             )
-        extra = {"Range": f"bytes={offset}-"} if offset else None
-        with opener.open(make_request(name, extra), timeout=timeout) as reply:
-            record_http_date_header(reply.headers.get("Date"))
-            if reply.status == 200:
-                offset = 0
-            elif reply.status == 206 and offset:
-                header = reply.headers.get("Content-Range", "")
-                if size is None:
-                    total = header.rpartition("/")[2]
-                    if not total.isdecimal() or int(total) > 4 << 20:
-                        raise ValueError("清单续传大小无效")
-                    size = int(total)
-                if (offset >= size or header != f"bytes {offset}-{size - 1}/{size}"
-                        or reply.headers.get("Content-Length") != str(size - offset)):
-                    raise ValueError("续传响应范围无效")
-            else:
-                raise ValueError("下载响应无效")
-            done = offset
-            with partial.open("ab" if offset else "wb") as stream:
-                while block := reply.read(1 << 20):
-                    done += len(block)
-                    if done > (size if size is not None else 4 << 20):
-                        raise ValueError(f"{name} 超过清单大小")
-                    stream.write(block)
+        digest_reset_used = False
+        attempt = 0
+        while True:
+            offset = partial.stat().st_size if partial.is_file() else 0
+            if offset and size is None and file_sha256(partial) == digest:
+                partial.replace(dest)
+                return dest
+            if size is not None and offset >= size:
+                if offset == size and file_sha256(partial) == digest:
+                    partial.replace(dest)
                     if progress_cb:
-                        progress_cb(name, done, size)
-        if size is not None and done != size:
-            raise ValueError(f"{name} 下载不完整")
-        if file_sha256(partial) != digest:
-            partial.unlink()
-            raise ValueError(f"{name} SHA-256 校验失败")
-        partial.replace(dest)
-        return dest
+                        progress_cb(name, size, size)
+                    return dest
+                partial.unlink(missing_ok=True)
+                offset = 0
+            if offset > 0 and progress_cb and size is not None:
+                progress_cb(name, offset, size)
+            extra = {"Range": f"bytes={offset}-"} if offset else None
+            try:
+                with opener.open(make_request(name, extra), timeout=timeout) as reply:
+                    record_http_date_header(reply.headers.get("Date"))
+                    if reply.status == 200:
+                        offset = 0
+                    elif reply.status == 206 and offset:
+                        header = reply.headers.get("Content-Range", "")
+                        if size is None:
+                            total = header.rpartition("/")[2]
+                            if not total.isdecimal() or int(total) > 4 << 20:
+                                raise ValueError("清单续传大小无效")
+                            size = int(total)
+                        if (offset >= size or header != f"bytes {offset}-{size - 1}/{size}"
+                                or reply.headers.get("Content-Length") != str(size - offset)):
+                            raise ValueError("续传响应范围无效")
+                    else:
+                        raise ValueError("下载响应无效")
+                    done = offset
+                    with partial.open("ab" if offset else "wb") as stream:
+                        while block := reply.read(256 << 10):
+                            done += len(block)
+                            if done > (size if size is not None else 4 << 20):
+                                raise ValueError(f"{name} 超过清单大小")
+                            stream.write(block)
+                            if progress_cb:
+                                progress_cb(name, done, size)
+                if size is not None and done != size:
+                    raise http.client.IncompleteRead(b"", size - done)
+                if file_sha256(partial) != digest:
+                    partial.unlink(missing_ok=True)
+                    if not digest_reset_used:
+                        digest_reset_used = True
+                        if retry_cb:
+                            retry_cb(name, 1, retries, 0.0, "SHA-256 校验失败，重新下载")
+                        continue
+                    raise ValueError(f"{name} SHA-256 校验失败")
+                partial.replace(dest)
+                return dest
+            except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                    if exc.code == 416 and offset:
+                        if size is not None and offset == size and file_sha256(partial) == digest:
+                            partial.replace(dest)
+                            return dest
+                        partial.unlink(missing_ok=True)
+                        if attempt < retries:
+                            attempt += 1
+                            delay = _retry_delay(retry_base_delay, attempt - 1)
+                            if retry_cb:
+                                retry_cb(name, attempt, retries, delay, "HTTP 416，重置断点")
+                            if delay > 0:
+                                time.sleep(delay)
+                            continue
+                if _is_retryable_download_error(exc) and attempt < retries:
+                    attempt += 1
+                    delay = _retry_delay(retry_base_delay, attempt - 1)
+                    if retry_cb:
+                        retry_cb(name, attempt, retries, delay, _format_retry_reason(exc))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
 
     # SHA256SUMS 是发布入口，必须由可信发布源提供；私有 GitHub 仓库未公开时自动尝试复用本机 Git 凭据。
     try:
-        with opener.open(make_request(SUMS_NAME), timeout=timeout) as response:
-            record_http_date_header(response.headers.get("Date"))
-            if response.status != 200:
-                raise ValueError("摘要下载失败")
-            raw = response.read(65537)
+        raw = _open_small_with_retry(SUMS_NAME, opener, max_len=65536)
     except urllib.error.HTTPError as err:
         gh_repo = _parse_github_release_repo(release_base) if err.code in (401, 403, 404) else None
         token = _resolve_github_token() if gh_repo else None
@@ -1453,17 +1727,32 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
             raise
         api_opener = _build_github_api_opener(proxy)
         meta_url = f"https://api.github.com/repos/{gh_repo[0]}/{gh_repo[1]}/releases/tags/v{version}"
-        meta_req = urllib.request.Request(
-            meta_url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "oneplus-pad-pro-macos",
-            },
-        )
-        with api_opener.open(meta_req, timeout=timeout) as meta_resp:
-            record_http_date_header(meta_resp.headers.get("Date"))
-            release_meta = json.loads(meta_resp.read(1 << 20))
+        release_meta = None
+        for attempt in range(retries + 1):
+            meta_req = urllib.request.Request(
+                meta_url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "oneplus-pad-pro-macos",
+                },
+            )
+            try:
+                with api_opener.open(meta_req, timeout=timeout) as meta_resp:
+                    record_http_date_header(meta_resp.headers.get("Date"))
+                    release_meta = json.loads(meta_resp.read(1 << 20))
+                break
+            except Exception as meta_exc:
+                if isinstance(meta_exc, urllib.error.HTTPError):
+                    meta_exc.close()
+                if _is_retryable_download_error(meta_exc) and attempt < retries:
+                    delay = _retry_delay(retry_base_delay, attempt)
+                    if retry_cb:
+                        retry_cb("release-metadata", attempt + 1, retries, delay, _format_retry_reason(meta_exc))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise
         assets_list = release_meta.get("assets") if isinstance(release_meta, dict) else None
         if not isinstance(assets_list, list):
             raise ValueError("GitHub 发布元数据无效") from err
@@ -1477,13 +1766,7 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
         }
         api_token = token
         opener = api_opener
-        with opener.open(make_request(SUMS_NAME), timeout=timeout) as response:
-            record_http_date_header(response.headers.get("Date"))
-            if response.status != 200:
-                raise ValueError("摘要下载失败")
-            raw = response.read(65537)
-    if len(raw) > 65536:
-        raise ValueError("摘要文件过大")
+        raw = _open_small_with_retry(SUMS_NAME, opener, max_len=65536)
     sums = _parse_sums(raw)
     manifest, entries = _checked_manifest(fetch(MANIFEST_NAME, sums[MANIFEST_NAME]), sums)
     if manifest["version"] != version:

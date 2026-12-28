@@ -11,6 +11,7 @@ struct PadBatteryReading {
     uint32_t valid;
     int32_t value[FieldCount];
 };
+enum PadChargerMode : uint8_t { PadModeSupervooc = 9, PadModeVooc = 10 };
 
 // OPD2404 17.0.0.101 oplus_chg_v2.ko, oem_read_buffer (0x21f0dc). The stock
 // gauge uses function 0x198 in live.dts oplus,gauge_groups for its raw CC.
@@ -75,7 +76,6 @@ private:
         return m > Most ? Most : m < 1 && charge ? 1 : int32_t(m);
     }
 };
-
 struct PadChargerState {
     uint32_t fastchgEnabled;
     uint32_t thermalSuspended;
@@ -97,7 +97,8 @@ struct PadChargerState {
     int32_t lastSetRc;
     uint8_t qcDetectSent;
     uint8_t hvStage; // 0=idle, 1=drop_icl_500, 2=wait_9v, 3=active_9v, 4=fallback_5v
-    uint8_t mode; // 0=battery, 1=sdp, 2=cdp, 3=dcp, 4=typec, 5=pd5v, 6=pd9v, 7=qc5v, 8=qc9v
+    uint8_t mode; // 0=battery, 1=sdp, 2=cdp, 3=dcp, 4=typec, 5=pd5v, 6=pd9v, 7=qc5v, 8=qc9v, 9=SUPERVOOC, 10=VOOC
+    uint32_t pumpVbusMv, pumpIbusMa, adapterRatedWatts, pumpPowerMw;
 };
 extern "C" bool opd2404_battery_update(const PadBatteryReading *);
 extern "C" bool opd2404_charger_state(PadChargerState *);

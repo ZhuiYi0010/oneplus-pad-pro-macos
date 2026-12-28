@@ -522,12 +522,16 @@ static void padUfsWbSampleLive (void)
     gPadWb.curBufUnits = v;
 }
 
+#include "PadUfsSleepPark.inc"
+
 static void padUfsWbFlusherThread (void *, wait_result_t)
 {
   // Stock OPD2404 FDT sets qcom,broken-ahit-wa (no Auto-Hibern8), so explicitly drive
   // fWriteBoosterBufferFlushEn (0x0F) during host idle when SLC headroom drops <= 40%.
   for (;;) {
     IOSleep (5000);
+    PadUfsUse use;
+    if (!use.admitted) continue;
     if (!gHost.ready || gHost.poisoned || gHostPanic || !gPadWb.enabled) continue;
     ++gPadWb.pollTicks;
     if (__atomic_exchange_n (&gPadWbRestore, false, __ATOMIC_ACQ_REL)) {
@@ -1094,6 +1098,8 @@ extern "C" unsigned opd2404_ufs_report (char *out, size_t size)
 
 IOReturn NativeUfsBlock::doUnmap (IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
 {
+  PadUfsUse use;
+  if (!use.admitted) return kIOReturnNotReady;
   if (!dataPartition) return kIOReturnNotWritable;
   if (!online || !gHost.ready || gHost.poisoned || !gStoreRegionBlocks) return kIOReturnNotReady;
   if (!__atomic_load_n (&opd2404_ufs_unmap_enable, __ATOMIC_ACQUIRE)) return kIOReturnUnsupported;
@@ -1168,6 +1174,8 @@ IOReturn NativeUfsBlock::doUnmap (IOBlockStorageDeviceExtent *extents, UInt32 ex
 IOReturn NativeUfsBlock::dataIo (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                 IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
+  PadUfsUse use;
+  if (!use.admitted) return kIOReturnNotReady;
   constexpr uint32_t sector = 4096;
   if (!buffer || !completion || !completion->action || !count || block >= bytes / sector ||
       count > bytes / sector - block || buffer->getLength () < count * sector) return kIOReturnBadArgument;
@@ -1262,6 +1270,8 @@ IOReturn NativeUfsBlock::dataIo (IOMemoryDescriptor *buffer, UInt64 block, UInt6
 IOReturn NativeUfsBlock::bootIo (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
                                  IOStorageAttributes *, IOStorageCompletion *completion)
 {
+  PadUfsUse use;
+  if (!use.admitted) return kIOReturnNotReady;
   constexpr uint32_t sector = 4096;
   if (!buffer || !completion || !completion->action || !count || !gPadBootFirst ||
       gPadBootLast < gPadBootFirst || (gPadBootLast - gPadBootFirst + 1) != kPadBootBlocks ||
@@ -1328,6 +1338,8 @@ static bool padNvramLayoutValid ()
 
 extern "C" int opd2404_nvram_guard_io (int write, unsigned slot, uint8_t record64[64])
 {
+  PadUfsUse use;
+  if (!use.admitted) return EBUSY;
   if (!record64 || slot >= 2 || (write != 0 && write != 1)) return EINVAL;
   if (!gHost.ready || gHost.poisoned || gHostPanic) return EIO;
   if (!gPadNvramFirst && !gPadNvramLast) return ENOTSUP;
@@ -1357,6 +1369,8 @@ extern "C" int opd2404_nvram_guard_io (int write, unsigned slot, uint8_t record6
 // 持久化本机 RTC 日历时钟校准参数（独立使用 macos_nvram 扇区 2，与扇区 0..1 的启动哨兵隔离）。
 extern "C" int opd2404_nvram_rtc_io (int write, uint8_t record64[64])
 {
+  PadUfsUse use;
+  if (!use.admitted) return EBUSY;
   if (!record64 || (write != 0 && write != 1)) return EINVAL;
   if (!gHost.ready || gHost.poisoned || gHostPanic) return EIO;
   if (!gPadNvramFirst && !gPadNvramLast) return ENOTSUP;
@@ -1387,6 +1401,8 @@ extern "C" int opd2404_nvram_rtc_io (int write, uint8_t record64[64])
 // 通用单扇区诊断写入（严格限制在 macos_nvram 扇区 3..2047，绝不触碰扇区 0..1 启动守卫及扇区 2 RTC 校准）。
 extern "C" int opd2404_nvram_slot_write (unsigned slot, const void *page4k, bool emergency)
 {
+  PadUfsUse use;
+  if (!use.admitted) return EBUSY;
   if (!page4k || slot < 3U || slot >= kPadNvramBlocks) return EINVAL;
   if (!gHost.ready || gHost.poisoned) return EIO;
   if (emergency && gSlotCount < 2) return EIO;
@@ -1445,6 +1461,7 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
   padUfsWbInit ();
   padUfsIceInit ();
   padUfsAsyncInit ();
+  padUfsParkInit ();
   padUfsRecoverInit ();
 
   NativeUfsBlock *disk = OSTypeAlloc (NativeUfsBlock);

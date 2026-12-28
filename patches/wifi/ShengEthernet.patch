@@ -1,6 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/ShengEthernet.cpp
 +++ b/ShengEthernet.cpp
-@@ -30,6 +30,8 @@
+@@ -16,6 +16,16 @@
+ // IO80211Interface; without one clocksyncd never gets a clock, and WindowServer (QuartzCore's TimeSync clock) waits on clocksyncd.
+ // The WiFi module's own registry classes (WifiNet.cpp) are named like IONetworkingFamily's and cannot register next to them.
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <kern/clock.h>
++#include <libkern/c++/OSData.h>
++#include <net/kpi_interface.h>
++#include "PadWifiAwdlBridge.h"
++#include "PadWifiAwdlIoucRing.h"
++static_assert(sizeof(opd_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe metadata header size");
++static_assert(sizeof(opd_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
++
+ #include <libkern/c++/OSMetaClass.h>
+ #include <libkern/OSKextLib.h>
+ #include <pexpert/pexpert.h>
+@@ -30,6 +40,8 @@
  #include <IOKit/network/IOEthernetController.h>
  #include <IOKit/network/IOEthernetInterface.h>
  #include <IOKit/network/IONetworkMedium.h>
@@ -9,7 +27,7 @@
  #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
  #pragma clang diagnostic pop
  
-@@ -46,7 +48,8 @@
+@@ -46,12 +58,27 @@
  static int (*volatile gWifiOutput)(mbuf_t);
  static int (*volatile gWifiRequest)(unsigned long, void *);
  static int (*volatile gWifiKernelRequest)(unsigned long, void *, void *, uint32_t);
@@ -19,20 +37,289 @@
  
  #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
  #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
-@@ -214,11 +217,41 @@
+ 
++class ShengWifiUserClient;
+ namespace {
++constexpr uint32_t kIfefLocalnetPrivate = 0x00020000u;
++constexpr uint32_t kIfefIpv6Nd6Alt      = 0x00040000u;
++constexpr uint32_t kIfefRestrictedRecv  = 0x00080000u;
++constexpr uint32_t kIfefAwdl            = 0x00100000u;
++constexpr uint32_t kIfefNoAckPri        = 0x00200000u;
++constexpr uint32_t kAwdlEflagsMask      =
++    kIfefLocalnetPrivate | kIfefIpv6Nd6Alt | kIfefRestrictedRecv | kIfefAwdl | kIfefNoAckPri;
++static_assert(kAwdlEflagsMask == 0x003e0000u, "AWDL eflags mask");
++int (*volatile gAwdlOutput)(void *) = nullptr;
++int (*volatile gAwdlRequest)(unsigned long, void *) = nullptr;
++int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t) = nullptr;
++IOLock *gAwdlEventPipeLock = nullptr;
++ShengWifiUserClient *gAwdlEventPipeClients = nullptr;
+ 
+ // The WiFi radio's address, as WifiProbe.cpp's boardMac makes it: FNV-1a of /chosen/unique-chip-id, locally administered, unicast.
+ bool radioAddress(uint8_t m[6]) {
+@@ -78,7 +105,8 @@
+ //      request's name, type and value only: the length of a set's data is the data length in front, that of a get's answer the
+ //      output's size.
+ //   1  one byte: requests go through this connection
+-//   5  one byte: events come through this connection's event pipe (no: the framework then listens on the kernel event socket)
++//   2/3/4 register, initialize and stop the awdl0 event pipe
++//   5  one byte: awdl0 uses the shared pipe, en0 listens on the kernel event socket
+ //   7  one byte: the driver is a DriverKit one (no)
+ // A set needs the administrator privilege, as the wireless daemon has.
+ // The original sandbox profiles of the wireless daemons allow the class IO80211APIUserClient only (IO80211Family's, which is in the
+@@ -88,13 +116,160 @@
+     OSDeclareDefaultStructors(ShengWifiUserClient)
+     enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
+     bool administrator = false;
++    bool fIsAwdl = false;
++    IOBufferMemoryDescriptor *fEventRingBuffer = nullptr;
++    IOBufferMemoryDescriptor *fEventRingState = nullptr;
++    OSAsyncReference64 fEventAsyncRef = {};
++    bool fEventHaveAsyncRef = false;
++    bool fEventPipeRegistered = false;
++    uint16_t fEventSeq = 0;
++    ShengWifiUserClient *fEventPipeNext = nullptr;
+ public:
++    void setIsAwdl(bool value) { fIsAwdl = value; }
++    ShengWifiUserClient *nextEventPipeClient() const { return fEventPipeNext; }
+     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
+         if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
+         administrator = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+         return true;
+     }
+-    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
++    void haltEventPipe() {
++        OSAsyncReference64 oldRef = {};
++        bool releaseOld = false;
++        IOLock *lock = gAwdlEventPipeLock;
++        if (lock) {
++            IOLockLock(lock);
++            if (fEventPipeRegistered) {
++                for (ShengWifiUserClient **cur = &gAwdlEventPipeClients; *cur; cur = &(*cur)->fEventPipeNext) {
++                    if (*cur == this) {
++                        *cur = fEventPipeNext;
++                        break;
++                    }
++                }
++                fEventPipeNext = nullptr;
++                fEventPipeRegistered = false;
++            }
++            if (fEventHaveAsyncRef) {
++                memcpy(oldRef, fEventAsyncRef, sizeof(oldRef));
++                memset(fEventAsyncRef, 0, sizeof(fEventAsyncRef));
++                fEventHaveAsyncRef = false;
++                releaseOld = true;
++            }
++            IOLockUnlock(lock);
++        }
++        if (releaseOld) releaseAsyncReference64(oldRef);
++    }
++
++    IOReturn initEventPipe() {
++        if (!fIsAwdl) return kIOReturnUnsupported;
++        IOLock *lock = gAwdlEventPipeLock;
++        if (!lock) return kIOReturnNoMemory;
++        IOBufferMemoryDescriptor *ring = nullptr;
++        IOBufferMemoryDescriptor *state = nullptr;
++        IOLockLock(lock);
++        const bool needAlloc = !fEventRingBuffer || !fEventRingState;
++        IOLockUnlock(lock);
++        if (needAlloc) {
++            const IOOptionBits memOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
++                                         static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
++            ring = IOBufferMemoryDescriptor::inTaskWithOptions(
++                kernel_task, memOpts, OPD_AWDL_IOUC_RING_BYTES, page_size);
++            state = IOBufferMemoryDescriptor::inTaskWithOptions(
++                kernel_task, memOpts, OPD_AWDL_IOUC_STATE_BYTES, page_size);
++            if (!ring || !state) {
++                OSSafeReleaseNULL(ring);
++                OSSafeReleaseNULL(state);
++                return kIOReturnNoMemory;
++            }
++        }
++        IOLockLock(lock);
++        if (!fEventRingBuffer && ring) { fEventRingBuffer = ring; ring = nullptr; }
++        if (!fEventRingState && state) { fEventRingState = state; state = nullptr; }
++        if (fEventRingBuffer) memset(fEventRingBuffer->getBytesNoCopy(), 0, fEventRingBuffer->getLength());
++        if (fEventRingState) memset(fEventRingState->getBytesNoCopy(), 0, fEventRingState->getLength());
++        fEventSeq = 0;
++        if (!fEventPipeRegistered) {
++            fEventPipeNext = gAwdlEventPipeClients;
++            gAwdlEventPipeClients = this;
++            fEventPipeRegistered = true;
++        }
++        IOLockUnlock(lock);
++        OSSafeReleaseNULL(ring);
++        OSSafeReleaseNULL(state);
++        return kIOReturnSuccess;
++    }
++
++    IOReturn registerEventAsync(IOExternalMethodArguments *args) {
++        if (!fIsAwdl) return kIOReturnUnsupported;
++        if (!args || !args->asyncReference || args->asyncWakePort == MACH_PORT_NULL) return kIOReturnBadArgument;
++        IOLock *lock = gAwdlEventPipeLock;
++        if (!lock) return kIOReturnNoMemory;
++        OSAsyncReference64 nextRef = {};
++        const uint32_t count = args->asyncReferenceCount < kOSAsyncRef64Count ? args->asyncReferenceCount : kOSAsyncRef64Count;
++        memcpy(nextRef, args->asyncReference, count * sizeof(io_user_reference_t));
++        OSAsyncReference64 oldRef = {};
++        bool releaseOld = false;
++        IOLockLock(lock);
++        if (fEventHaveAsyncRef) {
++            memcpy(oldRef, fEventAsyncRef, sizeof(oldRef));
++            releaseOld = true;
++        }
++        memcpy(fEventAsyncRef, nextRef, sizeof(fEventAsyncRef));
++        fEventHaveAsyncRef = true;
++        if (!fEventPipeRegistered && fEventRingBuffer && fEventRingState) {
++            fEventPipeNext = gAwdlEventPipeClients;
++            gAwdlEventPipeClients = this;
++            fEventPipeRegistered = true;
++        }
++        IOLockUnlock(lock);
++        if (releaseOld) releaseAsyncReference64(oldRef);
++        return kIOReturnSuccess;
++    }
++
++    void pushAwdlEventLocked(uint32_t code, const void *payload, size_t length, uint64_t sec, uint64_t usec) {
++        if (!fEventRingBuffer || !fEventRingState) return;
++        uint8_t *ring = static_cast<uint8_t *>(fEventRingBuffer->getBytesNoCopy());
++        auto *state = static_cast<volatile opd_awdl_iouc_ring_state *>(fEventRingState->getBytesNoCopy());
++        if (!ring || !state) return;
++        if (opd_awdl_iouc_ring_write(ring, static_cast<uint32_t>(fEventRingBuffer->getLength()),
++                                     state, &fEventSeq, code, "awdl0", payload, length, sec, usec) &&
++            fEventHaveAsyncRef) {
++            sendAsyncResult64WithOptions(fEventAsyncRef, kIOReturnSuccess, nullptr, 0, kIOUserNotifyOptionCanDrop);
++        }
++    }
++
++    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
++        if (!fIsAwdl || !options || !memory) return kIOReturnUnsupported;
++        IOLock *lock = gAwdlEventPipeLock;
++        if (!lock) return kIOReturnNotReady;
++        IOReturn rc = kIOReturnBadArgument;
++        IOLockLock(lock);
++        if (type == 1 && fEventRingBuffer) {
++            *options = kIOMapReadOnly;
++            fEventRingBuffer->retain();
++            *memory = fEventRingBuffer;
++            rc = kIOReturnSuccess;
++        } else if (type == 2 && fEventRingState) {
++            *options = 0;
++            fEventRingState->retain();
++            *memory = fEventRingState;
++            rc = kIOReturnSuccess;
++        }
++        IOLockUnlock(lock);
++        return rc;
++    }
++
++    IOReturn clientClose() override {
++        haltEventPipe();
++        terminate();
++        return kIOReturnSuccess;
++    }
++
++    void free() override {
++        haltEventPipe();
++        OSSafeReleaseNULL(fEventRingBuffer);
++        OSSafeReleaseNULL(fEventRingState);
++        IOUserClient::free();
++    }
+     static IOReturn answerByte(IOExternalMethodArguments *args, uint8_t value) {
+         if (!args->structureOutput || args->structureOutputSize < 1) return kIOReturnBadArgument;
+         *static_cast<uint8_t *>(args->structureOutput) = value;
+@@ -102,7 +277,7 @@
+         return kIOReturnSuccess;
+     }
+     IOReturn request(IOExternalMethodArguments *args) {
+-        int (*handler)(unsigned long, void *, void *, uint32_t) = gWifiKernelRequest;
++        int (*handler)(unsigned long, void *, void *, uint32_t) = fIsAwdl ? gAwdlKernelRequest : gWifiKernelRequest;
+         if (!handler) return ENXIO;
+         uint8_t *input = static_cast<uint8_t *>(IOMallocData(kInputSize));
+         if (!input) return kIOReturnNoMemory;
+@@ -163,7 +338,14 @@
+         switch (selector) {
+         case 0: return request(args);
+         case 1: return answerByte(args, 1);
+-        case 5: case 7: return answerByte(args, 0);
++        case 2: return registerEventAsync(args);
++        case 3: return initEventPipe();
++        case 4:
++            if (!fIsAwdl) return kIOReturnUnsupported;
++            haltEventPipe();
++            return kIOReturnSuccess;
++        case 5: return answerByte(args, fIsAwdl ? 1 : 0);
++        case 7: return answerByte(args, 0);
+         default: return kIOReturnUnsupported;
+         }
+     }
+@@ -174,11 +356,13 @@
+ class ShengWifiInterface : public IOEthernetInterface {
+     OSDeclareDefaultStructors(ShengWifiInterface)
+ public:
++    bool fIsAwdl = false;
++    const char *getNamePrefix() const override { return fIsAwdl ? "awdl" : "en"; }
+     // The interface's ioctls arrive here (IONetworkInterface's if_ioctl: arg0 the ifnet, arg1 the request). Before the module
+     // attached there is no radio to ask: ENXIO, as for a device that is not there.
+     SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) override {
+         if (cmd == SHENG_SIOCSA80211 || cmd == SHENG_SIOCGA80211) {
+-            int (*request)(unsigned long, void *) = gWifiRequest;
++            int (*request)(unsigned long, void *) = fIsAwdl ? gAwdlRequest : gWifiRequest;
+             return request && arg1 ? request(cmd, arg1) : ENXIO;
+         }
+         return IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
+@@ -186,9 +370,10 @@
+     // Type 0 is the wireless framework's connection; the family's own types stay the family's.
+     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override {
+         if (type != 0) return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
+-        if (!gWifiKernelRequest) return kIOReturnNotReady;
++        if (!(fIsAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) return kIOReturnNotReady;
+         ShengWifiUserClient *client = OSTypeAlloc(ShengWifiUserClient);
+         if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
++        client->setIsAwdl(fIsAwdl);
+         if (!client->attach(this)) { client->release(); return kIOReturnError; }
+         if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+         *handler = client;
+@@ -204,6 +389,18 @@
+             char name[16];
+             snprintf(name, sizeof name, "%s%u", getNamePrefix(), getUnitNumber());
+             setProperty("IOInterfaceName", name);
++            if (fIsAwdl) {
++                ifnet_t ifp = getIfnet();
++                if (!ifp) {
++                    IOLog("OPD2404-Net: %s getIfnet() returned null\n", name);
++                } else {
++                    const errno_t err = ifnet_set_eflags(ifp, kAwdlEflagsMask, kAwdlEflagsMask);
++                    if (err != 0) {
++                        IOLog("OPD2404-Net: %s ifnet_set_eflags(0x%08x) failed (%d)\n",
++                              name, static_cast<unsigned>(kAwdlEflagsMask), static_cast<int>(err));
++                    }
++                }
++            }
+         }
+         return result;
+     }
+@@ -214,47 +411,206 @@
  class ShengEthernet : public IOEthernetController {
      OSDeclareDefaultStructors(ShengEthernet)
      IOEthernetInterface *interface = nullptr;
 +    IORecursiveLock *packetLock = nullptr;
 +    IORecursiveLock *linkLock = nullptr;
 +    bool enabled = false;
-+  bool outputActive = false;
++    bool outputActive = false;
 +    bool carrier = true;  // preserve the initial interface until the radio attaches
 +    int linkQuality = 100;
 +    IONetworkStats *packetStats = nullptr;
      const IONetworkMedium *medium = nullptr;
      uint8_t address[6] = {};
  public:
++    bool fIsAwdl = false;
++    bool published = false;
++    void publishService() {
++        if (__atomic_exchange_n(&published, true, __ATOMIC_ACQ_REL)) return;
++        notifyWifiAttached();
++        registerService();
++    }
      bool start(IOService *provider) override;
      void stop(IOService *provider) override;
 +    void free() override {
@@ -61,16 +348,75 @@
      // The family's start waits for IOBSD unless the controller says not to; that wait needs IOResources matched, which it is not while
      // this controller, attached to IOResources, is being started there: a random boot deadlock (macOS-DroidVM 0855e2a, DroidVMEthernet).
      UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
-@@ -232,29 +265,106 @@
-         memcpy(out->bytes, address, sizeof address);
+     IONetworkInterface *createInterface() override {
+         ShengWifiInterface *made = OSTypeAlloc(ShengWifiInterface);
++        if (made) made->fIsAwdl = fIsAwdl;
+         if (made && !made->init(this)) OSSafeReleaseNULL(made);
+         return made;
+     }
+     IOReturn getHardwareAddress(IOEthernetAddress *out) override {
+         if (!out) return kIOReturnBadArgument;
+-        memcpy(out->bytes, address, sizeof address);
++        copyAddress(out->bytes);
          return kIOReturnSuccess;
      }
 -    IOReturn enable(IONetworkInterface *) override {
 -        enabled = true;
 -        link(!gWifiOutput || gWifiLink);
++    void copyAddress(uint8_t out[6]) const {
++        IORecursiveLockLock(packetLock);
++        memcpy(out, address, 6);
++        IORecursiveLockUnlock(packetLock);
++    }
++    bool syncAwdlAddress(const uint8_t mac[6]) {
++        if (!fIsAwdl || !mac || (mac[0] & 1u)) return false;
++        IORecursiveLockLock(packetLock);
++        bool changed = memcmp(address, mac, 6) != 0;
++        if (changed) memcpy(address, mac, 6);
++        IORecursiveLockUnlock(packetLock);
++        if (changed) {
++            ifnet_t ifp = bsdIfnet();
++            if (ifp) (void)ifnet_set_lladdr(ifp, mac, 6u);
++        }
++        return changed;
++    }
++    IOReturn setHardwareAddress(const IOEthernetAddress *addr) override {
++        if (!fIsAwdl) return kIOReturnUnsupported;
++        if (!addr || (addr->bytes[0] & 1u)) return kIOReturnBadArgument;
++        if (syncAwdlAddress(addr->bytes)) opd2404_wifi_awdl_on_mac_changed(addr->bytes);
+         return kIOReturnSuccess;
+     }
+-    IOReturn disable(IONetworkInterface *) override {
+-        enabled = false;
+-        setLinkStatus(kIONetworkLinkValid, nullptr);
+-        return kIOReturnSuccess;
+-    }
+-    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
+-    // as a controller with no carrier does.
++    IOReturn setHardwareAddress(const void *addr, UInt32 addrBytes) override {
++        if (!addr || addrBytes != 6u) return kIOReturnBadArgument;
++        IOEthernetAddress ea{};
++        memcpy(ea.bytes, addr, 6u);
++        return setHardwareAddress(&ea);
++    }
++    // awdl0 has a bounded queue of its own. Never dequeue en0 packets or
++    // consume station TX credits on behalf of a peer.
+     UInt32 outputPacket(mbuf_t packet, void *) override {
+-        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
++        const auto send = __atomic_load_n(&gAwdlOutput, __ATOMIC_ACQUIRE);
++        if (fIsAwdl && send) return send(packet) ? kIOReturnOutputDropped : kIOReturnOutputSuccess;
+         freePacket(packet);
+         return kIOReturnOutputDropped;
+     }
+-    void link(bool up) {
+-        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+-        else setLinkStatus(kIONetworkLinkValid, nullptr);
+-    }
+-    ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
+-    bool enabled = false;
 +    bool configureInterface(IONetworkInterface *net) override {
 +        return IOEthernetController::configureInterface(net) &&
-+               net->configureOutputPullModel(0) == kIOReturnSuccess;
++               (fIsAwdl || net->configureOutputPullModel(0) == kIOReturnSuccess);
 +    }
 +    IOReturn enable(IONetworkInterface *) override { return updateLink(true, true); }
 +    IOReturn disable(IONetworkInterface *) override { return updateLink(true, false); }
@@ -88,6 +434,13 @@
 +        IOReturn status = kIOReturnNotAttached;
 +        ifnet_t ifp = nullptr;
 +        bool active = false;
++        if (fIsAwdl && interface) {
++            outputActive = enabled && carrier;
++            setLinkStatus(kIONetworkLinkValid | (outputActive ? kIONetworkLinkActive : 0),
++                          outputActive ? medium : nullptr);
++            IORecursiveLockUnlock(linkLock);
++            return kIOReturnSuccess;
++        }
 +        if (interface) {
 +            ifp = interface->getIfnet();
 +            if (enabled && carrier) {
@@ -145,12 +498,8 @@
 +            ifnet_stat_increment_out(interface->getIfnet(), accepted, 0, errors);
 +        }
 +        IORecursiveLockUnlock(packetLock);
-         return kIOReturnSuccess;
-     }
--    IOReturn disable(IONetworkInterface *) override {
--        enabled = false;
--        setLinkStatus(kIONetworkLinkValid, nullptr);
--        return kIOReturnSuccess;
++        return kIOReturnSuccess;
++    }
 +    void resumeOutput() {
 +        IORecursiveLockLock(packetLock);
 +        if (interface) interface->signalOutputThread();
@@ -165,29 +514,22 @@
 +            net->registerService();
 +            net->release();
 +        }
-     }
--    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
--    // as a controller with no carrier does.
--    UInt32 outputPacket(mbuf_t packet, void *) override {
--        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
--        freePacket(packet);
--        return kIOReturnOutputDropped;
--    }
--    void link(bool up) {
--        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
--        else setLinkStatus(kIONetworkLinkValid, nullptr);
++    }
 +    ifnet_t bsdIfnet() const {
 +        IORecursiveLockLock(packetLock);
 +        ifnet_t result = interface ? interface->getIfnet() : nullptr;
 +        IORecursiveLockUnlock(packetLock);
 +        return result;
-     }
--    ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
--    bool enabled = false;
++    }
      IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
      IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
      IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
-@@ -266,7 +376,9 @@
+@@ -262,11 +618,18 @@
+ 
+ OSDefineMetaClassAndStructors(ShengEthernet, IOEthernetController)
+ 
++static ShengEthernet *volatile gAwdlController;
+ static ShengEthernet *volatile gController;   // the started controller (never stopped)
  
  bool ShengEthernet::start(IOService *provider)
  {
@@ -195,25 +537,39 @@
 +    packetLock = IORecursiveLockAlloc();
 +    linkLock = IORecursiveLockAlloc();
 +    if (!packetLock || !linkLock || !radioAddress(address) || !IOEthernetController::start(provider)) return false;
++    if (fIsAwdl) {
++        address[0] = ((address[0] ^ 4u) & 0xfcu) | 2u;
++        carrier = false;
++    }
      OSDictionary *media = OSDictionary::withCapacity(1);
      // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
      IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
-@@ -278,42 +390,100 @@
-     setProperty("IOBuiltin", true);
+@@ -275,45 +638,119 @@
+     OSSafeReleaseNULL(auto1g);
+     OSSafeReleaseNULL(media);
+     if (!ok || !medium) return false;
+-    setProperty("IOBuiltin", true);
++    if (!fIsAwdl) setProperty("IOBuiltin", true);
      setProperty("IOClassNameOverride", "IO80211Controller");
      if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+-    interface->setProperty("IO80211InterfaceRole", "Infrastructure");
 +    setSelectedMedium(medium);
 +    IONetworkData *data = interface->getNetworkData(kIONetworkStatsKey);
 +    if (data && data->getSize() == sizeof(IONetworkStats))
 +        packetStats = static_cast<IONetworkStats *>(const_cast<void *>(data->getBuffer()));
-+    interface->setProperty("IOBuiltin", true);
-+    interface->setProperty("IOPrimaryInterface", true);
-     interface->setProperty("IO80211InterfaceRole", "Infrastructure");
-+    interface->setProperty("CaihongWiFiOutputPull", true);
++    if (fIsAwdl) {
++        interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
++        interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
++    } else {
++        interface->setProperty("IOBuiltin", true);
++        interface->setProperty("IOPrimaryInterface", true);
++        interface->setProperty("IO80211InterfaceRole", "Infrastructure");
++        interface->setProperty("CaihongWiFiOutputPull", true);
++    }
      // The daemons whose profiles allow the original Wi-Fi user client and that open this one.
 -    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
-+    interface->setProperty("NativeSandboxGrantProcess", "airportd,ControlCenter,configd,sharingd,wifivelocityd,wifip2pd,wifianalyticsd");
-     interface->registerService();
+-    interface->registerService();
++    interface->setProperty("NativeSandboxGrantProcess", "airportd,ControlCenter,configd,sharingd,wifivelocityd,wifip2pd,rapportd,wifianalyticsd");
      return true;
  }
  
@@ -221,7 +577,7 @@
  {
 -    if (interface) {detachInterface(interface); OSSafeReleaseNULL(interface);}
 +    IORecursiveLockLock(linkLock);
-+    if (interface) {
++    if (interface && !fIsAwdl) {
 +        interface->stopOutputThread();
 +        interface->flushOutputQueue();
 +    }
@@ -238,7 +594,7 @@
  }
  
  namespace {
- 
++
 +volatile uint32_t probeStarted;
 +bool classesReady;
 +
@@ -247,7 +603,7 @@
 +    __atomic_store_n(&probeStarted, 0u, __ATOMIC_RELEASE);
 +    thread_terminate(current_thread());
 +}
-+
+ 
  void worker(void *, wait_result_t)
  {
      // IONetworkingFamily has no personality on this board; loading it runs its constructors before this class registers.
@@ -292,7 +648,19 @@
 +        else if (!(attached = controller->attach(parent))) sheng_ethernet_state = -5;
 +        else if (!controller->start(parent)) sheng_ethernet_state = -6;
 +        else {
-+            controller->registerService();
++            unsigned awdl = 0;
++            if (PE_parse_boot_argn("awdl", &awdl, sizeof awdl) && awdl == 1u) {
++                ShengEthernet *peer = OSTypeAlloc(ShengEthernet);
++                bool peerAttached = false;
++                if (peer) peer->fIsAwdl = true;
++                if (peer && peer->init(nullptr) && (peerAttached = peer->attach(parent)) && peer->start(parent)) {
++                    peer->retain();
++                    __atomic_store_n(&gAwdlController, peer, __ATOMIC_RELEASE);
++                } else if (peerAttached) peer->detach(parent);
++                OSSafeReleaseNULL(peer);
++            } else {
++                controller->publishService();
++            }
 +            controller->retain();
 +            __atomic_store_n(&gController, controller, __ATOMIC_RELEASE);
 +            sheng_ethernet_state = 1;
@@ -312,7 +680,7 @@
      thread_terminate(current_thread());
  }
  
-@@ -324,21 +494,32 @@
+@@ -324,21 +761,32 @@
  extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)(unsigned long, void *),
                                             int (*kernelRequest)(unsigned long, void *, void *, uint32_t))
  {
@@ -322,11 +690,12 @@
 -    gWifiLink = false;
 +    if (gWifiRequest == request && gWifiOutput == output) return true;
      gWifiRequest = request;
-     gWifiKernelRequest = kernelRequest;
+-    gWifiKernelRequest = kernelRequest;
++    __atomic_store_n(&gWifiKernelRequest, kernelRequest, __ATOMIC_RELEASE);
      gWifiOutput = output;
 -    if (controller->enabled) controller->link(false);
 +    controller->link(false);
-+    controller->notifyWifiAttached();
++    if (__atomic_load_n(&controller->published, __ATOMIC_ACQUIRE)) controller->notifyWifiAttached();
      return true;
  }
  // The module's link: up after a join, down when it is lost or left.
@@ -350,7 +719,7 @@
  }
  // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
  extern "C" ifnet_t sheng_ethernet_ifnet(void)
-@@ -347,11 +528,36 @@
+@@ -347,11 +795,103 @@
      return controller ? controller->bsdIfnet() : nullptr;
  }
  
@@ -387,5 +756,73 @@
 +    if (__atomic_exchange_n(&probeStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
      thread_t thread = nullptr;
      if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+-}
 +    else __atomic_store_n(&probeStarted, 0u, __ATOMIC_RELEASE);
- }
++}
++
++extern "C" bool opd2404_ethernet_awdl_attach(int (*output)(void *mbuf),
++                                             int (*request)(unsigned long, void *),
++                                             int (*kernelRequest)(unsigned long, void *, void *, uint32_t)) {
++    ShengEthernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
++    if (!c || !output || !request || !kernelRequest) return false;
++    // Single radio worker, before publication. The lock shares the
++    // controller lifetime, including across sleep and wake.
++    if (!gAwdlEventPipeLock) gAwdlEventPipeLock = IOLockAlloc();
++    if (!gAwdlEventPipeLock) return false;
++    __atomic_store_n(&gAwdlRequest, request, __ATOMIC_RELEASE);
++    __atomic_store_n(&gAwdlKernelRequest, kernelRequest, __ATOMIC_RELEASE);
++    __atomic_store_n(&gAwdlOutput, output, __ATOMIC_RELEASE);
++    c->link(false);
++    return true;
++}
++
++extern "C" bool opd2404_ethernet_awdl_enabled(void) {
++    return __atomic_load_n(&gAwdlKernelRequest, __ATOMIC_ACQUIRE) != nullptr;
++}
++extern "C" void opd2404_ethernet_publish_ready(void) {
++    // Publish each interface only with a callable backend. Failure to
++    // allocate the optional AWDL state must not prevent en0 from attaching.
++    ShengEthernet *eth = __atomic_load_n(&gController, __ATOMIC_ACQUIRE);
++    ShengEthernet *awdl = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
++    if (eth && __atomic_load_n(&gWifiKernelRequest, __ATOMIC_ACQUIRE)) {
++        eth->publishService();
++    }
++    if (awdl && __atomic_load_n(&gAwdlKernelRequest, __ATOMIC_ACQUIRE)) {
++        awdl->publishService();
++    }
++}
++
++extern "C" void opd2404_ethernet_awdl_link(bool up) {
++    ShengEthernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
++    if (c) c->link(up);
++}
++
++extern "C" void *opd2404_ethernet_awdl_ifnet(void) {
++    ShengEthernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
++    return c ? static_cast<void *>(c->bsdIfnet()) : nullptr;
++}
++
++extern "C" bool opd2404_ethernet_awdl_mac(uint8_t out[6]) {
++    ShengEthernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
++    if (!c || !out) return false;
++    c->copyAddress(out);
++    return true;
++}
++
++extern "C" void opd2404_ethernet_awdl_set_mac(const uint8_t mac[6]) {
++    ShengEthernet *c = __atomic_load_n(&gAwdlController, __ATOMIC_ACQUIRE);
++    if (c && mac) c->syncAwdlAddress(mac);
++}
++
++extern "C" void opd2404_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length) {
++    IOLock *lock = gAwdlEventPipeLock;
++    if (!lock) return;
++    clock_sec_t sec = 0;
++    clock_usec_t usec = 0;
++    clock_get_calendar_microtime(&sec, &usec);
++    IOLockLock(lock);
++    for (ShengWifiUserClient *c = gAwdlEventPipeClients; c; c = c->nextEventPipeClient()) {
++        c->pushAwdlEventLocked(code, payload, length, static_cast<uint64_t>(sec), static_cast<uint64_t>(usec));
++    }
++    IOLockUnlock(lock);
++}

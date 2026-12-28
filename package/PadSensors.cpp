@@ -949,6 +949,16 @@ void pollHallGpio()
     }
 }
 
+bool sensorsPaused;
+extern "C" void opd2404_sensors_system_sleep(bool pause)
+{
+    if (!gSens.lock) return;
+    IOLockLock(gSens.lock);
+    sensorsPaused = pause;
+    IOLockWakeup(gSens.lock, &gSens.rxCount, false);
+    IOLockUnlock(gSens.lock);
+}
+
 void sensorsThread(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "opd2404-sensors");
@@ -966,6 +976,9 @@ void sensorsThread(void *, wait_result_t)
     uint64_t nextHallMs = 0;
 
     for (;;) {
+        IOLockLock(gSens.lock);
+        while (sensorsPaused) IOLockSleep(gSens.lock, &gSens.rxCount, THREAD_UNINT);
+        IOLockUnlock(gSens.lock);
         const uint32_t up = __atomic_load_n(&gSens.linkUpEvent, __ATOMIC_ACQUIRE);
         const uint32_t down = __atomic_load_n(&gSens.linkDownEvent, __ATOMIC_ACQUIRE);
         if (down != prevDown) {
@@ -1076,7 +1089,7 @@ void sensorsThread(void *, wait_result_t)
         }
 
         uint64_t deadline = 0;
-        clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+        clock_interval_to_deadline(gSens.hallDebounce ? 50 : 200, kMillisecondScale, &deadline);
         IOLockLock(gSens.lock);
         if (!gSens.rxCount &&
             __atomic_load_n(&gSens.linkUpEvent, __ATOMIC_ACQUIRE) == prevUp &&

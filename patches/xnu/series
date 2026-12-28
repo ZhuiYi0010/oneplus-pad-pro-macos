@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # Board changes follow the complete upstream architecture and macOS series.
 # Patches upstreamed into UniXNU/UniXNU (arm64-bcm2837-16k-option, arm64-pmap-remove-batch,
 # window-outside-memory-adoption, arm64e-workloop-active-eventsource, arm64-ccidx-cache-info,
@@ -42,3 +43,4 @@ opd2404-vm-random-alignment.patch
 opd2404-iris-video-service.patch
 opd2404-os-name-view.patch
 opd2404-dynamic-compressor-limit.patch
+opd2404-vmm-hide-apple-bt-airdrop.patch

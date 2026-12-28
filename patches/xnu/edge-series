@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 # OPD2404 edge-scheduler and board-only XNU patches on top of upstream UniXNU.
 # Former upstream-*.patch files plus sched-clutch-tg and ktrace-bg-policy
 # are now supplied natively by upstream UniXNU@e839161.

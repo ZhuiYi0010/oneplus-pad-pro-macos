@@ -21,12 +21,13 @@
 //   - bit 13: WPA fallback gate
 //   - bit 14: WPA2 / RSN gate
 //   - bit 17: WME / QoS
-//   - bit 19: short GI 20 MHz
+//   - bit 19/20: short GI 20/40 MHz
 //   - bit 22: SCAN_REQ_MULTIPLE (named / hidden network scan)
 //   - bit 29: dual-band 2.4 GHz + 5 GHz
+//   - bit 32: AWDL when awdl0 is available (NAN bit 72 stays clear)
 //   - bit 46: asynchronous SCAN_DONE event (10)
-//   - bit 48: MFP / PMF (802.11w management frame protection)
-//   - bit 75: WPA3-SAE Personal
+//   - bit 48/49: MFP and MFP_REQUIRED / PMF (802.11w management frame protection)
+//   - bit 75/76: WPA3-SAE Personal and SAE_H2E
 #define OPD2404_WIFI_CAPS_BYTES 23u
 
 // Maximum duration (ms) for the boot-ON power guard before automatic unlock if the
@@ -36,7 +37,7 @@
 static inline void opd2404_wifi_caps_fill(uint8_t caps[OPD2404_WIFI_CAPS_BYTES])
 {
     static const uint8_t bits[] = {
-        1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 29, 46, 48, 75
+        1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 20, 22, 29, 46, 48, 49, 75, 76
     };
     memset(caps, 0, OPD2404_WIFI_CAPS_BYTES);
     for (size_t i = 0; i < sizeof(bits); ++i) {
@@ -44,7 +45,17 @@ static inline void opd2404_wifi_caps_fill(uint8_t caps[OPD2404_WIFI_CAPS_BYTES])
     }
 }
 
+static inline void opd2404_wifi_caps_fill_awdl(uint8_t caps[OPD2404_WIFI_CAPS_BYTES], bool awdl)
+{
+    opd2404_wifi_caps_fill(caps);
+    if (awdl) caps[32u / 8u] |= 1u;
+    caps[72u / 8u] &= (uint8_t)~1u;
+}
+
 enum {
+    kOpdWifiVirtualIfCreate = 94,
+    kOpdWifiVirtualIfDelete = 95,
+    kOpdWifiGatewayAddress = 450,
     kOpdWifiStatusDevName = 23,
     kOpdWifiRsnIe = 46,
     kOpdWifiGuardInterval = 55,
@@ -177,8 +188,8 @@ static inline int opd2404_wifi_validate_associate(
     }
     if (!key) return EINVAL;
 
-    const bool is_sae = (auth_upper & 0x1000u) != 0u;
-    const uint32_t psk_mask = 0x02u | 0x08u | 0x10u | 0x40u | 0x0400u;
+    const bool is_sae = (auth_upper & (0x0040u | 0x1000u)) != 0u;
+    const uint32_t psk_mask = 0x02u | 0x08u | 0x10u | 0x0400u;
     if (is_sae) {
         // The installer and supplicant reserve exactly 64 hex bytes for a PSK.
         if (key_cipher != 10u || key_len < 8u || key_len > 64u) return EINVAL;
@@ -192,7 +203,7 @@ static inline int opd2404_wifi_validate_associate(
         if (hex_pmk) return EINVAL;
         memcpy(out_pass, key, key_len);
         *out_pass_len = key_len;
-        *out_auth_upper = 0x1000u;
+        *out_auth_upper = 0x0040u;
         return 0;
     }
 
@@ -219,6 +230,26 @@ static inline int opd2404_wifi_validate_associate(
     else if (auth_upper & 0x02u) *out_auth_upper = 0x02u;
     else *out_auth_upper = 0x08u;
     return 0;
+}
+
+// Return the complete IE, including the tag and length. A truncated scan
+// record cannot supply an RSN IE, even when its declared length looks valid.
+static inline const uint8_t *opd2404_wifi_find_rsn_ie(
+    const uint8_t *ies, size_t bytes, uint32_t *length)
+{
+    if (!length) return NULL;
+    *length = 0;
+    while (ies && bytes >= 2u) {
+        const size_t size = 2u + ies[1];
+        if (size > bytes) return NULL;
+        if (ies[0] == 48u && ies[1] >= 2u) {
+            *length = (uint32_t)size;
+            return ies;
+        }
+        ies += size;
+        bytes -= size;
+    }
+    return NULL;
 }
 
 // Bounded boot-ON guard: before desktop session + AirPort SCDynamicStore state are stable
@@ -264,6 +295,7 @@ static inline bool opd2404_wifi_is_redundant_power_on(
 #define OPD2404_WIFI_CHINFO_PASSIVE_AT   0x07deu
 #define OPD2404_WIFI_CHINFO_BW40_AT      0x096eu
 #define OPD2404_WIFI_CHINFO_BW80_AT      0x0afeu
+#define OPD2404_WIFI_CHINFO_BW160_AT     0x0c8eu
 #define OPD2404_WIFI_CHINFO_BITMAP_AT    0x12d0u
 #define OPD2404_WIFI_CHINFO_MAX          400u
 
@@ -274,7 +306,7 @@ struct opd2404_wifi_chan_record {
 };
 
 // Same byte as opd2404_wifi_supported_freqs in build_pad_ath12k.py.
-// Bits 0/1 are 40/80 MHz. Bits 2/3/4 carry RADAR/NO_IR/INDOOR_ONLY.
+// Bits 0/1 are 40/80 MHz. Bits 2/3/4 carry RADAR/NO_IR/INDOOR_ONLY. Bit 5 permits 160 MHz.
 static inline bool opd2404_wifi_passive(uint8_t flags)
 {
     return (flags & (4u | 8u)) != 0;
@@ -302,7 +334,8 @@ static inline uint32_t opd2404_wifi_fill_supported_channels(
         if (ch == 0u) continue;
         const bool is_5g = mhz >= 4900u;
         const uint32_t band_flag = (is_5g ? 0x10u : 0x8u) |
-            (widths && !opd2404_wifi_passive(widths[i]) ? 0x80u : 0u);
+            (widths && !opd2404_wifi_passive(widths[i]) ? 0x80u : 0u) |
+            (widths && (widths[i] & 4u) ? 0x100u : 0u); // APPLE80211_C_FLAG_DFS
 
         list[n].version = 1u;
         list[n].channel = ch;
@@ -321,6 +354,12 @@ static inline uint32_t opd2404_wifi_fill_supported_channels(
             list[n].flags = 0x400u | band_flag; // 80 MHz
             ++n;
         }
+        if (widths && (widths[i] & 32u) && n < max_entries) {
+            list[n].version = 1u;
+            list[n].channel = ch;
+            list[n].flags = 0x800u | band_flag; // 160 MHz
+            ++n;
+        }
     }
     return n;
 }
@@ -328,7 +367,7 @@ static inline uint32_t opd2404_wifi_fill_supported_channels(
 static inline uint32_t opd2404_wifi_fill_channels_info(
     uint8_t *out, uint32_t capacity, const uint16_t *freqs, uint32_t freq_count, const uint8_t *widths)
 {
-    if (!out || capacity < OPD2404_WIFI_CHANNELS_INFO_BYTES) return 0u;
+    if (!out || (!freqs && freq_count) || capacity < OPD2404_WIFI_CHANNELS_INFO_BYTES) return 0u;
     memset(out, 0, OPD2404_WIFI_CHANNELS_INFO_BYTES);
     out[0] = 1u; // version = 1
 
@@ -351,8 +390,10 @@ static inline uint32_t opd2404_wifi_fill_channels_info(
         out[OPD2404_WIFI_CHINFO_PASSIVE_AT + i] = passive ? 1u : 0u;
         out[OPD2404_WIFI_CHINFO_BW40_AT + i] = (allowed & 1u) != 0;
         out[OPD2404_WIFI_CHINFO_BW80_AT + i] = (allowed & 2u) != 0;
+        out[OPD2404_WIFI_CHINFO_BW160_AT + i] = (allowed & 32u) != 0;
         uint32_t bitmap = 0x2u | (is_5g ? 0x10u : 0x8u);
         if (!passive) bitmap |= 0x80u;
+        if (allowed & 4u) bitmap |= 0x100u;
         for (unsigned b = 0; b < 4u; ++b) {
             out[OPD2404_WIFI_CHINFO_BITMAP_AT + (uint32_t)i * 4u + b] = (uint8_t)(bitmap >> (8u * b));
         }

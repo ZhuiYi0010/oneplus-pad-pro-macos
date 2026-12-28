@@ -163,7 +163,7 @@ public:
             times = {};
             const char *const fields[] = {"TimeRemaining", "AvgTimeToEmpty", "AvgTimeToFull", "CycleCount",
                 "Voltage", "Amperage", "InstantAmperage", "AverageCurrent",
-                "Temperature", "AdapterDetails", "BatteryData", "CaihongCharger",
+                "Temperature", "AdapterDetails", "PowerTelemetryData", "BatteryData", "CaihongCharger",
                 "CurrentCapacity", "AppleRawCurrentCapacity", "RemainingCapacity", "AppleRawMaxCapacity",
                 "NominalChargeCapacity", "DesignCapacity", "MaximumCapacityPercent", "ExternalConnected",
                 "ExternalChargeCapable", "AppleRawExternalConnected", "IsCharging", "FullyCharged"};
@@ -264,14 +264,38 @@ public:
         // PMIC does not report a reason code. Leave ChargerData absent.
         PadChargerState chg{};
         const bool haveChg = opd2404_charger_state(&chg);
+        const bool pump = online && haveChg && chg.mode == PadModeSupervooc;
+        const uint32_t usbMv = pump ? chg.pumpVbusMv :
+            (online && (valid & (1u << UsbVoltage)) && v[UsbVoltage] > 0 ? uint32_t(v[UsbVoltage]/1000) : 0);
+        const uint32_t usbMa = pump ? chg.pumpIbusMa :
+            (online && (valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0 ? uint32_t(v[UsbCurrent]/1000) : 0);
+        const uint32_t inMw = pump ? chg.pumpPowerMw : uint32_t(uint64_t(usbMv)*usbMa/1000);
+        const int64_t battPowerMw = -int64_t(v[Voltage])*v[Current]/1000000000LL;
+        int64_t sysLoadMw = online ? (int64_t(inMw) - battPowerMw) : (-battPowerMw);
+        if (sysLoadMw < 0) sysLoadMw = 0;
+        // mV, mA, mW. Battery power has the same charging-positive sign as Amperage.
+        if (OSDictionary *t = OSDictionary::withCapacity(5)) {
+            auto put = [&](const char *k, int64_t val) {
+                if (OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(val),64)) {
+                    t->setObject(k,n);
+                    n->release();
+                }
+            };
+            put("SystemVoltageIn",usbMv);
+            put("SystemCurrentIn",usbMa);
+            put("SystemPowerIn",inMw);
+            put("SystemLoad",sysLoadMw);
+            put("BatteryPower",battPowerMw);
+            const OSSymbol *key = OSSymbol::withCString("PowerTelemetryData");
+            if (key) { setPSProperty(key,t); key->release(); }
+            t->release();
+        }
         if (online) {
-            const uint32_t usbMv = (valid & (1u << UsbVoltage)) && v[UsbVoltage] > 0
-                ? static_cast<uint32_t>(v[UsbVoltage] / 1000) : 0;
-            const uint32_t usbMa = (valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0
-                ? static_cast<uint32_t>(v[UsbCurrent] / 1000) : 0;
             const char *desc = "USB Power Adapter";
             if (haveChg) {
                 switch (chg.mode) {
+                case PadModeSupervooc: desc = "SUPERVOOC"; break;
+                case PadModeVooc: desc = "VOOC"; break;
                 case 6: desc = "USB-C PD Fast Charger (9V)"; break;
                 case 5: desc = "USB-C PD Power Adapter"; break;
                 case 8: desc = "Quick Charge Fast Charger (9V)"; break;
@@ -289,8 +313,8 @@ public:
                 };
                 if (usbMv) putU32("AdapterVoltage", usbMv);
                 if (usbMa) putU32("Current", usbMa);
-                if (usbMv && usbMa)
-                    putU32("Watts", static_cast<uint32_t>((static_cast<uint64_t>(usbMv) * usbMa + 500000ULL) / 1000000ULL));
+                putU32("Watts", (inMw + 500u)/1000u);
+                ad->setObject("SUPERVOOC", pump ? kOSBooleanTrue : kOSBooleanFalse);
                 ad->setObject("IsWireless", kOSBooleanFalse);
                 if (OSString *s = OSString::withCString(desc)) {
                     ad->setObject("Name", s);
@@ -311,6 +335,15 @@ public:
                 };
                 putU32("FastChargeEnabled", chg.fastchgEnabled);
                 putU32("Mode", chg.mode);
+                putU32("PumpVbusMV", pump ? chg.pumpVbusMv : 0u);
+                putU32("PumpIbusMA", pump ? chg.pumpIbusMa : 0u);
+                const uint32_t usbMaxMv = (valid & (1u << UsbVoltageMax)) && v[UsbVoltageMax] > 0 ? static_cast<uint32_t>(v[UsbVoltageMax] / 1000) : 0u;
+                const uint32_t usbMaxMa = (valid & (1u << UsbMax)) && v[UsbMax] > 0 ? static_cast<uint32_t>(v[UsbMax] / 1000) : 0u;
+                uint32_t ratedW = online ? chg.adapterRatedWatts : 0u;
+                if (online && ratedW == 0u && usbMaxMv > 0u && usbMaxMa > 0u) {
+                    ratedW = static_cast<uint32_t>((uint64_t(usbMaxMv) * usbMaxMa + 500000ULL) / 1000000ULL);
+                }
+                putU32("AdapterRatedWatts", ratedW);
                 putU32("HvStage", chg.hvStage);
                 putU32("ThermalSuspended", chg.thermalSuspended);
                 putU32("AdapterType", (valid & (1u << AdapterType)) ? static_cast<uint32_t>(v[AdapterType]) : 0u);
