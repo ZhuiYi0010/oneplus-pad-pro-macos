@@ -95,7 +95,7 @@ namespace {
 constexpr unsigned kIOAVElementID    = 16;
 constexpr unsigned kIOAVElementScore = 24;
 constexpr uint64_t kExtColorID       = 200;
-// DP currently sends 24 bpp RGB without HDR metadata.
+// DP 当前输出 24 bpp RGB 无 HDR 元数据，禁止协商 HDR。
 constexpr uint64_t kExtColorIDMax    = kExtColorID + 1;
 constexpr uint64_t kExtTimingBase    = 2000;
 constexpr size_t   kMacApiPowerOff        = 0x8c;
@@ -258,6 +258,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *vsyncFallbackTimer;
     IOTimerEventSource *fenceTimer;
     IOTimerEventSource *latchTimer;
+    IOTimerEventSource *reannounceTimer;
+    uint32_t reannounceTries;
     volatile uint64_t hwVblankAbs;
     volatile uint64_t hwVblankCont;
     volatile uint32_t hwVblankSeq;
@@ -1140,6 +1142,7 @@ public:
             if (vsyncFallbackTimer) { vsyncFallbackTimer->cancelTimeout(); loop->removeEventSource(vsyncFallbackTimer); OSSafeReleaseNULL(vsyncFallbackTimer); }
             if (fenceTimer) { fenceTimer->cancelTimeout(); loop->removeEventSource(fenceTimer); OSSafeReleaseNULL(fenceTimer); }
             if (latchTimer) { latchTimer->cancelTimeout(); loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
+            if (reannounceTimer) { reannounceTimer->cancelTimeout(); loop->removeEventSource(reannounceTimer); OSSafeReleaseNULL(reannounceTimer); }
         }
         opd2404_dp_dpu_stop();
         releaseDirectSlots();
@@ -1216,10 +1219,12 @@ public:
             vsyncFallbackTimer = IOTimerEventSource::timerEventSource(this, &PadExternalDisplay::fallbackVsyncFired);
             fenceTimer = IOTimerEventSource::timerEventSource(this, &PadExternalDisplay::fenceTimerFired);
             latchTimer = IOTimerEventSource::timerEventSource(this, &PadExternalDisplay::latchTimerFired);
+            reannounceTimer = IOTimerEventSource::timerEventSource(this, &PadExternalDisplay::reannounceTimerFired);
             if (vblankTimer) loop->addEventSource(vblankTimer);
             if (vsyncFallbackTimer) loop->addEventSource(vsyncFallbackTimer);
             if (fenceTimer) loop->addEventSource(fenceTimer);
             if (latchTimer) loop->addEventSource(latchTimer);
+            if (reannounceTimer) loop->addEventSource(reannounceTimer);
         }
 
         if (&opd2404_ext_vblank_register) {
@@ -1559,8 +1564,30 @@ public:
         return kIOReturnUnsupported;
     }
 
+    static void reannounceTimerFired(OSObject *owner, IOTimerEventSource *) {
+        auto *self = OSDynamicCast(PadExternalDisplay, owner);
+        if (!self || !self->connected) return;
+        // If WindowServer has not yet submitted a single swap to Display 2 after connecting,
+        // re-deliver hotplug(1) + power-on once WindowServer's IOMFB client has registered its
+        // hotplug callback (fixes cold-boot black external monitor when DP trained before WS started).
+        if (__atomic_load_n(&gExtStats[8], __ATOMIC_RELAXED) == 0u) {
+            self->announcePowered(true);
+            native_legacy_hotplug_notify(self, 1);
+            self->armFallbackVsync();
+            if (++self->reannounceTries < 4u && self->reannounceTimer) {
+                self->reannounceTimer->setTimeoutMS(750);
+            }
+        }
+    }
+
     IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override {
-        return IOMobileFramebufferLegacy::newUserClient(task, security, type, client);
+        const IOReturn rc = IOMobileFramebufferLegacy::newUserClient(task, security, type, client);
+        if (rc == kIOReturnSuccess && connected &&
+            __atomic_load_n(&gExtStats[8], __ATOMIC_RELAXED) == 0u && reannounceTimer) {
+            reannounceTries = 0;
+            reannounceTimer->setTimeoutMS(350);
+        }
+        return rc;
     }
 
     bool finfoSupportIOSharedQueue() override { return false; }

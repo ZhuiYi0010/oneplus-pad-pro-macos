@@ -1557,6 +1557,11 @@ static void ctl_handle_one(int ctl_fd, const char *cover_mac, bool native_bt_uar
         int krc = clean_stale_powerlog_store(&removed, &db_reset);
         snprintf(reply, sizeof(reply), "OK clean_stale_powerlog removed=%d db_reset=%d kill_rc=%d\n",
                  removed, db_reset, krc);
+    } else if (strcmp(buf, "reindex_spotlight") == 0) {
+        int rc_root = system("/usr/bin/mdutil -E / >/dev/null 2>&1");
+        int rc_data = system("/usr/bin/mdutil -E /System/Volumes/Data >/dev/null 2>&1");
+        snprintf(reply, sizeof(reply), "OK reindex_spotlight root_rc=%d data_rc=%d\n",
+                 rc_root, rc_data);
     } else if (strcmp(buf, "reboot") == 0) {
         snprintf(reply, sizeof(reply), "OK rebooting\n");
         do_reboot = true;
@@ -1635,6 +1640,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[1], "--fix-wifi-service") == 0) return ctl_cli_request("fix_wifi_service");
         if (strcmp(argv[1], "--displaysleepnow") == 0) return ctl_cli_request("displaysleepnow");
         if (strcmp(argv[1], "--clean-stale-powerlog") == 0) return ctl_cli_request("clean_stale_powerlog");
+        if (strcmp(argv[1], "--reindex-spotlight") == 0) return ctl_cli_request("reindex_spotlight");
         if (strcmp(argv[1], "--reboot") == 0) return ctl_cli_request("reboot");
     }
     signal(SIGTERM, on_signal);

@@ -498,10 +498,8 @@ class UpstreamAndPortableAdaptationsTests(unittest.TestCase):
         edge = (ROOT / "patches/xnu/edge-series").read_text(encoding="utf-8").splitlines()
         for patch_name in (
             "opd2404-pmap-batch-wimg-flush.patch",
-            "upstream-jetsam-thread-wake-guard.patch",
-            "upstream-kqueue-wl-discover-only.patch",
-            "upstream-prelinked-corecrypto-start.patch",
-            "upstream-rootvnode-union-refcount.patch",
+            "opd2404-builtin-boot-args.patch",
+            "opd2404-strip-dev-ubsan.patch",
         ):
             self.assertIn(patch_name, edge)
             self.assertTrue((ROOT / "patches/xnu" / patch_name).is_file(), f"Missing {patch_name}")

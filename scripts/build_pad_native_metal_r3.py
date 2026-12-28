@@ -99,7 +99,7 @@ def ensure_pac_tool(env: dict) -> Path:
     return compiler
 
 
-def build_rust_authenticated(env: dict) -> tuple[Path, dict]:
+def build_rust_authenticated(env: dict, cross_lto: bool = True) -> tuple[Path, dict]:
     llvm = Path(env["PAD_METAL_LLVM"])
     rust_env = dict(
         env,
@@ -135,7 +135,8 @@ def build_rust_authenticated(env: dict) -> tuple[Path, dict]:
     if not raw_archive.is_file():
         raise FileNotFoundError(f"Missing Rust staticlib: {raw_archive}")
 
-    print("[2/5] Running pad-rust-arm64e LLVM IR PAC authentication...", flush=True)
+    mode_str = "cross-lang LTO bitcode" if cross_lto else "native objects"
+    print(f"[2/5] Running pad-rust-arm64e LLVM IR PAC authentication ({mode_str})...", flush=True)
     pac_tool = ensure_pac_tool(env)
     work = STAGE / "arm64e-ir"
     work.mkdir(parents=True, exist_ok=True)
@@ -182,19 +183,28 @@ def build_rust_authenticated(env: dict) -> tuple[Path, dict]:
                 continue
 
         signed_bc = work / f"member-{idx}.auth.bc"
-        out_obj = work / f"member-{idx}.o"
-        inputs = dict(member=member, ir=sha(input_ir), compiler=sha(pac_tool), llc=sha(llvm / "llc"))
-        receipt = work / f"member-{idx}-compile.json"
+        out_obj = work / (f"member-{idx}.lto.o" if cross_lto else f"member-{idx}.o")
+        inputs = dict(
+            member=member,
+            ir=sha(input_ir),
+            compiler=sha(pac_tool),
+            llc="cross-lto" if cross_lto else sha(llvm / "llc"),
+            opt="O3",
+        )
+        receipt = work / f"member-{idx}-{'lto' if cross_lto else 'compile'}.json"
         cached = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
         if cached.get("inputs") != inputs or not out_obj.is_file() or sha(out_obj) != cached.get("object_sha256"):
             counts = subprocess.check_output([str(pac_tool), str(input_ir), str(signed_bc)], env=env, text=True)
             m = re.fullmatch(r"Signed function addresses (\d+), authenticated indirect calls (\d+)\n", counts)
             if not m:
                 raise ValueError(f"Unexpected pad-rust-arm64e output for {member}: {counts!r}")
-            subprocess.run(
-                [llvm / "llc", "-O=2", "-filetype=obj", "-relocation-model=pic", str(signed_bc), "-o", str(out_obj)],
-                env=env, check=True,
-            )
+            if cross_lto:
+                shutil.copyfile(signed_bc, out_obj)
+            else:
+                subprocess.run(
+                    [llvm / "llc", "-O=3", "-filetype=obj", "-relocation-model=pic", str(signed_bc), "-o", str(out_obj)],
+                    env=env, check=True,
+                )
             cached = dict(
                 member=member,
                 inputs=inputs,
@@ -204,27 +214,32 @@ def build_rust_authenticated(env: dict) -> tuple[Path, dict]:
                 object_sha256=sha(out_obj),
             )
             write_json(receipt, cached)
-        insns = machine_authentication(llvm, out_obj, env)
-        cached["machine_code"] = insns
+        if not cross_lto:
+            insns = machine_authentication(llvm, out_obj, env)
+            cached["machine_code"] = insns
         rows.append(cached)
         compiled.append(out_obj)
 
-    if not any(r["machine_code"].get("blraaz", 0) > 0 and r["machine_code"].get("retab", 0) > 0 for r in rows):
+    if not cross_lto and not any(
+        r["machine_code"].get("blraaz", 0) > 0 and r["machine_code"].get("retab", 0) > 0 for r in rows
+    ):
         raise ValueError("Expected authenticated blraaz/retab instructions in Rust arm64e archive")
 
-    final_archive = work / "libnative_metal_v2_ffi_authenticated.a"
-    staged = work / "libnative_metal_v2_ffi_authenticated.new.a"
+    archive_name = "libnative_metal_v2_ffi_authenticated_lto.a" if cross_lto else "libnative_metal_v2_ffi_authenticated.a"
+    final_archive = work / archive_name
+    staged = work / f"{archive_name}.new"
     staged.unlink(missing_ok=True)
     subprocess.run([llvm / "llvm-ar", "rcsD", str(staged), *[str(c) for c in compiled]], check=True, env=env)
     staged.replace(final_archive)
     return final_archive, dict(
+        mode="cross-lang-lto" if cross_lto else "native-obj",
         raw_archive_sha256=sha(raw_archive),
         authenticated_archive_sha256=sha(final_archive),
         modules=rows,
     )
 
 
-def build_cpp_libs(env: dict) -> tuple[Path, Path]:
+def build_cpp_libs(env: dict, cross_lto: bool = True) -> tuple[Path, Path]:
     cxx = str(Path(env["PAD_METAL_BIN"]) / "clang++")
     ar = str(Path(env["PAD_METAL_LLVM"]) / "llvm-ar")
     sdk = env["PAD_METAL_SDK"]
@@ -232,9 +247,10 @@ def build_cpp_libs(env: dict) -> tuple[Path, Path]:
     base_flags = [
         cxx,
         "-target", "arm64e-apple-macos27.0",
+        "-mtune=cortex-x4",
         "-isysroot", sdk,
-        "-std=c++20", "-O2", "-g", "-DNDEBUG=1",
-        "-fstack-protector-strong",
+        "-std=c++20", "-O3", "-g", "-DNDEBUG=1",
+        "-fno-exceptions", "-fno-rtti",
         "-Wall", "-Wextra",
         "-Wno-unused-parameter", "-Wno-missing-field-initializers",
     ]
@@ -243,6 +259,7 @@ def build_cpp_libs(env: dict) -> tuple[Path, Path]:
     pm4_dir = DRV / "cpp/pm4-a740"
     pm4_objs = []
     jobs = []
+    pm4_lto_flags = ["-flto"] if cross_lto else []
     for name in (
         "descriptors_a740.cpp",
         "emitter.cpp",
@@ -251,9 +268,9 @@ def build_cpp_libs(env: dict) -> tuple[Path, Path]:
         "sysmem_3d.cpp",
         "ubwc_a740.cpp",
     ):
-        obj = STAGE / "obj/pm4" / f"{Path(name).stem}.o"
+        obj = STAGE / ("obj/pm4-lto" if cross_lto else "obj/pm4") / f"{Path(name).stem}.o"
         pm4_objs.append(obj)
-        cmd = base_flags + [
+        cmd = base_flags + pm4_lto_flags + [
             "-O3",
             "-I", str(DRV / "schema/include"),
             "-I", str(pm4_dir / "include"),
@@ -266,6 +283,7 @@ def build_cpp_libs(env: dict) -> tuple[Path, Path]:
     air_dir = DRV / "cpp/air-to-nir"
     air_objs = []
     air_mesa_flags = [
+        "-fno-exceptions",
         "-DNM_AIR_HAS_MESA=1",
         "-DHAVE_FUNC_ATTRIBUTE_PACKED=1",
         "-DUTIL_ARCH_LITTLE_ENDIAN=1",
@@ -321,7 +339,7 @@ def build_cpp_libs(env: dict) -> tuple[Path, Path]:
 
 
 def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust_rec: dict,
-                   seed_cache: Path | None = None) -> None:
+                   seed_cache: Path | None = None, cross_lto: bool = True) -> None:
     cxx = str(Path(env["PAD_METAL_BIN"]) / "clang++")
     sdk = Path(env["PAD_METAL_SDK"])
     llvm = Path(env["PAD_METAL_LLVM"])
@@ -332,31 +350,35 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
         if not p.is_file():
             raise FileNotFoundError(f"Missing Mesa compiler static lib: {p}")
 
-    print("[4/5] Compiling NativeAdrenoMetalV2.mm and linking zero-Vulkan arm64e bundle...", flush=True)
-    objc_obj = STAGE / "obj/NativeAdrenoMetalV2.o"
+    lto_tag = " + Cross-Lang LTO" if cross_lto else ""
+    print(f"[4/5] Compiling NativeAdrenoMetalV2.mm and linking zero-Vulkan arm64e bundle{lto_tag}...", flush=True)
+    objc_obj = STAGE / ("obj/NativeAdrenoMetalV2.lto.o" if cross_lto else "obj/NativeAdrenoMetalV2.o")
     objc_obj.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            cxx,
-            "-target", "arm64e-apple-macos27.0",
-            "-isysroot", str(sdk),
-            "-std=c++20", "-O2", "-g", "-DNDEBUG=1",
-            "-fno-exceptions", "-fno-objc-exceptions",
-            "-fobjc-arc", "-fstack-protector-strong",
-            "-DNM_V2_HAS_AIR_COMPILER=1",
-            "-DNM_V2_HAS_AIR_CACHE=1",
-            "-Wno-deprecated-declarations",
-            "-Wno-unused-parameter",
-            "-Wno-missing-field-initializers",
-            "-I", str(DRV / "schema/include"),
-            "-I", str(DRV / "cpp/pm4-a740/include"),
-            "-I", str(DRV / "cpp/air-to-nir/include"),
-            "-I", str(DRV / "objc/NativeAdrenoMetalV2"),
-            "-c", str(DRV / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"),
-            "-o", str(objc_obj),
-        ],
-        env=env, check=True,
-    )
+    objc_cmd = [
+        cxx,
+        "-target", "arm64e-apple-macos27.0",
+        "-mtune=cortex-x4",
+        "-isysroot", str(sdk),
+        "-std=c++20", "-O3", "-g", "-DNDEBUG=1",
+        "-fno-exceptions", "-fno-objc-exceptions", "-fno-rtti",
+        "-fobjc-arc",
+        "-DNM_V2_HAS_AIR_COMPILER=1",
+        "-DNM_V2_HAS_AIR_CACHE=1",
+        "-Wno-deprecated-declarations",
+        "-Wno-unused-parameter",
+        "-Wno-missing-field-initializers",
+        "-I", str(DRV / "schema/include"),
+        "-I", str(DRV / "cpp/pm4-a740/include"),
+        "-I", str(DRV / "cpp/air-to-nir/include"),
+        "-I", str(DRV / "objc/NativeAdrenoMetalV2"),
+    ]
+    if cross_lto:
+        objc_cmd.append("-flto")
+    objc_cmd += [
+        "-c", str(DRV / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"),
+        "-o", str(objc_obj),
+    ]
+    subprocess.run(objc_cmd, env=env, check=True)
 
     out_bin_raw = STAGE / "NativeAdrenoMetal.raw"
     linkmap_path = STAGE / "NativeAdrenoMetal.map"
@@ -367,6 +389,15 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
         "-bundle",
         "-Wl,-dead_strip",
         f"-Wl,-map,{linkmap_path}",
+    ]
+    if cross_lto:
+        link_cmd += [
+            "-Wl,--lto-O3",
+            "-Wl,--lto-CGO3",
+            "-Wl,-unexported_symbol,_nm_v2_*",
+            "-Wl,-unexported_symbol,_nm_pm4_a740_*",
+        ]
+    link_cmd += [
         str(objc_obj),
         str(rust_lib),
         str(pm4_lib),
@@ -400,6 +431,8 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
             raise ValueError(f"Forbidden undefined symbol in final binary: {bad_sym}")
 
     pac_counts = machine_authentication(llvm, out_bin_raw, env)
+    if pac_counts.get("blraaz", 0) == 0 or pac_counts.get("retab", 0) == 0:
+        raise ValueError(f"Expected authenticated blraaz/retab instructions in final binary: {pac_counts}")
     print(f"  Final binary PAC audit OK: {pac_counts}", flush=True)
 
     if OUT.exists():
@@ -516,6 +549,8 @@ def main() -> None:
                     help="Path to shared NativeMetal source tree (default: UNIXNU_NATIVE_METAL or ../NativeMetal)")
     ap.add_argument("--seed-cache", type=Path, default=None,
                     help="Optional precompiled A750 Format-v3 air-cache directory to embed in Resources/air-cache")
+    ap.add_argument("--no-cross-lto", action="store_true",
+                    help="Disable cross-language LLVM LTO across ObjC++/Rust/pm4-a740")
     args = ap.parse_args()
     if args.source is not None:
         DRV = args.source.resolve()
@@ -523,12 +558,13 @@ def main() -> None:
         raise FileNotFoundError(
             f"Shared NativeMetal source not found at {DRV}; set --source or UNIXNU_NATIVE_METAL"
         )
-    print(f"Using shared NativeMetal source: {DRV}", flush=True)
+    cross_lto = not args.no_cross_lto
+    print(f"Using shared NativeMetal source: {DRV} (cross_lto={cross_lto})", flush=True)
     env = tool_environment()
     STAGE.mkdir(parents=True, exist_ok=True)
-    rust_lib, rust_rec = build_rust_authenticated(env)
-    pm4_lib, air_lib = build_cpp_libs(env)
-    link_and_audit(env, rust_lib, pm4_lib, air_lib, rust_rec, seed_cache=args.seed_cache)
+    rust_lib, rust_rec = build_rust_authenticated(env, cross_lto=cross_lto)
+    pm4_lib, air_lib = build_cpp_libs(env, cross_lto=cross_lto)
+    link_and_audit(env, rust_lib, pm4_lib, air_lib, rust_rec, seed_cache=args.seed_cache, cross_lto=cross_lto)
 
 
 if __name__ == "__main__":

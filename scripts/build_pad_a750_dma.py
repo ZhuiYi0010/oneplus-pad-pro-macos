@@ -22,8 +22,7 @@ from pad_a750_bo_sources import native_bo_sources
 from pad_a750_vm_sources import native_vm_sources
 
 upstream = device / "sources/UniXNU"
-smmu_pr6 = device / ".cache/pad-metal-linux/opd2404-smmu4k-pr6"
-smmu = smmu_pr6 if (smmu_pr6 / "ArmSmmu4KLive.c").exists() else upstream / "kits/ArmSmmu4K"
+smmu = upstream / "kits/ArmSmmu4K"
 out = tree / "build/opd2404-a750-dma"
 out.mkdir(parents=True, exist_ok=True)
 sources = [smmu / f"{name}.c" for name in (
@@ -74,6 +73,78 @@ sources.append(compile_source_view(smmu / "ArmSmmu4KProgram.c", {
             opd2404_smmu_observe_diag[14]=first_sctlr;
         }
     }""",
+    """    if(write32(io,cb+0x7f0,UINT32_MAX,r) || io->barrier(io->cookie))return ArmSmmu4KIoError;
+    for(unsigned i=0;i<budget;++i) {
+        uint32_t status;++r->poll_reads;
+        if(io->read32(io->cookie,cb+0x7f4,&status))return ArmSmmu4KIoError;
+        if(!(status&1)) {
+            if(io->barrier(io->cookie))return ArmSmmu4KIoError;
+            r->tlb_synchronized=1;r->phase=9;return ArmSmmu4KSuccess;
+        }
+    }
+    return ArmSmmu4KTimeout;
+}""":
+        """    if(write32(io,cb+0x7f0,UINT32_MAX,r) || io->barrier(io->cookie))return ArmSmmu4KIoError;
+    for(unsigned i=0;i<budget;++i) {
+        uint32_t status;++r->poll_reads;
+        if(io->read32(io->cookie,cb+0x7f4,&status))return ArmSmmu4KIoError;
+        if(!(status&1)) {
+            if(io->barrier(io->cookie))return ArmSmmu4KIoError;
+            r->tlb_synchronized=1;r->phase=9;return ArmSmmu4KSuccess;
+        }
+    }
+    return ArmSmmu4KTimeout;
+}
+static int pad_tlb_can_l2_block(const ArmSmmu4KRange *r, uint64_t va)
+{
+    if ((va & UINT64_C(0x1fffff)) != 0) return 0;
+    const uint64_t off = va - r->iova;
+    if (r->bytes - off < UINT64_C(0x200000)) return 0;
+    return ((r->physical + off) & UINT64_C(0x1fffff)) == 0;
+}
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbRanges(const ArmSmmu4KIo *io, uint64_t context_offset, unsigned asid,
+    const ArmSmmu4KRange *ranges, size_t count, unsigned budget, ArmSmmu4KProgramResult *r)
+{
+    if (!r) return ArmSmmu4KArgument;
+    *r = (ArmSmmu4KProgramResult){0};
+    r->must_retain_tables = 1;
+    if (!io || !io->write32 || !io->write64 || !io->read32 || !io->barrier || !budget || budget > 1048576 ||
+        !context_offset || context_offset > io->register_bytes || io->register_bytes - context_offset < 0x7f8 ||
+        !count || !ranges || asid > 0xffff)
+        return ArmSmmu4KArgument;
+    r->context_offset = context_offset;
+    r->tlb_synchronized = 0;
+    const size_t cb = (size_t)context_offset;
+    if (io->barrier(io->cookie)) return ArmSmmu4KIoError;
+    /* L2 2 MiB block unmaps use TLBIVA (+0x600, all-level VA invalidation);
+     * L3 leaf unmaps (including whole 64 KiB CONTIG_BIT runs) use per-4K TLBIVAL (+0x620). */
+    const uint64_t asid_hi = (uint64_t)asid << 48;
+    const uint64_t va_mask = (UINT64_C(1) << 44) - 1;
+    for (size_t i = 0; i < count; ++i) {
+        if (((ranges[i].iova | ranges[i].bytes) & 4095) || !ranges[i].bytes) return ArmSmmu4KArgument;
+        for (uint64_t offset = 0; offset < ranges[i].bytes;) {
+            const uint64_t va = ranges[i].iova + offset;
+            const uint64_t val = ((va >> 12) & va_mask) | asid_hi;
+            if (pad_tlb_can_l2_block(&ranges[i], va)) {
+                if (write64(io, cb + 0x600, val, r)) return ArmSmmu4KIoError;
+                offset += UINT64_C(0x200000);
+            } else {
+                if (write64(io, cb + 0x620, val, r)) return ArmSmmu4KIoError;
+                offset += 4096;
+            }
+        }
+    }
+    if (write32(io, cb + 0x7f0, UINT32_MAX, r) || io->barrier(io->cookie)) return ArmSmmu4KIoError;
+    for (unsigned i = 0; i < budget; ++i) {
+        uint32_t status; ++r->poll_reads;
+        if (io->read32(io->cookie, cb + 0x7f4, &status)) return ArmSmmu4KIoError;
+        if (!(status & 1)) {
+            if (io->barrier(io->cookie)) return ArmSmmu4KIoError;
+            r->tlb_synchronized = 1; r->phase = 9; return ArmSmmu4KSuccess;
+        }
+    }
+    return ArmSmmu4KTimeout;
+}""",
 }, "#include <stdint.h>\nvolatile uint32_t opd2404_smmu_observe_diag[15];\n"))
 
 
@@ -94,20 +165,111 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
         "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10000000+0x418000,":
             "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10600000,",
         "GpuSqeBytes=0x13000,":
-            "GpuSqeBytes=0x20000,",
+            "GpuSqeBytes=0x15000,",
         "GpuPreemptRecordBytes=4192*1024,":
             "GpuPreemptRecordBytes=4208*1024,",
     })
     smmu_live = compile_source_view(smmu / "ArmSmmu4KLive.c", {
         "++r->l2_blocks_mapped;":
             "++r->l2_blocks_mapped;__atomic_fetch_add(&pad_smmu_large_stats[0],1u,__ATOMIC_RELAXED);",
-        "++r->l2_blocks_unmapped;":
-            "++r->l2_blocks_unmapped;__atomic_fetch_add(&pad_smmu_large_stats[1],1u,__ATOMIC_RELAXED);",
         "++r->l3_contiguous_runs;":
             "++r->l3_contiguous_runs;__atomic_fetch_add(&pad_smmu_large_stats[2],1u,__ATOMIC_RELAXED);",
         "++r->l2_blocks_split;":
             "++r->l2_blocks_split;__atomic_fetch_add(&pad_smmu_large_stats[3],1u,__ATOMIC_RELAXED);",
-    }, "#include <stdint.h>\nvolatile uint32_t pad_smmu_large_stats[4]; /* [0]=l2_map, [1]=l2_unmap, [2]=l3_contig64k, [3]=l2_split */\n")
+        # Optimize verify_changed (!map && !after): skip repeated root->L2 walks when leaf_cache
+        # already proved this 2 MiB block is L3, and cache the matching `before` range across pages.
+        "    struct leaf_cache cache={0,0};\n    for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {":
+            "    struct leaf_cache cache={0,0};\n    const ArmSmmu4KRange *cached_r0=0;\n    for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {",
+        "        } else if(!map && !after) {\n            volatile uint64_t *l2e=0,*l2t=0;":
+            "        } else if(!map && !after && !(cache.leaf && cache.block==(va>>21)+1)) {\n            volatile uint64_t *l2e=0,*l2t=0;",
+        "                const ArmSmmu4KRange *r0=find(before,count,va);\n                if(!r0)return ArmSmmu4KStateMismatch;\n                want=descriptor(r0,va);":
+            "                const ArmSmmu4KRange *r0=(cached_r0 && va>=cached_r0->iova && va-cached_r0->iova<cached_r0->bytes)?cached_r0:find(before,count,va);\n                if(!r0)return ArmSmmu4KStateMismatch;\n                cached_r0=r0;\n                want=descriptor(r0,va);",
+        # Optimize O(pages * log(count)) pre-check loop to O(change_count * log(count)):
+        # map checks range_overlaps once per change; unmap jumps by each covering before-range span.
+        """    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+        uint64_t va=changes[i].iova+offset;
+        const ArmSmmu4KRange *old_r=find(before,count,va);
+        if(map) {if(old_r)return ArmSmmu4KStateMismatch;}
+        else if(!old_r || descriptor_base(old_r,va)!=descriptor_base(&changes[i],va))return ArmSmmu4KStateMismatch;
+    }""":
+            """    for(size_t i=0;i<change_count;++i) {
+        if(map) {
+            if(range_overlaps(before,count,changes[i].iova,changes[i].iova+(changes[i].bytes-1)))
+                return ArmSmmu4KStateMismatch;
+        } else {
+            for(uint64_t offset=0;offset<changes[i].bytes;) {
+                const uint64_t va=changes[i].iova+offset;
+                const ArmSmmu4KRange *old_r=find(before,count,va);
+                if(!old_r || descriptor_base(old_r,va)!=descriptor_base(&changes[i],va))
+                    return ArmSmmu4KStateMismatch;
+                const uint64_t avail=old_r->bytes-(va-old_r->iova);
+                const uint64_t rem=changes[i].bytes-offset;
+                offset+=avail<rem?avail:rem;
+            }
+        }
+    }""",
+        # Use targeted TLBIVA (2 MiB L2 blocks) + TLBIVAL (4K / whole 64K CONTIG_BIT L3) instead
+        # of full-ASID TLBIASID whenever no L2 split or partial 64K CONTIG break occurred.
+        "    int unmapped_large=0;":
+            "    int unmapped_large=0,unmap_l2_fell_through=0;\n    size_t tlb_ops=0;",
+        """            if(!map && l2e && ((*l2e)&3u)==1u) {
+                *l2e=0;++r->descriptor_writes;++r->l2_blocks_unmapped;unmapped_large=1;
+                if(l2t!=last_l2) {
+                    if(last_l2) {if(visibility->publish_table_page(visibility->cookie,last_l2,4096)) {status=ArmSmmu4KIoError;goto poisoned;} ++r->published_pages;}
+                    last_l2=l2t;
+                }
+                offset+=BLOCK_2M;continue;
+            }""":
+            """            if(!map && l2e && ((*l2e)&3u)==1u) {
+                *l2e=0;++r->descriptor_writes;++r->l2_blocks_unmapped;__atomic_fetch_add(&pad_smmu_large_stats[1],1u,__ATOMIC_RELAXED);++tlb_ops;
+                if(l2t!=last_l2) {
+                    if(last_l2) {if(visibility->publish_table_page(visibility->cookie,last_l2,4096)) {status=ArmSmmu4KIoError;goto poisoned;} ++r->published_pages;}
+                    last_l2=l2t;
+                }
+                offset+=BLOCK_2M;continue;
+            }
+            if(!map)unmap_l2_fell_through=1;""",
+        """        } else {
+            const uint64_t prev=*entry;
+            *entry=0;++r->descriptor_writes;
+            if(prev&CONTIG_BIT) {
+                unmapped_large=1;
+                if(!can_l3_contig(&changes[i],va)) {
+                    const size_t base_slot=(size_t)(((va>>12)&511u)&~15u);
+                    for(size_t s=0;s<16;++s) {
+                        if(leaf[base_slot+s]&CONTIG_BIT) {leaf[base_slot+s]&=~CONTIG_BIT;++r->descriptor_writes;}
+                    }
+                }
+            }
+        }""":
+            """        } else {
+            const uint64_t prev=*entry;
+            *entry=0;++r->descriptor_writes;++tlb_ops;
+            if(prev&CONTIG_BIT) {
+                if(!can_l3_contig(&changes[i],va)) {
+                    unmapped_large=1;
+                    const size_t base_slot=(size_t)(((va>>12)&511u)&~15u);
+                    for(size_t s=0;s<16;++s) {
+                        if(leaf[base_slot+s]&CONTIG_BIT) {leaf[base_slot+s]&=~CONTIG_BIT;++r->descriptor_writes;}
+                    }
+                }
+            }
+        }""",
+        """        /* Unmapping/splitting an L2 2 MiB block, a 64 KiB contiguous run, or >512 pages uses TLBIASID; smaller 4 KiB L3 unmaps use per-page TLBIVAL. */
+        status=(!unmapped_large && changed<=ArmSmmu4KTlbPageLimit)?
+            ArmSmmu4KSyncContextTlbPages(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization):
+            ArmSmmu4KSyncContextTlb(io,state->context_offset,context->asid,0,budget,&r->synchronization);""":
+            """        /* Unmapping whole 2 MiB L2 blocks (TLBIVA) and L3 / whole 64 KiB CONTIG_BIT runs (TLBIVAL)
+         * within ArmSmmu4KTlbPageLimit ops preserves the rest of the process GPU TLB; L2 splits,
+         * partial 64 KiB CONTIG breaks, or >512 TLB ops fall back to TLBIASID. */
+        if(!unmapped_large && !unmap_l2_fell_through && tlb_ops>0 && tlb_ops<=ArmSmmu4KTlbPageLimit) {
+            status=ArmSmmu4KSyncContextTlbRanges(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization);
+            __atomic_fetch_add(&pad_smmu_large_stats[4],1u,__ATOMIC_RELAXED);
+        } else {
+            status=ArmSmmu4KSyncContextTlb(io,state->context_offset,context->asid,0,budget,&r->synchronization);
+            __atomic_fetch_add(&pad_smmu_large_stats[5],1u,__ATOMIC_RELAXED);
+        }""",
+    }, '#include <stdint.h>\n#include "ArmSmmu4KProgram.h"\nArmSmmu4KStatus ArmSmmu4KSyncContextTlbRanges(const ArmSmmu4KIo *,uint64_t,unsigned,const ArmSmmu4KRange *,size_t,unsigned,ArmSmmu4KProgramResult *);\nvolatile uint32_t pad_smmu_large_stats[6]; /* [0]=l2_map, [1]=l2_unmap, [2]=l3_contig64k, [3]=l2_split, [4]=tlb_range, [5]=tlb_asid */\n')
     sources += [smmu_live]
     board_loader = compile_source_view(platform / "ShengGmu.c", {
         "if(now-start>=10000)return ShengGmuTimeout;":
@@ -149,8 +311,34 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
     }, '#include "PadA750HfiSource.h"\n')
     sources += [board_loader, platform / "ShengGmuCommandDb.c", sheng / "ShengGmuVotes.c",
                 board_hfi, pm4 / "AdrenoPM4.c"]
-    sources += [adreno / f"{name}.cpp" for name in ("NativeAdrenoSha256", "NativeAdrenoCpInit",
-                                                     "NativeAdrenoRing", "NativeAdrenoPreempt", "NativeAdrenoPwrup")]
+    board_ring = compile_source_view(adreno / "NativeAdrenoRing.cpp", {
+        """    {
+        const uint32_t slot=native_adreno_ring_log_count&3;
+        const uint32_t total=(end-next_)&mask;
+        volatile uint32_t *record=native_adreno_ring_log[slot];
+        record[0]=seqno_+1;record[1]=next_;record[2]=end;record[3]=total;
+        for(uint32_t i=0;i<112;++i)record[4+i]=i<total?ring_[(next_+i)&mask]:0;
+        native_adreno_ring_log_count=native_adreno_ring_log_count+1;
+    }""":
+            """    if (native_adreno_diag) {
+        const uint32_t slot=native_adreno_ring_log_count&3;
+        const uint32_t total=(end-next_)&mask;
+        volatile uint32_t *record=native_adreno_ring_log[slot];
+        record[0]=seqno_+1;record[1]=next_;record[2]=end;record[3]=total;
+        for(uint32_t i=0;i<112;++i)record[4+i]=i<total?ring_[(next_+i)&mask]:0;
+        native_adreno_ring_log_count=native_adreno_ring_log_count+1;
+    }""",
+    }, '#include <stdint.h>\nextern "C" volatile uint32_t native_adreno_diag;\n')
+    board_preempt = compile_source_view(adreno / "NativeAdrenoPreempt.cpp", {
+        "    if(native_adreno_diag) {\n"
+        "        uint32_t v=0xffffffffu;":
+            "    {\n"
+            "        uint32_t v=0xffffffffu;",
+        "    event_[6]=native_adreno_diag?readCntl():cntl;":
+            "    event_[6]=readCntl();",
+    })
+    sources += [adreno / f"{name}.cpp" for name in ("NativeAdrenoSha256", "NativeAdrenoCpInit", "NativeAdrenoPwrup")]
+    sources += [board_preempt, board_ring]
     sources += native_bo_sources(adreno, compile_source_view)
     if os.environ.get("UNIXNU_PAD_A750_CLIENT_VM") == "1":
         sources += native_vm_sources(adreno, compile_source_view)
@@ -159,7 +347,36 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
             "#include <IOKit/IOLib.h>":
                 '#include <IOKit/IOLib.h>\n'
                 'extern "C" uint64_t opd2404_display_gpu_wait_ticket() __attribute__((weak_import));\n'
-                'extern "C" void opd2404_display_gpu_completed(uint64_t, uint32_t, uint32_t) __attribute__((weak_import));',
+                'extern "C" void opd2404_display_gpu_completed(uint64_t, uint32_t, uint32_t) __attribute__((weak_import));\n'
+                'extern "C" void opd2404_display_gpu_completed_irq(uint64_t, uint32_t, uint32_t) __attribute__((weak_import));',
+            "        if(__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) && g.submit)\n"
+            "            g.submit->checkDisplayWatchLockFree();":
+                """        if(__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) && g.submit) {
+            g.submit->checkDisplayWatchLockFree();
+            if(opd2404_display_gpu_wait_ticket && opd2404_display_gpu_completed_irq) {
+                const uint64_t ticket = opd2404_display_gpu_wait_ticket();
+                if(ticket) {
+                    uint32_t s0 = 0, d0 = 0, s1 = 0, d1 = 0;
+                    if(g.submit->bothRingsFencesLockFree(&s0, &d0, &s1, &d1)) {
+                        const bool r0Idle = !s0 || int32_t(d0 - s0) >= 0;
+                        const bool r1Idle = !s1 || int32_t(d1 - s1) >= 0;
+                        uint32_t issued = 0, retired = 0;
+                        if(r0Idle && r1Idle) {
+                            issued = (!s1 || (s0 && int32_t(s0 - s1) >= 0)) ? s0 : s1;
+                            retired = (!s1 || (s0 && int32_t(d0 - d1) >= 0)) ? d0 : d1;
+                        } else if(r0Idle) {
+                            issued = s1; retired = d1;
+                        } else if(r1Idle) {
+                            issued = s0; retired = d0;
+                        } else {
+                            issued = int32_t(s0 - s1) >= 0 ? s0 : s1;
+                            retired = int32_t(d0 - d1) <= 0 ? d0 : d1;
+                        }
+                        opd2404_display_gpu_completed_irq(ticket, issued, retired);
+                    }
+                }
+            }
+        }""",
             "    IOLockUnlock(g.lock);\n}\nvoid fenceCall(":
                 """    uint32_t issued = 0, retired = 0;
     const uint64_t ticket = opd2404_display_gpu_wait_ticket ? opd2404_display_gpu_wait_ticket() : 0;
@@ -230,8 +447,10 @@ void fenceCall(""",
         /* msm's hangcheck_handler""",
                 "static IOReturn runCore(AGXDeviceUserClient *connection,":
                     '#include "PadDpuProducer.inc"\nstatic IOReturn runCore(AGXDeviceUserClient *connection,',
-                "        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);":
-                    "        status=padDispatchProducer(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);",
+                "                return dispatchWithScanoutWait(waitState,connection->live_,connection->core_,method,\n"
+                "                    input,input_size,output,output_size,lockWait,&timeoutLog);":
+                    "                (void)waitState;\n"
+                    "                return padDispatchProducer(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);",
             }, '#include "PadA750Progress.h"\nextern "C" { PadA750Progress opd2404_gpu_progress{}; }\n')
             alias_stats = {
                 '#include "NativeAdrenoUserClient.h"':
@@ -342,7 +561,7 @@ void fenceCall(""",
             **ubwc_legacy_patches,
             "        native_adreno_import_rw_coherent=on?1u:0u;":
                 "        native_adreno_import_rw_coherent=on;",
-            "        (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|\n        NativeAdrenoParamsImportUncachedProbe;":
+            "        (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|\n        NativeAdrenoParamsImportUncachedProbe |":
                 "        // Keep client ExternalIoSurface RW imports on explicit NC-OS + dc cvac/civac\n"
                 "        // maintenance: both WB-IS client IOSurface RW (ImportRwCoherent) and skipping\n"
                 "        // userspace cache maintenance on WCOMB-tagged CA Whippet Drawables\n"
@@ -351,7 +570,7 @@ void fenceCall(""",
                 "        // ImportUncachedProbe for zero-clean scanout, and non-IOSurface\n"
                 "        // ResourceKind::Buffer (newBufferWithBytesNoCopy:) keeps WB-IS.\n"
                 "        ((importRwCoherentAllowed() && native_adreno_import_rw_coherent>=2u)?NativeAdrenoParamsImportRwCoherent:0u)|\n"
-                "        (stats_slot_==0u?NativeAdrenoParamsImportUncachedProbe:0u);",
+                "        (stats_slot_==0u?NativeAdrenoParamsImportUncachedProbe:0u)|",
             "        if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)":
                 "        if(!(importRwCoherentAllowed() ||\n"
                 "             padGpuSnoopsRwHostImport(&entry->memory, permissions, request->writeback, request->shareability)) ||\n"
@@ -441,6 +660,35 @@ void fenceCall(""",
             }
         submit = compile_source_view(adreno / "NativeAdrenoSubmit.cpp", {
             **manifest_stats,
+            # Allow long non-preemptible compute CBs (e.g., llama-bench pp512 ~5.7s)
+            # to reach CP_CONTEXT_SWITCH_YIELD without false PreemptDeadReason=2 -> IFPC loss.
+            "if(preempt_.timedOut(PreemptSwitchTimeoutUs))":
+                "if(preempt_.timedOut(8000000u))",
+            # Allow up to 16 consecutive 500 ms ticks (~8.0-8.5s) when the CP is actively advancing
+            # through a heavy Metal compute batch (e.g. llama.cpp pp512 125-dispatch mul_mv submits).
+            "    if(progress_retries_>=3)return false;":
+                "    if(progress_retries_>=16)return false;",
+            "    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}\n"
+            "    if(fence>=last || madeProgress())return kIOReturnSuccess;":
+                "    if(fence>=last) {hang_fence_=~0u;progress_retries_=0;return kIOReturnSuccess;}\n"
+                "    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}\n"
+                "    if(madeProgress())return kIOReturnSuccess;",
+            """    {
+        const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28]={};
+        if(native_adreno_diag)(void)vm_->headWords(buffers[0].handle,buffers[0].iova,head,28);
+        native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
+        native_adreno_ib_log[slot][2]=(uint32_t)(buffers[0].iova>>32);native_adreno_ib_log[slot][3]=(uint32_t)buffers[0].bytes;
+        for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
+        native_adreno_ib_log_count=native_adreno_ib_log_count+1;
+    }""":
+                """    if (native_adreno_diag) {
+        const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28]={};
+        (void)vm_->headWords(buffers[0].handle,buffers[0].iova,head,28);
+        native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
+        native_adreno_ib_log[slot][2]=(uint32_t)(buffers[0].iova>>32);native_adreno_ib_log[slot][3]=(uint32_t)buffers[0].bytes;
+        for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
+        native_adreno_ib_log_count=native_adreno_ib_log_count+1;
+    }""",
             "    const uint32_t number=(value=base)+1;":
                 "    const uint32_t number=(value=base)+1;\n"
                 "    const uint64_t padIssuedAt = opd2404_job_start_tick();",

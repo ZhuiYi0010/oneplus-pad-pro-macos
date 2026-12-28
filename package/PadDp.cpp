@@ -3141,6 +3141,10 @@ bool opd2404_dp_is_active(void) {
     return gDp.trained && gDp.dpuActive;
 }
 
+bool opd2404_dp_phy_active(void) {
+    return gDp.phyAuxReady || gDp.phyPowered || gDp.trained;
+}
+
 uint32_t opd2404_dp_dpu_frame_count(void) {
     if (!gDp.dpuActive || !gDp.mdss.va) return 0u;
     return rd32(gDp.mdss.va, kDpuIntf0 + 0x0acu);

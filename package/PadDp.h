@@ -38,6 +38,8 @@ int opd2404_dp_get_control(void);
 typedef void (*PadDpHotplugCb)(bool connected, void *ctx);
 
 bool opd2404_dp_is_ready(void);
+bool opd2404_dp_is_active(void);
+bool opd2404_dp_phy_active(void);
 unsigned opd2404_dp_get_edid(uint8_t *out, unsigned maxBytes);
 unsigned opd2404_dp_get_modes(PadDpTiming *out, unsigned maxModes);
 bool opd2404_dp_get_active_mode(PadDpTiming *out);

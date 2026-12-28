@@ -73,7 +73,7 @@ def audit_member_name(rel_posix_path):
 # Only this exact text object is metadata. All executable inputs remain subject
 # to the full marker scan, even when renamed or embedded in an archive.
 PRELINK_PROFILE = "prelink/profiles/os/macos-27.3-26C5035r/profile.toml"
-PROFILE_SHA256 = "944e77e4b207151ab4b6a20fb174f8d537178eada54884378ace39bc01da2225"
+PROFILE_SHA256 = "6b1c6b053d768fb5a7d992f713fe115195f7d6cc4eb6bb922802fe423bfbbe80"
 
 
 def _scan(stream, name, kind):

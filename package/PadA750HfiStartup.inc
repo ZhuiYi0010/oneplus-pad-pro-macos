@@ -249,7 +249,7 @@ static AdrenoHfiStatus padA750HfiExchange(unsigned id, const uint32_t *data, siz
         return status;
     uint32_t reply[16];
     size_t replyWords = 0;
-    for (unsigned poll = 0; poll < 1000 && mach_absolute_time() < deadline; ++poll) {
+    for (unsigned poll = 0; poll < 1020 && mach_absolute_time() < deadline; ++poll) {
         uint32_t interrupts;
         if (!padA750HfiHealthy() || padReadA750HfiCore(REG_GMU_GMU2HOST_INTR_INFO, interrupts))
             return AdrenoHfiWaitError;
@@ -265,7 +265,13 @@ static AdrenoHfiStatus padA750HfiExchange(unsigned id, const uint32_t *data, siz
                 return status;
             }
         }
-        IOSleep(1);
+        // GMU typically ACKs GX_BW_PERF_VOTE within 20-80 us; short bounded spin
+        // avoids a 1-2 ms IOSleep(1) stall on submitWake cold starts and DCVS ticks.
+        if (poll < 20u) {
+            IODelay(10);
+        } else {
+            IOSleep(1);
+        }
     }
     return AdrenoHfiTimeout;
 }

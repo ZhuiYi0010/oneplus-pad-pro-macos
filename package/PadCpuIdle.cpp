@@ -193,25 +193,23 @@ bool gBcastEnabled = false;
 uint32_t gClusterActiveState = 0; // 0=none, 1=d4, 2=e3
 uint64_t gClusterEnterCnt = 0;
 
-volatile uint64_t gC4Attempts[8] = {};
-volatile uint64_t gC4Cold[8] = {};
-volatile uint64_t gC4Warm[8] = {};
-volatile uint64_t gC4Err[8] = {};
-volatile uint64_t gC4ResTicks[8] = {};
-volatile uint64_t gC4ShortSkip[8] = {};
-volatile uint64_t gC4PredSkip[8] = {};
-volatile int32_t  gC4LastRc[8] = {};
-
-// Per-CPU cache-line-aligned TEO/menu actual-residency predictor (lock-free).
-// Measures real idle duration across BOTH WFI and C4 exits so non-timer short
-// futex/mutex/barrier/GPU-fence waits stay in zero-latency WFI instead of
-// thrashing 1.05-1.35 ms PSCI C4 rail-pc cold power collapses.
-struct alignas(64) CpuIdlePred {
+// Per-CPU cache-line-aligned TEO/menu actual-residency predictor & telemetry (lock-free).
+// Isolating per-core counters in dedicated 128B-aligned slots eliminates 8-core cache-line
+// false sharing across 7M+ short WFI skips and C4 transitions.
+struct alignas(128) CpuIdlePred {
     uint64_t enterCnt;
     uint64_t lastWakeCnt;
     uint64_t emaTicks;
     uint32_t shortStreak;
     volatile uint32_t inWfi;
+    uint64_t c4Attempts;
+    uint64_t c4Cold;
+    uint64_t c4Warm;
+    uint64_t c4Err;
+    uint64_t c4ResTicks;
+    uint64_t c4ShortSkip;
+    uint64_t c4PredSkip;
+    int32_t  c4LastRc;
 };
 CpuIdlePred gIdlePred[8] = {};
 
@@ -347,16 +345,18 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
     if ((__atomic_load_n(&gCoreMask, __ATOMIC_ACQUIRE) & (1U << ucpu)) == 0U) {
         return FALSE;
     }
-    const uint64_t nowArch = readArchCnt();
     CpuIdlePred &pred = gIdlePred[ucpu];
     if (deltaNs < kMinResidencyNs[ucpu]) {
-        // Known timer-bounded short idle: stay in WFI without poisoning the
-        // non-timer actual-residency predictor for future long sleeps.
+        // Known timer-bounded short idle: stay in WFI without pipeline-flushing
+        // readArchCnt() (isb+cntvct), redundant STLR, or predictor poisoning.
         pred.enterCnt = 0ULL;
-        __atomic_store_n(&pred.inWfi, 0U, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gC4ShortSkip[ucpu], 1ULL, __ATOMIC_RELAXED);
+        if (pred.inWfi != 0U) {
+            __atomic_store_n(&pred.inWfi, 0U, __ATOMIC_RELEASE);
+        }
+        pred.c4ShortSkip += 1ULL;
         return FALSE;
     }
+    const uint64_t nowArch = readArchCnt();
     pred.enterCnt = nowArch;
     const uint64_t minT = gMinResTicks[ucpu];
     if (minT != 0ULL) {
@@ -364,12 +364,16 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
                                  (nowArch >= pred.lastWakeCnt) &&
                                  ((nowArch - pred.lastWakeCnt) < gActiveBurstTicks);
         if (pred.shortStreak >= 2U || (recentBurst && pred.emaTicks < minT)) {
-            __atomic_store_n(&pred.inWfi, 1U, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&gC4PredSkip[ucpu], 1ULL, __ATOMIC_RELAXED);
+            if (pred.inWfi == 0U) {
+                __atomic_store_n(&pred.inWfi, 1U, __ATOMIC_RELEASE);
+            }
+            pred.c4PredSkip += 1ULL;
             return FALSE;
         }
     }
-    __atomic_store_n(&pred.inWfi, 0U, __ATOMIC_RELEASE);
+    if (pred.inWfi != 0U) {
+        __atomic_store_n(&pred.inWfi, 0U, __ATOMIC_RELEASE);
+    }
 
     const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
     const bool useBcast = (mode == kModeBcastCntp || mode == kModeBcastCntv);
@@ -458,7 +462,7 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
         return FALSE;
     }
 
-    __atomic_fetch_add(&gC4Attempts[ucpu], 1ULL, __ATOMIC_RELAXED);
+    pred.c4Attempts += 1ULL;
     if (chosenCluster == 1U) {
         __atomic_fetch_add(&gClusterD4Att, 1ULL, __ATOMIC_RELAXED);
     } else if (chosenCluster == 2U) {
@@ -513,12 +517,12 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
         }
     }
 
-    __atomic_store_n(&gC4LastRc[ucpu], rc, __ATOMIC_RELAXED);
+    __atomic_store_n(&pred.c4LastRc, rc, __ATOMIC_RELAXED);
     if (rc == 0) {
-        __atomic_fetch_add(&gC4Warm[ucpu], 1ULL, __ATOMIC_RELAXED);
+        pred.c4Warm += 1ULL;
         recordIdleOutcome(ucpu, readArchCnt());
     } else {
-        __atomic_fetch_add(&gC4Err[ucpu], 1ULL, __ATOMIC_RELAXED);
+        pred.c4Err += 1ULL;
     }
     return TRUE;
 }
@@ -530,12 +534,15 @@ void idleResumeHook(int cpu, boolean_t fromReset)
     }
     const uint32_t ucpu = static_cast<uint32_t>(cpu);
     if (!fromReset) {
-        if (__atomic_exchange_n(&gIdlePred[ucpu].inWfi, 0U, __ATOMIC_ACQ_REL) != 0U) {
+        if (gIdlePred[ucpu].inWfi != 0U &&
+            __atomic_exchange_n(&gIdlePred[ucpu].inWfi, 0U, __ATOMIC_ACQ_REL) != 0U) {
             recordIdleOutcome(ucpu, readArchCnt());
         }
         return;
     }
-    __atomic_store_n(&gIdlePred[ucpu].inWfi, 0U, __ATOMIC_RELEASE);
+    if (gIdlePred[ucpu].inWfi != 0U) {
+        __atomic_store_n(&gIdlePred[ucpu].inWfi, 0U, __ATOMIC_RELEASE);
+    }
 
     if (&armcpu_idle_restore_gic) {
         armcpu_idle_restore_gic(ucpu);
@@ -581,9 +588,9 @@ void idleResumeHook(int cpu, boolean_t fromReset)
         __atomic_fetch_add(&gClusterE3ResTicks, clusterDur, __ATOMIC_RELAXED);
     }
 
-    __atomic_fetch_add(&gC4Cold[ucpu], 1ULL, __ATOMIC_RELAXED);
+    gIdlePred[ucpu].c4Cold += 1ULL;
     if (enterCnt != 0 && nowCnt >= enterCnt) {
-        __atomic_fetch_add(&gC4ResTicks[ucpu], nowCnt - enterCnt, __ATOMIC_RELAXED);
+        gIdlePred[ucpu].c4ResTicks += (nowCnt - enterCnt);
     }
     recordIdleOutcome(ucpu, readArchCnt());
 }
@@ -699,7 +706,7 @@ void initWorker(void *, wait_result_t)
             gIdlePred[c].emaTicks = gMinResTicks[c];
         }
         gActiveBurstTicks = (freq * 16ULL) / 1000ULL;
-        gWfiNudgeTicks = (freq * 16ULL) / 1000ULL;
+        gWfiNudgeTicks = (freq * 32ULL) / 1000ULL;
     };
     refreshIdleThresholds(gCntFreq);
 
@@ -794,13 +801,13 @@ void initWorker(void *, wait_result_t)
                 break;
             }
         }
-        if (__atomic_load_n(&gC4Err[1], __ATOMIC_RELAXED) >= 5ULL) {
+        if (__atomic_load_n(&gIdlePred[1].c4Err, __ATOMIC_RELAXED) >= 5ULL) {
             __atomic_store_n(&gEnabled, 0U, __ATOMIC_RELEASE);
             __atomic_store_n(&arm64_platform_idle_hook, nullptr, __ATOMIC_RELEASE);
             failed = true;
             break;
         }
-        if (__atomic_load_n(&gC4Cold[1], __ATOMIC_RELAXED) >= 2ULL) {
+        if (__atomic_load_n(&gIdlePred[1].c4Cold, __ATOMIC_RELAXED) >= 2ULL) {
             passed = true;
             break;
         }
@@ -828,7 +835,7 @@ extern "C" uint32_t opd2404_cpu_idle_c4_mask(void)
     return __atomic_load_n(&gInC4Mask, __ATOMIC_RELAXED);
 }
 
-// Nudge any CPU parked in predicted-WFI past gWfiNudgeTicks (48 ms) during quiet
+// Nudge any CPU parked in predicted-WFI past gWfiNudgeTicks (32 ms) during quiet
 // periods so it wakes once, records a long idle residency, and promotes into C4/D4.
 extern "C" void opd2404_cpu_idle_nudge_wfi_cores(void)
 {
@@ -985,17 +992,17 @@ extern "C" unsigned opd2404_cpu_idle_report(char *out, size_t size)
     if (n < 0) return 0;
 
     for (unsigned c = 0; c < 8 && static_cast<size_t>(n) < size; ++c) {
-        const uint64_t att = __atomic_load_n(&gC4Attempts[c], __ATOMIC_RELAXED);
-        const uint64_t cold = __atomic_load_n(&gC4Cold[c], __ATOMIC_RELAXED);
-        const uint64_t warm = __atomic_load_n(&gC4Warm[c], __ATOMIC_RELAXED);
-        const uint64_t err = __atomic_load_n(&gC4Err[c], __ATOMIC_RELAXED);
-        const uint64_t skip = __atomic_load_n(&gC4ShortSkip[c], __ATOMIC_RELAXED);
-        const uint64_t pskip = __atomic_load_n(&gC4PredSkip[c], __ATOMIC_RELAXED);
-        const uint64_t resTicks = __atomic_load_n(&gC4ResTicks[c], __ATOMIC_RELAXED);
+        const uint64_t att = __atomic_load_n(&gIdlePred[c].c4Attempts, __ATOMIC_RELAXED);
+        const uint64_t cold = __atomic_load_n(&gIdlePred[c].c4Cold, __ATOMIC_RELAXED);
+        const uint64_t warm = __atomic_load_n(&gIdlePred[c].c4Warm, __ATOMIC_RELAXED);
+        const uint64_t err = __atomic_load_n(&gIdlePred[c].c4Err, __ATOMIC_RELAXED);
+        const uint64_t skip = __atomic_load_n(&gIdlePred[c].c4ShortSkip, __ATOMIC_RELAXED);
+        const uint64_t pskip = __atomic_load_n(&gIdlePred[c].c4PredSkip, __ATOMIC_RELAXED);
+        const uint64_t resTicks = __atomic_load_n(&gIdlePred[c].c4ResTicks, __ATOMIC_RELAXED);
         const uint64_t resMs = (resTicks * 1000ULL) / freq;
         const uint64_t avgUs = cold ? ((resTicks * 1000000ULL) / (freq * cold)) : 0ULL;
         const unsigned pct = elapsedMs ? static_cast<unsigned>((resMs * 100ULL) / elapsedMs) : 0U;
-        const int32_t rc = __atomic_load_n(&gC4LastRc[c], __ATOMIC_RELAXED);
+        const int32_t rc = __atomic_load_n(&gIdlePred[c].c4LastRc, __ATOMIC_RELAXED);
         const int w = snprintf(out + n, size - static_cast<size_t>(n),
             "  cpu%u: att=%llu cold=%llu warm=%llu err=%llu rc=%d skip=%llu pred=%llu res_ms=%llu (%u%%, avg=%lluus)\n",
             c,

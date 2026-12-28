@@ -42,7 +42,8 @@ class Darwin26PatchTests(unittest.TestCase):
         self.assertEqual(len(main + edge), len(set(main + edge)))
         for name in (SYSCALLS, VOLFS, VM):
             self.assertLess(main.index(APP), main.index(name))
-        self.assertIn(EDGE_PIPE, edge)
+        self.assertIn("opd2404-builtin-boot-args.patch", edge)
+        self.assertIn("opd2404-strip-dev-ubsan.patch", edge)
         for name in main + edge:
             _verify_unified_diff_hunks(PATCHES / name)
 
@@ -53,10 +54,6 @@ class Darwin26PatchTests(unittest.TestCase):
         self.assertIn("return pipe_common(p, uap->flags, retval);", body)
         self.assertNotIn("copyout(", body)
         self.assertNotIn("uap->fildes", body)
-        edge = postimage(EDGE_PIPE)
-        self.assertNotIn("pipe2(", edge)
-        self.assertIn("offsetof(struct pipe2_args, flags)", edge)
-        self.assertIn("uu_rval", edge)
 
     def test_fcntl_has_one_clofork_implementation(self):
         stack = "\n".join(postimage(name) for name in series("series") + series("edge-series"))
@@ -86,6 +83,9 @@ class Darwin26PatchTests(unittest.TestCase):
         self.assertIn("lower != NULL && lower != mp", src)
         self.assertLess(src.index("vfs_busy(lower, LK_NOWAIT)"), src.index("vfs_unbusy(mp)"))
         self.assertRegex(src, r"vfs_unbusy\(mp\);\s+mp = lower;\s+goto unionget;")
+        self.assertIn("OPD_APFSIOC_BULK_ACCESS_64", src)
+        self.assertIn("fsctl_union_apfs_bulk_access", src)
+        self.assertIn("union_dir_match", src)
 
     def test_random_placement_uses_native_mask_and_checked_bounds(self):
         src = postimage(VM)

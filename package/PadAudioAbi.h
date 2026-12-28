@@ -10,7 +10,11 @@
 #include "PadAudioClock.h"
 
 /* Extra memory type & scalar selectors extending ShengAudioAbi.h */
-enum { PadAudioMemoryDpOutput = 3, PadAudioMemoryHphOutput = 4 };
+enum {
+    PadAudioMemoryDpOutput   = 3,
+    PadAudioMemoryHphOutput  = 4,
+    PadAudioMemorySpeakerQ28 = 5, /* 65536 frames x 2ch x int32_t Q28 (+18 dB multi-client mix headroom) */
+};
 enum {
     PadAudioStartDpOutput  = 5,
     PadAudioStopDpOutput   = 6,
@@ -34,6 +38,10 @@ enum {
 #define PAD_AUDIO_DP_OFFSET  1024u
 #define PAD_AUDIO_HPH_OFFSET 1280u
 #define PAD_AUDIO_CLK_OFFSET 1536u
+#define PAD_AUDIO_DSP_OFFSET 1728u
+
+/* Perceptual volume floor shared by CoreAudio HAL & kernel DSP (-56 dB quadratic curve) */
+#define PAD_AUDIO_MIN_DB (-56.0f)
 
 /* CoreAudio HAL clock & disjoint read-lag geometry (native 24 MHz timebase-hz=24000000):
  * - Keep 65536-frame (1.37 s) shared ring buffer for collision-free headroom.
@@ -77,5 +85,20 @@ typedef struct {
     volatile uint32_t hph_name_seq;
     char hph_name[32];
 } PadAudioHphState;
+
+/* Shared real-time DSP runtime control & telemetry @ 1728..1776 (unused control-page window) */
+typedef struct {
+    volatile uint32_t q28_active;     /* 1 once HAL maps PadAudioMemorySpeakerQ28 & writes Q28 stereo */
+    volatile uint32_t volume_milli;   /* 0..1000 speaker master scalar (volume applied inside DSP) */
+    volatile int32_t  balance_milli;  /* -1000 (full L) .. 0 (center) .. +1000 (full R) */
+    volatile uint32_t mute;           /* 0 or 1 speaker mute */
+    volatile uint32_t in_gain_milli;  /* 0..1000 mic input scalar (500 = 0 dB, 1000 = +12 dB) */
+    volatile uint32_t in_mute;        /* 0 or 1 mic mute */
+    volatile uint32_t dsp_preset;     /* kernel -> HAL readback */
+    volatile uint32_t dsp_peak_woo;   /* kernel -> HAL readback (0..32767) */
+    volatile uint32_t dsp_peak_twt;   /* kernel -> HAL readback (0..32767) */
+    volatile uint32_t dsp_cpu_us;     /* kernel -> HAL readback */
+    volatile uint32_t reserved[2];
+} PadAudioDspControl; /* 48 bytes @ 1728..1776 */
 
 #endif

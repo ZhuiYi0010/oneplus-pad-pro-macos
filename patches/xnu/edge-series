@@ -1,42 +1,13 @@
+# OPD2404 edge-scheduler and board-only XNU patches on top of upstream UniXNU.
+# Former upstream-*.patch files plus sched-clutch-tg and ktrace-bg-policy
+# are now supplied natively by upstream UniXNU@e839161.
 opd2404-edge-scheduler.patch
-opd2404-sched-clutch-tg.patch
 opd2404-bindfs-mount-label.patch
 opd2404-assets-staging-reclaim.patch
-opd2404-ktrace-bg-policy.patch
-upstream-macos-perf-strip-dev-overhead.patch
-upstream-darwin26-pipe2-retval.patch
-upstream-window-outside-memory-64.patch
-upstream-arm64-hotpath-cache-idle.patch
-upstream-arm64-memorystatus-idle-warn.patch
-upstream-arm64-ui-critical-tg-ageout.patch
-upstream-bindfs-stable-fsid-uuid-and-ls-store-persist.patch
-upstream-native-wifi-association-event.patch
-upstream-native-non-cprotect-compat.patch
-upstream-arm64-user-ssbs-default.patch
-upstream-arm64-commpage-crypto-from-isar0.patch
-upstream-iokit-platform-serial-string.patch
-upstream-shutdown-initproc-fault-and-proc-rele-guard.patch
-upstream-arm-save-panic-info-null-guard.patch
-upstream-pe-nested-panic-null-info.patch
-upstream-cshash-timebase-fixup-revalidation.patch
-upstream-macos-vmm-present-proc-filter.patch
-upstream-macos-corebrightness-physical-blcontrol.patch
-upstream-host-vm-stats-count-ratelimit.patch
-upstream-xnuconfig-macos-pageout-balance.patch
-upstream-switch-dyld-shared-region-lazy-cow.patch
-upstream-switch-memorystatus-clean-warn.patch
-upstream-macos-locationd-state-deadlock.patch
-upstream-macos-jetsam-swap-policy.patch
-upstream-macos-bt-h4-prestop-pac-guard.patch
+opd2404-strip-dev-ubsan.patch
 opd2404-armv9-specres-and-pmuv3.patch
 opd2404-cpu-deep-idle.patch
 opd2404-platform-sleep.patch
-upstream-macos-owner-volume-group.patch
-upstream-macos-materialize-library-apple.patch
 opd2404-repair-roleaccount-staging.patch
-upstream-native-rodata-segment.patch
 opd2404-pmap-batch-wimg-flush.patch
-upstream-jetsam-thread-wake-guard.patch
-upstream-kqueue-wl-discover-only.patch
-upstream-prelinked-corecrypto-start.patch
-upstream-rootvnode-union-refcount.patch
+opd2404-builtin-boot-args.patch

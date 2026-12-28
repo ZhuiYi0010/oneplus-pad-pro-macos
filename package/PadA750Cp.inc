@@ -34,6 +34,7 @@ static constexpr uint32_t kPadGmuRegGfxPwrClkStatus = 0x1f8d0u;
 static constexpr uint32_t kPadGmuRegCxBusyStatus = 0x23b0cu;
 static constexpr uint32_t kPadGmuRegAhbFenceStatusClr = 0x23b14u;
 static uint32_t padA750IfpcState, padA750IfpcHfiError, padA750IfpcActive, padA750IfpcPaused;
+static volatile uint32_t padA750ResetInProgress;
 static uint64_t padA750IfpcCount;
 static uint32_t padA750GfxPwrClkStatus;
 static IOSimpleLock *padA750KeepaliveLock;
@@ -145,6 +146,11 @@ static int padA750FenceStatus(void *cookie, int clear, uint32_t *status)
                               kPadGmuRegAhbFenceStatusClr * 4u - SHENG_GMU_CORE_GPU_DELTA, 0x1u);
             if (io->barrier) (void)io->barrier(io->cookie);
         }
+        return 0;
+    }
+    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) {
+        // When IFPC is inactive, GX never collapses and the AHB fence remains open.
+        *status = 0u;
         return 0;
     }
     uint32_t fenceStatus = 0, fenceCtrl = 0;
@@ -342,6 +348,25 @@ static int padA750PreemptRead(void *cookie, uint32_t reg, uint32_t *value)
     int rc = 1;
     if (padA750GxAwake()) {
         rc = io.read32(io.cookie, ShengGmuGpu, reg * 4u, value);
+    } else {
+        // GX can begin IFPC collapse between CP_SW IRQ releasing keepalive and
+        // padA750FinishPreemption calling complete(). Wait briefly for an in-flight
+        // wake, then fall back to GMU OOB_GPU so preemption reads never spuriously
+        // fail with PreemptFaulted and trigger PreemptDeadReason=2 -> IfpcActive=0.
+        for (unsigned poll = 0; poll < 50u; ++poll) {
+            IODelay(10);
+            if (padA750GxAwake()) {
+                rc = io.read32(io.cookie, ShengGmuGpu, reg * 4u, value);
+                break;
+            }
+        }
+        if (rc && !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) {
+            if (padA750OobGpuSet()) {
+                rc = io.read32(io.cookie, ShengGmuGpu, reg * 4u, value);
+                padA750OobGpuClear();
+            }
+        }
     }
     padA750KeepaliveSet(false);
     return rc;

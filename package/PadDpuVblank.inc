@@ -339,6 +339,30 @@ static void padClearGpuWaitLocked()
     padVblank.snapshotReady = false;
 }
 
+extern "C" void opd2404_display_gpu_completed_irq(uint64_t ticket, uint32_t issued, uint32_t retired)
+{
+    if (!ticket || ticket != opd2404_display_gpu_wait_ticket() || !padVblank.lock) return;
+    const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+    if (ticket == __atomic_load_n(&padVblank.activeWait, __ATOMIC_RELAXED) &&
+        padVblank.targetKnown && int32_t(retired - padVblank.fenceTarget) >= 0 &&
+        padVblank.fenceSource) {
+        padVblank.issued = issued;
+        padVblank.retired = retired;
+        padVblank.readyAt = mach_absolute_time();
+        if (!padVblank.suspended && padVblank.regs && opd2404_dpu_bus_live_fast()) {
+            padVblank.readyFrame[0] = padVblank.regs[0x360ac / 4];
+            padVblank.readyFrame[1] = padVblank.regs[0x370ac / 4];
+        } else {
+            padVblank.readyFrame[0] = padVblank.readyFrame[1] = 0u;
+        }
+        padVblank.snapshotReady = true;
+        __atomic_store_n(&padVblank.activeWait, uint64_t(0), __ATOMIC_RELEASE);
+        __atomic_add_fetch(&opd2404_gpu_fence_wakeups[1], 1u, __ATOMIC_RELAXED);
+        padVblank.fenceSource->interruptOccurred(nullptr, nullptr, 0);
+    }
+    IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+}
+
 extern "C" void opd2404_display_gpu_completed(uint64_t ticket, uint32_t issued, uint32_t retired)
 {
     if (!ticket || ticket != opd2404_display_gpu_wait_ticket()) return;
@@ -382,7 +406,10 @@ extern "C" void opd2404_display_gpu_completed(uint64_t ticket, uint32_t issued, 
             const auto flags = IOSimpleLockLockDisableInterrupt(padVblank.lock);
             if (padVblank.fenceGate == gate && padVblank.nextWait == ticket && padVblank.snapshotReady) {
                 __atomic_fetch_add(&opd2404_fence_gate[1], 1u, __ATOMIC_RELAXED);
-                padVblank.fenceTimer->setTimeoutUS(1);
+                if (padVblank.fenceSource)
+                    padVblank.fenceSource->interruptOccurred(nullptr, nullptr, 0);
+                else
+                    padVblank.fenceTimer->setTimeoutUS(1);
             }
             IOSimpleLockUnlockEnableInterrupt(padVblank.lock, flags);
         }

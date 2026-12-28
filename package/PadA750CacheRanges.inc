@@ -163,24 +163,29 @@ static IOReturn padWalkGpuRanges(const NativeAdrenoPhysicalSpan *spans, size_t c
 struct PadReadCleanJob {
     const NativeAdrenoPhysicalSpan *spans;
     size_t count, offset, bytes;
+    NativeAdrenoCacheOperation op;
     PadRangeCounts ranges;
     IOReturn status;
 };
-static thread_call_t padReadWorker;
+static constexpr unsigned kPadCacheWorkers = 2u;
+static thread_call_t padReadWorkers[kPadCacheWorkers];
 static bool padReadWorkerBusy;
-// One call object belongs to this built-in GPU for its lifetime.
+// Two persistent HIGH-priority thread_call workers belong to this built-in GPU
+// for its lifetime, enabling 3-way parallel cache maintenance (caller + 2 workers).
 static void padCleanReadTail(thread_call_param_t, thread_call_param_t context)
 {
     auto &job = *static_cast<PadReadCleanJob *>(context);
-    job.status = padWalkGpuRanges(job.spans, job.count, job.offset, job.bytes, NativeAdrenoClean, job.ranges);
+    job.status = padWalkGpuRanges(job.spans, job.count, job.offset, job.bytes, job.op, job.ranges);
 }
 extern "C" void opd2404_prepare_read_worker()
 {
-    if (__atomic_load_n(&padReadWorker, __ATOMIC_ACQUIRE)) return;
-    thread_call_t empty = nullptr;
-    auto worker = thread_call_allocate_with_priority(padCleanReadTail, nullptr, THREAD_CALL_PRIORITY_USER);
-    if (worker && !__atomic_compare_exchange_n(&padReadWorker, &empty, worker, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-        thread_call_free(worker);
+    for (unsigned i = 0; i < kPadCacheWorkers; ++i) {
+        if (__atomic_load_n(&padReadWorkers[i], __ATOMIC_ACQUIRE)) continue;
+        thread_call_t empty = nullptr;
+        auto worker = thread_call_allocate_with_priority(padCleanReadTail, nullptr, THREAD_CALL_PRIORITY_HIGH);
+        if (worker && !__atomic_compare_exchange_n(&padReadWorkers[i], &empty, worker, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            thread_call_free(worker);
+    }
 }
 
 // Completed bytes, native page fragments, barrier pairs and wall-clock ticks.
@@ -200,7 +205,10 @@ PadCleanedImport padCleanedImports[256];
 extern "C" void opd2404_note_gpu_cleaned_import(uint64_t physical, size_t bytes)
 {
     if (!physical || !bytes) return;
-    while (__atomic_test_and_set(&padCleanedImportLock, __ATOMIC_ACQUIRE)) {}
+    disable_preemption();
+    while (__atomic_test_and_set(&padCleanedImportLock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
     unsigned pick = 0;
     uint64_t oldest = UINT64_MAX;
     for (unsigned i = 0; i < sizeof(padCleanedImports) / sizeof(padCleanedImports[0]); ++i) {
@@ -218,6 +226,7 @@ extern "C" void opd2404_note_gpu_cleaned_import(uint64_t physical, size_t bytes)
     }
     padCleanedImports[pick] = {physical, bytes, ++padCleanedImportSeq};
     __atomic_clear(&padCleanedImportLock, __ATOMIC_RELEASE);
+    enable_preemption();
 }
 
 extern "C" uint64_t opd2404_direct_page_attr;
@@ -242,7 +251,10 @@ extern "C" bool opd2404_consume_gpu_cleaned_import(uint64_t physical, size_t byt
 {
     if (!physical || !bytes) return false;
     bool matched = false;
-    while (__atomic_test_and_set(&padCleanedImportLock, __ATOMIC_ACQUIRE)) {}
+    disable_preemption();
+    while (__atomic_test_and_set(&padCleanedImportLock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
     for (auto &entry : padCleanedImports) {
         if (entry.physical == physical && entry.bytes >= bytes) {
             entry = {};
@@ -251,6 +263,7 @@ extern "C" bool opd2404_consume_gpu_cleaned_import(uint64_t physical, size_t byt
         }
     }
     __atomic_clear(&padCleanedImportLock, __ATOMIC_RELEASE);
+    enable_preemption();
     return matched;
 }
 
@@ -484,6 +497,10 @@ extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
 {
     opd2404_clear_ubwc_by_companion(static_cast<IOMemoryDescriptor *>(companion_desc));
 }
+extern "C" void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa)
+{
+    opd2404_clear_ubwc_surface(anchor_pa);
+}
 
 IOReturn padMaintainGpuRanges(const NativeAdrenoPhysicalSpan *spans, size_t count, size_t offset,
                               size_t bytes, NativeAdrenoCacheOperation op, bool submitRead)
@@ -494,25 +511,41 @@ IOReturn padMaintainGpuRanges(const NativeAdrenoPhysicalSpan *spans, size_t coun
     PadRangeCounts counts{};
     IOReturn status;
     bool idle = false;
-    const auto worker = __atomic_load_n(&padReadWorker, __ATOMIC_ACQUIRE);
-    if (submitRead && op == NativeAdrenoClean && bytes >= 2 * 1024 * 1024 && worker &&
+    const auto w0 = __atomic_load_n(&padReadWorkers[0], __ATOMIC_ACQUIRE);
+    const auto w1 = __atomic_load_n(&padReadWorkers[1], __ATOMIC_ACQUIRE);
+    const bool parallelOp = (op == NativeAdrenoClean || op == NativeAdrenoCleanInvalidate);
+    if ((submitRead || op == NativeAdrenoCleanInvalidate) && parallelOp && bytes >= 512 * 1024 && w0 &&
         ml_get_interrupts_enabled() && !ml_at_interrupt_context() && !get_preemption_level() &&
         __atomic_compare_exchange_n(&padReadWorkerBusy, &idle, true, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        const size_t head = (bytes / 2) & ~kPadGpuCpuPageMask;
-        PadReadCleanJob tail{spans, count, offset + head, bytes - head, {}, kIOReturnNotReady};
-        // Publish CPU stores before the second thread cleans these pinned pages.
-        // Each half ends in a DSB on its issuing core, before DMA can start.
+        const bool useThree = (w1 != nullptr && bytes >= 1024 * 1024);
+        const size_t part0 = (useThree ? (bytes / 3) : (bytes / 2)) & ~kPadGpuCpuPageMask;
+        const size_t part1 = useThree ? (((bytes - part0) / 2) & ~kPadGpuCpuPageMask) : (bytes - part0);
+        const size_t part2 = useThree ? (bytes - part0 - part1) : 0;
+        PadReadCleanJob job0{spans, count, offset + part0, part1, op, {}, kIOReturnNotReady};
+        PadReadCleanJob job1{spans, count, offset + part0 + part1, part2, op, {}, kIOReturnSuccess};
+        // Publish CPU stores before helper threads clean/invalidate these pinned pages.
+        // Each slice ends in a DSB on its issuing core before returning.
         __asm__ volatile("dsb sy" ::: "memory");
-        thread_call_enter1(worker, &tail);
-        status = padWalkGpuRanges(spans, count, offset, head, op, counts);
-        const bool canceled = thread_call_cancel_wait(worker);
-        if (canceled) padCleanReadTail(nullptr, &tail);
+        thread_call_enter1(w0, &job0);
+        if (useThree && part2) thread_call_enter1(w1, &job1);
+        status = padWalkGpuRanges(spans, count, offset, part0, op, counts);
+        const bool c0 = thread_call_cancel_wait(w0);
+        if (c0) padCleanReadTail(nullptr, &job0);
+        bool c1 = false;
+        if (useThree && part2) {
+            c1 = thread_call_cancel_wait(w1);
+            if (c1) padCleanReadTail(nullptr, &job1);
+        }
         __atomic_store_n(&padReadWorkerBusy, false, __ATOMIC_RELEASE);
-        if (!status) status = tail.status;
-        counts.fragments += tail.ranges.fragments;
-        counts.batches += tail.ranges.batches;
-        if (!status)
-            __atomic_fetch_add(&opd2404_read_worker[canceled ? 1 : 0], tail.bytes, __ATOMIC_RELAXED);
+        if (!status) status = job0.status;
+        if (!status && useThree && part2) status = job1.status;
+        counts.fragments += job0.ranges.fragments + job1.ranges.fragments;
+        counts.batches += job0.ranges.batches + job1.ranges.batches;
+        if (!status) {
+            __atomic_fetch_add(&opd2404_read_worker[c0 ? 1 : 0], job0.bytes, __ATOMIC_RELAXED);
+            if (useThree && part2)
+                __atomic_fetch_add(&opd2404_read_worker[c1 ? 1 : 0], job1.bytes, __ATOMIC_RELAXED);
+        }
     } else {
         status = padWalkGpuRanges(spans, count, offset, bytes, op, counts);
     }

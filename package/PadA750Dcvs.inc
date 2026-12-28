@@ -368,7 +368,7 @@ struct PadGpuBusMeter {
         if (valid) {
             const uint64_t wholeBeatsPerUs = beats / (ns / 1000);
             const uint32_t measured = uint32_t((wholeBeatsPerUs * 32 * 1000000) >> 20);
-            mbps = ((measured + 49) / 50) * 50;
+            mbps = ((measured + 249) / 250) * 250;
             __atomic_store_n(&padBusMeasuredMBps, mbps, __ATOMIC_RELAXED);
             __atomic_add_fetch(&padBusWindows, 1u, __ATOMIC_RELAXED);
         } else if (ns) __atomic_add_fetch(&padBusRejected, 1u, __ATOMIC_RELAXED);
@@ -376,10 +376,16 @@ struct PadGpuBusMeter {
     }
 };
 
-static bool padGpuVote(unsigned level, uint32_t measuredMBps = 0)
+static bool padGpuVote(unsigned level, uint32_t measuredMBps = 0, bool boostIb = false)
 {
     unsigned bandwidth = 0;
     if (ShengGmuPerfVote(level, &bandwidth) != level || !bandwidth) return false;
+    // Stock SM8650 FDT (qcom,gpu-pwrlevels-0) allows qcom,bus-max = 9 (66.0 GB/s + ACV)
+    // across OPPs 8..12 (680..903 MHz). Escalate IB to bus-max when thermally/yield capped
+    // or under heavy memory traffic so dropping 903 -> 834/770/680 MHz does not starve LPDDR5X.
+    if (boostIb && level >= 8u && padDdrLevels > 1u && bandwidth < padDdrLevels - 1u) {
+        bandwidth = padDdrLevels - 1u;
+    }
     uint32_t busVote = bandwidth;
     if (padGpuAverageBwState == 2) {
         if (bandwidth >= padDdrLevels) return false;
@@ -1048,7 +1054,7 @@ static void padGovernA750()
             const int maxLvl = __atomic_load_n(&opd2404_gpu_max_level, __ATOMIC_RELAXED);
             if (maxLvl >= 1 && unsigned(maxLvl) < activeCap) activeCap = unsigned(maxLvl);
             if (minLvl >= 1 && unsigned(minLvl) <= ceiling && target < unsigned(minLvl)) target = unsigned(minLvl);
-            // Thermal cap (95 C+ step_wise activeCap) always takes precedence over minLvl floor.
+            // 温控硬上限始终优先于 minLvl 下限。
             if (target > activeCap) target = activeCap;
         }
         if (observed) {
@@ -1083,14 +1089,17 @@ static void padGovernA750()
         // zeroing it above resumeTemperature starved GMU AB down to 534-1518 MB/s against 16 GB/s load.
         uint32_t measured = meter.valid && observed && !cooling &&
             __atomic_load_n(&opd2404_gpu_measured_bw, __ATOMIC_RELAXED) ? meter.mbps : 0;
-        if (level != target || measured != lastMeasured) {
-            bool accepted = padGpuVote(target, measured);
+        const bool boostIb = !cooling && observed && target >= 8u && target < padTopLevel &&
+            avgPct >= 85u && thermalCap < ceiling && cpuYieldCap == ceiling;
+        static bool lastBoostIb = false;
+        if (level != target || measured != lastMeasured || boostIb != lastBoostIb) {
+            bool accepted = padGpuVote(target, measured, boostIb);
             if (!accepted && measured) {
                 __atomic_add_fetch(&padBusVoteFailures, 1u, __ATOMIC_RELAXED);
                 meter.release();
                 __atomic_store_n(&padBusMeterState, 3u, __ATOMIC_RELAXED);
                 measured = 0;
-                if (padA750HfiHealthy()) accepted = padGpuVote(target);
+                if (padA750HfiHealthy()) accepted = padGpuVote(target, 0, boostIb);
             }
             if (!accepted) {
                 native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
@@ -1099,6 +1108,7 @@ static void padGovernA750()
                 consecutiveVoteFails = 0;
                 if (level == target) __atomic_add_fetch(&padBusOnlyVotes, 1u, __ATOMIC_RELAXED);
                 lastMeasured = measured;
+                lastBoostIb = boostIb;
                 if (target > level && firstHint) {
                     __atomic_add_fetch(&padGovernorHintRaises, 1u, __ATOMIC_RELAXED);
                     if (early) __atomic_add_fetch(&padGovernorEarlyRaises, 1u, __ATOMIC_RELAXED);

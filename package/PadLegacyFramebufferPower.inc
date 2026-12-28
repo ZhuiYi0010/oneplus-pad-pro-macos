@@ -100,6 +100,17 @@
                                         display->padDeepAsleep ? 1u : 0u, 0u, on, 0u, 0u);
                 }
                 display->padArmVblank();
+                if (on) {
+                    if (!display->padPending && !display->gpuRequest && !display->latchRequest && !display->fenceSince) {
+                        display->transferred = false;
+                    }
+                    if (display->padWbDeferredKick && !display->padWbArmed) {
+                        display->padWbDeferredKick = false;
+                    }
+                    if (display->pendingSwapRequest()) {
+                        display->kickSwapQueue();
+                    }
+                }
             } else {
                 if (on && wasBlanked) {
                     (void)opd2404_backlight_power(false);

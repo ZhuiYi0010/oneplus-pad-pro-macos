@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -21,6 +21,9 @@
+@@ -22,6 +22,9 @@
  #include "MemoryWindow.h"
  #include "LoaderInputs.h"
  #include "PadHandoffWatchdog.h"
@@ -11,7 +11,7 @@
  #if PAD_KEEP_FIRMWARE_DISPLAY && PAD_PROBE_HANDOFF_WATCHDOG == 1
  #include <Library/ArmSmcLib.h>
  #endif
-@@ -809,10 +812,19 @@
+@@ -996,10 +999,19 @@
  STATIC
  EFI_STATUS
  EFIAPI
@@ -31,7 +31,7 @@
  {
    EFI_STATUS                      Status;
    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
-@@ -1203,6 +1215,20 @@
+@@ -1494,6 +1506,20 @@
  #elif PAD_PROBE_UFS_FAT
    PublishPadHandoff ();
  #endif
@@ -52,7 +52,7 @@
    for (Attempt = 0; Attempt < 3; Attempt++) {
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
-@@ -1261,6 +1287,42 @@
+@@ -1566,6 +1592,42 @@
    return Status;
  }
  

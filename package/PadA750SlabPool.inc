@@ -16,6 +16,7 @@
  * without pinning 3.5 GiB of wired RAM during everyday desktop multitasking.
  */
 #include "NativeAdrenoPool.h"
+#include "NativeAdrenoMemory.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread_call.h>
@@ -41,10 +42,10 @@ volatile uint32_t pad_slab_pool_stats[8] = {};
 namespace {
 
 constexpr uint32_t kMaxSlabs = 1792u;           /* 3584 MiB max cap (heavy 3D/compute) */
-constexpr uint32_t kDefaultBootSlabs = 1280u;   /* 2560 MiB warm floor at boot (covers AAA 3D working set without 4K TLB fallback) */
+constexpr uint32_t kDefaultBootSlabs = 1408u;   /* 2816 MiB warm floor at boot (covers repeated AAA 3D working sets without 2 MiB grow fragmentation) */
 constexpr uint32_t kWarmFreeSlabs = 64u;        /* 128 MiB free 2 MiB headroom when shrinking */
 constexpr uint32_t kReclaimHighFreeSlabs = 128u;/* 256 MiB free 2 MiB hysteresis threshold */
-constexpr uint32_t kBatchLimit = 16u;           /* Max slabs grown/reaped per lock round */
+constexpr uint32_t kBatchLimit = 32u;           /* Max slabs grown/reaped per lock round (64 MiB) */
 constexpr uint32_t kGrowBurstMin = 8u;          /* Pre-warm 16 MiB burst per dynamic grow */
 constexpr uint32_t kReapRingCap = kMaxSlabs + 1u;
 constexpr uint64_t kGrowBackoffNs = UINT64_C(2000000000); /* 2 s backoff on transient 2 MiB grow failure */
@@ -57,6 +58,9 @@ constexpr uint32_t kChunksPerSlab = 32u;        /* 2 MiB / 64 KiB */
 constexpr uint64_t kCpuPageMask = UINT64_C(16384) - 1u;
 constexpr uint64_t kPhysLimit36 = UINT64_C(1) << 36;
 constexpr uint64_t kPhysMask2M = (kPhysLimit36 - 1u) & ~kSlabMask;
+/* Keep >512 MiB single BOs out of the warm 2 MiB slab pool: llama.cpp mmap weights use
+ * newBufferWithBytesNoCopy (non-pool), while AAA 3D >512 MiB heaps would drain boot slabs
+ * and force hundreds of smaller hot BOs into 16 KiB fallback pages. */
 constexpr size_t kMaxAllocBytes = size_t(512) << 20;
 
 enum SlabState : uint8_t {
@@ -675,6 +679,40 @@ bool NativeAdrenoPoolContains(uint64_t physical, uint64_t bytes)
             }
         }
         found = (lo < gSortedCount && gSlabs[gSorted[lo]].phys < physical + bytes);
+    }
+    IOLockUnlock(gSlabLock);
+    return found;
+}
+
+extern "C" bool opd2404_pool_contains_spans(const NativeAdrenoPhysicalSpan *spans, size_t count,
+                                            uint64_t *fail_pa, size_t *fail_offset)
+{
+    if (!spans || !count || !NativeAdrenoPoolUsable()) return false;
+    IOLockLock(gSlabLock);
+    bool found = false;
+    if (gSortedCount != 0u) {
+        const uint64_t minP = gMinPhys;
+        const uint64_t maxP = gMaxPhysEnd;
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t physical = spans[i].physical;
+            const uint64_t bytes = spans[i].bytes;
+            if (!bytes || physical >= maxP || physical + bytes <= minP) continue;
+            uint32_t lo = 0, hi = gSortedCount;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1);
+                if (gSlabs[gSorted[mid]].phys + kSlabBytes <= physical) {
+                    lo = mid + 1u;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < gSortedCount && gSlabs[gSorted[lo]].phys < physical + bytes) {
+                found = true;
+                if (fail_pa) *fail_pa = physical;
+                if (fail_offset) *fail_offset = spans[i].offset;
+                break;
+            }
+        }
     }
     IOLockUnlock(gSlabLock);
     return found;

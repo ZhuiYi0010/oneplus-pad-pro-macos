@@ -29,7 +29,8 @@ extern "C" volatile uint32_t native_adreno_bo_memory[8], native_adreno_view_diag
 extern "C" volatile uint32_t native_adreno_map_fail[7][2], native_adreno_client_stats[5][6], native_adreno_method_stats[22][4];
 extern "C" { volatile uint32_t native_gpu_dcvs[15]; }
 extern "C" uint64_t opd2404_cache_ranges[4], opd2404_read_worker[2], opd2404_snooped_imports[3], opd2404_read_clean_bytes[2], opd2404_private_noncoh[2];
-extern "C" volatile uint32_t pad_slab_pool_stats[8], pad_smmu_large_stats[4];
+extern "C" volatile uint32_t pad_slab_pool_stats[8], pad_smmu_large_stats[6];
+extern "C" volatile uint32_t native_adreno_walk_coherent[3];
 extern "C" void padInitA750SlabPool(void);
 #ifdef XNU_PAD_A750_SCOPED_IMPORTS
 extern "C" uint64_t opd2404_scoped_maintenance[4];
@@ -137,6 +138,11 @@ static bool padSerializeGpuMemory(void *, void *, OSSerialize *serializer)
         {"SmmuL2BlocksUnmapped", pad_smmu_large_stats[1]},
         {"SmmuL3Contig64K", pad_smmu_large_stats[2]},
         {"SmmuL2FallbackL3", pad_smmu_large_stats[3]},
+        {"SmmuTlbRangeSyncs", pad_smmu_large_stats[4]},
+        {"SmmuTlbAsidSyncs", pad_smmu_large_stats[5]},
+        {"WalkCoherent", native_adreno_walk_coherent[0]},
+        {"WalkOrdered", native_adreno_walk_coherent[1]},
+        {"WalkCleaned", native_adreno_walk_coherent[2]},
     };
     OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(sizeof(fields) / sizeof(fields[0])), OSNoRetain);
     if (!sample) return false;
@@ -150,7 +156,7 @@ static bool padSerializeGpuMemory(void *, void *, OSSerialize *serializer)
 static constexpr unsigned kPadA750GpuSpi = 332;
 static bool padA750GraphicsLive;
 static unsigned padA750GraphicsReady;
-static volatile uint32_t padA750ResetInProgress;
+// padA750ResetInProgress is defined in PadA750Cp.inc so padA750PreemptRead can guard OOB_GPU.
 static volatile uint32_t padA750DcvsInGx;
 static void padWriteGpuHangTrace(uint32_t completed);
 extern "C" volatile uint64_t armcpu_wdt_gpu_reset_cnt __attribute__((weak_import));
@@ -569,7 +575,6 @@ static void padStartA750Graphics()
         "OPD2404 A750 graphics: result=%08x stage=%u irq=%08x gx_held=%u\n",
         static_cast<unsigned>(status), stage, irq, padA750GraphicsLive);
     IOLog("%s", padA750GraphicsReport);
-    // 仅当 GPU 驱动与中断通道均成功发布后才置就绪标志，防止初始化失败时触发看门狗误判 gpu-hfi-dead 反复硬重启。
     if (status == kIOReturnSuccess && padA750GraphicsLive) {
         __atomic_store_n(&padA750GraphicsReady, 1, __ATOMIC_RELEASE);
     }

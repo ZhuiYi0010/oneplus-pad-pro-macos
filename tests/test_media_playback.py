@@ -275,6 +275,7 @@ class PlaybackTests(unittest.TestCase):
             constexpr unsigned PAD_AUDIO_OUT_READ_LAG_INIT=1440, kPeriodFrames=480;
             struct AudioState {
                 alignas(4) int16_t out[2*kRingFrames], dpOut[2*kRingFrames], hphOut[2*kRingFrames];
+                int32_t *outQ28 = nullptr;
                 unsigned resyncs=0, sentPeriods=0, dpInFlight=0, hphInFlight=0;
                 uint64_t dpNext=0, hphNext=0;
                 bool dpRunning=true, hphRunning=true;
