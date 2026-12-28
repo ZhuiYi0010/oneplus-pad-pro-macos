@@ -328,9 +328,14 @@ int sleepShouldWake(uint32_t intid)
         if (haveRaw) {
             const bool chgNow = (rawOnline != 0);
             if (chgNow != (chgBefore != 0)) {
-                IODelay(500);
                 int confirm = 0;
-                if (!opd2404_sleep_usbin_online_raw(&confirm) || (confirm != 0) != chgNow) return 0;
+                bool sampled = false;
+                for (unsigned i = 0; i < 3 && !sampled; ++i) {
+                    IODelay(500);
+                    sampled = opd2404_sleep_usbin_online_raw(&confirm);
+                }
+                // 反向读数说明边沿抖动。总线暂不可用时保留首次插电事件，拔电仍需确认。
+                if (sampled ? (confirm != 0) != chgNow : !chgNow) return 0;
                 __atomic_store_n(&gChargerOnlineAtSleep, chgNow ? 1U : 0U, __ATOMIC_RELEASE);
             }
             if (!chgBefore && chgNow) {

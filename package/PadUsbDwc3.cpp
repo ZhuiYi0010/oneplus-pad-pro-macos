@@ -1021,8 +1021,10 @@ static void walkHostTreePower(IOService *parent, unsigned depth,
 
 static void ensureHostTreePower(QcomDwc3Xhci *host) {
     if (!host) return;
+    const uint32_t errors = gHostPmErrors;
     uint32_t ports = 0, hubs = 0, devs = 0, clsPm = 0, ids[8] = {}, idCount = 0;
     walkHostTreePower(host, 0, ports, hubs, devs, clsPm, ids, idCount);
+    if (gHostPmErrors != errors) gHostFault = 5;
     host->setProperty("OPD2404PoweredPorts", ports, 32);
     host->setProperty("OPD2404PoweredHubs", hubs, 32);
     host->setProperty("OPD2404PowerErrors", gHostPmErrors, 32);
@@ -1163,12 +1165,30 @@ static bool enterRole(int role) {
     return gController != nullptr;
 }
 
-static void hostStats() {
-    if (gCoreRole != kRoleHost || !gXhciRegs.va) return;
-    if (gHost) {
-        if (gHostFault == 5 && powerHostChild(gHost, 3)) gHostFault = 0;
-        if (gHostFault != 5) ensureHostTreePower(gHost);
+static unsigned hostRetryMs(unsigned failures) {
+    if (!failures) return 1000;
+    return 1000u << (failures < 5 ? failures - 1 : 4);
+}
+
+static void maintainHostPower(unsigned &retries, uint64_t &deadline) {
+    if (gHostFault == 5) {
+        if (retries >= 3) return;
+        if (!deadline) clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+        if (mach_absolute_time() < deadline) return;
+        clock_interval_to_deadline(500u << retries++, kMillisecondScale, &deadline);
+        if (!powerHostChild(gHost, 3)) return;
+        gHostFault = 0;
     }
+    ensureHostTreePower(gHost);
+    if (!gHostFault) { retries = 0; deadline = 0; }
+}
+
+static void hostStats() {
+    if (gHost && gHostFault == 5) {
+        gHost->setProperty("OPD2404HostFault", gHostFault, 32);
+        return;
+    }
+    if (gCoreRole != kRoleHost || !gXhciRegs.va) return;
     const uint32_t cap = gXhciRegs.va[0];
     const volatile uint32_t *op = gXhciRegs.va + (cap & 0xffu) / 4;
     native_usb_stats[47] = op[0];
@@ -1205,6 +1225,8 @@ static void hostStats() {
 
 static void roleThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "caihong-usb-role");
+    unsigned failures = 0, powerRetries = 0;
+    uint64_t nextPower = 0;
     for (;;) {
         IOLockLock(gRoleLock);
         while (gRoleWanted == gRoleApplied) {
@@ -1214,6 +1236,7 @@ static void roleThread(void *, wait_result_t) {
                 uint64_t deadline;
                 clock_interval_to_deadline(250, kMillisecondScale, &deadline);
                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
+                if (gRoleWanted != kRoleHost) break;
                 IOLockUnlock(gRoleLock);
                 // If CC/Altmode orientation arrived after Host mode started and SuperSpeed port
                 // has not trained yet (CCS == 0), re-orient the QMP PHY so USB 3.x works either way.
@@ -1223,6 +1246,7 @@ static void roleThread(void *, wait_result_t) {
                     (native_usb_stats[50] & 1u) == 0u) {
                     followOrientation();
                 }
+                if (gHost) maintainHostPower(powerRetries, nextPower);
                 hostStats();
                 IOLockLock(gRoleLock);
             }
@@ -1236,10 +1260,23 @@ static void roleThread(void *, wait_result_t) {
             __atomic_store_n(&gOrientation, -1, __ATOMIC_RELEASE);
         }
         if (!enterRole(role)) {
-            IOLog("OPD2404 USB role=%d power_error=%u rep=%#x\n", role, gHostFault, native_usb_stats[8]);
-            IOSleep(1000);
+            if (role != kRoleHost) failures = 0;
+            else if (failures < 0xffffffffu) ++failures;
+            const unsigned delay = hostRetryMs(failures);
+            if (!failures || !(failures & (failures - 1)))
+                IOLog("OPD2404 USB role=%d power_error=%u rep=%#x retry_ms=%u\n",
+                      role, gHostFault, native_usb_stats[8], delay);
+            uint64_t deadline;
+            clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
+            IOLockLock(gRoleLock);
+            while (gRoleWanted == role && mach_absolute_time() < deadline)
+                IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
+            if (gRoleWanted != role) failures = 0;
+            IOLockUnlock(gRoleLock);
             continue;
         }
+        failures = powerRetries = 0;
+        nextPower = 0;
         gRoleApplied = role;
         if (role == kRoleHost) hostStats();
         native_usb_stats[44] = static_cast<uint32_t>(role) |

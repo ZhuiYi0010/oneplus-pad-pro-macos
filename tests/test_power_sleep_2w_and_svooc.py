@@ -397,8 +397,11 @@ bool scWriteReg(unsigned i,uint8_t reg,uint8_t v) {
     regs[i][reg]=v;
     return true;
 }
+bool tear;
 bool scReadWord(unsigned i,uint8_t reg,uint16_t &w) {
-    w=regs[i][reg]|(regs[i][reg+1]<<8);return i!=failedLeg;
+    w=regs[i][reg]|(regs[i][reg+1]<<8);
+    if (tear && reg==0x15) ++regs[i][reg];
+    return i!=failedLeg;
 }
 bool scWriteWord(uint8_t reg,uint16_t w) {
     return scWriteReg(0,reg,uint8_t(w)) && scWriteReg(0,reg+1,uint8_t(w>>8));
@@ -433,6 +436,13 @@ bool tick(unsigned cmd) {
     return true;
 }
 int main() {
+    failedLeg=2; regs[0][9]=kScWatchdog;
+    PadPumpAdc sample{};
+    adc(0,0x15,1023);
+    assert(sampleLeg(0,sample));
+    tear=true;
+    assert(!sampleLeg(0,sample));
+    tear=false;
     for (unsigned i=0;i<13;i++) {
         failedLeg=2;
         now=0; data=false; gSc=Sim{}; memset(regs,0,sizeof regs);

@@ -361,7 +361,9 @@ bool sampleLeg(unsigned i, PadPumpAdc &adc)
         uint16_t pair;
         if (!scReadWord(i, reg, pair)) return false;
         const uint8_t hi = uint8_t(pair), lo = uint8_t(pair >> 8);
-        if (hi & 0xf0) return false;
+        // 连续传输不能证明 ADC 转换期间寄存器已锁存，跨高字节边界时拒绝本次采样。
+        uint8_t check;
+        if ((hi & 0xf0) || !scReadReg(i, reg, check) || check != hi) return false;
         value = padScAdc12(hi,lo);
         return true;
     };

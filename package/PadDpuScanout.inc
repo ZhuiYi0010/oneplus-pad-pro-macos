@@ -1248,6 +1248,31 @@ int padQuerySwapFences(const OriginalLegacySwapRequest *request, uint32_t *issue
     return opd2404_frame_fences(issued, retired);
 }
 
+// 超时也走正常队首查询，优先消费已发布的快照。查询期间到达的 IRQ
+// 和重新登记的等待均由下一次调度处理，撤销票据与最后一次检查同锁。
+bool padExpireGpuWait(const OriginalLegacySwapRequest *request) {
+    const uint64_t since = fenceSince;
+    uint64_t ticket = 0;
+    if (padVblankSource) {
+        const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+        if (padVblank.fenceOwner == request && padVblank.targetKnown == fenceCaptured &&
+            (!fenceCaptured || padVblank.fenceTarget == fenceTarget)) ticket = padVblank.nextWait;
+        IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+        if (!ticket) return false;
+    }
+    transferred = false;
+    kickSwapQueue();
+    if (padPending || fenceFor != request || fenceSince != since ||
+        pendingSwapRequest() != request || !isValidated(request)) return false;
+    if (!ticket) return true;
+    const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+    const bool expired = padVblank.fenceOwner == request && !padVblank.snapshotReady &&
+        __atomic_load_n(&padVblank.activeWait, __ATOMIC_RELAXED) == ticket;
+    if (expired) padClearGpuWaitLocked();
+    IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+    return expired;
+}
+
 void padMarkReadyFence(const OriginalLegacySwapRequest *request) {
     if (padMeasuredSwap != request) return;
     padSawReadyFence = true;

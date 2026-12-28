@@ -76,7 +76,11 @@ constexpr unsigned qrtrIntentSize = 4096, qrtrIntentCount = 8, qrtrBufferBytes =
 // Stock ADSP fastrpcglink-apps-dsp channel (128 B intents x 16 = 2 KiB for FastRPC invoke responses)
 constexpr unsigned fastrpcIntentSize = 128, fastrpcIntentCount = 16, fastrpcBufferBytes = fastrpcIntentSize * fastrpcIntentCount;
 struct Property { uint32_t op, id; };
-struct SetCmd { uint32_t op, id, value; };
+struct SetCmd {
+    uint32_t op, id, value;
+    uint32_t generation = 0;
+    bool ucsiValid = false, fromSource = false;
+};
 // Order matches PadBatteryField. See oplus_hal_sm8350 / oplus_chg_v2.ko BC_BATTERY_STATUS_GET/BC_USB_STATUS_GET.
 constexpr Property properties[] = {{kUsbGet,0},{kBatteryGet,0},{kBatteryGet,2},{kBatteryGet,4},
     {kBatteryGet,7},{kBatteryGet,9},{kBatteryGet,14},{kBatteryGet,12},{kUsbGet,1},{kUsbGet,3},
@@ -126,6 +130,8 @@ struct Session {
     int otgApplied;
     int vbusBoostApplied;
     bool otgConfigFailed, boostBlocked;
+    bool otgDetached;
+    uint32_t otgGeneration;
     uint8_t boostTries;
     uint8_t otgOnline;
     uint32_t otgNotifyCount;
@@ -897,14 +903,37 @@ void otgAck(Session *s, bool ok)
     }
 }
 
+bool otgSource(uint32_t status)
+{
+    const unsigned partner = status >> 29;
+    return (status & (3u << 19)) == (3u << 19) && (partner == 0 || partner == 2 || partner == 4);
+}
+
+void otgPortChanged(Session *s)
+{
+    // CC 通知可能早于 UCSI 代次更新。只撤回尚未发出的开启请求，下一轮重新采样。
+    s->reading.valid &= ~((1u << CidStatus) | (1u << TypecMode));
+    if (s->cmdHead == s->cmdTail) return;
+    const SetCmd &cmd = s->cmdQueue[s->cmdHead];
+    if (cmd.op == kUsbSet && cmd.id == kUsbPropOtgVbusEn && cmd.value) s->chg.otgRequested = 0;
+}
+
+bool staleOtgBoost(const Session *s, const SetCmd &cmd, bool valid, uint32_t generation, uint32_t status)
+{
+    if (cmd.op != kUsbSet || cmd.id != kUsbPropOtgVbusEn || !cmd.value) return false;
+    if (!s->chg.otgRequested || s->prepareSleep || !__atomic_load_n(&otgEnabled,__ATOMIC_ACQUIRE) ||
+        cmd.ucsiValid != valid || cmd.generation != generation) return true;
+    // 仅由本轮 CC 采样发起的请求允许走 Rd 路径，旧 Source 请求不能降级。
+    return cmd.fromSource ? !valid || !otgSource(status) : valid && (status & (1u << 19));
+}
+
 bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
-                bool ucsi, uint32_t status, bool settled, uint64_t now)
+                bool ucsi, uint32_t generation, uint32_t status, bool settled, uint64_t now)
 {
     auto valid = [&](unsigned f) { return (r.valid & (1u << f)) != 0; };
     const auto *v = r.value;
     const bool connected = ucsi && (status & (1u << 19));
     const bool src = connected && (status & (1u << 20));
-    const unsigned partner = status >> 29;
     const bool sink = connected && !src;
     const bool cid = valid(CidStatus) && v[CidStatus] == 1;
     const bool rd = cid && valid(TypecMode) && v[TypecMode] == 1;
@@ -913,10 +942,9 @@ bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
     auto &c = s->chg;
     if (unplug || sink) {
         s->otgOnline = 0;
-        s->boostBlocked = false;
-        if (s->vbusBoostApplied == 0) s->boostTries = 0;
+        if (unplug) s->otgDetached = false;
     }
-    const bool source = !sink && (src ? (partner == 0 || partner == 2 || partner == 4) :
+    const bool source = !sink && (src ? otgSource(status) :
         (rd || (s->otgOnline && cid)));
     const int uv = valid(UsbVoltage) ? v[UsbVoltage] : -1;
     const bool at5 = uv >= 4400000 && uv <= 5500000;
@@ -930,12 +958,21 @@ bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
         opd2404_svooc_stopped(false) && !opd2404_wcd_pump_owned();
     // 自供电压可能使 Online 置位。外部已有电压时不得从零启动升压。
     const bool canStart = offline && uv >= 0 && uv <= 800000;
+    const bool newSource = src && source && generation != s->otgGeneration;
+    const bool freshRd = !connected && rd && s->otgDetached && !s->boostBlocked;
+    if ((newSource || freshRd) && canStart && safe && !on && s->vbusBoostApplied != 1) {
+        s->otgDetached = s->boostBlocked = false;
+        s->boostTries = 0;
+        s->nextBoostRetry = 0;
+    }
+    if (source && ((!s->otgDetached && !s->boostBlocked) || uv > 5500000))
+        s->otgGeneration = generation;
     const bool mismatch = own && (!at5 || (valid(OtgVbus) && !on)) && now >= s->nextBoostRetry;
     if (source && (uv > 5500000 || (mismatch && (!canStart || s->boostTries >= 3)))) {
         s->boostBlocked = true;
         c.otgFault = 4;
     }
-    const bool want = enabled && !s->prepareSleep && !s->boostBlocked && source && safe &&
+    const bool want = enabled && !s->prepareSleep && !s->otgDetached && !s->boostBlocked && source && safe &&
                       (canStart || (own && (at5 || offline)) || (on && at5 && src));
     const bool active = own || on || s->vbusBoostApplied == 1;
     c.otgRequested = want;
@@ -963,10 +1000,14 @@ bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
         clock_interval_to_deadline(60000,kMillisecondScale,&s->nextIdleDrpRefresh);
     } else if (idle && want && !c.otgConfirmed && canStart && s->otgApplied == 1 &&
                now >= s->nextBoostRetry) {
+        const uint8_t slot = s->cmdTail;
         if (s->boostTries >= 3) {
             s->boostBlocked = true;
             c.otgFault = 4;
         } else if (enqueueSetCmd(s,kUsbSet,kUsbPropOtgVbusEn,1)) {
+            s->cmdQueue[slot].generation = generation;
+            s->cmdQueue[slot].ucsiValid = ucsi;
+            s->cmdQueue[slot].fromSource = src;
             ++s->vbusBoostCmdCount;
             clock_interval_to_deadline(300u << s->boostTries++,kMillisecondScale,&s->nextBoostRetry);
             c.otgFault = 3;
@@ -1021,6 +1062,8 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
     s->vbusBoostApplied = -1;
     s->boostTries = 0;
     s->boostBlocked = s->otgConfigFailed = false;
+    s->otgDetached = false;
+    s->otgGeneration = 0;
     s->chg.otgConfirmed = s->chg.otgRequested = s->chg.otgFault = 0;
     if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
     s->otgOnline = 0;
@@ -1041,12 +1084,14 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             if (n && n <= sizeof(s->ucsiTx)) s->ucsiTxLen = n;
             uint32_t gen = 0, status = 0;
             if (qcom_ucsi_connection && qcom_ucsi_connection(&gen,&status)) {
-                if (gen != s->lastUcsiGen || status != s->lastUcsiStatus) {
+                const bool reconnected = gen != s->lastUcsiGen;
+                if (reconnected || status != s->lastUcsiStatus) {
+                    if (reconnected) otgPortChanged(s);
                     s->changed = true;
                     s->lastUcsiGen = gen;
                     s->lastUcsiStatus = status;
                 }
-                if ((status & (3u << 19)) == (1u << 19)) {
+                if (reconnected || ((status & (1u << 19)) && !otgSource(status))) {
                     s->chg.otgRequested = s->chg.otgConfirmed = 0;
                     if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
                 }
@@ -1125,13 +1170,16 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             ++s->otgNotifyCount;
             s->changed = true;
             if (!s->otgOnline) {
-                s->boostBlocked = true;
+                s->otgDetached = true;
+                otgPortChanged(s);
                 s->otgRearmPending = true;
                 s->chg.otgRequested = s->chg.otgConfirmed = 0;
                 if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
             }
             return;
         }
+        if (notif == kBcCidDetect || notif == kBcTypecStateChange || notif == kBcPluginIrq)
+            otgPortChanged(s);
         if (notif == kBcCidDetect) {
             ++s->cidNotifyCount;
             s->changed = true;
@@ -1520,12 +1568,11 @@ int run(Session *s) {
             if (!s->cmdWaiting && s->cmdHead != s->cmdTail) {
                 const SetCmd cmd = s->cmdQueue[s->cmdHead];
                 // 通知可在入队和发送之间改变端口方向，丢弃已失效的请求。
-                const bool staleBoost = cmd.op == kUsbSet && cmd.id == kUsbPropOtgVbusEn && cmd.value &&
-                    (!s->chg.otgRequested || s->prepareSleep || !__atomic_load_n(&otgEnabled,__ATOMIC_ACQUIRE));
-                uint32_t portStatus = 0;
+                uint32_t portGeneration = 0, portStatus = 0;
+                const bool valid = qcom_ucsi_connection && qcom_ucsi_connection(&portGeneration,&portStatus);
+                const bool staleBoost = staleOtgBoost(s,cmd,valid,portGeneration,portStatus);
                 const bool supplying = s->otgOnline || s->chg.otgRequested || s->vbusBoostApplied == 1 ||
-                    (qcom_ucsi_connection && qcom_ucsi_connection(nullptr,&portStatus) &&
-                     (portStatus & (3u << 19)) == (3u << 19));
+                    (valid && (portStatus & (3u << 19)) == (3u << 19));
                 const bool staleCharge = (cmd.op == kUsbSet && cmd.id == kUsbPropIcl &&
                     ((!cmd.value && !s->pumpAttempt) || (cmd.value > 500000 && supplying))) ||
                     (cmd.op == kBatterySet && (cmd.id == kBattPropPdConfig || cmd.id == kBattPropQcConfig) &&
@@ -1533,6 +1580,11 @@ int run(Session *s) {
                 const bool failedRole = cmd.op == kUsbSet && s->otgConfigFailed &&
                     (cmd.id == kUsbPropOtgSwitch || cmd.id == kUsbPropTypecMode);
                 if (staleBoost || staleCharge || failedRole) {
+                    if (staleBoost) {
+                        s->chg.otgRequested = s->chg.otgConfirmed = 0;
+                        if (s->boostTries) --s->boostTries;
+                        if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
+                    }
                     s->cmdHead = uint8_t((s->cmdHead + 1) & 15);
                     s->changed = true;
                     IOLockUnlock(glinkLock);
@@ -1572,7 +1624,7 @@ int run(Session *s) {
                 const bool valid = qcom_ucsi_connection && qcom_ucsi_connection(&generation,&status);
                 uint64_t elapsed = 0;
                 if (now > s->ucsiStartTime) absolutetime_to_nanoseconds(now - s->ucsiStartTime,&elapsed);
-                const bool needBoost = otgControl(s,s->reading,wantOtg,valid,status,
+                const bool needBoost = otgControl(s,s->reading,wantOtg,valid,generation,status,
                                                   valid || elapsed >= 1500000000ULL,now);
                 if (qcom_dwc3_vbus && (s->reading.valid & (1u << Online)))
                     qcom_dwc3_vbus(online && !needBoost);

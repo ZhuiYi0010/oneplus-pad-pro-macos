@@ -589,6 +589,7 @@ def main():
         absolutetime_to_nanoseconds(mach_absolute_time() - fenceSince, &elapsed);
         if (elapsed >= 10000000000ull) {
             const auto *expired = fenceFor;
+            if (!padExpireGpuWait(expired)) return;
             padDpuCount(padFenceTimeouts);
             padForgetSwapFence(expired);
             native_legacy_transfer_observed(kIOReturnTimeout, expired, 0);

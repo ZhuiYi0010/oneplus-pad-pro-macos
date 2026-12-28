@@ -85,7 +85,13 @@ static bool opd2404_power_button_irq_clear() { bool press = latched; latched = f
 static int opd2404_power_button_pressed_raw() { return 0; }
 static void opd2404_power_button_swallow() { ++swallows; }
 static bool opd2404_usb_device_enumerated() { return false; }
-static bool opd2404_sleep_usbin_online_raw(int *out) { if (out) *out = charger ? 1 : 0; return true; }
+static unsigned samples, failures;
+static bool bounce;
+static bool opd2404_sleep_usbin_online_raw(int *out) {
+    if (++samples > 1 && samples <= failures + 1) return false;
+    *out = (samples > 1 && bounce) ? !charger : charger;
+    return true;
+}
 static bool opd2404_gop_asleep() { return true; }
 static bool opd2404_gpu_sleep_ready() { return true; }
 static bool opd2404_ufs_sleep_park() { ++parks; return mayPark; }
@@ -118,7 +124,18 @@ int main() {
     sleepPrepare();
     assert(!sleepShouldWake(513));
     charger = true;
+    samples = 0; failures = 1; bounce = true;
+    assert(!sleepShouldWake(513) && samples == 3 && !gChargerOnlineAtSleep);
+    samples = 0; bounce = false;
     assert(sleepShouldWake(513) && gWakeSource == kWakeCharger);
+    assert(samples == 3);
+    charger = false; samples = 0; failures = 3;
+    assert(!sleepShouldWake(513) && samples == 4 && gChargerOnlineAtSleep);
+    samples = 0; failures = 0;
+    assert(!sleepShouldWake(513) && !gChargerOnlineAtSleep);
+    charger = true; samples = 0; failures = 3;
+    assert(sleepShouldWake(513) && samples == 4 && gWakeSource == kWakeCharger);
+    failures = 0;
     sleepRestore();
     swallows = 0;
     sleepPrepare();

@@ -41,9 +41,10 @@ bool opd2404_svooc_stopped(bool) {return stopped;}
 bool opd2404_wcd_pump_owned() {return owned;}
 void hint(int on) {hints=on;}
 auto qcom_dwc3_otg_hint=&hint;
-""" + otg_constants + """
-struct SetCmd {uint32_t op,id,value;};
+volatile int otgEnabled=1;
+""" + otg_constants + part(PMIC, "struct SetCmd {", "};") + """};
 struct Session {
+    PadBatteryReading reading;
     PadChargerState chg;
     SetCmd activeCmd,cmdQueue[16];
     uint8_t cmdHead,cmdTail;
@@ -70,8 +71,9 @@ int main() {
     PadBatteryReading r{};
     r.valid=(1u<<FieldCount)-1;
     r.value[CidStatus]=r.value[TypecMode]=1;
+    unsigned gen=1;
     auto poll=[&](unsigned status,bool enable=true) {
-        return otgControl(&s,r,enable,true,status,true,now);
+        return otgControl(&s,r,enable,true,gen,status,true,now);
     };
     auto ack=[&](unsigned id,unsigned value,bool ok=true) {
         assert(s.cmdHead!=s.cmdTail);
@@ -83,6 +85,13 @@ int main() {
     assert(poll(src) && s.cmdTail==3 && !hints);
     ack(17,1);ack(18,1);ack(22,0);
     assert(s.otgApplied==1 && poll(src) && !hints && s.vbusBoostApplied!=1);
+    const auto queued=s.cmdQueue[s.cmdHead];
+    assert(!staleOtgBoost(&s,queued,true,gen,src));
+    assert(staleOtgBoost(&s,queued,true,gen,sink));
+    assert(staleOtgBoost(&s,queued,true,gen,0));
+    assert(staleOtgBoost(&s,queued,false,gen,src));
+    assert(staleOtgBoost(&s,queued,true,gen+1,src));
+    assert(staleOtgBoost(&s,queued,true,gen,src|(1u<<29)));
     ack(24,1,false);
     assert(s.chg.otgFault==2 && poll(src) && s.cmdHead==s.cmdTail && !hints);
     now=301;
@@ -93,6 +102,7 @@ int main() {
     s.otgRearmPending=true;now+=61000;
     assert(poll(src) && s.chg.otgConfirmed && hints && s.cmdHead==s.cmdTail);
     assert(poll(src,false) && !hints);
+    assert(!staleOtgBoost(&s,s.cmdQueue[s.cmdHead],false,gen+1,0));
     ack(24,0,false);
     assert(poll(src,false) && !hints && s.vbusBoostApplied==1);
     ack(24,0);
@@ -101,12 +111,30 @@ int main() {
     r.value[UsbVoltage]=9000000;
     assert(poll(src) && !s.cmdTail);
     r.value[UsbVoltage]=0;
+    assert(poll(src) && s.boostBlocked && !s.cmdTail);
+    ++gen;
+    assert(poll(src) && !s.boostBlocked && s.cmdTail==1);
+    // 快速重插没有空口轮询，旧代次和外部供电都不能启动升压。
+    s.otgDetached=true; s.chg.otgRequested=0; s.cmdHead=s.cmdTail;
+    now+=500;
+    assert(poll(src) && s.cmdHead==s.cmdTail);
+    ++gen; r.value[UsbVoltage]=5000000;
+    assert(poll(src) && s.otgDetached && s.cmdHead==s.cmdTail);
+    r.value[UsbVoltage]=0;
+    assert(poll(src) && !s.otgDetached && s.cmdTail==2 && s.boostTries==1);
     s={};s.otgApplied=1;s.pumpAttempt=true;
     assert(poll(src) && !s.pumpAttempt && !s.cmdTail);
     stopped=true;owned=true;
     assert(poll(src) && !s.cmdTail);
     owned=false;
     assert(poll(0) && s.cmdTail==1);
+    assert(!staleOtgBoost(&s,s.cmdQueue[s.cmdHead],true,gen,0));
+    assert(staleOtgBoost(&s,s.cmdQueue[s.cmdHead],true,gen,sink));
+    Session changed=s;
+    changed.reading=r;
+    otgPortChanged(&changed);
+    assert(staleOtgBoost(&changed,changed.cmdQueue[changed.cmdHead],true,gen,0));
+    assert(!(changed.reading.valid & ((1u<<CidStatus)|(1u<<TypecMode))));
     ack(24,1);
     r.valid &= ~(1u<<OtgVbus);
     r.value[UsbVoltage]=5000000;
@@ -119,6 +147,8 @@ int main() {
     }
     now+=2000;assert(poll(src) && s.boostBlocked && !hints);ack(24,0);
     assert(poll(src) && s.cmdHead==s.cmdTail);
+    ++gen;
+    assert(poll(src) && !s.boostBlocked && s.boostTries==1);
     s={};s.otgApplied=-1;
     assert(poll(src) && s.cmdTail==3);
     ack(17,1,false);ack(18,1);ack(22,0);
@@ -139,6 +169,38 @@ int main() {
                             "-I", str(ROOT / "package"), "-x", "c++", "-", "-o", str(exe)],
                            text=True, input=code, check=True)
             subprocess.run([str(exe)], cwd=td, check=True, timeout=5)
+
+    @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
+    def test_host_retry_and_partial_power(self):
+        code = r"""
+#include <cassert>
+#include <cstdint>
+unsigned gHostFault=5, gHost=1, attempts, walks, now, kMillisecondScale=1;
+uint64_t mach_absolute_time() { return now; }
+void clock_interval_to_deadline(unsigned ms,unsigned,uint64_t *d) { *d=now+ms; }
+bool powerHostChild(unsigned,unsigned) { return ++attempts==5; }
+void ensureHostTreePower(unsigned) { ++walks; }
+""" + part(DWC, "static unsigned hostRetryMs(", "static void hostStats() {") + r"""
+int main() {
+    assert(hostRetryMs(1)==1000 && hostRetryMs(2)==2000 && hostRetryMs(3)==4000);
+    assert(hostRetryMs(5)==16000 && hostRetryMs(1000)==16000);
+    unsigned retries=0; uint64_t deadline=0;
+    for (now=0; now<10000; ++now) maintainHostPower(retries,deadline);
+    assert(attempts==3 && !walks && gHostFault==5);
+    retries=0; deadline=0;
+    maintainHostPower(retries,deadline);
+    assert(attempts==3);
+    now+=250; maintainHostPower(retries,deadline);
+    assert(attempts==4 && !walks);
+    now+=500; maintainHostPower(retries,deadline);
+    assert(attempts==5 && walks==1 && !gHostFault && !retries && !deadline);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "host"
+            subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", exe],
+                           input=code, text=True, check=True)
+            subprocess.run([exe], check=True, cwd=td)
 
     def test_host_power_and_abi(self):
         for name in ("xdci", "xhci"):

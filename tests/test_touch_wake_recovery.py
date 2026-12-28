@@ -12,14 +12,14 @@ CXX = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
 
 
 def resume_block(text: str) -> str:
-    start = text.index("if (resumePending")
+    start = text.index("if ((resumePending")
     end = text.index("const int online = __atomic_load_n(&padTouchCharger", start)
     return text[start:end]
 
 
 def normal_modes_source(text: str) -> str:
     end = text.index("static void padRunTouchWire(")
-    name_pos = text.index("padTouchNormalModes(nvt_chip &chip, int &appliedPower)")
+    name_pos = text.index("padTouchNormalModes(nvt_chip &chip, int &appliedPower,")
     start = text.rindex("static ", 0, name_pos)
     return text[start:end]
 
@@ -51,7 +51,9 @@ class TouchWakeRecoveryTests(unittest.TestCase):
         self.assertIn("mach_absolute_time() >= nextResume", block)
         self.assertLess(block.index("nvt_set_page"), block.index("memset(scratch"))
         self.assertLess(block.index("padTouchForward(wire, true)"), block.index("if (opd2404_gop_asleep()) continue"))
-        self.assertIn("restored && eventPage", block)
+        self.assertIn("resumePending && ready && eventPage", block)
+        self.assertIn("if (!ready || !eventPage || pendingModes)", block)
+        self.assertIn("if (ready && (init || pendingModes)", block)
         self.assertIn("running && !gestureMode", block)
         self.assertIn("asleep || resumePending || failedReloads", text)
         xfer = text.split("static int padTouchXfer(")[1].split("static bool padTouchTakePins")[0]
@@ -106,27 +108,37 @@ int main() {
     // 引导阶段禁止发送模式命令。
     padTouchCharger = 1; statusMode = 0; cmdCalls = 0; readCalls = 0; sawA3ReadCount = 0; cmdCallsBeforeA3 = 0;
     firstFailIndex = -1; cmdFirstBytes.clear(); int appliedPower = 1;
-    assert(!padTouchNormalModes(chip, appliedPower));
+    uint32_t pending = 0;
+    assert(!padTouchNormalModes(chip, appliedPower, pending));
     assert(appliedPower == -1 && padTouchModeAcks == 0);
     assert(cmdCalls == 0 && "commands sent before controller reached 0xA3");
 
     // 首条命令未确认时仍要尝试剩余命令。
     padTouchCharger = 1; statusMode = 1; cmdCalls = 0; readCalls = 0; sawA3ReadCount = 0; cmdCallsBeforeA3 = 0;
     firstFailIndex = 0; cmdFirstBytes.clear();
-    assert(!padTouchNormalModes(chip, appliedPower));
+    assert(padTouchNormalModes(chip, appliedPower, pending) && pending == 1);
     assert(cmdCalls == 7 && "a single NACK skipped subsequent normalModes commands");
     assert(cmdCallsBeforeA3 == 0 && "commands sent before observing 0xA3");
     bool saw7e = false, sawPower = false;
     for (int b : cmdFirstBytes) { if (b == 0x7e) saw7e = true; if (b == 0x53 || b == 0x51) sawPower = true; }
     assert(saw7e && sawPower);
+    assert(padTouchModeAcks == 6 && appliedPower == 1);
+    // 固件已就绪，连续 NACK 只应重发未完成的那一条。
+    for (unsigned round = 0; round < 4; ++round) {
+        firstFailIndex = cmdCalls;
+        assert(padTouchNormalModes(chip, appliedPower, pending) && pending == 1);
+        assert(cmdCalls == firstFailIndex + 1 && cmdFirstBytes.back() == 0x7c);
+    }
+    assert(padTouchNormalModes(chip, appliedPower, pending) && !pending);
+    assert(padTouchModeAcks == 7 && appliedPower == 1);
 
     // 充电状态未知时只跳过电源命令。
     padTouchCharger = -1; cmdCalls = 0; readCalls = 0; sawA3ReadCount = 0; cmdCallsBeforeA3 = 0;
     firstFailIndex = 0; cmdFirstBytes.clear();
-    assert(!padTouchNormalModes(chip, appliedPower));
+    assert(padTouchNormalModes(chip, appliedPower, pending) && pending == 1);
     assert(cmdCalls == 6);
     firstFailIndex = -1;
-    assert(padTouchNormalModes(chip, appliedPower));
+    assert(padTouchNormalModes(chip, appliedPower, pending) && !pending && cmdCalls == 7);
     assert(appliedPower == -1 && padTouchModeAcks == 6);
     return 0;
 }

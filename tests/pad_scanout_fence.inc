@@ -50,6 +50,7 @@ struct Display {
     bool padHaveDirectCounter = true, padBlanked = false, padInFenceAction = false;
     bool padPending = false, gpuRequest = false, latchRequest = false, transferred = true;
     bool fenceCaptured = false, fenceSlow = false;
+    uint32_t fenceTarget = 9;
     uint64_t fenceSince = 0;
     Swap fenceFor = &head, padDeferredFence = nullptr, padReservedFor = nullptr, pending = &head;
     uint32_t padLastCounter[2]{}, padActivePanelHz = 120, padVblankMisses = 0;
@@ -59,7 +60,14 @@ struct Display {
     void padArmVblank() { ++armed; }
     void padUpdateLiveDiag(unsigned) {}
     void padReleaseReservations() { padReservedFor = nullptr; }
-    void kickSwapQueue() { ++kicks; }
+    bool queryOnKick = false;
+    void kickSwapQueue() {
+        ++kicks;
+        if (!queryOnKick || !fenceFor) return;
+        uint32_t issued, retired;
+        if (padQuerySwapFences(fenceFor, &issued, &retired) == 1 && int32_t(retired - 9) >= 0)
+            padForgetSwapFence(fenceFor);
+    }
     void finishTransfer(Swap req, bool forced) { assert(req == pending && forced); ++drops; }
     bool isValidated(Swap req) { return req == &head; }
     bool padDisplayBusLive() { return live; }
@@ -123,20 +131,40 @@ int main() {
     d.refresh();
     assert(kicks == 1 && !drops && padFenceVblankRetries == 1);
     now += 10000000000ull;
+    d.queryOnKick = true;
+    d.fenceTarget = 10;
     d.fenceTick();
-    assert(drops == 1 && kicks == 1 && padFenceTimeouts == 1 && !padVblank.activeWait);
+    assert(!drops && kicks == 1 && padVblank.activeWait == current);
+    d.fenceTarget = 9;
+    d.fenceTick();
+    assert(drops == 1 && kicks == 2 && queries == 3 && padFenceTimeouts == 1 && !padVblank.activeWait);
     assert(!d.fenceFor && !d.padRetryOnVblank && !timer.timeout);
     opd2404_display_gpu_completed_irq(current, 50, 50);
     assert(notifications == 1);
+    // 先到的完成快照无需重查。没有通知时允许一次非阻塞查询。
+    for (int irq = 1; irq >= 0; --irq) {
+        d.fenceFor = &head;
+        d.fenceSince = now;
+        d.fenceCaptured = true;
+        complete = 8;
+        d.padWaitForGpu(&head, true, 9);
+        if (irq) opd2404_display_gpu_completed_irq(padVblank.activeWait, 50, 9);
+        else complete = 9;
+        const int before = queries;
+        now += 10000000000ull;
+        d.fenceTick();
+        assert(queries == before + !irq && !d.fenceFor && !padVblank.activeWait);
+        assert(drops == 1 && padFenceTimeouts == 1);
+    }
     // 队首更换、息屏和无中断时只清理或定时重试。
     d.fenceFor = &head;
     d.fenceSince = now;
     d.pending = &nextHead;
     d.fenceTick();
-    assert(!d.fenceFor && drops == 1 && kicks == 2);
+    assert(!d.fenceFor && drops == 1 && kicks == 5);
     d.padVblankSource = false;
     d.padWaitForGpu(&head, true, 9);
-    assert(timer.timeout == 200 && queries == 2);
+    assert(timer.timeout == 200 && queries == 6);
     d.fenceFor = &head;
     d.padBlanked = true;
     d.fenceTick();

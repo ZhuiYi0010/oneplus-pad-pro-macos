@@ -322,7 +322,8 @@ static bool padTouchCommand(nvt_chip &chip, const uint8_t *bytes, unsigned lengt
     return !reply;
 }
 
-static bool padTouchNormalModes(nvt_chip &chip, int &appliedPower)
+// 返回控制器是否已就绪。附加模式的应答单独按位记录。
+static bool padTouchNormalModes(nvt_chip &chip, int &appliedPower, uint32_t &pending)
 {
     struct Command { uint8_t bytes[3], length; };
     // 原厂横屏面板的初始化命令。
@@ -330,9 +331,12 @@ static bool padTouchNormalModes(nvt_chip &chip, int &appliedPower)
     const Command commands[] = {{{0x7c, 0x28, 0}, 2}, {{uint8_t(online ? 0x53 : 0x51), 0, 0}, uint8_t(online >= 0)},
         {{0x7e, 0, 0}, 1}, {{0x7f, 0x0d, 0xff}, 3}, {{0x7f, 0x0c, 0xff}, 3},
         {{0x7f, 0x11, 0}, 2}, {{0x7f, 0x07, 0}, 2}};
-    // 等待引导程序退出，所有失败出口都要清除上次的确认状态。
-    appliedPower = -1;
-    __atomic_store_n(&padTouchModeAcks, 0u, __ATOMIC_RELAXED);
+    constexpr unsigned count = sizeof(commands) / sizeof(commands[0]);
+    if (!pending) {
+        pending = (1u << count) - 1;
+        appliedPower = -1;
+        __atomic_store_n(&padTouchModeAcks, 0u, __ATOMIC_RELAXED);
+    }
     uint8_t status = 0;
     for (unsigned i = 0; i < 100; ++i) {
         if (nvt_read(&chip, 0x125860, &status, 1)) return false;
@@ -341,17 +345,18 @@ static bool padTouchNormalModes(nvt_chip &chip, int &appliedPower)
         IOSleep(10);
     }
     if (!(status >= 0xa3 && status <= 0xaf)) return false;
-    uint32_t acks = 0, sent = 0;
-    for (const auto &cmd : commands) {
-        if (!cmd.length) continue;
-        ++sent;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &cmd = commands[i];
+        if (!(pending & (1u << i))) continue;
+        if (!cmd.length) { pending &= ~(1u << i); continue; }
         // 单条命令未确认时仍继续配置其余模式。
         if (padTouchCommand(chip, cmd.bytes, cmd.length)) {
             if (cmd.bytes[0] == 0x53 || cmd.bytes[0] == 0x51) appliedPower = online;
-            __atomic_store_n(&padTouchModeAcks, ++acks, __ATOMIC_RELAXED);
+            pending &= ~(1u << i);
+            __atomic_add_fetch(&padTouchModeAcks, 1u, __ATOMIC_RELAXED);
         }
     }
-    return sent != 0u && acks == sent;
+    return true;
 }
 
 static void padRunTouchWire(const TouchTransport &s)
@@ -395,8 +400,9 @@ static void padRunTouchWire(const TouchTransport &s)
         return;
     }
     wire.fastEvents = true;
-    int appliedPower;
-    padTouchNormalModes(chip, appliedPower);
+    int appliedPower = -1;
+    uint32_t pendingModes = 0;
+    padTouchNormalModes(chip, appliedPower, pendingModes);
     __atomic_store_n(&padTouchBusState, 3u, __ATOMIC_RELEASE);
     opd2404_hid_start(false);
     if (nvt_set_page(&chip, 0x125800)) { padTouchReleasePins(wire); return; }
@@ -431,6 +437,8 @@ static void padRunTouchWire(const TouchTransport &s)
             consecutiveWdt = 0;
             opd2404_digitizer_reset();
             resumePending = !asleep;
+            ready = false;
+            pendingModes = 0;
             resumeRound = 0;
             nextResume = nextReload = 0;
             if (routed && !forwarding) { padTouchForward(wire, true); forwarding = true; }
@@ -447,33 +455,41 @@ static void padRunTouchWire(const TouchTransport &s)
                 memset(scratch, 0, sizeof(scratch));
             }
         }
-        if (resumePending && !asleep && mach_absolute_time() >= nextResume) {
+        if ((resumePending || pendingModes || !eventPage) && !asleep && mach_absolute_time() >= nextResume) {
             padTouchResumeLoading = true;
-            uint8_t wstate = 0;
-            const bool running = !nvt_read(&chip, 0x125860, &wstate, 1) && wstate >= 0xa3 && wstate <= 0xaf;
-            __atomic_store_n(&padTouchWakeStatus, wstate, __ATOMIC_RELAXED);
-            // 手势模式也可能保留就绪码，不能仅凭该值跳过下载。
-            const bool light = running && !gestureMode && padTouchNormalModes(chip, appliedPower);
-            bool restored = light;
-            if (!light && !opd2404_gop_asleep()) {
-                if (forwarding) { padTouchForward(wire, false); forwarding = false; }
-                wire.fastEvents = false;
-                restored = padTouchLoadFirmware(chip, info) && padTouchNormalModes(chip, appliedPower);
-                wire.fastEvents = true;
+            const bool init = !ready;
+            bool light = false;
+            if (init) {
+                uint8_t wstate = 0;
+                const bool running = !nvt_read(&chip, 0x125860, &wstate, 1) && wstate >= 0xa3 && wstate <= 0xaf;
+                __atomic_store_n(&padTouchWakeStatus, wstate, __ATOMIC_RELAXED);
+                // 手势模式也可能保留就绪码，不能仅凭该值跳过下载。
+                light = running && !gestureMode;
+                ready = light;
+                if (!light && !opd2404_gop_asleep()) {
+                    if (forwarding) { padTouchForward(wire, false); forwarding = false; }
+                    wire.fastEvents = false;
+                    ready = padTouchLoadFirmware(chip, info);
+                    wire.fastEvents = true;
+                }
+                if (ready) { gestureMode = false; pendingModes = 0; }
             }
+            if (ready && (init || pendingModes) && !padTouchNormalModes(chip, appliedPower, pendingModes))
+                ready = false;
             eventPage = !opd2404_gop_asleep() && !nvt_set_page(&chip, 0x125800);
             memset(scratch, 0, sizeof(scratch));
             padTouchResumeLoading = false;
             if (routed && !forwarding) { padTouchForward(wire, true); forwarding = true; }
             if (opd2404_gop_asleep()) continue;
-            if (restored && eventPage) {
+            if (resumePending && ready && eventPage) {
                 if (light) __atomic_add_fetch(&padTouchLightResumes, 1u, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&padTouchResumes, 1u, __ATOMIC_RELAXED);
                 __atomic_store_n(&padTouchBusState, 3u, __ATOMIC_RELEASE);
                 __atomic_store_n(&padTouchRecoveryDeferred, 0u, __ATOMIC_RELAXED);
                 resumePending = gestureMode = false;
                 consecutiveWdt = 0;
-            } else {
+            }
+            if (!ready || !eventPage || pendingModes) {
                 // 只设置一次期限，退避期间继续按中断读包，独立于看门狗计数。
                 if (resumeRound < 4) ++resumeRound;
                 __atomic_add_fetch(&padTouchResumeErrors, 1u, __ATOMIC_RELAXED);
@@ -485,12 +501,14 @@ static void padRunTouchWire(const TouchTransport &s)
             continue;
         }
         const int online = __atomic_load_n(&padTouchCharger, __ATOMIC_ACQUIRE);
-        if (!asleep && !resumePending && !consecutiveWdt && online >= 0 && online != appliedPower && mach_absolute_time() >= nextPowerAttempt) {
+        if (!asleep && !resumePending && !consecutiveWdt && !(pendingModes & 2u) &&
+            online >= 0 && online != appliedPower && mach_absolute_time() >= nextPowerAttempt) {
             const uint8_t cmd = online ? 0x53 : 0x51;
             if (padTouchCommand(chip, &cmd, 1)) appliedPower = online;
             clock_interval_to_deadline(1, kSecondScale, &nextPowerAttempt);
-            if (nvt_set_page(&chip, 0x125800)) break;
+            eventPage = !nvt_set_page(&chip, 0x125800);
             memset(scratch, 0, sizeof(scratch));
+            if (!eventPage) continue;
         }
         // GPIO162 is the stock active-low touch interrupt; read only real reports.
         const bool high = (readRegister(wire.panel, 4096 + 4) & 1) != 0;
@@ -562,8 +580,10 @@ static void padRunTouchWire(const TouchTransport &s)
                     continue;
                 }
                 wire.fastEvents = true;
-                padTouchNormalModes(chip, appliedPower);
-                if (nvt_set_page(&chip, 0x125800)) {
+                pendingModes = 0;
+                ready = padTouchNormalModes(chip, appliedPower, pendingModes);
+                eventPage = !nvt_set_page(&chip, 0x125800);
+                if (!eventPage) {
                     consecutiveWdt = 0;
                     IOSleep(250);
                     continue;
