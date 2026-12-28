@@ -422,7 +422,7 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual([cache[i:i+20].hex() for i in range(offset+24, len(cache), 24)], sorted(expected))
             addon = (root / "addon.bin").read_bytes()
             magic, count, _, length = struct.unpack_from("<8sIIQ", addon)
-            self.assertEqual((magic, count, length), (b"NGPUADD2", len(files), len(addon)))
+            self.assertEqual((magic, count, length), (b"NGPUADD2", len(files) + 1, len(addon)))
             at = 24
             actual = {}
             for _ in range(count):
@@ -434,7 +434,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertEqual(len(raw), size)
                 actual[name] = mode, raw
                 at += compressed + (-compressed % 8)
-            self.assertEqual(actual, files)
+            self.assertEqual(actual, {**files, stage.COREOS_MARKER: (0o644, b"1\n")})
             agent["ProgramArguments"] = ["/Applications/PadCompanion.app/Contents/MacOS/PadCompanion"]
             stale = plistlib.dumps(agent)
             (app / companion.PLIST).write_bytes(stale)

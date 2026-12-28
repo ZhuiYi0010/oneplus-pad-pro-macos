@@ -251,9 +251,9 @@ class TabletTests(unittest.TestCase):
         self.assertEqual(count, 4)
         self.assertEqual(cache[offset+24:offset+44].hex(), digest)
         addon = (self.root / "addon.bin").read_bytes()
-        self.assertEqual(struct.unpack_from("<8sIIQ", addon), (b"NGPUADD2", 2, 0, len(addon)))
+        self.assertEqual(struct.unpack_from("<8sIIQ", addon), (b"NGPUADD2", 3, 0, len(addon)))
         at, actual = 24, {}
-        for _ in range(2):
+        for _ in range(3):
             n, mode, size, length = struct.unpack_from("<IIQQ", addon, at)
             at += 24
             name = addon[at:at+n-1].decode()
@@ -262,7 +262,7 @@ class TabletTests(unittest.TestCase):
             self.assertEqual(len(body), size)
             actual[name] = mode, body
             at += length + (-length % 8)
-        self.assertEqual(actual, files)
+        self.assertEqual(actual, {**files, "coreos/.opd2404-os-name": (0o644, b"1\n")})
         (package / osk.BINARY).write_bytes(b"tampered")
         with self.assertRaises(ValueError):
             stage_osk_into_addon({}, [], package, required=True)

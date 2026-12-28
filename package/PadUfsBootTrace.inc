@@ -1868,6 +1868,24 @@ extern "C" void native_ufs_dpu_step(unsigned step, unsigned hz, unsigned frame, 
     (void)hostWrite4k(0,padTraceFirst+kPadDpuSector,1,&sample,true);
 }
 
+// Record the touch DMA engine bring-up step into the same diagnostic trace sector when tracing is active.
+extern "C" void opd2404_touch_step(unsigned step, unsigned value)
+{
+    const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
+    if (!token || !padTraceFirst || !gHost.ready || gHostPanic || gSlotCount < 2) return;
+    static PadBootTraceSample sample;
+    memset(&sample, 0, sizeof(sample));
+    memcpy(sample.magic, "PADBTDPU", 8);
+    sample.token = token;
+    sample.sequence = kPadDpuSector;
+    sample.displayStage = step;
+    sample.ufsStep = native_ufs_root_step;
+    snprintf(sample.text, sizeof(sample.text), "touch-step=%u value=%#x uptime_ms=%llu\n", step, value,
+             PadGunyahWatchdog::frequency() ? PadGunyahWatchdog::counter() * 1000 / PadGunyahWatchdog::frequency() : 0ULL);
+    sample.textBytes = uint32_t(strlen(sample.text));
+    (void)hostWrite4k(0, padTraceFirst + kPadDpuSector, 1, &sample, true);
+}
+
 static bool padSampleBootTrace(PadBootTraceSample *sample, uint32_t sequence, uint64_t elapsedMs = 0)
 {
     sample->sequence = sequence;

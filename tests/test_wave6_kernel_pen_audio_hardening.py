@@ -33,6 +33,9 @@ class Wave6KernelPenAudioHardeningTests(unittest.TestCase):
 
 PadTouchRotationState touchRot{}, panelPenRot{};
 extern "C" int opd2404_touch_get_rotation() __attribute__((weak));
+bool gKernelRotate = false;
+static bool kernelTouchRotateEnabled() { return gKernelRotate; }
+static bool padPanelPenKernelRotateEnabled() { return gKernelRotate; }
 unsigned native_touch_seq, native_touch_count, malformedFrames, stationaryFrames, accepted;
 int native_touch_ids[10], native_touch_xs[10], native_touch_ys[10], native_touch_ws[10];
 int pointerId, pointerX, pointerY;
@@ -52,6 +55,8 @@ struct IOService {
     static IOService *getPMRootDomain() { return nullptr; }
     void requestUserActive(void *, const char *) {}
 };
+IOService gPointerObj;
+IOService *pointerSource = &gPointerObj;
 void trackPointer(unsigned n, const int *, const int *xs, const int *ys, uint64_t) {
     if (n) { pointerX = xs[0]; pointerY = ys[0]; }
 }
@@ -61,7 +66,7 @@ struct Pen {
     void leaveRange() {}
 } device, *panelPen = &device;
 """ + "\n".join(functions) + r"""
-static void send(int x, int y, int expectedX, int expectedY, int tx, int ty) {
+static void send(int x, int y, int expectedX, int expectedY, int expectedPtrX, int expectedPtrY, int tx, int ty) {
     // 编码为 NT36532 原生竖向坐标，笔压为 1，横屏倾角为 (15, -20)。
     const int rawX = 21199 - y, rawY = x;
     uint8_t packet[60] = {9, uint8_t(rawX >> 8), uint8_t(rawX),
@@ -69,7 +74,7 @@ static void send(int x, int y, int expectedX, int expectedY, int tx, int ty) {
     opd2404_digitizer_frame(packet);
     assert(native_touch_count == 1 && native_touch_ids[0] == 1);
     assert(native_touch_xs[0] == expectedX && native_touch_ys[0] == expectedY);
-    assert(pointerX == expectedX && pointerY == expectedY);
+    assert(pointerX == expectedPtrX && pointerY == expectedPtrY);
     packet[0] = 1;
     packet[5] = 0; packet[6] = 1; packet[7] = 20; packet[8] = 15;
     for (int i = 0; i < 13; ++i) packet[13] -= packet[i];
@@ -91,25 +96,37 @@ int main() {
     // 非方形 HID 范围，按长短边分别取整。四个角可区分 90 和 270 的方向。
     constexpr int w = 29999, h = 21199, x = 12345, y = 6789;
     constexpr int sx = (y * w + h / 2) / h, sy = (x * h + w / 2) / w;
-    send(x, y, x, y, 15, -20);
+
+    // 1) 默认模式：直连触控与手写笔直通 0° 面板物理坐标供 SkyLight 原生旋转，诊断指针 PadTouchPointer 保留内核逆旋。
+    gKernelRotate = false;
+    send(x, y, x, y, x, y, 15, -20);
     assert(opd2404_touch_set_rotation(90) == 0 && opd2404_touch_get_rotation() == 90);
-    send(w, 0, w, 0, 15, -20); // 进行中的拖拽和笔划保持原角度
     lift();
-    send(w, 0, 0, 0, -20, -15); // USB-C 边为桌面顶部
-    send(w, h, w, 0, -20, -15);
-    send(0, 0, 0, h, -20, -15);
-    send(0, h, w, h, -20, -15);
-    send(x, y, sx, h - sy, -20, -15);
-    lift();
-    assert(opd2404_touch_set_rotation(180) == 0);
-    send(x, y, w - x, h - y, -15, 20);
-    lift();
-    assert(opd2404_touch_set_rotation(270) == 0);
-    send(0, h, 0, 0, 20, 15);
-    send(x, y, w - sx, sy, 20, 15);
+    send(x, y, x, y, sx, h - sy, 15, -20);
     lift();
     assert(opd2404_touch_set_rotation(0) == 0);
-    send(x, y, x, y, 15, -20);
+
+    // 2) 显式兜底开关模式（opd2404-kernel-touch-rotate=1）：触控/手写笔/指针统一按显示角度逆旋。
+    gKernelRotate = true;
+    send(x, y, x, y, x, y, 15, -20);
+    assert(opd2404_touch_set_rotation(90) == 0 && opd2404_touch_get_rotation() == 90);
+    send(w, 0, w, 0, w, 0, 15, -20); // 进行中的拖拽和笔划保持原角度
+    lift();
+    send(w, 0, 0, 0, 0, 0, -20, -15); // USB-C 边为桌面顶部
+    send(w, h, w, 0, w, 0, -20, -15);
+    send(0, 0, 0, h, 0, h, -20, -15);
+    send(0, h, w, h, w, h, -20, -15);
+    send(x, y, sx, h - sy, sx, h - sy, -20, -15);
+    lift();
+    assert(opd2404_touch_set_rotation(180) == 0);
+    send(x, y, w - x, h - y, w - x, h - y, -15, 20);
+    lift();
+    assert(opd2404_touch_set_rotation(270) == 0);
+    send(0, h, 0, 0, 0, 0, 20, 15);
+    send(x, y, w - sx, sy, w - sx, sy, 20, 15);
+    lift();
+    assert(opd2404_touch_set_rotation(0) == 0);
+    send(x, y, x, y, x, y, 15, -20);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:

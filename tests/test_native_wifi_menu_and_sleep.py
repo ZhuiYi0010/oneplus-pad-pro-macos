@@ -618,7 +618,7 @@ BSS 11:22:33:44:55:77(on wlan0)
 
             addon = (root / "addon.bin").read_bytes()
             magic, entry_count, _, total_len = struct.unpack_from("<8sIIQ", addon)
-            self.assertEqual((magic, entry_count, total_len), (b"NGPUADD2", 4, len(addon)))
+            self.assertEqual((magic, entry_count, total_len), (b"NGPUADD2", 5, len(addon)))
 
             (pkg / wifi_svc.BINARY).write_bytes(b"corrupted")
             with self.assertRaises(ValueError):
