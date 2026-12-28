@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build the board's source-storage composition through the existing recipe."""
 import os
 from pathlib import Path
@@ -782,7 +783,8 @@ if direct_ufs:
             touch_sources.extend(kit / filename for filename in
                                  ("ArmSmmu4K.c", "ArmSmmu4KContext.c", "ArmSmmu4KMmio.c", "ArmSmmu4KProgram.c"))
     if wifi_stack:
-        touch_sources.extend([device / "package/PadWifiRuntime.cpp", wifi_inputs / "WifiFirmware.c",
+        touch_sources.extend([device / "package/PadWifiRuntime.cpp", device / "package/PadWifiAwdl.cpp",
+                              wifi_inputs / "WifiFirmware.c",
                               wifi_inputs / "WifiNet.cpp"])
         archive = "    archive = out / 'libShengSourceStorage.a'"
         if source.count(archive) != 1:

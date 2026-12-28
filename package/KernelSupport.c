@@ -18,7 +18,8 @@
 extern char PE_builtin_boot_args[];
 char PE_builtin_boot_args[] =
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 "
-    "validation_disables=0x31c40 timebase-user=1";
+    "validation_disables=0x31c40 timebase-user=1"
+    " awdl=1";
 #if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/kalloc.h>
@@ -133,6 +134,7 @@ extern unsigned opd2404_wifi_power_report(char *, size_t) __attribute__((weak_im
 extern unsigned opd2404_wifi_sysctl_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_wifi_get_power_explicit(void) __attribute__((weak_import));
 extern int opd2404_wifi_set_power_explicit(int) __attribute__((weak_import));
+extern int opd2404_wifi_get_ps(void) __attribute__((weak_import));
 extern int opd2404_wifi_get_ready(void) __attribute__((weak_import));
 extern int opd2404_wifi_get_airportd_pid(void) __attribute__((weak_import));
 extern uint32_t opd2404_wifi_get_airportd_reqs(void) __attribute__((weak_import));
@@ -265,6 +267,15 @@ pad_wifi_power_explicit SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_power_explicit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_wifi_power_explicit, "I", "OPD2404 Wi-Fi desktop menu power-off handoff gate (0=boot-on guard, 1=explicit)");
+
+static int
+pad_wifi_ps SYSCTL_HANDLER_ARGS
+{
+    int value = opd2404_wifi_get_ps ? opd2404_wifi_get_ps() : 0;
+    return SYSCTL_OUT(req, &value, sizeof(value));
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_wifi_ps, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_ps, "I", "WCN7850 mac80211 power save (0 awake, 1 PS, 2 AWDL awake)");
 
 static int
 pad_wifi_ready SYSCTL_HANDLER_ARGS

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build sheng's locked portable wireless module with caihong's Linux compiler."""
 import os
 from pathlib import Path
@@ -19,6 +20,20 @@ def rev(repo, spec):
     return subprocess.check_output(["git", "-C", repo, "rev-parse", spec], text=True).strip()
 if rev(module, "HEAD") != rev(sheng, "HEAD:drivers/Ath12kWifi"):
     raise SystemExit("Ath12kWifi does not match the sheng revision")
+def replace_once(source, anchor, replacement):
+    if source.count(anchor) != 1:
+        raise SystemExit(f"Review Ath12kWifi source anchor {anchor[:80]!r}")
+    return source.replace(anchor, replacement, 1)
+
+
+# Run the locked recipe's own input verification and staging before reading
+# generated files. Do not build from copies left by a previous invocation.
+source = recipe.read_text()
+for step in ("fetch-sources", "prepare"):
+    prepare = f"subprocess.run(['bash', str(module / 'tools/{step}.sh')], check=True, stdout=subprocess.DEVNULL)"
+    source = replace_once(source, prepare, "")
+    subprocess.run(["bash", str(module / f"tools/{step}.sh")], check=True, stdout=subprocess.DEVNULL)
+
 runtime_path = Path("shim/src/lx_rt.c")
 runtime_source = (module / runtime_path).read_text()
 poll_limit = "return g_irq_polling && maximum > 1 ? 1 : maximum;"
@@ -105,7 +120,20 @@ new_reg_block = """\tif (supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {
 if reg_source.count(old_reg_block) != 1:
     raise SystemExit("Review ath12k reg.c 5 GHz freq_range block")
 board_reg = output / "opd2404" / reg_path.name
-board_reg.write_text(reg_source.replace(old_reg_block, new_reg_block))
+# A driver hint alone is ignored on a SELF_MANAGED wiphy. A SET 51
+# request is delivered by the worker as a user hint to ath12k_reg_notifier.
+# Only a successful WMI_REG_CHAN_LIST_CC_EXT event updates the live regd.
+reg_source = reg_source.replace(old_reg_block, new_reg_block)
+reg_source = replace_once(reg_source, "\tif (!IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS)) {",
+                          "\tif (!ar->ab->hw_params->current_cc_support &&\n"
+                          "\t    !IS_ENABLED(CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS)) {")
+reg_source = replace_once(reg_source, "\t\t\tchannel = &bands[band]->channels[i];",
+                          """\t\t\tchannel = &bands[band]->channels[i];
+            /* Preserve disabled channels and any stricter firmware limits. */
+            if ((channel->center_freq >= 5260 && channel->center_freq <= 5320) ||
+                (channel->center_freq >= 5500 && channel->center_freq <= 5720))
+                channel->flags |= IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR;""")
+board_reg.write_text(reg_source)
 
 mac_path = Path("out/ath12k-src/mac.c")
 mac_source = (module / mac_path).read_text()
@@ -126,9 +154,27 @@ old_mac_5g_dup = """\t\t\tif (ab->hw_params->single_pdev_only) {
 if mac_source.count(old_mac_5g_head) != 1 or mac_source.count(old_mac_5g_dup) != 1:
     raise SystemExit("Review ath12k mac.c 5 GHz reg_cap selection")
 board_mac = output / "opd2404" / mac_path.name
-board_mac.write_text(
-    mac_source.replace(old_mac_5g_head, new_mac_5g_head, 1).replace(old_mac_5g_dup, "", 1)
-)
+mac_source = mac_source.replace(old_mac_5g_head, new_mac_5g_head, 1).replace(old_mac_5g_dup, "", 1)
+# The WCN7850 firmware implements IEEE80211_HW_SUPPORTS_PS and the
+# dynamic inactivity timer. mac80211 also needs the policy on its netdev.
+mac_source = replace_once(mac_source, "\tieee80211_hw_set(hw, SUPPORTS_PS);",
+                          """\tieee80211_hw_set(hw, SUPPORTS_PS);
+    wiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
+    hw->conf.dynamic_ps_timeout = 200;""")
+mac_source = replace_once(mac_source, "\tenable_ps = arvif->ahvif->ps;",
+                          """\textern int opd2404_awdl_awake;
+    enable_ps = arvif->ahvif->ps && !READ_ONCE(opd2404_awdl_awake);""")
+mac_source = replace_once(mac_source, "\t\ttimeout = conf->dynamic_ps_timeout;",
+                          "\t\tconf->dynamic_ps_timeout = 200;\n\t\ttimeout = conf->dynamic_ps_timeout;")
+ps_send = "\tret = ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, psmode);"
+mac_source = replace_once(mac_source, ps_send, ps_send + """
+    extern int opd2404_ps_programmed;
+    if (!ret) WRITE_ONCE(opd2404_ps_programmed, enable_ps);""")
+# Restrict the survey to 1..13, 36..64, 100..144, 149..165. The original
+# flags are also propagated when cfg80211 recomputes regulatory permissions.
+for channel in (*range(52, 65, 4), *range(100, 145, 4)):
+    entry = f"CHAN5G({channel}, {5000 + channel * 5}, 0)"
+    mac_source = replace_once(mac_source, entry, entry[:-2] + "IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR)")
 
 # OPD2404 / WCN7850 peer_id == 0 datapath fix:
 # WCN7850 firmware legitimately assigns peer_id 0 via HTT_T2H_MSG_TYPE_PEER_MAP2
@@ -167,7 +213,444 @@ new_dp_rx_find = """\tif (rxcb->peer_id < ATH12K_DP_PEER_ID_INVALID)
 if dp_rx_source.count(old_dp_rx_find) != 1:
     raise SystemExit("Review ath12k dp_rx.c peer_id == 0 lookup check")
 board_dp_rx = output / "opd2404" / dp_rx_path.name
+# Keep AWDL-only traffic on the existing bounded WMI skb/IDR path.
+# No new PCIe mappings, MHI callbacks or firmware payloads are needed.
+board_awdl = output / "opd2404/ath12k_awdl.c"
+board_awdl.write_text(r"""/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Included by the generated mac.c for access to its vdev completion and
+ * mgmt TX helpers. Only the nw_wifi_step owner can touch these objects. */
+#include "PadWifiAwdlBridge.h"
+#define PAD_AWDL_VDEV 1u
+extern struct ieee80211_hw *opd2404_ath12k_hw(void);
+extern int opd2404_wifi_set_ps_policy(int awake);
+extern int opd2404_awdl_awake;
+extern void opd2404_awdl_request_tsf(struct ath12k *ar);
+
+static const u8 pad_awdl_bssid[] = { 0, 0x25, 0, 0xff, 0x94, 0x73 };
+static struct {
+    struct ath12k *ar;
+    struct ieee80211_vif *vif;
+    struct ath12k_link_vif *link;
+    bool started, up;
+    u32 freq;
+    u8 peers[OPD_AWDL_MAX_PEERS + 1][ETH_ALEN]; /* slot 0 is the AP itself */
+    unsigned count;
+} awdl;
+
+static struct ath12k *pad_awdl_radio(struct ieee80211_hw *hw)
+{
+    struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
+    struct ath12k *ar;
+    int i;
+    for_each_ar(ah, ar, i) {
+        if (ar->pdev->cap.supported_bands & WMI_HOST_WLAN_5GHZ_CAP)
+            return ar;
+    }
+    return NULL;
+}
+
+static bool pad_awdl_allowed(struct ath12k *ar, struct ieee80211_channel *ch)
+{
+    if (!ch || (ch->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR |
+                             IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_20MHZ)))
+        return false;
+    if (ch->band == NL80211_BAND_2GHZ)
+        return (ar->pdev->cap.supported_bands & WMI_HOST_WLAN_2GHZ_CAP) != 0;
+    return ch->band == NL80211_BAND_5GHZ && ch->center_freq <= 5825;
+}
+
+static void pad_awdl_drop_peer(struct ath12k *ar, u8 *mac)
+{
+    ath12k_dp_peer_cleanup(ar, PAD_AWDL_VDEV, mac);
+    ath12k_peer_delete(ar, PAD_AWDL_VDEV, mac);
+    ath12k_dp_peer_delete(&ar->ah->dp_hw, mac, NULL);
+}
+
+static int pad_awdl_add_peer(struct ath12k *ar, const u8 *mac, bool self)
+{
+    struct ath12k_dp_peer_create_params dp = { .ucast_ra_only = self };
+    struct ath12k_wmi_peer_create_arg create = {
+        .vdev_id = PAD_AWDL_VDEV, .peer_addr = mac,
+        .peer_type = self ? WMI_PEER_TYPE_BSS : WMI_PEER_TYPE_DEFAULT,
+    };
+    u8 *slot;
+    int err;
+    for (unsigned i = 0; i < awdl.count; ++i)
+        if (ether_addr_equal(awdl.peers[i], mac)) return 0;
+    if (awdl.count == ARRAY_SIZE(awdl.peers)) return -ENOSPC;
+    slot = awdl.peers[awdl.count];
+    ether_addr_copy(slot, mac);
+    /* Never adopt an en0 peer or tear it down on a duplicate address. */
+    err = ath12k_dp_peer_create(&ar->ah->dp_hw, slot, &dp);
+    if (err) return err;
+    err = ath12k_peer_create(ar, awdl.link, NULL, &create);
+    if (err) goto remove_dp;
+    err = ath12k_dp_peer_setup(ar, PAD_AWDL_VDEV, slot);
+    if (err) goto remove_peer;
+    if (!self) {
+        struct ath12k_wmi_peer_assoc_arg *assoc = kzalloc(sizeof(*assoc), GFP_KERNEL);
+        if (!assoc) { err = -ENOMEM; goto cleanup; }
+        ether_addr_copy(assoc->peer_mac, mac);
+        assoc->vdev_id = PAD_AWDL_VDEV;
+        assoc->peer_new_assoc = 1;
+        assoc->peer_associd = awdl.count;
+        assoc->auth_flag = assoc->is_wme_set = assoc->qos_flag = true;
+        assoc->peer_listen_intval = 1;
+        assoc->peer_nss = 1;
+        assoc->ht_flag = true;
+        assoc->peer_ht_caps = IEEE80211_HT_CAP_SGI_20;
+        assoc->peer_max_mpdu = 65535;
+        assoc->peer_rate_caps = WMI_HOST_RC_HT_FLAG | WMI_HOST_RC_SGI_FLAG;
+        assoc->peer_phymode = awdl.freq >= 5000 ? MODE_11NA_HT20 : MODE_11NG_HT20;
+        assoc->peer_ht_rates.num_rates = 8;
+        for (int i = 0; i < 8; ++i) assoc->peer_ht_rates.rates[i] = i;
+        struct ieee80211_supported_band *sb = ath12k_ar_to_hw(ar)->wiphy->bands[
+            awdl.freq >= 5000 ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ];
+        int nr = min_t(int, sb->n_bitrates, ARRAY_SIZE(assoc->peer_legacy_rates.rates));
+        assoc->peer_legacy_rates.num_rates = nr;
+        for (int i = 0; i < nr; ++i)
+            assoc->peer_legacy_rates.rates[i] = ath12k_mac_bitrate_to_rate(sb->bitrates[i].bitrate);
+        reinit_completion(&ar->peer_assoc_done);
+        err = ath12k_wmi_send_peer_assoc_cmd(ar, assoc);
+        kfree(assoc);
+        if (!err && !wait_for_completion_timeout(&ar->peer_assoc_done, HZ)) err = -ETIMEDOUT;
+        if (!err) err = ath12k_wmi_set_peer_param(ar, mac, PAD_AWDL_VDEV, WMI_PEER_AUTHORIZE, 1);
+        if (err) goto cleanup;
+    }
+    ++awdl.count;
+    return 0;
+cleanup:
+    ath12k_dp_peer_cleanup(ar, PAD_AWDL_VDEV, slot);
+remove_peer:
+    ath12k_peer_delete(ar, PAD_AWDL_VDEV, slot);
+remove_dp:
+    ath12k_dp_peer_delete(&ar->ah->dp_hw, slot, NULL);
+    return err;
+}
+
+int opd2404_ath12k_awdl_peer(const u8 mac[6], int present)
+{
+    struct ath12k *ar = awdl.ar;
+    int err = 0;
+    if (!awdl.up || !ar || !is_valid_ether_addr(mac)) return -EINVAL;
+    wiphy_lock(ath12k_ar_to_hw(ar)->wiphy);
+    if (present) {
+        err = pad_awdl_add_peer(ar, mac, false);
+    } else {
+        for (unsigned i = 1; i < awdl.count; i++) {
+            if (!ether_addr_equal(mac, awdl.peers[i])) continue;
+            pad_awdl_drop_peer(ar, awdl.peers[i]);
+            --awdl.count;
+            if (i < awdl.count) ether_addr_copy(awdl.peers[i], awdl.peers[awdl.count]);
+            break;
+        }
+    }
+    wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
+    return err;
+}
+
+static void pad_awdl_stop_locked(struct ath12k *ar)
+{
+    if (awdl.up) ath12k_wmi_vdev_down(ar, PAD_AWDL_VDEV);
+    awdl.up = false;
+    if (awdl.started) {
+        reinit_completion(&ar->vdev_setup_done);
+        if (!ath12k_wmi_vdev_stop(ar, PAD_AWDL_VDEV))
+            ath12k_mac_vdev_setup_sync(ar);
+    }
+    awdl.started = false;
+}
+
+static void pad_awdl_delete_locked(struct ath12k *ar)
+{
+    struct ath12k_base *ab = ar->ab;
+    pad_awdl_stop_locked(ar);
+    while (awdl.count) pad_awdl_drop_peer(ar, awdl.peers[--awdl.count]);
+    reinit_completion(&ar->vdev_delete_done);
+    bool deleted = !ath12k_wmi_vdev_delete(ar, PAD_AWDL_VDEV) &&
+        wait_for_completion_timeout(&ar->vdev_delete_done, ATH12K_VDEV_DELETE_TIMEOUT_HZ);
+    idr_for_each(&ar->txmgmt_idr, ath12k_mac_vif_txmgmt_idr_remove, awdl.vif);
+    ar->allocated_vdev_map &= ~BIT_ULL(PAD_AWDL_VDEV);
+    /* Quarantine a vdev that firmware has not released until radio reset. */
+    if (deleted) {
+        ab->free_vdev_map |= BIT_ULL(PAD_AWDL_VDEV);
+        ab->free_vdev_stats_id_map &= ~BIT_ULL(awdl.link->vdev_stats_id);
+        ar->num_created_vdevs--;
+    }
+    kfree(awdl.vif);
+    memset(&awdl, 0, sizeof(awdl));
+}
+
+void opd2404_ath12k_awdl_stop(void)
+{
+    if (awdl.ar) {
+        struct wiphy *wiphy = ath12k_ar_to_hw(awdl.ar)->wiphy;
+        wiphy_lock(wiphy);
+        pad_awdl_delete_locked(awdl.ar);
+        wiphy_unlock(wiphy);
+    }
+    if (READ_ONCE(opd2404_awdl_awake)) opd2404_wifi_set_ps_policy(0);
+}
+
+/* PCI fault: firmware is gone. Let the normal PCI remove drain peers and
+ * pending skbs first. Never issue commands or dereference the retired ar. */
+void opd2404_awdl_after_remove(void)
+{
+    kfree(awdl.vif);
+    memset(&awdl, 0, sizeof(awdl));
+}
+
+static int pad_awdl_create_locked(struct ath12k *ar, const u8 *mac)
+{
+    struct ath12k_base *ab = ar->ab;
+    struct ath12k_wmi_vdev_create_arg create = {};
+    struct ath12k_vif *av;
+    struct ath12k_link_vif *link;
+    struct ath12k_dp_link_vif *dp;
+    int err;
+    if (!(ab->free_vdev_map & BIT_ULL(PAD_AWDL_VDEV)) ||
+        ar->num_created_vdevs >= TARGET_NUM_VDEVS(ab)) return -EBUSY;
+    struct ieee80211_vif *vif = kzalloc(sizeof(*vif) + sizeof(*av), GFP_KERNEL);
+    if (!vif) return -ENOMEM;
+    vif->type = NL80211_IFTYPE_AP;
+    ether_addr_copy(vif->addr, mac);
+    av = ath12k_vif_to_ahvif(vif);
+    av->vif = vif;
+    av->ah = ar->ah;
+    av->vdev_type = WMI_VDEV_TYPE_AP;
+    av->vdev_subtype = WMI_VDEV_SUBTYPE_NONE;
+    av->links_map = BIT(0);
+    link = &av->deflink;
+    link->ar = ar;
+    link->ahvif = av;
+    link->vdev_id = PAD_AWDL_VDEV;
+    spin_lock_init(&link->link_stats_lock);
+    rcu_assign_pointer(av->link[0], link);
+    ether_addr_copy(link->bssid, mac);
+    create.if_id = PAD_AWDL_VDEV;
+    create.type = WMI_VDEV_TYPE_AP;
+    create.subtype = WMI_VDEV_SUBTYPE_NONE;
+    create.pdev_id = ar->pdev->pdev_id;
+    create.mbssid_flags = WMI_VDEV_MBSSID_FLAGS_NON_MBSSID_AP;
+    create.if_stats_id = ath12k_mac_get_vdev_stats_id(link);
+    if (create.if_stats_id == ATH12K_INVAL_VDEV_STATS_ID) { kfree(vif); return -ENOSPC; }
+    for (int band = NL80211_BAND_2GHZ; band <= NL80211_BAND_5GHZ; ++band) {
+        create.chains[band].tx = ar->num_tx_chains;
+        create.chains[band].rx = ar->num_rx_chains;
+    }
+    err = ath12k_wmi_vdev_create(ar, vif->addr, &create);
+    if (err) {
+        ab->free_vdev_stats_id_map &= ~BIT_ULL(create.if_stats_id);
+        kfree(vif);
+        return err;
+    }
+    ar->num_created_vdevs++;
+    ab->free_vdev_map &= ~BIT_ULL(PAD_AWDL_VDEV);
+    ar->allocated_vdev_map |= BIT_ULL(PAD_AWDL_VDEV);
+    awdl.vif = vif;
+    awdl.link = link;
+    awdl.ar = ar;
+    link->is_created = true;
+    dp = ath12k_dp_vif_to_dp_link_vif(&av->dp_vif, 0);
+    dp->vdev_id = PAD_AWDL_VDEV;
+    dp->lmac_id = ar->lmac_id;
+    dp->pdev_idx = ar->pdev_idx;
+    err = ath12k_wmi_vdev_set_param_cmd(ar, PAD_AWDL_VDEV, WMI_VDEV_PARAM_TX_ENCAP_TYPE, ATH12K_HW_TXRX_RAW);
+    if (!err) err = ath12k_wmi_vdev_set_param_cmd(ar, PAD_AWDL_VDEV, WMI_VDEV_PARAM_RX_DECAP_TYPE, ATH12K_HW_TXRX_RAW);
+    if (!err) err = pad_awdl_add_peer(ar, mac, true);
+    return err;
+}
+
+int opd2404_ath12k_awdl_start(const u8 mac[6], u32 freq)
+{
+    struct ieee80211_hw *hw = opd2404_ath12k_hw();
+    struct ath12k *ar = hw ? pad_awdl_radio(hw) : NULL;
+    struct wmi_vdev_start_req_arg start = {};
+    struct ath12k_wmi_vdev_up_params up = {};
+    int err;
+    if (!ar || !is_valid_ether_addr(mac) || ar->ah->state != ATH12K_HW_STATE_ON) return -ENETDOWN;
+    struct ieee80211_channel *ch = ieee80211_get_channel(hw->wiphy, freq);
+    if (!pad_awdl_allowed(ar, ch)) return -EINVAL;
+    err = opd2404_wifi_set_ps_policy(1);
+    if (err) goto restore;
+    wiphy_lock(hw->wiphy);
+    if (awdl.ar && !ether_addr_equal(mac, awdl.vif->addr)) pad_awdl_delete_locked(ar);
+    if (!awdl.ar) {
+        err = pad_awdl_create_locked(ar, mac);
+        if (err) goto out;
+    }
+    if (awdl.up && awdl.freq == freq) goto out;
+    /* Do not send a beacon template or change the station's channel context. */
+    if (awdl.started) {
+        pad_awdl_stop_locked(ar);
+        while (awdl.count > 1) pad_awdl_drop_peer(ar, awdl.peers[--awdl.count]);
+    }
+    start.vdev_id = PAD_AWDL_VDEV;
+    start.bcn_intval = 1000;
+    start.dtim_period = 1;
+    start.freq = start.band_center_freq1 = freq;
+    start.mode = ch->band == NL80211_BAND_5GHZ ? MODE_11NA_HT20 : MODE_11NG_HT20;
+    start.max_power = ch->max_power;
+    start.max_reg_power = ch->max_reg_power;
+    start.max_antenna_gain = ch->max_antenna_gain;
+    start.pref_tx_streams = ar->num_tx_chains;
+    start.pref_rx_streams = ar->num_rx_chains;
+    start.punct_bitmap = 0xffffffff;
+    start.mbssid_flags = WMI_VDEV_MBSSID_FLAGS_NON_MBSSID_AP;
+    reinit_completion(&ar->vdev_setup_done);
+    err = ath12k_wmi_vdev_start(ar, &start, false);
+    if (err) goto out;
+    awdl.started = true;
+    err = ath12k_mac_vdev_setup_sync(ar);
+    if (err) goto out;
+    up.vdev_id = PAD_AWDL_VDEV;
+    up.bssid = pad_awdl_bssid;
+    err = ath12k_wmi_vdev_up(ar, &up);
+    if (!err) {
+        awdl.freq = freq;
+        awdl.up = true;
+        opd2404_awdl_request_tsf(ar);
+    }
+out:
+    if (err && awdl.ar) pad_awdl_delete_locked(ar);
+    wiphy_unlock(hw->wiphy);
+restore:
+    if (err) opd2404_wifi_set_ps_policy(0);
+    return err;
+}
+
+u32 opd2404_awdl_tx_freq(struct ath12k *ar)
+{
+    return awdl.up && awdl.ar == ar ? awdl.freq : 0;
+}
+
+int opd2404_ath12k_awdl_tx(const u8 *raw, size_t len, u32 freq)
+{
+    struct ath12k *ar = awdl.ar;
+    if (!ar || !awdl.up || awdl.freq != freq) return -ENETDOWN;
+    if (!raw || len < 24 || len > 4096 || !ether_addr_equal(raw + 16, pad_awdl_bssid) ||
+        !ether_addr_equal(raw + 10, awdl.vif->addr)) return -EINVAL;
+    struct wiphy *wiphy = ath12k_ar_to_hw(ar)->wiphy;
+    if (!pad_awdl_allowed(ar, ieee80211_get_channel(wiphy, freq))) return -EINVAL;
+    if (atomic_read(&ar->num_pending_mgmt_tx) >= ATH12K_TX_MGMT_NUM_PENDING_MAX / 2)
+        return -EBUSY;
+    struct sk_buff *skb = dev_alloc_skb(len + 64);
+    if (!skb) return -ENOMEM;
+    skb_reserve(skb, 32);
+    skb_put_data(skb, raw, len);
+    memset(IEEE80211_SKB_CB(skb), 0, sizeof(struct ieee80211_tx_info));
+    if (is_multicast_ether_addr(raw + 4)) IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_NO_ACK;
+    struct ath12k_skb_cb *cb = ATH12K_SKB_CB(skb);
+    cb->vif = awdl.vif;
+    cb->flags = OPD_AWDL_PRIVATE_SKB;
+    wiphy_lock(wiphy);
+    atomic_inc(&ar->num_pending_mgmt_tx);
+    int err = ath12k_mac_mgmt_tx_wmi(ar, awdl.link, skb);
+    if (err) {
+        atomic_dec(&ar->num_pending_mgmt_tx);
+        dev_kfree_skb(skb);
+    }
+    wiphy_unlock(wiphy);
+    return err;
+}
+""")
+board_mac.write_text(mac_source + '\n#include "ath12k_awdl.c"\n')
+
+rx_mark = "\tu8 decap = rx_info->decap_type;"
+dp_rx_source = replace_once(dp_rx_source, rx_mark, rx_mark + """
+    extern int opd2404_ath12k_awdl_rx(const u8 *, size_t, u32, int);
+    if ((decap == DP_RX_DECAP_TYPE_RAW || decap == DP_RX_DECAP_TYPE_NATIVE_WIFI) &&
+        !(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_MMIC_ERROR)) &&
+        opd2404_ath12k_awdl_rx(msdu->data, msdu->len, status->freq, status->signal)) {
+        dev_kfree_skb(msdu);
+        return;
+    }""")
 board_dp_rx.write_text(dp_rx_source.replace(old_dp_rx_find, new_dp_rx_find, 1))
+
+wmi_path = Path("out/ath12k-src/wmi.c")
+board_wmi = output / "opd2404" / wmi_path.name
+wmi = (module / wmi_path).read_text()
+wmi = replace_once(wmi, "memcpy(&cmd->new_alpha2, &arg->alpha2, sizeof(arg->alpha2));",
+                   """cmd->new_alpha2 = cpu_to_le32((u32)arg->alpha2[0] | ((u32)arg->alpha2[1] << 8));""")
+if "ath12k_wmi_cmd_send(wmi, skb, WMI_SET_CURRENT_COUNTRY_CMDID)" not in wmi:
+    raise SystemExit("Review WCN7850 current-country command")
+
+wmi = replace_once(wmi, "int ath12k_wmi_mgmt_send(", r"""
+#include "PadWifiAwdlBridge.h"
+extern u32 opd2404_awdl_tx_freq(struct ath12k *ar);
+void opd2404_awdl_request_tsf(struct ath12k *ar)
+{
+    struct sk_buff *skb = ath12k_wmi_alloc_skb(ar->wmi->wmi_ab, 20);
+    if (!skb) return;
+    __le32 *words = (__le32 *)skb->data;
+    words[0] = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_VDEV_TSF_TSTAMP_ACTION_CMD, 20);
+    words[1] = cpu_to_le32(1);
+    words[2] = cpu_to_le32(4);
+    if (ath12k_wmi_cmd_send(ar->wmi, skb, WMI_VDEV_TSF_TSTAMP_ACTION_CMDID)) dev_kfree_skb(skb);
+}
+
+int ath12k_wmi_mgmt_send(""")
+wmi = replace_once(wmi, "cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MGMT_TX_SEND_CMD,",
+                   """bool awdl_data = (ATH12K_SKB_CB(frame)->flags & OPD_AWDL_PRIVATE_SKB) &&
+                         ieee80211_is_data(hdr->frame_control);
+    cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(awdl_data ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD :
+                                                       WMI_TAG_MGMT_TX_SEND_CMD,""")
+# A private vdev is not a station remain-on-channel request. Pass its
+# validated frequency to WMI without changing en0's ROC or scan state.
+wmi = replace_once(wmi, "cmd->chanfreq = cpu_to_le32(ath12k_wmi_mgmt_get_freq(ar, info));",
+                   """cmd->chanfreq = cpu_to_le32((ATH12K_SKB_CB(frame)->flags & OPD_AWDL_PRIVATE_SKB) ?
+                     opd2404_awdl_tx_freq(ar) : ath12k_wmi_mgmt_get_freq(ar, info));""")
+wmi = replace_once(wmi, "ath12k_wmi_cmd_send(wmi, skb, WMI_MGMT_TX_SEND_CMDID);",
+                   "ath12k_wmi_cmd_send(wmi, skb, awdl_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID : WMI_MGMT_TX_SEND_CMDID);")
+# A late data completion must never remove a recycled en0 management
+# descriptor. Match ownership and frame type while the IDR is still locked.
+wmi = replace_once(wmi, "u32 status, u32 ack_rssi)", "u32 status, u32 ack_rssi, bool offchan)")
+wmi = replace_once(wmi, "le32_to_cpu(tx_compl_param.ack_rssi));",
+                   "le32_to_cpu(tx_compl_param.ack_rssi), false);")
+find_msdu = "msdu = idr_find(&ar->txmgmt_idr, desc_id);"
+wmi = replace_once(wmi, find_msdu, find_msdu + """
+    if (msdu && offchan != ((ATH12K_SKB_CB(msdu)->flags & OPD_AWDL_PRIVATE_SKB) &&
+                             ieee80211_is_data(((struct ieee80211_hdr *)msdu->data)->frame_control))) {
+        spin_unlock_bh(&ar->txmgmt_idr_lock);
+        return -ENOENT;
+    }""")
+# The status union aliases driver_data. Snapshot our ownership before mac80211
+# zeroes that union so a private vdev frame never reaches station TX status.
+unmap = "dma_unmap_single(ar->ab->dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);"
+wmi = replace_once(wmi, unmap, unmap + "\n    const bool awdl_skb = (skb_cb->flags & OPD_AWDL_PRIVATE_SKB) != 0;")
+wmi = replace_once(wmi, "\tieee80211_tx_status_irqsafe(ath12k_ar_to_hw(ar), msdu);",
+                   """    if (awdl_skb) dev_kfree_skb_any(msdu);
+    else ieee80211_tx_status_irqsafe(ath12k_ar_to_hw(ar), msdu);""")
+wmi = replace_once(wmi, "\tcase WMI_MGMT_RX_EVENTID:", r"""
+    case WMI_VDEV_TSF_REPORT_EVENTID: { /* 0x5005 */
+        const u8 *p = skb->data;
+        if (skb->len >= 24 && get_unaligned_le16(p + 2) == WMI_TAG_VDEV_TSF_REPORT_EVENT &&
+            get_unaligned_le16(p) >= 20 && get_unaligned_le16(p) <= skb->len - 4 &&
+            get_unaligned_le32(p + 4) == 1)
+            opd2404_ath12k_awdl_tsf(get_unaligned_le64(p + 8));
+        break;
+    }
+    case WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID: {
+        const u8 *p = skb->data;
+        if (skb->len < 12 || get_unaligned_le16(p + 2) != WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT ||
+            get_unaligned_le16(p) < 8 || get_unaligned_le16(p) > skb->len - 4) break;
+        u32 pdev = get_unaligned_le16(p) >= 12 ? get_unaligned_le32(p + 12) : 0;
+        rcu_read_lock();
+        struct ath12k *radio = ath12k_mac_get_ar_by_pdev_id(ab, pdev);
+        if (radio) wmi_process_mgmt_tx_comp(radio, get_unaligned_le32(p + 4),
+                                            get_unaligned_le32(p + 8), 0, true);
+        rcu_read_unlock();
+        break;
+    }
+    case WMI_MGMT_RX_EVENTID: /* 0x7001 */""")
+mgmt_rssi = "\tstatus->signal = rx_ev.snr + noise_floor;"
+wmi = replace_once(wmi, mgmt_rssi, mgmt_rssi + """
+    if (opd2404_ath12k_awdl_rx(skb->data, skb->len, status->freq, status->signal)) {
+        dev_kfree_skb(skb);
+        goto exit;
+    }""")
+board_wmi.write_text(wmi)
+
 
 # OPD2404 / WCN7850 5 GHz band preference on SSID-only join (nw_mainline.c):
 # Dual-band routers have 6-10 dB higher RSSI on 2.4 GHz than 5 GHz, causing raw RSSI
@@ -277,7 +760,7 @@ unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, uint8_t *widths, unsign
     for (int i = 0; i < sb->n_channels && n < max_count; i++) {
       const struct ieee80211_channel *ch = &sb->channels[i];
       if (ch->flags & IEEE80211_CHAN_DISABLED) continue;
-      if (ch->center_freq < 2412 || ch->center_freq > 5885) continue;
+      if (ch->center_freq < 2412 || ch->center_freq == 2484 || ch->center_freq > 5825) continue;
       // Same snapshot for both Apple80211 channel views. Only advertise
       // wider modes supported by this band and allowed on this frequency.
       uint8_t mask = 0;
@@ -290,7 +773,10 @@ unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, uint8_t *widths, unsign
           sb->ht_cap.ht_supported && (sb->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) &&
           (!(ch->flags & IEEE80211_CHAN_NO_HT40PLUS) || !(ch->flags & IEEE80211_CHAN_NO_HT40MINUS))) {
         mask |= 1u;
-        if (sb->vht_cap.vht_supported && !(ch->flags & IEEE80211_CHAN_NO_80MHZ)) mask |= 2u;
+        if (sb->vht_cap.vht_supported && !(ch->flags & IEEE80211_CHAN_NO_80MHZ)) {
+          mask |= 2u;
+          if (!(ch->flags & IEEE80211_CHAN_NO_160MHZ)) mask |= 32u;
+        }
       }
       widths[n] = mask;
       out_mhz[n++] = (uint16_t)ch->center_freq;
@@ -319,11 +805,78 @@ void opd2404_wifi_country(char cc[3]) {
 int opd2404_wifi_set_country(const char cc[2]) {
   if (!g_hw || !g_hw->wiphy || !cc) return -ENODEV;
   if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return -EINVAL;
-  char alpha2[3] = { cc[0], cc[1], 0 };
-  return regulatory_hint(g_hw->wiphy, alpha2);
+  __atomic_store_n(&opd2404_country_pending, (u32)cc[0] | ((u32)cc[1] << 8), __ATOMIC_RELEASE);
+  return 0;
 }"""
 old_link_state_head = "void nw_wifi_link_state(char *text, int size) {"
-new_link_state_head = "static u32 opd2404_phy_flags, opd2404_phy_bw, opd2404_phy_nss, opd2404_phy_mcs, opd2404_phy_gi;\nvoid nw_wifi_link_state(char *text, int size) {"
+new_link_state_head = r"""
+#include "nw_cfg80211_control.h"
+static u32 opd2404_country_pending;
+static u32 opd2404_phy_flags, opd2404_phy_bw, opd2404_phy_nss, opd2404_phy_mcs, opd2404_phy_gi;
+int opd2404_awdl_awake, opd2404_ps_programmed;
+int opd2404_wifi_set_ps_policy(int awake);
+struct ieee80211_hw *opd2404_ath12k_hw(void) { return g_hw; }
+
+int opd2404_wifi_get_ps(void) {
+  if (READ_ONCE(opd2404_awdl_awake)) return 2;
+  return READ_ONCE(opd2404_ps_programmed) ? 1 : 0;
+}
+static void opd2404_country_work(void) {
+  if (!g_hw || !g_hw->wiphy->reg_notifier) return;
+  u32 cc = __atomic_exchange_n(&opd2404_country_pending, 0, __ATOMIC_ACQ_REL);
+  if (!cc) return;
+  struct regulatory_request req = {};
+  req.initiator = NL80211_REGDOM_SET_BY_USER;
+  req.user_reg_hint_type = NL80211_USER_REG_HINT_USER;
+  req.alpha2[0] = cc & 255;
+  req.alpha2[1] = cc >> 8;
+  wiphy_lock(g_hw->wiphy);
+  g_hw->wiphy->reg_notifier(g_hw->wiphy, &req);
+  wiphy_unlock(g_hw->wiphy);
+}
+
+/* Before the first HTT_PPDU_STATS report use the negotiated peer's HE
+ * bandwidth, NSS and MCS map. Never infer HE from a 5 GHz frequency. */
+static void opd2404_initial_he_rate(const u8 *bssid, struct rate_info *rate) {
+  struct net_device *dev = nw_cfg80211_primary();
+  if (!dev || !dev->ieee80211_ptr || rate->flags || rate->legacy > 60) return;
+  rcu_read_lock();
+  struct ieee80211_vif *vif = wdev_to_ieee80211_vif(dev->ieee80211_ptr);
+  struct ieee80211_sta *sta = vif ? ieee80211_find_sta(vif, bssid) : NULL;
+  if (sta && sta->deflink.he_cap.has_he) {
+    const struct ieee80211_link_sta *link = &sta->deflink;
+    const struct ieee80211_he_mcs_nss_supp *m = &link->he_cap.he_mcs_nss_supp;
+    u8 bw = link->bandwidth;
+    u16 map = le16_to_cpu(bw >= IEEE80211_STA_RX_BW_160 ? m->rx_mcs_160 : m->rx_mcs_80);
+    for (int n = min_t(int, 2, link->rx_nss ? link->rx_nss : 1); n; --n) {
+      u8 code = (map >> (2 * (n - 1))) & 3;
+      if (code == 3) continue;
+      rate->flags = RATE_INFO_FLAGS_HE_MCS;
+      rate->nss = n;
+      rate->mcs = 7 + 2 * code;
+      rate->he_gi = NL80211_RATE_INFO_HE_GI_0_8;
+      rate->bw = bw >= IEEE80211_STA_RX_BW_160 ? RATE_INFO_BW_160 :
+                 bw == IEEE80211_STA_RX_BW_80 ? RATE_INFO_BW_80 :
+                 bw == IEEE80211_STA_RX_BW_40 ? RATE_INFO_BW_40 : RATE_INFO_BW_20;
+      break;
+    }
+  }
+  rcu_read_unlock();
+}
+""" + old_link_state_head
+rate_calc = "  u32 rate = cfg80211_calculate_bitrate(&info.txrate);"
+wifi_c_source = replace_once(wifi_c_source, rate_calc,
+                             "  opd2404_initial_he_rate(state.bssid, &info.txrate);\n" + rate_calc)
+wifi_c_source = replace_once(wifi_c_source, "  static u64 next_signal;", """
+  opd2404_country_work();
+  opd2404_wifi_set_ps_policy(READ_ONCE(opd2404_awdl_awake));
+  static u64 next_signal;""")
+wifi_c_source = replace_once(wifi_c_source, "  g_hw = NULL; nw_wifi_buffer_pool_configure(0);", """
+  extern void opd2404_awdl_after_remove(void);
+  opd2404_awdl_after_remove();
+  WRITE_ONCE(opd2404_ps_programmed, 0);
+  WRITE_ONCE(opd2404_awdl_awake, 0);
+  g_hw = NULL; nw_wifi_buffer_pool_configure(0);""")
 if wifi_c_source.count(old_link_state_head) != 1 or wifi_c_source.count(old_link_state_tail) != 1:
     raise SystemExit("Review nw_wifi.c link_state block")
 board_wifi_c = output / "opd2404" / wifi_c_path.name
@@ -333,11 +886,43 @@ board_wifi_c.write_text(
 )
 control_path = Path("src/nw_cfg80211_control.c")
 board_control = output / "opd2404" / control_path.name
-board_control.write_bytes(subprocess.check_output([
+control_source = subprocess.check_output([
     "patch", "--silent", "--batch", "--fuzz=0", "--output=-",
     module / control_path, root / "patches/wifi/nw_cfg80211_control.patch",
-]))
-source = recipe.read_text()
+], text=True)
+# Capture the actual AKM after the supplicant has selected the AP, while the
+# cfg80211 BSS reference still belongs to the association request.
+assoc = "    memcpy(primary->ieee80211_ptr->disconnect_bssid, assoc_request.bss->bssid, ETH_ALEN);"
+control_source = replace_once(control_source, assoc, assoc + """
+    extern void opd2404_wifi_record_assoc(const struct cfg80211_bss *, u32);
+    opd2404_wifi_record_assoc(assoc_request.bss, akm);""")
+board_control.write_text(control_source)
+# Apply policy through mac80211 so its dynamic_ps_forced_timeout is also
+# set. Only the wireless worker calls this, including the AWDL transitions.
+with board_control.open("a") as out:
+    out.write(r"""
+extern int opd2404_awdl_awake, opd2404_ps_programmed;
+int opd2404_wifi_set_ps_policy(int awake) {
+  WRITE_ONCE(opd2404_awdl_awake, !!awake);
+  if (!primary || !primary->ieee80211_ptr || !netif_running(primary)) {
+    WRITE_ONCE(opd2404_ps_programmed, 0);
+    return -ENETDOWN;
+  }
+  struct wireless_dev *wdev = primary->ieee80211_ptr;
+  if (wdev->ps == !awake && wdev->ps_timeout == 200) return 0;
+  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
+  if (!rdev->ops->set_power_mgmt) return -EOPNOTSUPP;
+  wiphy_lock(wdev->wiphy);
+  int err = rdev->ops->set_power_mgmt(wdev->wiphy, primary, !awake, 200);
+  if (!err) {
+    wdev->ps = !awake;
+    wdev->ps_timeout = 200;
+  }
+  wiphy_unlock(wdev->wiphy);
+  return err;
+}
+""")
+
 replacements = {
     "subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()": repr(str(compiler)),
     "Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'": repr(llvm.as_posix()),
@@ -356,6 +941,8 @@ overrides = (
     f"        src = Path({str(board_reg)!r})\n"
     f"    elif src == module / {mac_path.as_posix()!r}:\n"
     f"        src = Path({str(board_mac)!r})\n"
+    f"    elif src == module / {wmi_path.as_posix()!r}:\n"
+    f"        src = Path({str(board_wmi)!r})\n"
     f"    elif src == module / {dp_peer_path.as_posix()!r}:\n"
     f"        src = Path({str(board_dp_peer)!r})\n"
     f"    elif src == module / {dp_rx_path.as_posix()!r}:\n"
@@ -370,10 +957,19 @@ overrides = (
     f"        src = Path({str(board_wifi_c)!r})\n"
 )
 source = source.replace(job, overrides + job)
-source = source.replace(
-    "keep.add('_nw_wifi_set_platform')",
-    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled', '_opd2404_wifi_radio_state', '_opd2404_wifi_join', '_opd2404_wifi_scan', '_opd2404_wifi_abort_scan', '_opd2404_wifi_observe_requests', '_opd2404_wifi_control_ready', '_opd2404_wifi_adopt_control', '_opd2404_wifi_observe_output', '_opd2404_wifi_clear_cache', '_opd2404_wifi_bss_page', '_opd2404_wifi_phy_reset', '_opd2404_wifi_country'})",
+source = replace_once(source, "jobs = []", f"flags += ['-I', {str(root / 'package')!r}]\njobs = []")
+board_symbols = (
+    '_nw_wifi_set_platform', '_opd2404_ath12k_awdl_start', '_opd2404_ath12k_awdl_stop',
+    '_opd2404_ath12k_awdl_peer', '_opd2404_ath12k_awdl_tx', '_opd2404_ath12k_awdl_tsf',
+    '_opd2404_ath12k_awdl_rx', '_opd2404_wifi_get_ps', '_opd2404_wifi_assoc_info',
+    '_opd2404_wifi_phy_info', '_opd2404_wifi_phy_gi', '_opd2404_wifi_supported_freqs',
+    '_opd2404_wifi_set_country', '_opd2404_wifi_disconnect_settled', '_opd2404_wifi_radio_state',
+    '_opd2404_wifi_join', '_opd2404_wifi_scan', '_opd2404_wifi_abort_scan',
+    '_opd2404_wifi_observe_requests', '_opd2404_wifi_control_ready', '_opd2404_wifi_adopt_control',
+    '_opd2404_wifi_observe_output', '_opd2404_wifi_clear_cache', '_opd2404_wifi_bss_page',
+    '_opd2404_wifi_phy_reset', '_opd2404_wifi_country',
 )
+source = replace_once(source, "keep.add('_nw_wifi_set_platform')", f"keep.update({board_symbols!r})")
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))
 sys.path.insert(0, str(root / "sources/UniXNU/scripts"))
 sys.argv = [str(recipe), str(module), str(output)]
