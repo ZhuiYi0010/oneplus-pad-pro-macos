@@ -11,13 +11,13 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "sources/UniXNU/scripts"))
-from unixnu import cli
-from unixnu.config import Context, parse_config
+sys.path.insert(0, str(ROOT / "scripts"))
+from upstream_pins import verify_locked_checkout
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-unpinned", action="store_true", help="仅供本地实验，允许使用未锁定的源码")
     parser.add_argument("--direct-ufs", action="store_true", help="Bind Data to the separate OPD2404 UFS partition")
     parser.add_argument("--edge-scheduler", action="store_true", help="Build the OPD2404 E/P scheduler candidate in a separate tree")
     parser.add_argument("--gop-display", action="store_true", help="Enable the project's native GOP display backend")
@@ -63,6 +63,22 @@ def main():
     gmu_dma = opts.a750_gmu_dma or gmu_firmware
     if gmu_dma and not opts.direct_ufs:
         parser.error("The OPD2404 GMU SMMU context requires the direct UFS path")
+    # 先核验原始检出，再加载上游 Python 模块或复制、打补丁。
+    core = ROOT / "sources/UniXNU"
+    unixnu_pin = verify_locked_checkout("unixnu", core, allow_unpinned=opts.allow_unpinned)
+    adreno = opts.a750_upstream or core / "drivers/Adreno740"
+    adreno_pin = None
+    if adreno.exists() or gmu_dma:
+        adreno_pin = verify_locked_checkout("adreno740", adreno, allow_unpinned=opts.allow_unpinned)
+    if opts.a750_scoped_imports:
+        from build_pad_scoped_imports import ADRENO, MAP_RECOVERY, sha
+        # 旧版 scoped 路径通过 git archive 取历史提交，并不编译工作树 HEAD。
+        if ADRENO != adreno_pin["commit"] and not opts.allow_unpinned:
+            raise ValueError("scoped Adreno740 的历史提交不符合源码锁，仅可用 --allow-unpinned 实验")
+    sys.path.insert(0, str(core / "scripts"))
+    from unixnu import cli
+    from unixnu.config import Context, parse_config
+
     if opts.gop_display:
         gop = json.loads((ROOT / "evidence/direct-ufs-gop-device.json").read_text())
         if not (gop.get("gop_hardware_verified") and gop.get("ready_to_boot_observed") and gop.get("no_ramdisk")):
@@ -150,7 +166,6 @@ def main():
     ctx.tree, ctx.logs = ctx.work / "tree", ctx.work / "logs"
     ctx.config_path = ctx.work / ".config"
     ctx.work.mkdir(parents=True, exist_ok=True)
-    adreno = ROOT / "sources/UniXNU/drivers/Adreno740"
     if opts.a750_upstream:
         view = ctx.work / "a750-upstream/Adreno740"
         if view.exists():
@@ -247,6 +262,8 @@ def main():
     cli.cmd_build(ctx)
     linked = json.loads((ctx.work / "kernel/kernel.json").read_text())
     report = dict(mode="direct-ufs" if opts.direct_ufs else "audited-source-storage", selected_page_size=16384,
+                  unixnu_commit=unixnu_pin["commit"],
+                  adreno740_commit=adreno_pin["commit"] if adreno_pin else None,
                   cpu_startup_completion="armcpu-edge=1" in ctx.board["payload"]["kernel_args"],
                   wcn7850_stack_linked=opts.wifi_stack, bluetooth_linked=opts.bluetooth,
                   iris33_linked=opts.iris33,
@@ -264,12 +281,11 @@ def main():
                   a750_graphics_enabled=opts.a750_graphics, a750_cp_timestamps=opts.a750_cp_timestamps,
                   a750_batch_retire=opts.a750_batch_retire, a750_scoped_imports=opts.a750_scoped_imports, test_suites_run=False)
     if opts.a750_scoped_imports:
-        from build_pad_scoped_imports import ADRENO, MAP_RECOVERY, sha
+        report["adreno740_commit"] = ADRENO
         report["adreno_revision"] = ADRENO
         report["adreno_map_recovery_patch_sha256"] = sha(MAP_RECOVERY)
     elif opts.a750_upstream:
-        rev = subprocess.check_output(["git", "-C", str(opts.a750_upstream), "rev-parse", "HEAD"], text=True).strip()
-        report["adreno_revision"] = rev
+        report["adreno_revision"] = adreno_pin["commit"]
         report["a750_upstream_source"] = str(opts.a750_upstream)
     if opts.bluetooth:
         # Native macOS 26C5035r UART HCI transport (encoding 3) with kernel VSC shim.

@@ -238,7 +238,7 @@ class WizardController:
             self.android = math.ceil(safe.default_android_bytes / GIB)
         except (f2fs_shrink.F2fsMetadataLockedError, f2fs_shrink.F2fsInsufficientSpaceError):
             self.locked = True
-            self.android = 128 if sectors * layout.SECTOR >= 400 * GIB else 64
+            self.android = layout.default_android_gib(sectors * layout.SECTOR)
         self.keep = not self.locked
         self.update_storage({})
 

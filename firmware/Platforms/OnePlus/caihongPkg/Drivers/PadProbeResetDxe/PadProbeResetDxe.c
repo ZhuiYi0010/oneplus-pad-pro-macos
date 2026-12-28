@@ -1368,7 +1368,10 @@ AppendExcludeSpan (
   return TRUE;
 }
 
-/* 在原厂 32 位 DXE 驱动全部初始化完毕后，按 Bootloader 传入的本机实时 Entry FDT 动态映射可用物理内存（兼容 12 GB / 16 GB 全配置）。 */
+/* SM8650 Apps SMMU 与 GPU QSMMU-500 物理输出位宽均为 36-bit（64 GiB）。 */
+#define PAD_SMMU_PA_LIMIT  0x1000000000ULL
+
+/* 在原厂 32 位 DXE 驱动全部初始化完毕后，按 Bootloader 传入的本机实时 Entry FDT 动态映射可用物理内存（兼容 8/12/16/24 GB 全配置）。 */
 STATIC VOID
 MapBoardEntryFdtRam (VOID)
 {
@@ -1557,11 +1560,17 @@ MapBoardEntryFdtRam (VOID)
         UINTN         SegCount    = 1;
         BOOLEAN       SegOverflow = FALSE;
 
-        if (BankSize == 0 || BankBase > MAX_UINT64 - BankSize) {
+        if (BankSize == 0 || BankBase > MAX_UINT64 - BankSize || BankBase >= PAD_SMMU_PA_LIMIT) {
           continue;
         }
+        UINT64 BankEnd = BankBase + BankSize;
+        if (BankEnd > PAD_SMMU_PA_LIMIT) {
+          DEBUG ((DEBUG_WARN, "OPD2404 FDT RAM: clamping bank 0x%lx..0x%lx to 36-bit SMMU PA limit\n",
+                  BankBase, BankEnd));
+          BankEnd = PAD_SMMU_PA_LIMIT;
+        }
         Segs[0].Start = BankBase;
-        Segs[0].End   = BankBase + BankSize;
+        Segs[0].End   = BankEnd;
 
         for (UINTN ExIdx = 0; ExIdx < ExclCount && SegCount > 0 && !SegOverflow; ++ExIdx) {
           UINT64       ExStart = Excludes[ExIdx].Start;

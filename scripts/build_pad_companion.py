@@ -29,6 +29,7 @@ OPTIONAL_RESOURCES = (UPDATE_BIN,)
 _UPDATE_BUNDLE_FILES = (
     "VERSION",
     "board.toml",
+    "pins/upstream-sources.lock.toml",
     "installer/__init__.py",
     "installer/apple_inputs.py",
     "installer/assemble.py",

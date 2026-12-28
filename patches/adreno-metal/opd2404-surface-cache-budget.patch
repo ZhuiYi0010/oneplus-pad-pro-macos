@@ -1,6 +1,6 @@
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -1171,19 +1171,33 @@
+@@ -1171,19 +1171,41 @@
  // lost the import between frames and each frame imported every surface again (allocate, map, free). As Metal keeps a surface's GPU
  // mapping for as long as the surface lives, an import stays held while anything else in this process still retains its surface (the
  // import's own retain is the only one left once the surface is gone), and everything held goes back when the system reports memory
@@ -16,9 +16,17 @@
 +struct HeldImport {NBBuffer *buffer; IOSurfaceRef surface; SurfaceOrder::iterator position;};
 +static auto &gImportOrder = *new SurfaceOrder;
 +static uint64_t gHeldBytes = 0;
-+// Ten OPD2404 full-panel BGRA surfaces per process. This bounds only the
-+// additional reuse references. Live textures and pending commands own theirs.
-+static constexpr uint64_t kPadSurfaceCacheBytes = 256ull << 20;
++// Bound additional surface reuse references per process (128 MiB on 8 GB
++// tablets, 256 MiB on >=12 GB). Live textures and pending commands own theirs.
++static uint64_t padSurfaceCacheBytes() {
++ static const uint64_t limit=[]{
++  uint64_t mem=0;size_t size=sizeof mem;
++  if(!sysctlbyname("hw.memsize",&mem,&size,nullptr,0) && mem>0 && mem<=(8ull<<30))
++   return 128ull<<20;
++  return 256ull<<20;
++ }();
++ return limit;
++}
  // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
  static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
 +static auto dropHeldImport(decltype(gHeldImports.begin()) it, std::vector<NBBuffer *> &gone) {
@@ -37,7 +45,7 @@
    else ++it;
   }
  }
-@@ -1262,7 +1276,18 @@
+@@ -1262,7 +1284,19 @@
  // authentication inside CFGetRetainCount, called from pruneHeldImports at a command buffer's completion).
  static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
   pruneHeldImports(false,gone);
@@ -48,8 +56,9 @@
 +  gImportOrder.splice(gImportOrder.end(),gImportOrder,previous->second.position);
 +  return;
 + }
-+ if(bytes>kPadSurfaceCacheBytes)return;
-+ while(bytes>kPadSurfaceCacheBytes-gHeldBytes && !gImportOrder.empty())
++ const uint64_t cacheLimit=padSurfaceCacheBytes();
++ if(bytes>cacheLimit)return;
++ while(bytes>cacheLimit-gHeldBytes && !gImportOrder.empty())
 +  dropHeldImport(gHeldImports.find(gImportOrder.front()),gone);
 + auto position=gImportOrder.insert(gImportOrder.end(),key);
 + gHeldImports.emplace(key,HeldImport{buffer,buffer.importedSurface,position});
@@ -57,7 +66,7 @@
  }
  static bool rwImportsForced() {
   static const bool forced=[]{const char *v=getenv("NATIVE_METAL_RW_IMPORTS");return v && !strcmp(v,"1");}();
-@@ -1288,7 +1313,7 @@
+@@ -1288,7 +1322,7 @@
     [gSurfaceImports removeObjectForKey:key];
     const auto tupleKey=std::make_tuple(value.identity,value.address,value.bytes);
     auto it=gHeldImports.find(tupleKey);

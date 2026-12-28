@@ -2,6 +2,7 @@
 """符合内核驱动与发布审计真实二进制协议的最小合成测试夹具。"""
 
 from functools import cache
+import hashlib
 import json
 import plistlib
 import struct
@@ -137,18 +138,35 @@ def make_supplicant(addon, *, interval=1):
 
 
 def make_gpu_bundle(addon):
-    from unittest.mock import patch
-    from scripts import build_pad_boot_switch
-    from tests.test_boot_handoff_policy import signed_fixture
+    """生成带真实资源封印、签名特殊槽和完整代码页摘要的合成 MH_BUNDLE。"""
+    from scripts import build_pad_boot_switch as switch
+    from scripts.upstream_pins import load_upstream_lock
 
-    with patch.object(build_pad_boot_switch, "IDENT", "org.blu-sharky.NativeAdrenoMetal"):
-        gpu_bytes, gpu_cdhash = signed_fixture(b"synthetic-route3-native-adreno-metal")
-    gpu_bin = addon / "GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+    sources = load_upstream_lock()
+    nm = sources["nativemetal"]
+    contents = addon / prebuilt.METAL_BUNDLE / "Contents"
+    gpu_bin = contents / "MacOS/NativeAdrenoMetal"
     gpu_bin.parent.mkdir(parents=True, exist_ok=True)
-    gpu_bin.write_bytes(gpu_bytes)
+    raw = bytearray(make_minimal_arm64_macho())
+    struct.pack_into("<I", raw, 12, 8)
+    gpu_bin.write_bytes(raw)
     gpu_bin.chmod(0o755)
-    (addon / "GPUBundles/NativeAdrenoMetal.publish").write_bytes(b"1\n")
-    return gpu_cdhash
+    info = plistlib.dumps(dict(CFBundleIdentifier=prebuilt.METAL_IDENT,
+                               CFBundleExecutable=gpu_bin.name, CFBundlePackageType="BNDL"))
+    (contents / "Info.plist").write_bytes(info)
+    uuid = "12" * 16
+    meta = dict(native_metal_commit=nm["commit"], native_metal_tree=nm["tree"],
+                native_metal_repository=nm["repository"], native_metal_dirty=False, native_metal_pinned=True,
+                mesa_revision=sources["mesa"]["commit"], cross_lto=True, binary_uuid=uuid,
+                cargo_lock_sha256=hashlib.sha256(b"synthetic Cargo.lock").hexdigest(),
+                cache_build=f"r3-a750-{nm['commit'][:12]}-{uuid[:16]}", precompiled_seed_entries=0)
+    (contents / "Resources").mkdir(exist_ok=True)
+    (contents / "Resources/gpu-build.json").write_bytes(json.dumps(meta, sort_keys=True).encode())
+    seal = switch.write_bundle_code_resources(contents).read_bytes()
+    slots = {1: info, 3: seal}
+    signed = switch.resign_macho_adhoc(gpu_bin, prebuilt.METAL_IDENT, special_slots=slots, main_binary=False)
+    (addon / prebuilt.METAL_MARKER).write_bytes(b"1\n")
+    return switch.verify_macho_cdhash(signed, prebuilt.METAL_IDENT, special_slots=slots, bundle=True)["cdhash"]
 
 
 def make_board_userland(root):

@@ -484,9 +484,13 @@ class BootstrapTests(TemporaryCase):
                 self.execute("--yes")
         with patch.dict(self.props, {"ro.boot.slot": "b"}), self.assertRaises(ValueError):
             self.execute("--yes")
-        self.mem_kb = 8 * 1024 * 1024
-        with self.assertRaisesRegex(ValueError, "12 GiB"):
+        self.mem_kb = 6 * 1024 * 1024
+        with self.assertRaisesRegex(ValueError, "8 GiB"):
             self.execute("--yes")
+        self.mem_kb = int(7.2 * 1024 * 1024)
+        with patch.object(cli, "_cache_inputs"):
+            plan_8g = self.execute("--dry-run", "--mode", "host-usb")
+        self.assertEqual(plan_8g["info"]["ram_gib"], 8)
         self.mem_kb = 16 * 1024 * 1024
         self.battery = "level: 15\nstatus: 3"
         with self.assertRaisesRegex(ValueError, "电量"):
