@@ -41,7 +41,7 @@
 | ✅ | 存储 | 直连 UFS 4.0（支持 MCQ 多队列与 ICE 硬件加密），APFS 数据在重启后持久化保留 |
 | ✅ | Apple 账户与服务 | 软件密钥袋完整支持，可登录 Apple 账户，支持 App Store、基础 iCloud 同步、推送与 Apple Music（含加密流播放）；不支持依赖 Apple 安全芯片的高级数据保护 |
 | ✅ | 多系统切换与防变砖 | 支持与原厂 Android 双系统共存，提供 `Stage 0` 音量下直通 Android、UEFI 3K 双语大卡片启动菜单（音量键/电源键/外接键盘选卡）、`EFI/PREV/` 自动回退守卫、活动引导槽启动成功持久化标记及 macOS 顶部状态栏一键切换应用（`PadCompanion`） |
-| ✅ | 装机、升级与恢复 | 支持仅用 `fastboot boot installer.img` 启动平板 3K 屏幕触控向导连 Wi-Fi 独立完成下载、组装与安装（含双系统与“纯 macOS 单系统空间最大化”布局，以及已装双系统下“保留 Android 数据仅干净重装 macOS”维护模式），同时提供电脑端免 Linux 一键引导（支持保留原厂 Android 数据的 F2FS 在线无损缩容与 USB 缓存推送）、A/B 活动槽自动跟随、未合并 OTA 快照安全拦截、保留数据无损升级及一键恢复原厂 Android |
+| ✅ | 装机、升级与恢复 | 提供电脑端免 Linux 一键引导安装（支持双系统与“纯 macOS 单系统空间最大化”布局、保留原厂 Android 数据的 F2FS 在线无损缩容、USB 缓存推送，以及已装双系统下“保留 Android 数据仅干净重装 macOS”维护模式）；安装完成后支持在 macOS 内直接在线无损更新（无需退回 Android，自动备份旧版至 `EFI/PREV/`），同时具备 A/B 活动槽自动跟随、未合并 OTA 快照安全拦截及一键恢复原厂 Android |
 | ❌ | 系统 OTA、FileVault、x86 应用 | 暂不支持苹果系统在线更新（已默认屏蔽无效的系统更新通知红点）、全盘加密与 Rosetta x86 转译 |
 
 ### 显示与输入
@@ -105,27 +105,11 @@
 ### 准备
 
 - **一加平板 Pro 国行版（`OPD2404`）** 128 GB / 256 GB / 512 GB（及第三方 1 TB 扩容版，总可用存储不低于 100 GiB；内存 **8 GB / 12 GB / 16 GB** 及第三方 **24 GB** 扩容版），已解锁 Bootloader；海外版 **OnePlus Pad 2（`OPD2403`）** 为社区实验性识别，安装器自动校验机型与项目号
-- 一台装有 Google Platform-Tools（`fastboot` / `adb`）的电脑（Windows、macOS 或 Linux 均可，无需 Linux 主机）与一根稳定的 USB-C 数据线
-- 可以正常上网的 Wi-Fi：平板将从 Apple 官方服务器按需下载约 13 GiB 系统文件（Apple 国内 CDN 直连即可满速），并从本仓库 Release 下载约 140 MiB 板级驱动归档
+- 一台装有 Google Platform-Tools（`fastboot` / `adb`）和 **Python 3.11+** 的电脑（Windows、macOS 或 Linux 均可，无需 Linux 主机）与一根稳定的 USB-C 数据线
+- 可以正常上网的网络环境：引导脚本将按需拉取 Apple 官方系统文件（约 13 GiB，国内 CDN 直连即可满速）与本仓库最新 Release 板级驱动归档（约 140 MiB），并在 macOS 安装完成后支持直接在线更新
 - 充电器；电量低于 **30%** 且未接充电器时拒绝写入（接充电器时不低于 **15%**），完整要求见[安装指南](docs/INSTALL.md)
-- 本仓库[**最新 Release**](https://github.com/xin1104/oneplus-pad-pro-macos/releases/latest) 的附件 `installer.img`
 
-> **两种安装方式说明**：
-> - 下方 **方式一（平板触控直刷）** 无需克隆仓库或安装 Python，但因离线模式下无法解密 Android 15/16 的硬件加密数据卷，**安装将清除平板上的原有 Android 用户数据**，请提前备份。在平板触控界面选择“无损升级”则会完整保留 macOS 与 Android 上的文件和设置。
-> - 如需在首次安装时**保留平板上原有的 Android 数据（F2FS 在线无损缩容）**，或所处 Wi-Fi 访问 GitHub 不稳定、希望借用电脑网络缓存后经 USB 推送，请使用 **方式二（电脑端一键引导）**。
-
-### 方式一：仅用 `fastboot` 在平板触控界面上安装（最简推荐）
-
-将平板置于原生 Bootloader `fastboot` 模式并通过数据线连接电脑（`DEVICE_SERIAL` 为 `fastboot devices` 显示的序列号）：
-
-1. **启动内存安装环境**：安装环境仅在平板内存中运行，这一步不向平板闪存写入任何数据。
-   ```sh
-   fastboot -s DEVICE_SERIAL boot installer.img
-   ```
-2. **在平板屏幕上安装**：在 3K 触控界面上依次选择清空重分盘并调节 Android / macOS 容量分配、设置初始管理员账户与语言时区、连接 Wi-Fi（若访问 GitHub 受阻也可在界面选填局域网代理），核对无误后确认开始。平板将自行下载、本地组装并写入；正式改写前会自动将原厂分区表与活动槽引导备份至启动分区。
-3. **首次启动与系统切换**：开机默认显示 3K 双语启动菜单并进入 macOS（默认账户 `pad`、密码 `oneplus`，默认自动登录直达桌面；无外接键盘时点击输入框会自动弹出屏幕软键盘）。启动菜单中的安装与维护项以及新版 `installer.img` 可用于无损升级或恢复原厂 Android（详见[安装指南](docs/INSTALL.md)）；日常也可点击 macOS 右上角状态栏图标一键切回 Android，或在开机时按住 **音量下键** 直通原厂 Android。
-
-### 方式二：电脑端一键引导（保留原有 Android 数据无损缩容 / USB 推送）
+### 安装步骤：电脑端一键引导（保留原有 Android 数据无损缩容 / USB 推送）
 
 平板保持 **Android 开机解锁状态**（开启 USB 调试；保留加密数据在线缩容需已获取 Magisk / KernelSU / APatch Root 授权）连接电脑：
 
@@ -142,6 +126,8 @@ pwsh -File scripts\win_install.ps1 -Action install -DryRun
 python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
 python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 ```
+
+> 安装完成后，后续新版内核、驱动与用户态组件**无需重新走装机流程，也无需退回 Android**，可直接在 macOS 内通过状态栏控制面板（`PadCompanion`）一键检查并在线无损更新。
 
 ### 首次进入 macOS：默认账户密码、切回 Android 与在线升级
 
@@ -162,13 +148,12 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 
 后续升级新版内核、驱动与用户态组件**无需退回 Android**，全程自动将旧版正常引导备份至 `EFI/PREV/` 并保留全部 macOS / Android 个人数据：
 
-- **平板 macOS 内一键在线升级（免电脑）**：联网状态下点击右上角状态栏 `PadCompanion` → **“检查 GitHub 更新…”** → 发现最新正式版后点击 **“立即在线升级…”**，自动按需缓存官方签名 Python 运行时、本地预链接组装并备份 `EFI/PREV`，完成后重启即生效。
+- **平板 macOS 内直接在线更新（免电脑、推荐）**：支持直接从 GitHub 在线检查并拉取更新（可选正式版与预览版通道）。联网状态下点击右上角状态栏 `PadCompanion` → **“检查 GitHub 更新…”** → 发现新版本后点击 **“立即在线升级…”**，将自动按需缓存官方签名 Python 运行时、本地预链接组装并备份 `EFI/PREV/`，完整保留全部个人数据，完成后重启即生效。
 - **电脑端直接向运行中的 macOS 平板推送更新**：在 macOS“系统设置 → 通用 → 共享”打开“远程登录”后，电脑直接运行：
   ```sh
   # macOS / Linux（Windows 可使用 pwsh -File scripts\win_install.ps1 -Action upgrade -MacosHost <平板IP>）
   python3 scripts/pad_install.py push-macos --host <平板局域网IP> --reboot
   ```
-- **Fastboot 触控升级**：直接重启进 `bootloader fastboot` 运行 `fastboot boot installer.img`，在平板 3K 触控界面选择 **无损升级**。
 
 ### 进阶指南与从源码构建
 
