@@ -52,7 +52,7 @@ enum {
     kMicDevice    = 19,
     kOutDataSource = 20,
     kMicDataSource = 21,
-    kMaxObject    = 21,
+    kMaxObject     = 21,
 };
 
 static const UInt32 kPadDataSourceInternalSpeaker = 0x6973706bu; /* 'ispk' */

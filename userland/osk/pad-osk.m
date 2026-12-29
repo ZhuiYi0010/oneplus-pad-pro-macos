@@ -353,7 +353,7 @@ static void reconcile(const char *trigger) {
         if (turnOn && gUa.setControlType && !(gUa.switchControl && gUa.switchControl())) {
             gUa.setControlType(2);
         }
-        gUa.setEnabled(turnOn, false, true, true);
+        gUa.setEnabled(target.system == PAD_OSK_DUAL_ON, false, true, true);
         if (turnOn) ensureSystemVirtualKeyboardProcess();
         const bool afterRunning = gUa.isRunning ? (bool)gUa.isRunning() : (bool)gUa.isEnabled();
         note("trigger=%s keyboard=%d login-or-locked=%d touch=%d -> system=%d (enabled=%d->%d running=%d->%d)",
