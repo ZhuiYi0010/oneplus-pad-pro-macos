@@ -244,64 +244,13 @@ def _zstd_raw_encode(raw, output):
 
 
 def _zstd_raw_decode(raw, output, *, max_bytes=DEFAULT_MAX_DECOMPRESSED_BYTES):
-    """解压 RFC 8878 Raw/RLE 块；遇到压缩块时明确提示安装 zstd 工具或 Python 3.14。"""
-    magic = raw.read(4)
-    if magic != _ZSTD_MAGIC:
-        raise ValueError("不是有效的 Zstandard 归档")
-    fhd_raw = raw.read(1)
-    if len(fhd_raw) != 1:
-        raise ValueError("Zstandard 帧头不完整")
-    fhd = fhd_raw[0]
-    single_segment = bool(fhd & 0x20)
-    checksum_flag = bool(fhd & 0x04)
-    dict_id_flag = fhd & 0x03
-    fcs_flag = (fhd >> 6) & 0x03
-    if not single_segment:
-        if len(raw.read(1)) != 1:
-            raise ValueError("Zstandard 窗口描述符不完整")
-    dict_bytes = (0, 1, 2, 4)[dict_id_flag]
-    if dict_bytes and len(raw.read(dict_bytes)) != dict_bytes:
-        raise ValueError("Zstandard 字典标识不完整")
-    fcs_bytes = (1 if single_segment else 0, 2, 4, 8)[fcs_flag]
-    if fcs_bytes and len(raw.read(fcs_bytes)) != fcs_bytes:
-        raise ValueError("Zstandard 帧长度字段不完整")
-    total = 0
-    while True:
-        bh_raw = raw.read(3)
-        if len(bh_raw) != 3:
-            raise ValueError("Zstandard 块头不完整")
-        bh = int.from_bytes(bh_raw, "little")
-        last = bh & 1
-        btype = (bh >> 1) & 3
-        bsize = bh >> 3
-        if btype == 0:
-            if total + bsize > max_bytes:
-                raise ComplianceError(f"预构建归档解压输出超过上限 {max_bytes} 字节")
-            data = raw.read(bsize)
-            if len(data) != bsize:
-                raise ValueError("Zstandard 原始块截断")
-            output.write(data)
-            total += bsize
-        elif btype == 1:
-            if total + bsize > max_bytes:
-                raise ComplianceError(f"预构建归档解压输出超过上限 {max_bytes} 字节")
-            byte = raw.read(1)
-            if len(byte) != 1:
-                raise ValueError("Zstandard RLE 块截断")
-            remaining = bsize
-            while remaining > 0:
-                step = min(remaining, 1 << 20)
-                output.write(byte * step)
-                remaining -= step
-            total += bsize
-        elif btype == 2:
-            raise RuntimeError("请安装 zstd 命令、Python 3.14 compression.zstd 或 pip install zstandard 以解压压缩态归档")
-        else:
-            raise ValueError("Zstandard 保留块类型无效")
-        if last:
-            break
-    if checksum_flag and len(raw.read(4)) != 4:
-        raise ValueError("Zstandard 尾部校验和不完整")
+    """保留旧入口，并统一归档解压上限与格式错误的异常类型。"""
+    from ._zstd import decompress_stream
+
+    try:
+        decompress_stream(raw, output, max_bytes=max_bytes)
+    except ValueError as exc:
+        raise ComplianceError(str(exc)) from exc
 
 
 def _zstd(source, dest, *, decode=False, max_bytes=DEFAULT_MAX_DECOMPRESSED_BYTES):
@@ -1027,21 +976,43 @@ def _checked_manifest(path, sums):
     return manifest, assets
 
 
-def verify_release_dir(release_dir, *, audit=True):
-    root = Path(release_dir)
+def _verify_release_files(root, *, online_update=False):
+    for name in (SUMS_NAME, MANIFEST_NAME):
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"发布清单缺失或类型无效 {name}")
     sums = _parse_sums((root / SUMS_NAME).read_bytes())
     manifest, assets = _checked_manifest(root / MANIFEST_NAME, sums)
-    files = {p.name for p in root.iterdir() if p.name.lower().endswith(".tar.zst") or p.name == INSTALLER_NAME}
-    if files != set(assets):
-        raise ValueError("发布目录与清单不符")
-    for name, entry in assets.items():
+    if online_update:
+        # 两份清单仍须完整一致。只允许本地省略在线升级不会读取的产物。
+        required = {ARCHIVE_NAMES[k] for k in ("boot", "kernel", "userland")}
+        files = {p.name for p in root.iterdir()} - {SUMS_NAME, MANIFEST_NAME}
+        if not required <= files <= assets.keys():
+            raise ValueError("发布目录与清单不符或缺少必需归档")
+    else:
+        files = {p.name for p in root.iterdir() if p.name.lower().endswith(".tar.zst") or p.name == INSTALLER_NAME}
+        if files != set(assets):
+            raise ValueError("发布目录与清单不符")
+    for name in sorted(files):
+        entry = assets[name]
         path = root / name
         if (path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"]
                 or file_sha256(path) != sums[name]):
             raise ValueError(f"{name} SHA-256 校验失败")
+    return manifest
+
+
+def verify_update_dir(release_dir):
+    """校验 pad-update 本地目录内的所有文件，允许缺少安装镜像及主机工具。"""
+    return _verify_release_files(Path(release_dir), online_update=True)
+
+
+def verify_release_dir(release_dir, *, audit=True):
+    root = Path(release_dir)
+    manifest = _verify_release_files(root)
     headers = []
     if audit:
-        if INSTALLER_NAME in assets:
+        if "installer" in manifest:
             from tools.build_installer_img import inspect_installer_img
             inspect_installer_img(root / INSTALLER_NAME, action="install", expected_version=manifest["version"])
         for kind, entry in manifest["archives"].items():

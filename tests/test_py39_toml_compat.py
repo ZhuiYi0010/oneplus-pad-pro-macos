@@ -85,11 +85,14 @@ class PythonCompatibilityTests(unittest.TestCase):
 
     def test_bundled_syntax_and_entry_point(self):
         self.assertIn("_toml", build_installer_img.RUNTIME["installer"])
+        self.assertIn("_zstd", build_installer_img.RUNTIME["installer"])
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "pad-update"
             build_pad_companion.build_self_contained_pad_update(binary)
             with zipfile.ZipFile(binary) as archive:
                 self.assertIn("installer/_toml.py", archive.namelist())
+                self.assertEqual(archive.read("installer/_zstd.py"),
+                                 (ROOT / "installer/_zstd.py").read_bytes().replace(b"\r\n", b"\n"))
                 for name in archive.namelist():
                     if name.endswith(".py") and archive.read(name).strip():
                         code = archive.read(name).decode()

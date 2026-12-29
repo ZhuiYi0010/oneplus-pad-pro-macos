@@ -34,6 +34,7 @@ _UPDATE_BUNDLE_FILES = (
     "pins/upstream-sources.lock.toml",
     "installer/__init__.py",
     "installer/_toml.py",
+    "installer/_zstd.py",
     "installer/apple_inputs.py",
     "installer/assemble.py",
     "installer/baseline.py",

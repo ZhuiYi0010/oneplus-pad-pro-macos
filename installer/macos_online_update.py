@@ -124,32 +124,6 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def _extract_archive_compat(archive_path: Path, dest_root: Path, *, kind: str | None = None) -> None:
-    """优先使用 prebuilt.extract_archive；macOS 缺少 zstd 时安全回退系统 bsdtar。"""
-    try:
-        prebuilt.extract_archive(archive_path, dest_root, kind=kind)
-        return
-    except RuntimeError:
-        if sys.platform != "darwin" or not Path("/usr/bin/tar").is_file():
-            raise
-    # 使用 macOS 系统自带 bsdtar（原生支持 zstd），先全量审计成员路径防止越界或注入
-    listing = subprocess.run(
-        ["/usr/bin/tar", "-tf", str(archive_path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    for raw_line in listing.stdout.splitlines():
-        name = raw_line.removeprefix("./").removesuffix("/")
-        prebuilt.audit_member_name(name)
-    dest_root.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["/usr/bin/tar", "-xf", str(archive_path), "-C", str(dest_root), "--no-same-owner"],
-        check=True,
-    )
-    prebuilt.audit_prebuilt_tree(dest_root, kind=kind)
-
-
 def parse_ngpuadd2_entries(addon_path: Path) -> dict[str, tuple[int, bytes]]:
     """纯 Python 解析 NGPUADD2 容器，返回 {rel_path: (mode, raw_bytes)}。"""
     data = Path(addon_path).read_bytes()
@@ -912,11 +886,8 @@ def perform_online_update(
     # 1. 获取并严格校验发布包（本地目录或在线 GitHub Release）
     if release_dir is not None:
         rel_path = Path(release_dir).resolve()
-        manifest = prebuilt.verify_release_dir(rel_path, audit=False)
+        manifest = prebuilt.verify_update_dir(rel_path)
         target_version = manifest["version"]
-        missing = {"boot", "kernel", "userland"} - set(manifest.get("archives", {}).keys())
-        if missing:
-            raise ValueError("发布包缺少必需归档: " + ", ".join(sorted(missing)))
         _emit_detail(detail_cb, phase="release", version=target_version, exact=34, msg="已校验本地更新包")
     else:
         if version:
@@ -1122,7 +1093,7 @@ def perform_online_update(
                 arc_file = rel_path / entry["filename"]
                 if file_sha256(arc_file) != entry["sha256"]:
                     raise ValueError(f"{entry['filename']} SHA-256 校验失败")
-                _extract_archive_compat(arc_file, stage / kind, kind=kind)
+                prebuilt.extract_archive(arc_file, stage / kind, kind=kind)
 
             # 校验用户态与内核完整性
             prebuilt.require_board_userland(stage / "userland")

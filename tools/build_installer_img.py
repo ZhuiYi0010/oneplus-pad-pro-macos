@@ -31,8 +31,9 @@ SUMS = "PREBUILT-SHA256SUMS"
 UPSTREAM_LOCK = "pins/upstream-sources.lock.toml"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
-    "installer": ("__init__", "_toml", "apple_inputs", "assemble", "baseline", "boot_guard", "boot_slot", "device_firmware",
-                  "executor", "f2fs_shrink", "host", "layout", "macos_online_update", "macos_seed", "maintenance",
+    "installer": ("__init__", "_toml", "_zstd", "apple_inputs", "assemble", "baseline", "boot_guard", "boot_slot",
+                  "device_firmware", "executor", "f2fs_shrink", "host", "layout", "macos_online_update",
+                  "macos_seed", "maintenance",
                   "nvram_store", "prebuilt", "root_policy", "state",
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
     "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",

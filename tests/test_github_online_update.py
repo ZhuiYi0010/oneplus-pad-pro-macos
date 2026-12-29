@@ -273,7 +273,7 @@ class OnlineUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "公钥"):
                 ota._verify_root_policy(policy, kernel)
 
-    def _release_and_zipapp(self, *, wrong_offset=False):
+    def _release_and_zipapp(self, *, wrong_offset=False, with_extras=False):
         boot, kernel, userland = [self.base / name for name in ("boot", "kernel", "userland")]
         boot.mkdir()
         template, offsets = make_valid_adt_template()
@@ -310,7 +310,15 @@ class OnlineUpdateTests(unittest.TestCase):
             "-DXNU_BOARD_OPD2404=1", "--target=arm64e-apple-macos27.0",
         ]}))
         release = self.base / "release"
-        prebuilt.pack_release({"boot": boot, "kernel": kernel, "userland": userland}, release, version="0.6.61")
+        stages = {"boot": boot, "kernel": kernel, "userland": userland}
+        image = None
+        if with_extras:
+            image = self.base / "installer.img"
+            image.write_bytes(b"unused installer")
+            host = stages["host_tools"] = self.base / "host-tools"
+            host.mkdir()
+            (host / "tool").write_bytes(b"unused host tool")
+        prebuilt.pack_release(stages, release, version="0.6.61", installer_img=image)
         binary = self.base / "pad-update"
         bundle = build_pad_companion.build_self_contained_pad_update(binary)
         # Adjust pins only in the temporary test app, never in the repository.
@@ -351,7 +359,7 @@ class OnlineUpdateTests(unittest.TestCase):
         shutil.copyfile(stage / "trustcache", directory / "kernel.macho.trustcache")
 
     def _upgrade(self, layout, *, download=False):
-        command = self._release_and_zipapp()
+        command = self._release_and_zipapp(with_extras=True)
         self._old_payloads(self.current / layout)
         old = {f.relative_to(self.current): f.read_bytes() for f in self.current.rglob("*") if f.is_file()}
         requests = []
@@ -380,6 +388,17 @@ class OnlineUpdateTests(unittest.TestCase):
             self.addCleanup(server.shutdown)
             pos = command.index("--release-dir")
             command[pos:pos + 2] = ["--release-base", f"http://127.0.0.1:{server.server_port}", "--version", "v0.6.61"]
+        else:
+            # Stock macOS: only the three consumed archives, no native zstd.
+            (self.base / "release" / prebuilt.INSTALLER_NAME).unlink()
+            (self.base / "release" / prebuilt.ARCHIVE_NAMES["host_tools"]).unlink()
+            pos = command.index(str(self.base / "pad-update"))
+            command[pos:pos] = [
+                "-c", "import runpy, shutil, sys; which = shutil.which; "
+                "shutil.which = lambda name, *a, **kw: None if name == 'zstd' else which(name, *a, **kw); "
+                "sys.modules.update({'compression': None, 'compression.zstd': None, 'zstandard': None}); "
+                "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')",
+            ]
         result = subprocess.run(command, cwd=self.base, capture_output=True, text=True,
                                 encoding="utf-8", errors="replace", timeout=45,
                                 env={**os.environ, "no_proxy": "127.0.0.1", "PYTHONIOENCODING": "utf-8"})
@@ -418,6 +437,60 @@ class OnlineUpdateTests(unittest.TestCase):
 
     def test_zipapp_upgrade_flat(self):
         self._upgrade("", download=True)
+
+    def test_local_update_checks_every_present_file_and_all_required_archives(self):
+        self._release_and_zipapp(with_extras=True)
+        release = self.base / "release"
+        for name in ota._OLD_PAYLOADS:
+            (self.current / name).touch()
+
+        def check():
+            return ota.perform_online_update(release_dir=release, dry_run=True, esp_dir=self.esp,
+                                             cache_dir=self.base / "cache")
+
+        self.assertEqual(check()["version"], "0.6.61")
+        for path in release.iterdir():
+            original = path.read_bytes()
+            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            with self.subTest(corrupt=path.name), self.assertRaises(ValueError):
+                check()
+            path.write_bytes(original)
+        (release / prebuilt.INSTALLER_NAME).unlink()
+        self.assertTrue(check()["ok"])
+        with self.assertRaises(ValueError):
+            prebuilt.verify_release_dir(release, audit=False)
+        (release / prebuilt.ARCHIVE_NAMES["host_tools"]).unlink()
+        self.assertTrue(check()["ok"])
+        for kind in ("boot", "kernel", "userland"):
+            path = release / prebuilt.ARCHIVE_NAMES[kind]
+            saved = path.rename(self.base / path.name)
+            with self.subTest(missing=kind), self.assertRaises(ValueError):
+                check()
+            saved.rename(path)
+        for name in ("unlisted.tar.zst", "unlisted.py", ".hidden"):
+            extra = release / name
+            extra.touch()
+            with self.subTest(extra=name), self.assertRaises(ValueError):
+                check()
+            extra.unlink()
+
+    @unittest.skipIf(os.name == "nt", "符号链接需要 Windows 开发人员模式")
+    def test_local_update_rejects_links_even_for_optional_files(self):
+        self._release_and_zipapp(with_extras=True)
+        release = self.base / "release"
+        for name in (prebuilt.INSTALLER_NAME, prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME,
+                     prebuilt.ARCHIVE_NAMES["host_tools"]):
+            path = release / name
+            saved = path.rename(self.base / ("saved-" + name))
+            path.symlink_to(saved)
+            with self.subTest(link=name), self.assertRaises(ValueError):
+                prebuilt.verify_update_dir(release)
+            path.unlink()
+            path.symlink_to(self.base / "missing")
+            with self.subTest(dangling=name), self.assertRaises(ValueError):
+                prebuilt.verify_update_dir(release)
+            path.unlink()
+            saved.rename(path)
 
     def test_wrong_adt_offset_rejected_before_prelink(self):
         command = self._release_and_zipapp(wrong_offset=True)
