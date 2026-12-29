@@ -57,6 +57,7 @@ LOGIN = "Library/Preferences/com.apple.loginwindow.plist"
 GLOBAL = "Library/Preferences/.GlobalPreferences.plist"
 HITOOLBOX = "Library/Preferences/com.apple.HIToolbox.plist"
 ACCESS = "Library/Preferences/com.apple.universalaccess.plist"
+DOCK = "Library/Preferences/com.apple.dock.plist"
 WALLPAPER = "file:///System/Library/Desktop%20Pictures/Mac%20Blue.heic"
 WALLPAPER_INDEX = "Library/Application Support/com.apple.wallpaper/Store/Index.plist"
 WIFI_PROFILE_DIR = "private/var/db/opd2404-wifi"
@@ -334,6 +335,15 @@ def generate_seed_entries(settings, originals=None, *, now=None):
         keyboard = {"virtualKeyboardOnOff": True, "AssistiveControlType": 2}
         login["accessibilitySettings"] = login.get("accessibilitySettings", {}) | keyboard
         yield updated(f"{home}/{ACCESS}", dict(keyboard, virtualKeyboardEnabledByAccessibility=True), 0o600, 501, 20)
+    # 官方磁吸键盘在蓝牙模式下也提供三指 Mission Control / App Exposé / 桌面 / 启动台手势；
+    # Dock 默认未开启这些开关，导致三指下滑与左右滑动无响应（上滑仍由系统处理）。
+    # 为新装 macOS 的默认账户预置开关，避免出现“上滑可用、其他方向无效”。
+    yield updated(f"{home}/{DOCK}", {
+        "showMissionControlGestureEnabled": True,
+        "showAppExposeGestureEnabled": True,
+        "showDesktopGestureEnabled": True,
+        "showLaunchpadGestureEnabled": True,
+    }, 0o600, 501, 20)
     if login or LOGIN in originals:
         yield LOGIN, _binary(login), 0o644, 0, 0
 
@@ -538,7 +548,7 @@ def seed_mounted_data(data_mount, os_mount, settings=None, *, apply_ownership=No
     # 链接替换前只读取需要合并的记录，避免在 Linux 上解析指向 macOS 的绝对链接。
     paths = [STAFF, ADMIN, DISABLED, DISABLED_USER, LOGIN, KEYBOARD_TYPE, SETUP, UPDATE, GLOBAL, SYSTEM_PREFS]
     scim_pref = "Library/Preferences/com.apple.inputmethod.SCIM.plist"
-    paths.extend(f"Users/{settings['user']}/{name}" for name in (GLOBAL, HITOOLBOX, ACCESS, scim_pref))
+    paths.extend(f"Users/{settings['user']}/{name}" for name in (GLOBAL, HITOOLBOX, ACCESS, DOCK, scim_pref))
     paths.extend(p.relative_to(data).as_posix() for p in _checked_path(data, USERS).glob("*.plist"))
     originals = {}
     for relative in paths:
