@@ -520,6 +520,8 @@ int main(int argc, char **argv) {
 
     if (mode == "copy_and_prepare") {
         Client c{};
+        c.lock = IOLockAlloc();
+        c.send = [](void *, const uint8_t *, uint32_t) { return true; };
         Session s{};
         s.client = &c;
         s.lock = IOLockAlloc();
@@ -562,6 +564,7 @@ int main(int argc, char **argv) {
 
         gFailPrepare = false;
         IOLockFree(s.lock);
+        IOLockFree(c.lock);
         puts("ok");
         return 0;
     }
