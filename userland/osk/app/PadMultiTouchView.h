@@ -24,6 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)multiTouchView:(PadMultiTouchView *)view didPinchScale:(CGFloat)scale ended:(BOOL)ended cancelled:(BOOL)cancelled;
 - (void)multiTouchViewDidRequestGlobeCycle:(PadMultiTouchView *)view;
 - (void)multiTouchViewDidRequestDismiss:(PadMultiTouchView *)view;
+- (void)multiTouchViewDidCancelActiveModifiers:(PadMultiTouchView *)view;
 @end
 
 @interface PadMultiTouchView : NSView

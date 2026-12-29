@@ -434,7 +434,23 @@ public:
             }
             if (hit->spec.role == KeyRole::Backspace) {
                 t.committed = true;
-                actions.push_back(commitBackspace(false));
+                const uint8_t effMods = modifiers.effectiveMask();
+                if ((effMods & (HidMod::kCmd | HidMod::kCtrl)) != 0) {
+                    // Cmd/Ctrl + 退格为整行/快捷键删除，必须立即失效 QuickType 词缓冲（P2-03）
+                    clearContextBuffer();
+                    lastSpaceSec_ = -10.0;
+                    lastWasWordChar_ = false;
+                    EngineAction a;
+                    a.kind = EngineActionKind::EmitBackspace;
+                    a.keyId = hit->spec.id;
+                    a.usage = HidKey::kBackspace;
+                    a.mods = effMods;
+                    a.wordLevel = false;
+                    actions.push_back(a);
+                    consumeOneShotIfNeeded(actions);
+                } else {
+                    actions.push_back(commitBackspace(false));
+                }
             } else if (hit->spec.role == KeyRole::Arrow) {
                 t.committed = true;
                 clearContextBuffer();
@@ -871,6 +887,16 @@ private:
             return actions;
         }
         if (sp.role == KeyRole::Space) {
+            const uint8_t effMods = modifiers.effectiveMask();
+            if ((effMods & (HidMod::kCmd | HidMod::kCtrl)) != 0) {
+                // Cmd/Ctrl + 空格（如 Spotlight / 输入源切换）立即失效词缓冲并跳过双空格句号（P2-03）
+                clearContextBuffer();
+                lastSpaceSec_ = -10.0;
+                lastWasWordChar_ = false;
+                actions.push_back(EngineAction::make(EngineActionKind::EmitSpace, sp.id, HidKey::kSpace, effMods, " "));
+                consumeOneShotIfNeeded(actions);
+                return actions;
+            }
             if (QuickTypeEngine::shouldConvertDoubleSpaceToPeriod(
                     typedBuffer_, nowSec - lastSpaceSec_, lastWasWordChar_, contextKind,
                     config.doubleSpacePeriodMaxGapSec)) {
@@ -887,7 +913,7 @@ private:
             } else {
                 if (contextKind != InputContextKind::Password) typedBuffer_.push_back(' ');
                 lastSpaceSec_ = nowSec;
-                actions.push_back(EngineAction::make(EngineActionKind::EmitSpace, sp.id, HidKey::kSpace, modifiers.effectiveMask(), " "));
+                actions.push_back(EngineAction::make(EngineActionKind::EmitSpace, sp.id, HidKey::kSpace, effMods, " "));
                 if (currentLayer != KeyLayer::Letters) {
                     currentLayer = KeyLayer::Letters;
                     EngineAction sw;
@@ -901,10 +927,20 @@ private:
             return actions;
         }
         if (sp.role == KeyRole::Enter) {
+            const uint8_t effMods = modifiers.effectiveMask();
+            if ((effMods & (HidMod::kCmd | HidMod::kCtrl)) != 0) {
+                // Cmd/Ctrl + 回车（如提交/发送消息）立即失效词缓冲并跳过自动大写（P2-03）
+                clearContextBuffer();
+                lastSpaceSec_ = -10.0;
+                lastWasWordChar_ = false;
+                actions.push_back(EngineAction::make(EngineActionKind::EmitReturn, sp.id, HidKey::kEnter, effMods));
+                consumeOneShotIfNeeded(actions);
+                return actions;
+            }
             if (contextKind != InputContextKind::Password) typedBuffer_.push_back('\n');
             lastWasWordChar_ = false;
             lastSpaceSec_ = -10.0;
-            actions.push_back(EngineAction::make(EngineActionKind::EmitReturn, sp.id, HidKey::kEnter, modifiers.effectiveMask()));
+            actions.push_back(EngineAction::make(EngineActionKind::EmitReturn, sp.id, HidKey::kEnter, effMods));
             if (QuickTypeEngine::shouldAutoCapitalize(typedBuffer_, contextKind)) {
                 modifiers.setState(HidMod::kShift, ModifierState::OneShot);
                 actions.push_back(EngineAction::make(EngineActionKind::ModifiersChanged, "lshift", 0, modifiers.effectiveMask()));

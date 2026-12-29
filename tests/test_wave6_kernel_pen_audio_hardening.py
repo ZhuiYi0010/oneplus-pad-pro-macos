@@ -33,9 +33,9 @@ class Wave6KernelPenAudioHardeningTests(unittest.TestCase):
 
 PadTouchRotationState touchRot{}, panelPenRot{};
 extern "C" int opd2404_touch_get_rotation() __attribute__((weak));
-bool gKernelRotate = false;
-static bool kernelTouchRotateEnabled() { return gKernelRotate; }
-static bool padPanelPenKernelRotateEnabled() { return gKernelRotate; }
+uint32_t gKernelRotateFlag = 0u;
+static uint32_t kernelTouchRotateEnabledMask() { return opd2404_touch_rot_parse_kernel_flag(gKernelRotateFlag); }
+static uint32_t padPanelPenKernelRotateMask() { return opd2404_touch_rot_parse_kernel_flag(gKernelRotateFlag); }
 unsigned native_touch_seq, native_touch_count, malformedFrames, stationaryFrames, accepted;
 int native_touch_ids[10], native_touch_xs[10], native_touch_ys[10], native_touch_ws[10];
 int pointerId, pointerX, pointerY;
@@ -98,7 +98,7 @@ int main() {
     constexpr int sx = (y * w + h / 2) / h, sy = (x * h + w / 2) / w;
 
     // 1) 默认模式：直连触控与手写笔直通 0° 面板物理坐标供 SkyLight 原生旋转，诊断指针 PadTouchPointer 保留内核逆旋。
-    gKernelRotate = false;
+    gKernelRotateFlag = 0u;
     send(x, y, x, y, x, y, 15, -20);
     assert(opd2404_touch_set_rotation(90) == 0 && opd2404_touch_get_rotation() == 90);
     lift();
@@ -106,8 +106,22 @@ int main() {
     lift();
     assert(opd2404_touch_set_rotation(0) == 0);
 
-    // 2) 显式兜底开关模式（opd2404-kernel-touch-rotate=1）：触控/手写笔/指针统一按显示角度逆旋。
-    gKernelRotate = true;
+    // 1b) 按角度精准兜底模式（opd2404-kernel-touch-rotate=180）：仅 180° 启用内核逆旋，90°/270° 维持直通。
+    gKernelRotateFlag = 180u;
+    assert(opd2404_touch_set_rotation(90) == 0);
+    lift();
+    send(x, y, x, y, sx, h - sy, 15, -20);
+    assert(opd2404_touch_set_rotation(180) == 0);
+    lift();
+    send(x, y, w - x, h - y, w - x, h - y, -15, 20);
+    assert(opd2404_touch_set_rotation(270) == 0);
+    lift();
+    send(x, y, x, y, w - sx, sy, 15, -20);
+    lift();
+    assert(opd2404_touch_set_rotation(0) == 0);
+
+    // 2) 显式全角度兜底开关模式（opd2404-kernel-touch-rotate=1）：触控/手写笔/指针统一按显示角度逆旋。
+    gKernelRotateFlag = 1u;
     send(x, y, x, y, x, y, 15, -20);
     assert(opd2404_touch_set_rotation(90) == 0 && opd2404_touch_get_rotation() == 90);
     send(w, 0, w, 0, w, 0, 15, -20); // 进行中的拖拽和笔划保持原角度

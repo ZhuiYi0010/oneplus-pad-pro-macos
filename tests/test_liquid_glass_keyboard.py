@@ -447,6 +447,56 @@ static void test_quicktype_and_password_circuit_breaker() {
     tapProKey("arr_l", 2.8);
     assert(eng.typedBuffer().empty());
 
+    // 6b) Cmd/Ctrl 组合退格、空格、回车必须立即失效 QuickType 词缓冲并透传修饰键（P2-03）
+    const KeyCell &cmdL = findCell(proCells, "cmd_l");
+    const KeyCell &ctrlL = findCell(proCells, "ctrl_l");
+    const KeyCell &bsPro = findCell(proCells, "bs");
+    const KeyCell &retPro = findCell(proCells, "ret");
+    eng.clearContextBuffer();
+    tapProKey("h", 2.81);
+    tapProKey("i", 2.82);
+    assert(eng.typedBuffer() == "hi");
+    eng.touchDown(10, {cmdL.hitRect.midX(), cmdL.hitRect.midY()}, 2.83, proCells);
+    auto cmdBs = eng.touchDown(11, {bsPro.hitRect.midX(), bsPro.hitRect.midY()}, 2.84, proCells);
+    assert(!cmdBs.empty() && cmdBs[0].kind == EngineActionKind::EmitBackspace && (cmdBs[0].mods & HidMod::kCmd) != 0);
+    assert(eng.typedBuffer().empty());
+    eng.touchUp(11, {bsPro.hitRect.midX(), bsPro.hitRect.midY()}, 2.85, proCells);
+    eng.touchUp(10, {cmdL.hitRect.midX(), cmdL.hitRect.midY()}, 2.86, proCells);
+
+    tapProKey("o", 2.87);
+    tapProKey("k", 2.88);
+    assert(eng.typedBuffer() == "ok");
+    eng.touchDown(12, {ctrlL.hitRect.midX(), ctrlL.hitRect.midY()}, 2.89, proCells);
+    auto ctrlBs = eng.touchDown(13, {bsPro.hitRect.midX(), bsPro.hitRect.midY()}, 2.90, proCells);
+    assert(!ctrlBs.empty() && ctrlBs[0].kind == EngineActionKind::EmitBackspace && (ctrlBs[0].mods & HidMod::kCtrl) != 0);
+    assert(eng.typedBuffer().empty());
+    eng.touchUp(13, {bsPro.hitRect.midX(), bsPro.hitRect.midY()}, 2.91, proCells);
+    eng.touchUp(12, {ctrlL.hitRect.midX(), ctrlL.hitRect.midY()}, 2.92, proCells);
+
+    tapProKey("g", 2.93);
+    eng.touchDown(14, {cmdL.hitRect.midX(), cmdL.hitRect.midY()}, 2.94, proCells);
+    eng.touchDown(15, {sp.hitRect.midX(), sp.hitRect.midY()}, 2.95, proCells);
+    auto cmdSp = eng.touchUp(15, {sp.hitRect.midX(), sp.hitRect.midY()}, 2.96, proCells);
+    assert(!cmdSp.empty() && cmdSp[0].kind == EngineActionKind::EmitSpace && (cmdSp[0].mods & HidMod::kCmd) != 0);
+    assert(eng.typedBuffer().empty());
+    eng.touchUp(14, {cmdL.hitRect.midX(), cmdL.hitRect.midY()}, 2.965, proCells);
+
+    tapProKey("g", 2.97);
+    eng.touchDown(16, {cmdL.hitRect.midX(), cmdL.hitRect.midY()}, 2.971, proCells);
+    eng.touchDown(17, {retPro.hitRect.midX(), retPro.hitRect.midY()}, 2.972, proCells);
+    auto cmdRet = eng.touchUp(17, {retPro.hitRect.midX(), retPro.hitRect.midY()}, 2.973, proCells);
+    assert(!cmdRet.empty() && cmdRet[0].kind == EngineActionKind::EmitReturn && (cmdRet[0].mods & HidMod::kCmd) != 0);
+    assert(eng.typedBuffer().empty());
+    eng.touchUp(16, {cmdL.hitRect.midX(), cmdL.hitRect.midY()}, 2.974, proCells);
+
+    tapProKey("g", 2.975);
+    eng.touchDown(18, {ctrlL.hitRect.midX(), ctrlL.hitRect.midY()}, 2.976, proCells);
+    eng.touchDown(19, {retPro.hitRect.midX(), retPro.hitRect.midY()}, 2.977, proCells);
+    auto ctrlRet = eng.touchUp(19, {retPro.hitRect.midX(), retPro.hitRect.midY()}, 2.978, proCells);
+    assert(!ctrlRet.empty() && ctrlRet[0].kind == EngineActionKind::EmitReturn && (ctrlRet[0].mods & HidMod::kCtrl) != 0);
+    assert(eng.typedBuffer().empty());
+    eng.touchUp(18, {ctrlL.hitRect.midX(), ctrlL.hitRect.midY()}, 2.979, proCells);
+
     // 7) 6KRO 并发按住两键仅抬起一键时，pressedKeyIds 仍保留另一键（Gemini-R1-04）
     const KeyCell &keyT = findCell(cells, "t");
     const KeyCell &keyH = findCell(cells, "h");
@@ -513,6 +563,10 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "NSVisualEffectBlendingModeBehindWindow",
             "kCACornerCurveContinuous",
             "imageWithSystemSymbolName:",
+            "setContentView:",
+            "_contentContainer",
+            "addContentSubview:",
+            "setTintColor:",
         ):
             self.assertIn(token, glass)
 
@@ -528,6 +582,10 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "didPinchScale:",
             "didDragFloatingDelta:",
             "_pinchInitialDist < 44.0",
+            "_pinchFingerA",
+            "_pinchFingerB",
+            "samePair",
+            "multiTouchViewDidCancelActiveModifiers:",
             "beforePressed",
             "afterPressed",
         ):
@@ -542,8 +600,14 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "org.opd2404.touchkeyboard.axfocus",
             "syncSecureEventInputForceReopen:",
             "focusMonitorDidDetectCursorOrFocusInvalidation:",
+            "addBackgroundTouchMonitorWithHandler:",
+            "kASLaunchEvent",
         ):
             self.assertIn(token, focus)
+        probe_idx = focus.index("- (void)probeFocusedElementAsyncForceReopen:(BOOL)forceReopen {")
+        probe_slice = focus[probe_idx:probe_idx + 500]
+        self.assertIn("syncSecureEventInputForceReopen:forceReopen", probe_slice)
+        self.assertNotIn("IsSecureEventInputEnabled()", probe_slice)
 
         hid = (ROOT / "userland/osk/app/PadHidInjector.mm").read_text(encoding="utf-8")
         for token in (
@@ -551,11 +615,11 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "QOS_CLASS_USER_INTERACTIVE",
             "CGEventKeyboardSetUnicodeString",
             "TISCopyCurrentKeyboardInputSource",
-            "IOHIDManagerCreate",
-            "Report ID (1)",
-            "Report ID (2)",
+            "kTouchDescriptor",
+            "TouchReport",
         ):
             self.assertIn(token, hid)
+        self.assertNotIn("IOHIDManagerCreate", hid)
 
         main_mm = (ROOT / "userland/osk/app/TouchKeyboardMain.mm").read_text(encoding="utf-8")
         for token in (
@@ -567,8 +631,22 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "handleDistributedModeNotification:",
             "focusMonitorDidDetectCursorOrFocusInvalidation:",
             "clearQuickTypeContext",
+            "addContentSubview:_topBar",
+            "addContentSubview:_keyView",
+            "syncLockState",
+            "multiTouchViewDidCancelActiveModifiers:",
         ):
             self.assertIn(token, main_mm)
+        globe_idx = main_mm.index("multiTouchViewDidRequestGlobeCycle:")
+        self.assertIn("clearQuickTypeContext", main_mm[globe_idx:globe_idx + 220])
+
+        osk_m = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
+        for token in (
+            "LiquidGlassDefaultMigratedV1",
+            "migrateLiquidGlassDefaultOnce",
+            "ensureTouchKeyboardAppLaunched",
+        ):
+            self.assertIn(token, osk_m)
 
         companion_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
         for token in (

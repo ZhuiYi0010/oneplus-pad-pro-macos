@@ -79,6 +79,7 @@ NSImage *PadRenderSFSymbol(NSString *symbolName,
 @implementation PadLiquidGlassBackdropView {
     NSVisualEffectView *_effectView;
     NSView *_nativeGlassView;
+    NSView *_contentContainer;
     NSView *_washView;
     BOOL _usingNativeGlassEffectView;
 }
@@ -90,40 +91,72 @@ NSImage *PadRenderSFSymbol(NSString *symbolName,
         self.layer.cornerCurve = kCACornerCurveContinuous;
         self.layer.masksToBounds = YES;
 
-        // 1. 兼容基底层：HUD NSVisualEffectView（behindWindow + active）
-        _effectView = [[NSVisualEffectView alloc] initWithFrame:self.bounds];
-        _effectView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        _effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        _effectView.material = NSVisualEffectMaterialHUDWindow;
-        _effectView.state = NSVisualEffectStateActive;
-        _effectView.wantsLayer = YES;
-        _effectView.layer.cornerCurve = kCACornerCurveContinuous;
-        _effectView.layer.masksToBounds = YES;
-        [self addSubview:_effectView];
+        // 统一透明内容容器：所有子视图均置于此容器内，确保 NSGlassEffectView 正确托管 contentView
+        _contentContainer = [[NSView alloc] initWithFrame:self.bounds];
+        _contentContainer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        _contentContainer.wantsLayer = YES;
+        _contentContainer.layer.cornerCurve = kCACornerCurveContinuous;
+        _contentContainer.layer.masksToBounds = YES;
 
-        // 2. 动态探测 macOS 27 原生 NSGlassEffectView
-        Class glassCls = NSClassFromString(@"NSGlassEffectView");
-        if (glassCls && [glassCls isSubclassOfClass:[NSView class]]) {
-            NSView *gv = [[glassCls alloc] initWithFrame:self.bounds];
-            if (gv) {
-                gv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                gv.wantsLayer = YES;
-                gv.layer.cornerCurve = kCACornerCurveContinuous;
-                gv.layer.masksToBounds = YES;
-                _nativeGlassView = gv;
-                _usingNativeGlassEffectView = YES;
-                [self addSubview:gv];
-            }
-        }
-
-        // 3. 透射率补偿半透明洗色层 + 0.5 pt 连续高光内描边
-        _washView = [[NSView alloc] initWithFrame:self.bounds];
+        // 透射率补偿半透明洗色层 + 0.5 pt 连续高光内描边
+        _washView = [[NSView alloc] initWithFrame:_contentContainer.bounds];
         _washView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         _washView.wantsLayer = YES;
         _washView.layer.cornerCurve = kCACornerCurveContinuous;
         _washView.layer.masksToBounds = YES;
         _washView.layer.borderWidth = 0.5;
-        [self addSubview:_washView];
+        [_contentContainer addSubview:_washView];
+
+        // 优先探测 macOS 27 原生 NSGlassEffectView，并将内容容器设为 contentView（不再叠加冲突的 NSVisualEffectView）
+        Class glassCls = NSClassFromString(@"NSGlassEffectView");
+        SEL setContentSel = NSSelectorFromString(@"setContentView:");
+        if (glassCls && [glassCls isSubclassOfClass:[NSView class]]) {
+            NSView *gv = [[glassCls alloc] initWithFrame:self.bounds];
+            if (gv && [gv respondsToSelector:setContentSel]) {
+                gv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                gv.wantsLayer = YES;
+                gv.layer.cornerCurve = kCACornerCurveContinuous;
+                gv.layer.masksToBounds = YES;
+                SEL setStyleSel = NSSelectorFromString(@"setStyle:");
+                if ([gv respondsToSelector:setStyleSel]) {
+                    NSMethodSignature *sig = [gv methodSignatureForSelector:setStyleSel];
+                    if (sig && sig.numberOfArguments == 3) {
+                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                        [inv setTarget:gv];
+                        [inv setSelector:setStyleSel];
+                        NSInteger style = 0; // NSGlassEffectViewStyleRegular
+                        [inv setArgument:&style atIndex:2];
+                        [inv invoke];
+                    }
+                }
+                NSMethodSignature *contentSig = [gv methodSignatureForSelector:setContentSel];
+                if (contentSig && contentSig.numberOfArguments == 3) {
+                    NSInvocation *contentInv = [NSInvocation invocationWithMethodSignature:contentSig];
+                    [contentInv setTarget:gv];
+                    [contentInv setSelector:setContentSel];
+                    NSView *container = _contentContainer;
+                    [contentInv setArgument:&container atIndex:2];
+                    [contentInv invoke];
+                    _nativeGlassView = gv;
+                    _usingNativeGlassEffectView = YES;
+                    [self addSubview:gv];
+                }
+            }
+        }
+
+        // 回退基底层：原生 NSGlassEffectView 不可用时采用 HUD NSVisualEffectView（behindWindow + active）
+        if (!_nativeGlassView) {
+            _effectView = [[NSVisualEffectView alloc] initWithFrame:self.bounds];
+            _effectView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            _effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+            _effectView.material = NSVisualEffectMaterialHUDWindow;
+            _effectView.state = NSVisualEffectStateActive;
+            _effectView.wantsLayer = YES;
+            _effectView.layer.cornerCurve = kCACornerCurveContinuous;
+            _effectView.layer.masksToBounds = YES;
+            [self addSubview:_effectView];
+            [_effectView addSubview:_contentContainer];
+        }
 
         [self configureDark:YES floating:NO cornerRadius:Geometry::kDockedCornerRadius];
     }
@@ -134,15 +167,28 @@ NSImage *PadRenderSFSymbol(NSString *symbolName,
     return _usingNativeGlassEffectView;
 }
 
+- (NSView *)contentContainer {
+    return _contentContainer;
+}
+
+- (void)addContentSubview:(NSView *)subview {
+    if (!subview) return;
+    [_contentContainer addSubview:subview];
+}
+
 - (void)configureDark:(BOOL)isDark floating:(BOOL)isFloating cornerRadius:(CGFloat)cornerRadius {
     const KbdPalette pal = KbdPalette::resolve(isDark, isFloating);
     const BOOL reduceTrans = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
     const RGBA wash = KbdPalette::computeBackdropWash(pal.backdropTint, reduceTrans);
 
     NSAppearance *app = [NSAppearance appearanceNamed:isDark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
-    _effectView.appearance = app;
-    _effectView.layer.cornerRadius = cornerRadius;
     self.layer.cornerRadius = cornerRadius;
+    _contentContainer.layer.cornerRadius = cornerRadius;
+
+    if (_effectView) {
+        _effectView.appearance = app;
+        _effectView.layer.cornerRadius = cornerRadius;
+    }
 
     if (_nativeGlassView) {
         _nativeGlassView.appearance = app;
@@ -156,6 +202,21 @@ NSImage *PadRenderSFSymbol(NSString *symbolName,
                 [inv setSelector:setCornerSel];
                 CGFloat r = cornerRadius;
                 [inv setArgument:&r atIndex:2];
+                [inv invoke];
+            }
+        }
+        SEL setTintSel = NSSelectorFromString(@"setTintColor:");
+        if ([_nativeGlassView respondsToSelector:setTintSel]) {
+            NSMethodSignature *sig = [_nativeGlassView methodSignatureForSelector:setTintSel];
+            if (sig && sig.numberOfArguments == 3) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:_nativeGlassView];
+                [inv setSelector:setTintSel];
+                NSColor *tint = PadColorFromRGBA(RGBA{
+                    pal.backdropTint.r, pal.backdropTint.g, pal.backdropTint.b,
+                    reduceTrans ? 0.92 : (isDark ? 0.24 : 0.30)
+                });
+                [inv setArgument:&tint atIndex:2];
                 [inv invoke];
             }
         }
@@ -596,7 +657,7 @@ NSImage *PadRenderSFSymbol(NSString *symbolName,
         _backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         _menuView = [[PadModeMenuView alloc] initWithFrame:rect];
         _menuView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [_backdrop addSubview:_menuView];
+        [_backdrop addContentSubview:_menuView];
         _panel.contentView = _backdrop;
 
         __weak __typeof__(self) weakSelf = self;

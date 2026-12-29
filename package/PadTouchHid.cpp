@@ -50,19 +50,23 @@ unsigned stationaryFrames;
 uint64_t heldReportDeadline;
 int32_t startResult;
 PadTouchRotationState touchRot = {0u, 0u, 0u};
-int kernelTouchRotateFlag = -1;
+int kernelTouchRotateMask = -1;
 
 // macOS 27 SkyLight 已根据 displayUUID 与 CGDisplayRotation 原生旋转 DisplayIntegrated
-// 触控坐标；内核侧二次旋转默认关闭（0），仅在显式配置 opd2404-kernel-touch-rotate=1 时启用兜底。
-bool kernelTouchRotateEnabled()
+// 触控坐标；内核侧二次旋转默认关闭（0），支持 opd2404-kernel-touch-rotate=1（全角度）
+// 或指定角度（如 180）精准兜底。
+uint32_t kernelTouchRotateEnabledMask()
 {
-    int cached = __atomic_load_n(&kernelTouchRotateFlag, __ATOMIC_ACQUIRE);
+    int cached = __atomic_load_n(&kernelTouchRotateMask, __ATOMIC_ACQUIRE);
     if (cached < 0) {
         unsigned flag = 0;
-        cached = (PE_parse_boot_argn(OPD2404_KERNEL_TOUCH_ROTATE_ARG, &flag, sizeof(flag)) && flag == 1u) ? 1 : 0;
-        __atomic_store_n(&kernelTouchRotateFlag, cached, __ATOMIC_RELEASE);
+        const uint32_t mask = PE_parse_boot_argn(OPD2404_KERNEL_TOUCH_ROTATE_ARG, &flag, sizeof(flag))
+            ? opd2404_touch_rot_parse_kernel_flag(flag)
+            : 0u;
+        cached = static_cast<int>(mask);
+        __atomic_store_n(&kernelTouchRotateMask, cached, __ATOMIC_RELEASE);
     }
-    return cached != 0;
+    return static_cast<uint32_t>(cached);
 }
 }
 
@@ -317,7 +321,8 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&lastValidFrame, now, __ATOMIC_RELAXED);
     const uint32_t shown = opd2404_touch_rot_latch(&touchRot, !pointerId && !native_touch_count);
-    const bool kernelRotate = kernelTouchRotateEnabled();
+    const uint32_t kernelRotateMask = kernelTouchRotateEnabledMask();
+    const bool kernelRotate = opd2404_touch_rot_mask_matches(kernelRotateMask, shown) != 0;
     if (shown != 0u && kernelRotate) {
         // 仅当显式启用 opd2404-kernel-touch-rotate=1 兜底开关时，才在内核侧逆旋面板坐标。
         const uint32_t inverse = (360u - shown) % 360u;

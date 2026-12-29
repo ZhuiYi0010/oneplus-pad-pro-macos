@@ -143,10 +143,15 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 }  // namespace
 
+@interface NSEvent (PadTouchKeyboardBackgroundTouch)
++ (id)addBackgroundTouchMonitorWithHandler:(void (^)(void))handler;
+@end
+
 @implementation PadFocusMonitor {
     dispatch_queue_t _axQueue;
     dispatch_source_t _secureTimer;
     dispatch_block_t _hideDebounceBlock;
+    id _bgTouchMonitor;
     id _globalMouseDownMonitor;
     id _globalMouseUpMonitor;
     id _appActivateObserver;
@@ -209,6 +214,14 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
                     [weakSelf probeFocusedElementAsyncForceReopen:NO];
                 }];
 
+    if ([NSEvent respondsToSelector:@selector(addBackgroundTouchMonitorWithHandler:)]) {
+        _bgTouchMonitor = [NSEvent addBackgroundTouchMonitorWithHandler:^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf handleBackgroundDirectTouch];
+            });
+        }];
+    }
+
     _globalMouseDownMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown
                                                                      handler:^(NSEvent *ev) {
         const NSPoint loc = NSEvent.mouseLocation;
@@ -240,6 +253,10 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     if (_appActivateObserver) {
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:_appActivateObserver];
         _appActivateObserver = nil;
+    }
+    if (_bgTouchMonitor) {
+        [NSEvent removeMonitor:_bgTouchMonitor];
+        _bgTouchMonitor = nil;
     }
     if (_globalMouseDownMonitor) {
         [NSEvent removeMonitor:_globalMouseDownMonitor];
@@ -338,6 +355,39 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     [self syncSecureEventInputForceReopen:YES];
 }
 
+- (void)handleBackgroundDirectTouch {
+    // 无 AX 权限且默认关闭合成鼠标时，后台触控事件可零 TCC 感知用户点击屏幕
+    [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong __typeof__(weakSelf) strong = weakSelf;
+        if (!strong || !strong->_started) return;
+        [strong syncSecureEventInputForceReopen:NO];
+        [strong probeFocusedElementAsyncForceReopen:NO];
+    });
+    // 复用实机已验证有效的零 TCC 唤起机制：向当前前台应用发送无害启动事件，促使其同步 TSM/IMK 上下文
+    for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) strong = weakSelf;
+            if (!strong || !strong->_started) return;
+            NSRunningApplication *frontApp = NSWorkspace.sharedWorkspace.frontmostApplication;
+            if (!frontApp) return;
+            const pid_t front = frontApp.processIdentifier;
+            NSAppleEventDescriptor *nothing = [NSAppleEventDescriptor
+                appleEventWithEventClass:kASAppleScriptSuite
+                                 eventID:kASLaunchEvent
+                        targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:front]
+                                returnID:kAutoGenerateReturnID
+                           transactionID:kAnyTransactionID];
+            [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract
+                                  timeout:0
+                                    error:nil];
+        });
+    }
+}
+
 - (void)handleExternalPointerDownAt:(NSPoint)loc now:(CFTimeInterval)now clickCount:(NSInteger)clickCount {
     if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
     // 键盘区域外点击可能切换输入框或重定位光标/选区，立即失效历史 QuickType 词缓冲
@@ -395,7 +445,8 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 - (void)probeFocusedElementAsyncForceReopen:(BOOL)forceReopen {
     NSString *frontBundleID = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
     const BOOL zhActive = [self.delegate focusMonitorIsChineseInputActive:self];
-    const BOOL secureNow = IsSecureEventInputEnabled() ? YES : NO;
+    // 统一密码态入口（P2-04）：无论是否拥有 AX 权限，首次检测到 SecureEventInput 均立即同步通知键盘
+    const BOOL secureNow = [self syncSecureEventInputForceReopen:forceReopen];
 
     if (!AXIsProcessTrusted()) {
         // 无辅助功能权限时降级依靠 IMK + SecureEventInput + 前台应用类型，绝不弹窗扰民
@@ -404,7 +455,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
             : (isTerminalBundleID(frontBundleID) ? InputContextKind::Terminal
                                                  : (zhActive ? InputContextKind::CJK : InputContextKind::Normal));
         _currentContext = fallbackCtx;
-        if (secureNow || _imkEditable) {
+        if (!secureNow && _imkEditable) {
             [self.delegate focusMonitor:self
                       didUpdateEditable:YES
                                 context:fallbackCtx

@@ -291,8 +291,8 @@ static void setTouchKeyboard(bool on) {
     }
     TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
     if (!source && on) {
-        gTouchKeyboard = PAD_TOUCH_FAILED;
-        scheduleTouchKeyboardRetry();
+        // TIS 首次注册可能暂时失败，不提前锁死为失败状态，允许继续由 NSWorkspace 拉起应用并由 HID 就绪后补注册
+        note("暂未在 TIS 列表找到 %s，继续尝试直接拉起应用", TOUCH_KEYBOARD_ID);
         return;
     }
     if (!source) return;
@@ -302,10 +302,6 @@ static void setTouchKeyboard(bool on) {
     OSStatus err = on ? TISEnableInputSourceWithOptions(source, 2) : TISDeselectInputSource(source);
     if (on && !err) err = TISSelectInputSource(source);
     note("touch keyboard %s: %d", on ? "on" : "off", (int)err);
-    if (on && err) {
-        gTouchKeyboard = PAD_TOUCH_FAILED;
-        scheduleTouchKeyboardRetry();
-    }
 }
 
 static bool isLockOrWakeTrigger(const char *trigger) {
@@ -455,6 +451,9 @@ static bool matched(io_service_t service, uint64_t regId) {
     if (isOwnTouchKeyboardDevice(productName, serial)) {
         gTouchDevice = regId;
         gTouchKeyboard = PAD_TOUCH_THERE;
+        if (gRunning && !atLoginWindow() && !gLocked && !gAlwaysSystemOsk && !coverCount() && !gExternalCount) {
+            setTouchKeyboard(true);
+        }
         return true;
     }
     if (opd2404_osk_is_cover_keyboard(cls, vendor, product, false, false)) {
@@ -644,6 +643,55 @@ static void scheduleWakeRechecks(void) {
     }
 }
 
+static void migrateLiquidGlassDefaultOnce(void) {
+    if (atLoginWindow()) return;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:@TOUCH_KEYBOARD_APP]) return;
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    id done = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("LiquidGlassDefaultMigratedV1"), CFSTR(APP_ID)));
+    if ([done isKindOfClass:[NSNumber class]] && [(NSNumber *)done boolValue]) return;
+    if (!CFPreferencesAppValueIsForced(CFSTR(OPD2404_OSK_PREF_MODE), CFSTR(APP_ID))) {
+        id cur = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR(OPD2404_OSK_PREF_MODE), CFSTR(APP_ID)));
+        if (!cur || ([cur isKindOfClass:[NSString class]] && [(NSString *)cur isEqualToString:@"always"])) {
+            CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_MODE), CFSTR("focus"), CFSTR(APP_ID));
+            CFPreferencesAppSynchronize(CFSTR(APP_ID));
+            gAlwaysSystemOsk = false;
+        }
+    }
+    CFPreferencesSetAppValue(CFSTR("LiquidGlassDefaultMigratedV1"), kCFBooleanTrue, CFSTR(APP_ID));
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    note("已执行 Liquid Glass 默认按需触控键盘一次性迁移");
+}
+
+static void ensureTouchKeyboardAppLaunched(void) {
+    if (atLoginWindow() || gLocked || gAlwaysSystemOsk) return;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:@TOUCH_KEYBOARD_APP]) return;
+    NSArray<NSRunningApplication *> *running =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
+    if (running.count) return;
+    setTouchKeyboard(true);
+    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
+    how.activates = NO;
+    how.addsToRecentItems = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]
+                                        configuration:how
+                                    completionHandler:^(NSRunningApplication *app, NSError *err) {
+                                        (void)app;
+                                        (void)err;
+                                        dispatch_semaphore_signal(sem);
+                                    }];
+    (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)));
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        NSArray<NSRunningApplication *> *launched =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
+        if (launched.count && launched.firstObject.finishedLaunching) {
+            usleep(120000);
+            break;
+        }
+        usleep(50000);
+    }
+}
+
 static void postPresentationCommand(uint64_t cmd) {
     int token = -1;
     if (notify_register_check(OPD2404_OSK_MODE_NOTIFY, &token) == NOTIFY_STATUS_OK && token >= 0) {
@@ -672,17 +720,6 @@ int main(int argc, char **argv) {
         if (probe + once + toggle + (setModeArg != NULL) + (presentArg != NULL) > 1) return 2;
         gLog = os_log_create(APP_ID, "agent");
 
-        if (presentArg) {
-            uint64_t cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
-            if (!strcmp(presentArg, "docked")) cmd = PAD_OSK_CMD_DOCKED;
-            else if (!strcmp(presentArg, "floating")) cmd = PAD_OSK_CMD_FLOATING;
-            else if (!strcmp(presentArg, "layout")) cmd = PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE;
-            else if (!strcmp(presentArg, "toggle")) cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
-            else return 2;
-            postPresentationCommand(cmd);
-            return 0;
-        }
-
         if (setModeArg) {
             if (strcmp(setModeArg, "always") != 0 && strcmp(setModeArg, "focus") != 0 &&
                 strcmp(setModeArg, "on-demand") != 0) {
@@ -696,35 +733,22 @@ int main(int argc, char **argv) {
         gAlwaysSystemOsk = readAlwaysSystemPref();
         readSessionLockState();
 
+        if (presentArg) {
+            uint64_t cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
+            if (!strcmp(presentArg, "docked")) cmd = PAD_OSK_CMD_DOCKED;
+            else if (!strcmp(presentArg, "floating")) cmd = PAD_OSK_CMD_FLOATING;
+            else if (!strcmp(presentArg, "layout")) cmd = PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE;
+            else if (!strcmp(presentArg, "toggle")) cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
+            else return 2;
+            ensureTouchKeyboardAppLaunched();
+            postPresentationCommand(cmd);
+            return 0;
+        }
+
         if (toggle) {
             if (!atLoginWindow() && !gLocked && !gAlwaysSystemOsk &&
                 [[NSFileManager defaultManager] fileExistsAtPath:@TOUCH_KEYBOARD_APP]) {
-                NSArray<NSRunningApplication *> *running =
-                    [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
-                if (!running.count) {
-                    setTouchKeyboard(true);
-                    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
-                    how.activates = NO;
-                    how.addsToRecentItems = NO;
-                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                    [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:@TOUCH_KEYBOARD_APP]
-                                                        configuration:how
-                                                    completionHandler:^(NSRunningApplication *app, NSError *err) {
-                                                        (void)app;
-                                                        (void)err;
-                                                        dispatch_semaphore_signal(sem);
-                                                    }];
-                    (void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)));
-                    for (int attempt = 0; attempt < 10; ++attempt) {
-                        NSArray<NSRunningApplication *> *launched =
-                            [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
-                        if (launched.count && launched.firstObject.finishedLaunching) {
-                            usleep(120000);
-                            break;
-                        }
-                        usleep(50000);
-                    }
-                }
+                ensureTouchKeyboardAppLaunched();
                 /* 仅通过单一 Darwin notify 通道发送，避免与分布式通知双重投递导致“刚弹出瞬间又关闭” */
                 if (![NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID].count) return 1;
                 return notify_post(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY) == NOTIFY_STATUS_OK ? 0 : 1;
@@ -830,6 +854,7 @@ int main(int argc, char **argv) {
         });
         notify_register_check(TOUCH_KEYBOARD_INHIBIT_NOTIFY, &gInhibitNotifyToken);
         migrateCapsLockSwitchPreferenceOnce();
+        migrateLiquidGlassDefaultOnce();
         readSessionLockState();
         reconcile("startup");
         CFRunLoopRun();

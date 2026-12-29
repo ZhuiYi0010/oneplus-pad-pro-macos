@@ -195,6 +195,12 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         }
     };
     _inhibitedByExternalKbd = _hid.hasExternalHardwareKeyboard;
+    {
+        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        if ([session isKindOfClass:[NSDictionary class]]) {
+            _locked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+        }
+    }
 
     [self setupPanels];
     [self setupStatusItem];
@@ -238,12 +244,12 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     _topBar = [[PadTopBarView alloc] initWithFrame:NSMakeRect(0, initDocked.height - Geometry::kDockedTopBarH,
                                                               initDocked.width, Geometry::kDockedTopBarH)];
     _topBar.delegate = self;
-    [_backdrop addSubview:_topBar];
+    [_backdrop addContentSubview:_topBar];
 
     _keyView = [[PadMultiTouchView alloc] initWithFrame:NSMakeRect(0, 0, initDocked.width,
                                                                    initDocked.height - Geometry::kDockedTopBarH)];
     _keyView.delegate = self;
-    [_backdrop addSubview:_keyView];
+    [_backdrop addContentSubview:_keyView];
 
     _callout = [PadKeyCalloutPanel new];
     _variantsPanel = [PadVariantsPopoverPanel new];
@@ -285,6 +291,9 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     NSNotificationCenter *ws = NSWorkspace.sharedWorkspace.notificationCenter;
     [ws addObserver:self selector:@selector(handleSleepOrResign) name:NSWorkspaceWillSleepNotification object:nil];
     [ws addObserver:self selector:@selector(handleSleepOrResign) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [ws addObserver:self selector:@selector(syncLockState) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [ws addObserver:self selector:@selector(syncLockState) name:NSWorkspaceDidWakeNotification object:nil];
+    [ws addObserver:self selector:@selector(syncLockState) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
 
     NSDistributedNotificationCenter *dnc = NSDistributedNotificationCenter.defaultCenter;
     [dnc addObserver:self selector:@selector(handleInputSourceChanged)
@@ -368,12 +377,24 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     switch (cmd) {
         case PAD_OSK_CMD_DOCKED:
             [self switchPresentationTo:PresentationMode::Docked animated:YES];
+            if (!_shown && [self canShowNow]) {
+                _manualForceShow = YES;
+                [self showPanelAnimated:YES];
+            }
             break;
         case PAD_OSK_CMD_FLOATING:
             [self switchPresentationTo:PresentationMode::Floating animated:YES];
+            if (!_shown && [self canShowNow]) {
+                _manualForceShow = YES;
+                [self showPanelAnimated:YES];
+            }
             break;
         case PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE:
             [self toggleLandscapeStyle];
+            if (!_shown && [self canShowNow]) {
+                _manualForceShow = YES;
+                [self showPanelAnimated:YES];
+            }
             break;
         case PAD_OSK_CMD_TOGGLE_VISIBILITY:
             [self toggleVisibility];
@@ -384,6 +405,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
                 ? PresentationMode::Docked
                 : PresentationMode::Floating;
             [self switchPresentationTo:next animated:YES];
+            if (!_shown && [self canShowNow]) {
+                _manualForceShow = YES;
+                [self showPanelAnimated:YES];
+            }
             break;
         }
     }
@@ -395,6 +420,8 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     if (inhibited) {
         _manualForceShow = NO;
         [self hidePanelAnimated:NO];
+    } else {
+        [_focus refreshContextAsync];
     }
 }
 
@@ -421,6 +448,22 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)handleScreenUnlocked {
     _locked = NO;
+    [_focus refreshContextAsync];
+}
+
+- (void)syncLockState {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session isKindOfClass:[NSDictionary class]]) return;
+    const BOOL nowLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+    if (nowLocked == _locked) return;
+    _locked = nowLocked;
+    if (_locked) {
+        _manualForceShow = NO;
+        [self handleSleepOrResign];
+        [self hidePanelAnimated:NO];
+    } else {
+        [_focus refreshContextAsync];
+    }
 }
 
 - (void)handleAppearanceChanged {
@@ -824,9 +867,11 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
                 [_hid pulseKeyUsage:HidKey::kBackspace modifiers:0];
                 [_hid injectUnicodeText:@". "];
                 break;
-            case EngineActionKind::EmitBackspace:
-                [_hid pulseKeyUsage:HidKey::kBackspace modifiers:a.wordLevel ? HidMod::kOpt : 0];
+            case EngineActionKind::EmitBackspace: {
+                const uint8_t bsMods = a.mods ? a.mods : (a.wordLevel ? HidMod::kOpt : 0);
+                [_hid pulseKeyUsage:HidKey::kBackspace modifiers:bsMods];
                 break;
+            }
             case EngineActionKind::EmitReturn:
                 [_hid pulseKeyUsage:HidKey::kEnter modifiers:a.mods];
                 break;
@@ -990,6 +1035,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)multiTouchViewDidRequestGlobeCycle:(PadMultiTouchView *)view {
     (void)view;
+    [self clearQuickTypeContext];
     [_hid cycleInputSource];
     [self syncAppearanceAndInputSource];
 }
@@ -997,6 +1043,11 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 - (void)multiTouchViewDidRequestDismiss:(PadMultiTouchView *)view {
     (void)view;
     [self manualDismiss];
+}
+
+- (void)multiTouchViewDidCancelActiveModifiers:(PadMultiTouchView *)view {
+    (void)view;
+    [_hid releaseAllKeys];
 }
 
 @end

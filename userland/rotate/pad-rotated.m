@@ -218,8 +218,10 @@ static void snapshot_display_mode(CGDirectDisplayID d, PadDisplayModeSnapshot *o
     }
 }
 
-/* 旋转后检测并重绑与旋转前等效缩放和刷新率最匹配的 HiDPI 高刷显示模式 */
-static void restore_display_hidpi_mode(CGDirectDisplayID d, const PadDisplayModeSnapshot *snap, int actualDeg) {
+/* 旋转后检测并重绑与旋转前等效缩放和刷新率最匹配的 HiDPI 高刷显示模式；
+ * 当发生同宽高比 180° 翻转（0°<->180° / 90°<->270°）时强制提交一次显示配置以刷新 SkyLight 触控矩阵。 */
+static void restore_display_hidpi_mode(CGDirectDisplayID d, const PadDisplayModeSnapshot *snap,
+                                       int actualDeg, int prevDeg) {
     if (!d || !snap || !snap->valid || snap->eff_scale <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
@@ -242,7 +244,9 @@ static void restore_display_hidpi_mode(CGDirectDisplayID d, const PadDisplayMode
     bool curIsHiDpi = (cw > 0 && cpw == cw * 2);
     double curDiff = fabs((double)cw - (double)tw) + fabs((double)ch - (double)th);
     bool hzMatches = (desiredHz <= 0.0) || (curHz > 0.0 && isfinite(curHz) && fabs(curHz - desiredHz) <= 0.5);
-    if ((!snap->is_hidpi || curIsHiDpi) && curDiff <= 4.0 && hzMatches) {
+    const bool sameAspectFlip = (prevDeg >= 0 && actualDeg != prevDeg &&
+                                 ((prevDeg % 180) == (actualDeg % 180)));
+    if (!sameAspectFlip && (!snap->is_hidpi || curIsHiDpi) && curDiff <= 4.0 && hzMatches) {
         return;
     }
 
@@ -349,17 +353,19 @@ static bool apply_display_rotation_raw(CGDirectDisplayID d, int deg, char *errBu
     if (gApiMode == PAD_ROT_API_MP) {
         return apply_rotation_via_mp(d, deg, errBuf, errCap);
     }
-    /* 双通道自动回退：优先 SkyLight SLSSetDisplayRotation，失败或不可用时回退 MonitorPanel */
+    /* 双通道自动回退：优先 MonitorPanel（与 macOS 系统设置一致），失败或不可用时回退 SkyLight */
+    char mpErr[200] = {0};
+    if (gMp.ready && apply_rotation_via_mp(d, deg, mpErr, sizeof(mpErr))) {
+        snprintf(errBuf, errCap, "%s", mpErr);
+        return true;
+    }
     char slsErr[128] = {0};
     if (gSls.ready && apply_rotation_via_sls(d, deg, slsErr, sizeof(slsErr))) {
         snprintf(errBuf, errCap, "%s", slsErr);
         return true;
     }
-    if (gMp.ready && apply_rotation_via_mp(d, deg, errBuf, errCap)) {
-        return true;
-    }
-    snprintf(errBuf, errCap, "双通道旋转均失败（SLS: %s; MP: %s）",
-             slsErr[0] ? slsErr : gSls.reason, gMp.reason);
+    snprintf(errBuf, errCap, "双通道旋转均失败（MP: %s; SLS: %s）",
+             mpErr[0] ? mpErr : gMp.reason, slsErr[0] ? slsErr : gSls.reason);
     return false;
 }
 
@@ -396,6 +402,7 @@ static void guard_external_displays(const PadExternalDisplaysSnapshot *snap) {
 }
 
 static bool apply_display_rotation(CGDirectDisplayID d, int deg, char *errBuf, size_t errCap) {
+    const int prevDeg = read_display_degrees(d);
     PadDisplayModeSnapshot modeSnap;
     PadExternalDisplaysSnapshot extSnap;
     snapshot_display_mode(d, &modeSnap);
@@ -412,7 +419,7 @@ static bool apply_display_rotation(CGDirectDisplayID d, int deg, char *errBuf, s
         actual = read_display_degrees(d);
     }
     if (actual == deg) {
-        restore_display_hidpi_mode(d, &modeSnap, actual);
+        restore_display_hidpi_mode(d, &modeSnap, actual, prevDeg);
     }
     guard_external_displays(&extSnap);
     return true;

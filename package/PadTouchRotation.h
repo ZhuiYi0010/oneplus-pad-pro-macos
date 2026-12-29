@@ -23,8 +23,31 @@ extern "C" {
 
 #define OPD2404_TOUCH_ROTATION_PROPERTY "opd2404-touch-rotation"
 #define OPD2404_KERNEL_TOUCH_ROTATE_ARG "opd2404-kernel-touch-rotate"
+#define OPD2404_TOUCH_ROT_MASK_90       1u
+#define OPD2404_TOUCH_ROT_MASK_180      2u
+#define OPD2404_TOUCH_ROT_MASK_270      4u
+#define OPD2404_TOUCH_ROT_MASK_ALL      7u
 #define OPD2404_PANEL_LOGICAL_W         30000
 #define OPD2404_PANEL_LOGICAL_H         21200
+
+/* 解析 opd2404-kernel-touch-rotate 启动参数为按角度位掩码：0=全交由 SkyLight，1=全角度，90/180/270=仅该角度。 */
+static inline uint32_t opd2404_touch_rot_parse_kernel_flag(uint32_t flag) {
+    if (flag == 0u) return 0u;
+    if (flag == 1u) return OPD2404_TOUCH_ROT_MASK_ALL;
+    if (flag == 90u) return OPD2404_TOUCH_ROT_MASK_90;
+    if (flag == 180u) return OPD2404_TOUCH_ROT_MASK_180;
+    if (flag == 270u) return OPD2404_TOUCH_ROT_MASK_270;
+    return flag & OPD2404_TOUCH_ROT_MASK_ALL;
+}
+
+static inline int opd2404_touch_rot_mask_matches(uint32_t mask, uint32_t deg) {
+    switch (deg) {
+        case 90u:  return (mask & OPD2404_TOUCH_ROT_MASK_90) != 0u;
+        case 180u: return (mask & OPD2404_TOUCH_ROT_MASK_180) != 0u;
+        case 270u: return (mask & OPD2404_TOUCH_ROT_MASK_270) != 0u;
+        default:   return 0;
+    }
+}
 
 typedef struct {
     int32_t x;

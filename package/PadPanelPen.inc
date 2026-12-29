@@ -62,23 +62,26 @@ OSDefineMetaClassAndStructors(PadPanelPen, PadTouchPointer)
 static PadPanelPen *panelPen;
 static PadTouchRotationState panelPenRot = {0u, 0u, 0u};
 static bool panelPenTipDown = false;
-static int panelPenKernelRotateFlag = -1;
+static int panelPenKernelRotateMask = -1;
 static volatile uint32_t gPenInRange = 0u;
 static volatile uint64_t gPenLastContactAbs = 0ULL;
 static volatile uint32_t gPenBoundInternalOnly = 1u;
 static volatile uint32_t gPenDualScreenClamps = 0u;
 
 // PadPanelPen 已发布 Built-In + DisplayIntegrated + 内屏 displayUUID，macOS 27 SkyLight
-// 原生旋转触控笔坐标；仅在显式配置 opd2404-kernel-touch-rotate=1 时启用内核二次旋转兜底。
-static bool padPanelPenKernelRotateEnabled(void)
+// 原生旋转触控笔坐标；支持 opd2404-kernel-touch-rotate=1（全角度）或指定角度（如 180）精准兜底。
+static uint32_t padPanelPenKernelRotateMask(void)
 {
-    int cached = __atomic_load_n(&panelPenKernelRotateFlag, __ATOMIC_ACQUIRE);
+    int cached = __atomic_load_n(&panelPenKernelRotateMask, __ATOMIC_ACQUIRE);
     if (cached < 0) {
         unsigned flag = 0;
-        cached = (PE_parse_boot_argn(OPD2404_KERNEL_TOUCH_ROTATE_ARG, &flag, sizeof(flag)) && flag == 1u) ? 1 : 0;
-        __atomic_store_n(&panelPenKernelRotateFlag, cached, __ATOMIC_RELEASE);
+        const uint32_t mask = PE_parse_boot_argn(OPD2404_KERNEL_TOUCH_ROTATE_ARG, &flag, sizeof(flag))
+            ? opd2404_touch_rot_parse_kernel_flag(flag)
+            : 0u;
+        cached = static_cast<int>(mask);
+        __atomic_store_n(&panelPenKernelRotateMask, cached, __ATOMIC_RELEASE);
     }
-    return cached != 0;
+    return static_cast<uint32_t>(cached);
 }
 
 extern "C" void opd2404_pen_start(IOService *provider)
@@ -133,7 +136,7 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
     uint32_t outY = 21199u - x;
     int outTiltX = tiltY;
     int outTiltY = -tiltX;
-    if (shown != 0u && padPanelPenKernelRotateEnabled()) {
+    if (shown != 0u && opd2404_touch_rot_mask_matches(padPanelPenKernelRotateMask(), shown)) {
         // 仅在显式开启 opd2404-kernel-touch-rotate=1 兜底开关时执行内核侧坐标与倾角旋转。
         const uint32_t inverse = (360u - shown) % 360u;
         opd2404_touch_map_scaled(inverse, outX, outY, OPD2404_PANEL_LOGICAL_W, OPD2404_PANEL_LOGICAL_H,

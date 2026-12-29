@@ -580,6 +580,16 @@ class BoardIdentityTests(unittest.TestCase):
             for sibling in ("kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
                 (payloads / sibling).write_bytes(b"stub")
 
+            # --migrate-esp-identity --dry-run 必须只读预检，绝不写入 ESP（P2-05）
+            dry_rc = macos_online_update.main([
+                "--migrate-esp-identity",
+                "--dry-run",
+                "--esp-dir", str(esp),
+                "--cache-dir", str(Path(work) / "cache"),
+            ])
+            self.assertEqual(dry_rc, 0)
+            self.assertEqual((payloads / "kernel.macho.adt").read_bytes(), bytes(legacy_adt))
+
             first = macos_online_update.migrate_esp_identity_if_needed(esp_dir=esp, cache_dir=Path(work) / "cache")
             self.assertTrue(first["ok"])
             self.assertTrue(first["migrated"])

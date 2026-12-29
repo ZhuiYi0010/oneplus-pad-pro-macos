@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// 虚拟 NKRO + Consumer Control HID 设备注入器、Unicode 分片注入、Carbon TIS 输入法切换与非独占 IOHIDManager 监听。
+// 虚拟多点无冲 HID 键盘注入器、Unicode 分片注入与 Carbon TIS 输入法切换。
+// 外接物理键盘仲裁统一收敛至 pad-osk 权威守护进程，避免非特权进程创建 IOHIDManager 触发权限限制或误判锁定。
 #import "PadHidInjector.h"
 
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/hid/IOHIDKeys.h>
-#import <IOKit/hid/IOHIDManager.h>
-#import <IOKit/hid/IOHIDUsageTables.h>
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #include <mach/mach_time.h>
 #include <string.h>
@@ -22,159 +21,16 @@
 #define TOUCH_KEYBOARD_PRODUCT "PadTouchKeyboard"
 #endif
 
-namespace {
-
-// 扩展 TouchKeys.h 描述符：
-// - Report ID 1：NKRO 全键无冲键盘（8 位修饰键 + Apple Vendor Globe/Fn 键 + 0x00..0x57 位图 + Caps Lock LED Output）
-// - Report ID 2：Consumer Control（16 位常用多媒体/听写功能码）
-static const uint8_t kPadCompositeHidDescriptor[] = {
-    // Report ID 1: Keyboard
-    0x05, 0x01,                    // Usage Page (Generic Desktop)
-    0x09, 0x06,                    // Usage (Keyboard)
-    0xa1, 0x01,                    // Collection (Application)
-    0x85, 0x01,                    //   Report ID (1)
-    0x15, 0x00, 0x25, 0x01,        //   Logical Minimum (0), Maximum (1)
-    0x75, 0x01,                    //   Report Size (1)
-    0x05, 0x07,                    //   Usage Page (Keyboard/Keypad)
-    0x19, 0xe0, 0x29, 0xe7,        //   Usage Minimum (Left Control), Maximum (Right GUI)
-    0x95, 0x08, 0x81, 0x02,        //   Report Count (8), Input (Data, Variable, Absolute)
-    0x06, 0xff, 0x00, 0x09, 0x03,  //   Usage Page (Apple Vendor Top Case), Usage (Keyboard Fn: Globe)
-    0x95, 0x01, 0x81, 0x02,        //   Report Count (1), Input (Data, Variable, Absolute)
-    0x95, 0x07, 0x81, 0x01,        //   Report Count (7), Input (Constant)
-    0x05, 0x07,                    //   Usage Page (Keyboard/Keypad)
-    0x19, 0x00, 0x29, 0x57,        //   Usage Minimum (0), Maximum (0x57)
-    0x95, 0x58, 0x81, 0x02,        //   Report Count (88), Input (Data, Variable, Absolute)
-    0x05, 0x08, 0x09, 0x02,        //   Usage Page (LEDs), Usage (Caps Lock)
-    0x95, 0x01, 0x91, 0x02,        //   Report Count (1), Output (Data, Variable, Absolute)
-    0x95, 0x07, 0x91, 0x01,        //   Report Count (7), Output (Constant)
-    0xc0,                          // End Collection
-
-    // Report ID 2: Consumer Control
-    0x05, 0x0c,                    // Usage Page (Consumer)
-    0x09, 0x01,                    // Usage (Consumer Control)
-    0xa1, 0x01,                    // Collection (Application)
-    0x85, 0x02,                    //   Report ID (2)
-    0x15, 0x00, 0x26, 0xff, 0x03,  //   Logical Minimum (0), Maximum (0x03FF)
-    0x19, 0x00, 0x2a, 0xff, 0x03,  //   Usage Minimum (0), Maximum (0x03FF)
-    0x75, 0x10, 0x95, 0x01,        //   Report Size (16), Report Count (1)
-    0x81, 0x00,                    //   Input (Data, Array, Absolute)
-    0xc0,                          // End Collection
-};
-
-#pragma pack(push, 1)
-struct PadKeyboardReport {
-    uint8_t reportId;
-    TouchReport body;
-};
-
-struct PadConsumerReport {
-    uint8_t reportId;
-    uint16_t usage;
-};
-#pragma pack(pop)
-
-static_assert(sizeof(PadKeyboardReport) == 14, "Report 1 长度须严格为 14 字节");
-static_assert(sizeof(PadConsumerReport) == 3, "Report 2 长度须严格为 3 字节");
-
-static NSString *hidStringProp(IOHIDDeviceRef dev, CFStringRef key) {
-    CFTypeRef ref = IOHIDDeviceGetProperty(dev, key);
-    if (ref && CFGetTypeID(ref) == CFStringGetTypeID()) {
-        return (__bridge NSString *)ref;
-    }
-    return nil;
-}
-
-static uint32_t hidUintProp(IOHIDDeviceRef dev, CFStringRef key) {
-    CFTypeRef ref = IOHIDDeviceGetProperty(dev, key);
-    if (ref && CFGetTypeID(ref) == CFNumberGetTypeID()) {
-        uint32_t v = 0;
-        CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, &v);
-        return v;
-    }
-    return 0;
-}
-
-static bool hidBoolProp(IOHIDDeviceRef dev, CFStringRef key) {
-    CFTypeRef ref = IOHIDDeviceGetProperty(dev, key);
-    if (!ref) return false;
-    if (CFGetTypeID(ref) == CFBooleanGetTypeID()) {
-        return CFBooleanGetValue((CFBooleanRef)ref);
-    }
-    if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
-        int v = 0;
-        CFNumberGetValue((CFNumberRef)ref, kCFNumberIntType, &v);
-        return v != 0;
-    }
-    return false;
-}
-
-static bool hidDeviceMatchesExternalKeyboard(IOHIDDeviceRef dev) {
-    NSString *product = hidStringProp(dev, CFSTR(kIOHIDProductKey));
-    NSString *serial = hidStringProp(dev, CFSTR(kIOHIDSerialNumberKey));
-    NSString *uidStr = [NSString stringWithFormat:@"%u", (unsigned)getuid()];
-    if ([product isEqualToString:@TOUCH_KEYBOARD_PRODUCT] && [serial isEqualToString:uidStr]) {
-        return false;
-    }
-
-    NSString *transport = hidStringProp(dev, CFSTR(kIOHIDTransportKey));
-    const bool builtIn = hidBoolProp(dev, CFSTR(kIOHIDBuiltInKey));
-    const uint32_t vid = hidUintProp(dev, CFSTR(kIOHIDVendorIDKey));
-    const uint32_t pid = hidUintProp(dev, CFSTR(kIOHIDProductIDKey));
-    const uint32_t usagePage = hidUintProp(dev, CFSTR(kIOHIDPrimaryUsagePageKey));
-    const uint32_t usage = hidUintProp(dev, CFSTR(kIOHIDPrimaryUsageKey));
-
-    // 官方磁吸键盘（物理吸合时视为外接物理键盘）
-    if (opd2404_osk_is_cover_keyboard(NULL, vid, pid, false, false)) {
-        CFTypeRef attachRef = IOHIDDeviceGetProperty(dev, CFSTR("opd2404-keyboard-attached"));
-        const bool hasAttach = (attachRef != NULL);
-        const bool attached = hasAttach ? hidBoolProp(dev, CFSTR("opd2404-keyboard-attached")) : false;
-        return opd2404_osk_cover_is_attached(transport.UTF8String, hasAttach, attached);
-    }
-
-    if (!opd2404_osk_is_external_keyboard_ex(NULL, product.UTF8String, builtIn, vid, pid,
-                                             transport.UTF8String, usagePage, usage)) {
-        return false;
-    }
-
-    CFTypeRef descRef = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDReportDescriptorKey));
-    if (descRef && CFGetTypeID(descRef) == CFDataGetTypeID()) {
-        const uint8_t *bytes = CFDataGetBytePtr((CFDataRef)descRef);
-        const size_t len = (size_t)CFDataGetLength((CFDataRef)descRef);
-        return opd2404_osk_types_letters(bytes, len);
-    }
-    return true;
-}
-
-}  // namespace
-
 @implementation PadInputSourceEntry
 @end
 
 @interface PadHidInjector () {
     IOHIDUserDeviceRef _device;
-    IOHIDManagerRef _hidManager;
     dispatch_queue_t _hidQueue;
     uint8_t _heldModifiers;
     BOOL _capsLockOn;
-    NSMutableSet<NSValue *> *_externalKeyboards;
 }
-- (void)handleHidDeviceMatched:(IOHIDDeviceRef)dev;
-- (void)handleHidDeviceRemoved:(IOHIDDeviceRef)dev;
 @end
-
-static void padHidDeviceMatchedCb(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
-    (void)result;
-    (void)sender;
-    PadHidInjector *self = (__bridge PadHidInjector *)ctx;
-    [self handleHidDeviceMatched:device];
-}
-
-static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef device) {
-    (void)result;
-    (void)sender;
-    PadHidInjector *self = (__bridge PadHidInjector *)ctx;
-    [self handleHidDeviceRemoved:device];
-}
 
 @implementation PadHidInjector
 
@@ -184,7 +40,6 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _hidQueue = dispatch_queue_create("org.opd2404.touchkeyboard.hid", attr);
-        _externalKeyboards = [NSMutableSet set];
     }
     return self;
 }
@@ -198,15 +53,16 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
 }
 
 - (BOOL)hasExternalHardwareKeyboard {
-    return _externalKeyboards.count > 0;
+    return NO;
 }
 
 - (BOOL)start {
     if (_device) return YES;
 
+    // 复用已在实机验证稳定工作的单集合 NKRO 描述符（无 Report ID，支持 Globe/Fn 与 Caps Lock LED Output）
     NSDictionary *properties = @{
-        @kIOHIDReportDescriptorKey: [NSData dataWithBytes:kPadCompositeHidDescriptor
-                                                   length:sizeof(kPadCompositeHidDescriptor)],
+        @kIOHIDReportDescriptorKey: [NSData dataWithBytes:kTouchDescriptor
+                                                   length:sizeof(kTouchDescriptor)],
         @kIOHIDProductKey: @TOUCH_KEYBOARD_PRODUCT,
         @kIOHIDSerialNumberKey: @(getuid()).stringValue,
         @kIOHIDBuiltInKey: @YES,
@@ -223,55 +79,23 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
     IOHIDUserDeviceRegisterSetReportBlock(_device, ^(IOHIDReportType type, uint32_t reportID,
                                                      const uint8_t *report, CFIndex length) {
         (void)type;
-        if (length > 0 && (reportID == 1 || reportID == 0)) {
-            const uint8_t ledByte = (length >= 2 && report[0] == 1) ? report[1] : report[0];
-            const BOOL lit = (ledByte & 0x01u) != 0;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong __typeof__(weakSelf) strong = weakSelf;
-                if (!strong || strong->_capsLockOn == lit) return;
-                strong->_capsLockOn = lit;
-                if (strong.onCapsLockChanged) strong.onCapsLockChanged(lit);
-            });
-        }
+        (void)reportID;
+        const BOOL lit = (length > 0 && (report[0] & 0x01u) != 0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) strong = weakSelf;
+            if (!strong || strong->_capsLockOn == lit) return;
+            strong->_capsLockOn = lit;
+            if (strong.onCapsLockChanged) strong.onCapsLockChanged(lit);
+        });
         return kIOReturnSuccess;
     });
     IOHIDUserDeviceSetDispatchQueue(_device, _hidQueue);
     IOHIDUserDeviceActivate(_device);
-
-    [self startExternalKeyboardMonitor];
     return YES;
-}
-
-- (void)startExternalKeyboardMonitor {
-    if (_hidManager) return;
-    _hidManager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-    if (!_hidManager) return;
-
-    NSArray *matching = @[
-        @{
-            @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop),
-            @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Keyboard),
-        },
-        @{
-            @kIOHIDDeviceUsagePageKey: @(kHIDPage_Digitizer),
-            @kIOHIDDeviceUsageKey: @(kHIDUsage_Dig_TouchScreen),
-        },
-    ];
-    IOHIDManagerSetDeviceMatchingMultiple(_hidManager, (__bridge CFArrayRef)matching);
-    IOHIDManagerRegisterDeviceMatchingCallback(_hidManager, padHidDeviceMatchedCb, (__bridge void *)self);
-    IOHIDManagerRegisterDeviceRemovalCallback(_hidManager, padHidDeviceRemovedCb, (__bridge void *)self);
-    IOHIDManagerScheduleWithRunLoop(_hidManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-    IOHIDManagerOpen(_hidManager, kIOHIDOptionsTypeNone);
 }
 
 - (void)stop {
     [self releaseAllKeys];
-    if (_hidManager) {
-        IOHIDManagerClose(_hidManager, kIOHIDOptionsTypeNone);
-        IOHIDManagerUnscheduleFromRunLoop(_hidManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-        CFRelease(_hidManager);
-        _hidManager = NULL;
-    }
     if (_device) {
         IOHIDUserDeviceCancel(_device);
         CFRelease(_device);
@@ -279,31 +103,9 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
     }
 }
 
-- (void)handleHidDeviceMatched:(IOHIDDeviceRef)dev {
-    if (!dev || !hidDeviceMatchesExternalKeyboard(dev)) return;
-    const BOOL before = _externalKeyboards.count > 0;
-    [_externalKeyboards addObject:[NSValue valueWithPointer:dev]];
-    const BOOL after = _externalKeyboards.count > 0;
-    if (before != after && self.onExternalKeyboardChanged) {
-        self.onExternalKeyboardChanged(after);
-    }
-}
-
-- (void)handleHidDeviceRemoved:(IOHIDDeviceRef)dev {
-    if (!dev) return;
-    NSValue *key = [NSValue valueWithPointer:dev];
-    if (![_externalKeyboards containsObject:key]) return;
-    const BOOL before = _externalKeyboards.count > 0;
-    [_externalKeyboards removeObject:key];
-    const BOOL after = _externalKeyboards.count > 0;
-    if (before != after && self.onExternalKeyboardChanged) {
-        self.onExternalKeyboardChanged(after);
-    }
-}
-
 #pragma mark - 0ms 非阻塞 HID 报告发送
 
-- (void)sendKeyboardReportLocked:(PadKeyboardReport)rep {
+- (void)sendKeyboardReportLocked:(TouchReport)rep {
     if (!_device) return;
     IOHIDUserDeviceHandleReportWithTimeStamp(
         _device, mach_absolute_time(), reinterpret_cast<const uint8_t *>(&rep), sizeof(rep));
@@ -312,15 +114,13 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
 - (void)pulseKeyUsage:(uint8_t)usage modifiers:(uint8_t)mods {
     if (!_device || usage == 0 || usage > 0x57) return;
     dispatch_async(_hidQueue, ^{
-        PadKeyboardReport down{};
-        down.reportId = 1;
-        down.body.modifiers = static_cast<uint8_t>(self->_heldModifiers | mods);
-        down.body.keys[usage / 8] = static_cast<uint8_t>(1u << (usage % 8));
+        TouchReport down{};
+        down.modifiers = static_cast<uint8_t>(self->_heldModifiers | mods);
+        down.keys[usage / 8] = static_cast<uint8_t>(1u << (usage % 8));
         [self sendKeyboardReportLocked:down];
 
-        PadKeyboardReport up{};
-        up.reportId = 1;
-        up.body.modifiers = self->_heldModifiers;
+        TouchReport up{};
+        up.modifiers = self->_heldModifiers;
         [self sendKeyboardReportLocked:up];
     });
 }
@@ -328,15 +128,13 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
 - (void)pulseGlobeKey {
     if (!_device) return;
     dispatch_async(_hidQueue, ^{
-        PadKeyboardReport down{};
-        down.reportId = 1;
-        down.body.modifiers = self->_heldModifiers;
-        down.body.fn = 1;
+        TouchReport down{};
+        down.modifiers = self->_heldModifiers;
+        down.fn = 1;
         [self sendKeyboardReportLocked:down];
 
-        PadKeyboardReport up{};
-        up.reportId = 1;
-        up.body.modifiers = self->_heldModifiers;
+        TouchReport up{};
+        up.modifiers = self->_heldModifiers;
         [self sendKeyboardReportLocked:up];
     });
 }
@@ -345,41 +143,31 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
     if (!_device) return;
     // macOS IOHIDKeyboardFilter 忽略短于 75 ms 的 Caps Lock 点击，保持 100 ms 脉宽
     dispatch_async(_hidQueue, ^{
-        PadKeyboardReport down{};
-        down.reportId = 1;
-        down.body.modifiers = self->_heldModifiers;
-        down.body.keys[kTouchCapsLock / 8] = static_cast<uint8_t>(1u << (kTouchCapsLock % 8));
+        TouchReport down{};
+        down.modifiers = self->_heldModifiers;
+        down.keys[kTouchCapsLock / 8] = static_cast<uint8_t>(1u << (kTouchCapsLock % 8));
         [self sendKeyboardReportLocked:down];
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)),
                        self->_hidQueue, ^{
-            PadKeyboardReport up{};
-            up.reportId = 1;
-            up.body.modifiers = self->_heldModifiers;
+            TouchReport up{};
+            up.modifiers = self->_heldModifiers;
             [self sendKeyboardReportLocked:up];
         });
     });
 }
 
 - (void)pulseConsumerUsage:(uint16_t)consumerUsage {
-    if (!_device || consumerUsage == 0) return;
-    dispatch_async(_hidQueue, ^{
-        PadConsumerReport down{2, consumerUsage};
-        IOHIDUserDeviceHandleReportWithTimeStamp(
-            self->_device, mach_absolute_time(), reinterpret_cast<const uint8_t *>(&down), sizeof(down));
-        PadConsumerReport up{2, 0};
-        IOHIDUserDeviceHandleReportWithTimeStamp(
-            self->_device, mach_absolute_time(), reinterpret_cast<const uint8_t *>(&up), sizeof(up));
-    });
+    // 兼容接口保留：单集合标准键盘描述符不发布独立 Consumer Control 报告
+    (void)consumerUsage;
 }
 
 - (void)setHeldModifiers:(uint8_t)mods {
     dispatch_async(_hidQueue, ^{
         if (self->_heldModifiers == mods) return;
         self->_heldModifiers = mods;
-        PadKeyboardReport rep{};
-        rep.reportId = 1;
-        rep.body.modifiers = mods;
+        TouchReport rep{};
+        rep.modifiers = mods;
         [self sendKeyboardReportLocked:rep];
     });
 }
@@ -388,12 +176,8 @@ static void padHidDeviceRemovedCb(void *ctx, IOReturn result, void *sender, IOHI
     if (!_device) return;
     dispatch_async(_hidQueue, ^{
         self->_heldModifiers = 0;
-        PadKeyboardReport rep{};
-        rep.reportId = 1;
+        TouchReport rep{};
         [self sendKeyboardReportLocked:rep];
-        PadConsumerReport crep{2, 0};
-        IOHIDUserDeviceHandleReportWithTimeStamp(
-            self->_device, mach_absolute_time(), reinterpret_cast<const uint8_t *>(&crep), sizeof(crep));
     });
 }
 

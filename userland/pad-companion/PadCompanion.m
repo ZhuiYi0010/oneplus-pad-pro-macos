@@ -667,6 +667,18 @@ static BOOL PadSetAutoRotateMode(BOOL locked, int lockedDegrees) {
 
 static void PadPostOskLayoutMode(NSString *modeKey) {
     if (!modeKey.length) return;
+    NSArray<NSRunningApplication *> *running =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:@"org.opd2404.inputmethod.touchkeyboard"];
+    if (!running.count && access(PAD_OSK_BIN_PATH, X_OK) == 0) {
+        NSString *presentArg = [modeKey isEqualToString:@"portrait"] ? @"docked" : modeKey;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@PAD_OSK_BIN_PATH];
+            task.arguments = @[@"--present", presentArg];
+            [task launchAndReturnError:nil];
+        });
+        return;
+    }
     uint64_t cmd = opd2404_osk_command_for_mode_key(modeKey.UTF8String);
     int token = -1;
     if (notify_register_check(OPD2404_OSK_MODE_NOTIFY_NAME, &token) == NOTIFY_STATUS_OK && token >= 0) {

@@ -1180,6 +1180,7 @@ def migrate_esp_identity_if_needed(
     *,
     esp_dir: Path | None = None,
     cache_dir: Path = DEFAULT_CACHE_DIR,
+    dry_run: bool = False,
 ) -> dict:
     """幂等原子迁移当前 ESP 内的旧格式 ADT 至 10 位序列号 / 17 位 MLB / 64 KiB V3 NVRAM。"""
     Path(cache_dir).resolve().mkdir(parents=True, exist_ok=True)
@@ -1216,6 +1217,9 @@ def migrate_esp_identity_if_needed(
         new_ecid = final_nodes.get(("chosen",), (0, 0, 0, {}))[3].get("unique-chip-id")
         if not new_ecid or new_ecid[1] != 8 or migrated_bytes[new_ecid[0]:new_ecid[0] + 8] != expected_ecid:
             raise ValueError("迁移后的 kernel.macho.adt 未保留本机 unique-chip-id")
+
+        if dry_run:
+            return {"ok": True, "migrated": False, "would_migrate": True, "dry_run": True, "esp_dir": str(esp_root)}
 
         tmp_adt = payloads / ".kernel.macho.adt.migrating"
         try:
@@ -1262,7 +1266,11 @@ def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None,
     if args.migrate_esp_identity:
         try:
             with work_lock(args.cache_dir):
-                migrate_esp_identity_if_needed(esp_dir=args.esp_dir, cache_dir=args.cache_dir)
+                migrate_esp_identity_if_needed(
+                    esp_dir=args.esp_dir,
+                    cache_dir=args.cache_dir,
+                    dry_run=args.dry_run,
+                )
         except Exception as exc:
             print(f"ESP 身份迁移失败: {exc}", file=sys.stderr)
             return 1

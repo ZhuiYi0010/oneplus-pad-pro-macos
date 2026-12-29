@@ -83,10 +83,12 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     NSEvent *_lastSeenTouchEvent;
     CFTimeInterval _lastDirectTouchTime;
 
-    // 双指捏合/张开连续形变检测
+    // 双指捏合/张开连续形变检测（绑定双指身份，防止 2->3->2 回落误触发）
     BOOL _pinching;
     CGFloat _pinchInitialDist;
     CGFloat _pinchLastScale;
+    id<NSObject, NSCopying> _pinchFingerA;
+    id<NSObject, NSCopying> _pinchFingerB;
 
     // 悬浮迷你底部三圆点 Grabber 拖拽与两侧按钮
     BOOL _draggingGrabber;
@@ -757,15 +759,31 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     // 1. 双指捏合/张开检测（非空格触控板、非拖拽 Grabber 时）
     if (!_engine.isCursorTrackpadActive() && !_draggingGrabber && active.count == 2) {
         NSArray<NSTouch *> *pair = active.allObjects;
+        id<NSObject, NSCopying> id0 = (id<NSObject, NSCopying>)pair[0].identity;
+        id<NSObject, NSCopying> id1 = (id<NSObject, NSCopying>)pair[1].identity;
+        const BOOL samePair = (_pinchFingerA != nil && _pinchFingerB != nil) &&
+                              (([id0 isEqual:_pinchFingerA] && [id1 isEqual:_pinchFingerB]) ||
+                               ([id0 isEqual:_pinchFingerB] && [id1 isEqual:_pinchFingerA]));
         const NSPoint p0 = [pair[0] locationInView:self];
         const NSPoint p1 = [pair[1] locationInView:self];
         const CGFloat dist = std::hypot(p1.x - p0.x, p1.y - p0.y);
         if (!_pinching) {
-            if (_pinchInitialDist < 44.0 && dist >= 44.0) {
-                _pinchInitialDist = dist;
+            // 双指身份集合变化（如 2->3->2 抬指回落）时重新建立初始指距基准，防止误触发捏合清空按键（P2-01）
+            if (!samePair || (_pinchInitialDist < 44.0 && dist >= 44.0)) {
+                _pinchFingerA = id0;
+                _pinchFingerB = id1;
+                _pinchInitialDist = (dist >= 44.0) ? dist : 0.0;
                 _pinchLastScale = 1.0;
-                // 仅在双指开始时记录一次初始基准距，后续帧按真实伸缩比判定捏合/张开
             }
+        } else if (!samePair) {
+            const CGFloat finalScale = _pinchLastScale;
+            _pinching = NO;
+            _pinchFingerA = id0;
+            _pinchFingerB = id1;
+            _pinchInitialDist = (dist >= 44.0) ? dist : 0.0;
+            _pinchLastScale = 1.0;
+            [self.delegate multiTouchView:self didPinchScale:finalScale ended:YES cancelled:NO];
+            return;
         }
         if (_pinchInitialDist >= 44.0) {
             const CGFloat scale = dist / _pinchInitialDist;
@@ -774,6 +792,8 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
                 _engine.resetAllTouches();
                 [self clearAllHighlightsImmediately];
                 [self.delegate multiTouchView:self didRequestCalloutText:nil isFlick:NO anchorInScreen:NSZeroRect];
+                // 同步释放 HID 注入器持有的全部修饰键，防止捏合接管后残留 Cmd/Ctrl/Shift/Option（P2-02）
+                [self.delegate multiTouchViewDidCancelActiveModifiers:self];
             }
             if (_pinching) {
                 _pinchLastScale = scale;
@@ -781,14 +801,19 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
                 return;
             }
         }
-    } else if (_pinching && active.count < 2) {
+    } else if (_pinching && active.count != 2) {
         const CGFloat finalScale = _pinchLastScale;
         _pinching = NO;
         _pinchInitialDist = 0.0;
+        _pinchFingerA = nil;
+        _pinchFingerB = nil;
         [self.delegate multiTouchView:self didPinchScale:finalScale ended:YES cancelled:NO];
         return;
-    } else if (active.count < 2) {
+    } else if (active.count != 2) {
+        // 少于两指或三指及以上并发连按时清除双指基准（P2-01）
         _pinchInitialDist = 0.0;
+        _pinchFingerA = nil;
+        _pinchFingerB = nil;
     }
 
     // 2. 逐指处理 Began / Moved / Ended / Cancelled

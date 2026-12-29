@@ -25,9 +25,12 @@ CGColorRef PadCreateCGColorFromRGBA(const pad::osk::RGBA &rgba) CF_RETURNS_RETAI
 @interface PadNonActivatingPanel : NSPanel
 @end
 
-// Liquid Glass 背景材质视图：优先探测 macOS 27 原生 NSGlassEffectView，辅以 HUD NSVisualEffectView + 透射率补偿洗色层 + 0.5pt 高光描边
+// Liquid Glass 背景材质视图：优先探测 macOS 27 原生 NSGlassEffectView，并将内容统一嵌入其 contentView；
+// 不可用时回退 HUD NSVisualEffectView + 透射率补偿洗色层 + 0.5pt 高光描边
 @interface PadLiquidGlassBackdropView : NSView
 @property (nonatomic, readonly) BOOL usingNativeGlassEffectView;
+@property (nonatomic, readonly) NSView *contentContainer;
+- (void)addContentSubview:(NSView *)subview;
 - (void)configureDark:(BOOL)isDark
              floating:(BOOL)isFloating
          cornerRadius:(CGFloat)cornerRadius;

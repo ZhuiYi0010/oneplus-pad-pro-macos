@@ -456,13 +456,15 @@ int main(void) {
         touch_cpp = (ROOT / "package/PadTouchHid.cpp").read_text(encoding="utf-8")
         self.assertIn("opd2404_touch_set_rotation", touch_cpp)
         self.assertIn("OPD2404_KERNEL_TOUCH_ROTATE_ARG", touch_cpp)
-        self.assertIn("kernelTouchRotateEnabled()", touch_cpp)
+        self.assertIn("kernelTouchRotateEnabledMask()", touch_cpp)
+        self.assertIn("opd2404_touch_rot_mask_matches", touch_cpp)
         self.assertIn("padPointer != nullptr", touch_cpp)
 
         pen_inc = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
         self.assertIn("displayUUID", pen_inc)
         self.assertIn("panelPenTipDown", pen_inc)
-        self.assertIn("padPanelPenKernelRotateEnabled()", pen_inc)
+        self.assertIn("padPanelPenKernelRotateMask()", pen_inc)
+        self.assertIn("opd2404_touch_rot_mask_matches", pen_inc)
 
         gpio_inc = (ROOT / "package/PadTouchGpio.inc").read_text(encoding="utf-8")
         self.assertIn("PadTouchGpiWire.inc", gpio_inc)
@@ -482,6 +484,7 @@ int main(void) {
             "SLSSetDisplayRotation",
             "MonitorPanel",
             "restore_display_hidpi_mode",
+            "sameAspectFlip",
             "guard_external_displays",
             "OPD2404_ROTATE_DEGREES_KEY",
             "OPD2404_ROTATE_DID_CHANGE",
@@ -497,6 +500,10 @@ int main(void) {
             "opd2404_fit_window_rect",
         ):
             self.assertIn(token, companion_h)
+
+        mp_pos = rotated_m.index("if (gMp.ready && apply_rotation_via_mp(")
+        sls_pos = rotated_m.index("if (gSls.ready && apply_rotation_via_sls(")
+        self.assertLess(mp_pos, sls_pos)
 
         companion_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
         for token in (
