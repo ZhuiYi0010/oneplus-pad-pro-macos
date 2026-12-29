@@ -279,7 +279,8 @@ bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t value) {
 void pumpStop(Session *s) {
     (void)opd2404_svooc_update(nullptr,&s->chg);
     s->retryAt = 0;
-    if (s->chg.voocFault == PadVoocTimeout && s->chg.voocRetries < 2 && !s->prepareSleep)
+    if ((s->chg.voocFault == PadVoocTimeout || s->chg.voocFault == PadVoocArm) &&
+        s->chg.voocRetries < 2 && !s->prepareSleep)
         clock_interval_to_deadline(1000u << s->chg.voocRetries,kMillisecondScale,&s->retryAt);
     s->pumpPrepAck = false;
     s->pumpFailed = true;
