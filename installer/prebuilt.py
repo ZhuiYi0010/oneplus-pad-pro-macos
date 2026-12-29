@@ -643,7 +643,7 @@ def require_board_userland(directory, *, require_audio_hal=False, require_video_
 
 _AKS_OPTIONS = {"offline-key-events": 1, "aks": 1, "aks-sls": 3, "aks-data-identity": 1, "aks-keybag": 1}
 _AKS_DEFAULTS = {"no-effaceable-storage": 1, **_AKS_OPTIONS}
-_AUTH_BOOT_OPTIONS = {"acm_fastsim": 1}
+_AUTH_BOOT_OPTIONS = {"offline-key-events": 1, "aks": 1, "aks-sls": 3, "acm_fastsim": 1}
 
 
 def audit_kernel_args(value):

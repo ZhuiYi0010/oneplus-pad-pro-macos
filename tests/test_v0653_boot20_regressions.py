@@ -49,7 +49,7 @@ class Boot20RegressionTests(unittest.TestCase):
     def test_boot_config_requires_acm_but_accepts_aks_from_adt(self):
         base = BOOT_TOML.decode("utf-8")
         self.assertEqual(prebuilt.audit_boot_config(base), base)
-        for token in ("offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1"):
+        for token in ("aks-data-identity=1", "aks-keybag=1"):
             key = token.split("=", 1)[0]
             with self.subTest(duplicate=key), self.assertRaises(prebuilt.ComplianceError):
                 prebuilt.audit_boot_config(base.replace(token, f"{token} {token}"))
@@ -57,9 +57,12 @@ class Boot20RegressionTests(unittest.TestCase):
                 prebuilt.audit_boot_config(base.replace(token, f"{key}=0"))
             base = base.replace(token + " ", "")
         self.assertEqual(prebuilt.audit_boot_config(base), base)
-        for replacement in ("", "acm_fastsim=0", "acm_fastsim=1 acm_fastsim=1"):
-            with self.assertRaises(prebuilt.ComplianceError):
-                prebuilt.audit_boot_config(base.replace("acm_fastsim=1", replacement))
+        for token in ("offline-key-events=1", "aks=1", "aks-sls=3", "acm_fastsim=1"):
+            key, val = token.split("=", 1)
+            bad = f"{key}=0"
+            for replacement in ("", bad, f"{token} {token}"):
+                with self.subTest(required=token, replacement=replacement), self.assertRaises(prebuilt.ComplianceError):
+                    prebuilt.audit_boot_config(base.replace(token, replacement))
 
     def test_firmware_handoff_budget(self):
         template = BOOT_TOML.decode()
@@ -90,7 +93,7 @@ class Boot20RegressionTests(unittest.TestCase):
                                         board["adt"]["defaults"]["u32"].get("opd2404-scanout-capture") == 1)
                     template = BOOT_TOML.decode()
                     prebuilt.audit_boot_config(template.replace(_toml.loads(template)["entry"][0]["args"], line))
-                    board["payload"]["kernel_args"].append("x" * 100)
+                    board["payload"]["kernel_args"].append("x" * (1000 - len(line.encode())))
                     with self.assertRaisesRegex(SystemExit, "1000"):
                         check(board)
 

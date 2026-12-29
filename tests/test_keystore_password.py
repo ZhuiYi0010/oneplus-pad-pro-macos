@@ -32,7 +32,11 @@ class KeyStorePasswordTests(unittest.TestCase):
         for key, value in OPTIONS.items():
             self.assertIn(f'PE_get_default("{key}"', probe)
             self.assertIn(f'PE_parse_boot_argn("{key}"', probe)
-        self.assertFalse(DEFAULTS.keys() & {t.partition("=")[0] for t in args})
+        # 保留三项钥匙包引导参数以兼容 v0.6.65 及更早版本的在线更新器审计；其余项仅走 ADT /defaults。
+        self.assertEqual(
+            {t for t in args if t.partition("=")[0] in DEFAULTS},
+            {"offline-key-events=1", "aks=1", "aks-sls=3"},
+        )
         self.assertEqual(args.count("acm_fastsim=1"), 1)
         build = (ROOT / "scripts/build_pad_display.py").read_text(encoding="utf-8")
         self.assertIn('-DOPD2404_PER_UID_KEYBAGS=1', build)

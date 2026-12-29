@@ -1422,8 +1422,7 @@ def main():
     if display:
         ctx.board["payload"]["kernel_args"] += [
             "offline-mobile-graphics-load=1", "offline-legacy-phase=4", "offline-legacy-register=1",
-            "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-validate=1",
-            "offline-legacy-transfer=1", "offline-legacy-cpu-present=1",
+            "offline-legacy-gop=1", "offline-legacy-pm=1", "offline-legacy-cpu-present=1",
         ]
     if opts.direct_ufs:
         if opts.cpu_limit:
