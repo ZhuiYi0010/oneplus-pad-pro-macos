@@ -4,6 +4,7 @@
 #include <CommonCrypto/CommonCryptor.h>
 #include "../PadCoverProtocol.h"
 #include "coverd_bt.h"
+#include "CoverHidMap.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dirent.h>
@@ -141,9 +142,11 @@ static int kernel_wireless_attach_native(const char *serial) {
 
 static bool g_native_kernel_attached = false;
 static uint16_t g_ble_pad_active_mask = 0;
+static bool g_ble_magnifier_down = false;
 
 static void kernel_wireless_detach(void) {
     g_ble_pad_active_mask = 0;
+    g_ble_magnifier_down = false;
     const uint8_t cmd = kPadCoverDetach;
     (void)kernel_wireless_cmd(&cmd, 1);
 }
@@ -156,11 +159,28 @@ static void kernel_wireless_battery(uint8_t level, uint8_t charge_state) {
 static void on_native_ble_hid_report(uint8_t report_id, const uint8_t *data, size_t len) {
     if (!__atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE) || !data || !len) return;
     if (report_id == 1 && len >= 8) {
-        // Standard 8-byte USB HID keyboard report -> PadPogoKeyboard report ID 1
+        // Standard 8-byte USB HID keyboard report -> PadPogoKeyboard report ID 1.
+        // In Bluetooth mode the cover sends its bottom-row magnifier key as
+        // Keyboard F23 (0x72), while the wired keyboard reports the same key as
+        // Consumer AC Search (0x0221). Strip F23 from the keyboard report and
+        // forward the press/release through the kernel's existing 0x0221 path,
+        // giving Bluetooth the same Fn/Search behavior as the wired keyboard.
+        uint8_t keys[8];
+        memcpy(keys, data, 8);
+        const bool magnifier = opd2404_cover_take_magnifier(keys);
+        if (magnifier != g_ble_magnifier_down) {
+            g_ble_magnifier_down = magnifier;
+            uint8_t cmd[4] = {
+                kPadCoverInput, 3,
+                (uint8_t)(magnifier ? 0x21 : 0x00),
+                (uint8_t)(magnifier ? 0x02 : 0x00)
+            };
+            (void)kernel_wireless_cmd(cmd, sizeof(cmd));
+        }
         uint8_t buf[10];
         buf[0] = kPadCoverInput;
         buf[1] = 1;
-        memcpy(buf + 2, data, 8);
+        memcpy(buf + 2, keys, sizeof(keys));
         (void)kernel_wireless_cmd(buf, sizeof(buf));
     } else if (report_id == 2 && len >= 2) {
         // 9-bit Consumer bitmask from 2A4B:
