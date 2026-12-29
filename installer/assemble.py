@@ -740,10 +740,12 @@ def audit_text_fixups(data, board=BOARD, nodes=None):
         raise ValueError("系统镜像与运行时必须同为 26C62")
     if ("chosen",) not in nodes:
         raise ValueError("ADT 缺少 /chosen 节点")
+    if any(path != ("chosen",) and "text-fixups" in node[3] for path, node in nodes.items()):
+        raise ValueError("ADT 指令修正只允许出现在 /chosen")
     page_size = board["arch"]["page_size"]
     if page_size != 16384:
         raise ValueError("板级指令清单要求原生 16 KiB 页")
-    entries = payload.get("text_fixups", [])
+    entries = payload.get("text_fixups")
     if not isinstance(entries, list):
         raise ValueError("text_fixups 必须是列表")
     if len(entries) > 32:
@@ -761,7 +763,7 @@ def audit_text_fixups(data, board=BOARD, nodes=None):
                 or any(name == n and a < end and start < b for n, a, b in spans)):
             raise ValueError("指令修正长度、范围或对齐无效")
         spans.append((name, start, end))
-    if entries != BOARD["payload"].get("text_fixups", []):
+    if entries != BOARD["payload"]["text_fixups"]:
         raise ValueError("生成配置不符合 26C62 板级清单")
     expected = b"".join(entry.encode("ascii") + b"\0" for entry in entries)
     prop = nodes[("chosen",)][3].get("text-fixups")

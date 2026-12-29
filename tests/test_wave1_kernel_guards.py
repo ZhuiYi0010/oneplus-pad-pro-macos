@@ -102,7 +102,8 @@ class Wave1KernelGuardsTests(unittest.TestCase):
         view = "opd2404-os-name-view.patch"
         git_env = prepare_pad_firmware._git_env_for_root(ROOT)
         self.assertEqual(series[series.index(iris) + 1], view)
-        for name in ("verified-cryptex-lc", "os-name-view", "no-cpu-frequency", "exec-firmlink-path"):
+        for name in ("verified-cryptex-lc", "os-name-view", "no-cpu-frequency", "exec-firmlink-path",
+                     "usb-root-port-pm"):
             path = xnu / f"opd2404-{name}.patch"
             self.assertEqual((series + edge).count(path.name), 1)
             _verify_unified_diff_hunks(path)
@@ -139,6 +140,61 @@ class Wave1KernelGuardsTests(unittest.TestCase):
         self.assertIn("imgp->ip_strendp -= skip;", firmlink)
         self.assertIn("imgp->ip_strspace += skip;", firmlink)
         self.assertIn("vnode_put(short_vp);", firmlink)
+
+    @unittest.skipUnless(shutil.which("c++"), "需要主机 C++ 编译器")
+    def test_usb_root_port_override_is_local_to_awake_host(self):
+        xnu = ROOT / "patches/xnu"
+        name = "opd2404-usb-root-port-pm.patch"
+        self.assertIn(name, (xnu / "series").read_text().splitlines())
+        src = (xnu / name).read_text()
+        self.assertIn("XNU_BOARD_OPD2404 && XNU_PAD_DIRECT_UFS", src)
+        self.assertIn("fDeviceOverrideEnabled = !opd2404_usb_root_port_on(this)", src)
+        self.assertLess(src.index("StateMin(newPowerState, fOverrideMaxPowerState)"),
+                        src.index("newPowerState = fHighestPowerState"))
+        added = "\n".join(line[1:] for line in src.splitlines() if line.startswith("+"))
+        self.assertNotRegex(added, r"f(?:CurrentPowerState|DeviceDesire|OverrideMaxPowerState)\s*=")
+        helper = added[added.index("static bool"):added.index("\n}")]
+        policy = added[added.index("\tif ((fDeviceOverrideEnabled"):added.rindex("#endif")]
+        code = r"""
+#include <cassert>
+#include <cstring>
+struct IOService {
+    bool port=true, inactive=false, fDeviceOverrideEnabled=true;
+    IOService *provider=nullptr;
+    bool metaCast(const char *name) {return port && !strcmp(name,"AppleUSBHostPort");}
+    bool isInactive() {return inactive;}
+    IOService *getProvider() {return provider;}
+    unsigned compute(unsigned newPowerState);
+} host, other;
+bool active(const IOService *s) {return s==&host;}
+bool (*opd2404_pm_usb_host_active)(const IOService *) = active;
+""" + helper + r"""
+}
+unsigned IOService::compute(unsigned newPowerState) {
+    unsigned fHighestPowerState=3;
+""" + policy + r"""
+    return newPowerState;
+}
+int main() {
+    for (unsigned flags=0; flags<16; ++flags) {
+        IOService s;
+        s.provider=(flags&1) ? &host : &other;
+        s.port=flags&2; s.inactive=flags&4; s.fDeviceOverrideEnabled=flags&8;
+        const bool rootPort=(flags&7)==3;
+        for (unsigned state=0; state<=3; ++state) {
+            assert(s.compute(state)==(rootPort ? 3 : state));
+            assert(s.fDeviceOverrideEnabled==(!rootPort && (flags&8)));
+        }
+        s.provider=nullptr;
+        assert(s.compute(0)==0);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "usb-pm"
+            subprocess.run(["c++", "-std=c++17", "-Wall", "-Werror", "-x", "c++", "-", "-o", exe],
+                           text=True, input=code, check=True)
+            subprocess.run([exe], cwd=temp, check=True)
 
     @unittest.skipUnless(shutil.which("cc"), "需要主机 C 编译器")
     def test_os_name_xml_preserves_booted_build_metadata(self):

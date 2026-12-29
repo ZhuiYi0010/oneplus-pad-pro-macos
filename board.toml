@@ -90,8 +90,15 @@ last_lba = 123786234
 lba_bytes = 4096
 
 [payload]
-# 只接收已用本机 26C62 镜像逐字节核对的条目。
-text_fixups = []
+# 本机 OPD2404 的 26C62 dyld 共享缓存实采，按切片文件偏移匹配原指令，仅经 /chosen 下发。
+text_fixups = [
+  # Spotlight 应用列表，AppPredictionClient 的 supportsAppWithRecord: 第二个 block。
+  # VA 0x1AFA1D7F4 − .11 基址 0x1A8400000 = 0x761D7F4，将路径标准化改为解析符号链接。
+  "dyld_shared_cache_arm64e.11,761d7f4,73961d94,3b841894",
+  # 原生 AirDrop，Sharing.framework 的 -[SFDevice updateWithRPIdentity:] 同账号设备分支（case 2）。
+  # VA 0x19E8963D0 − .07 基址 0x198400000 = 0x64963D0，将跳过同账号识别的 TBZ 改为 NOP。
+  "dyld_shared_cache_arm64e.07,64963d0,60010036,1f2003d5",
+]
 tools = true
 volume = "UNIXNUPAD"
 size_mib = 256

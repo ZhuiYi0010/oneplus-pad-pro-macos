@@ -700,7 +700,7 @@ _AUTH_BOOT_OPTIONS = {"acm_fastsim": 1}
 def audit_kernel_args(value):
     if isinstance(value, dict):
         for key, entry in value.items():
-            if re.fullmatch(r"text-fixup(?:[0-7]|s)", key):
+            if re.fullmatch(r"text-fixup(?:[0-9]+|s)?", key):
                 raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
             if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
                 raise ComplianceError(f"正式启动配置禁止 {key}")
@@ -715,7 +715,7 @@ def audit_kernel_args(value):
     elif isinstance(value, str):
         for word in re.split(r"[\s\x00]+", value):
             key, _, option = word.partition("=")
-            if re.fullmatch(r"text-fixup(?:[0-7]|s)", key):
+            if re.fullmatch(r"text-fixup(?:[0-9]+|s)?", key):
                 raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
             if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
                 raise ComplianceError(f"正式启动参数禁止 {key}")

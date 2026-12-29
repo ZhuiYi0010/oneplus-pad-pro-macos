@@ -32,6 +32,7 @@ opd2404-nvram-options.patch
 opd2404-acm-platform-action-key.patch
 opd2404-cpu-idle.patch
 opd2404-pm-quiesce-restart.patch
+opd2404-usb-root-port-pm.patch
 opd2404-music-bridge-inject.patch
 opd2404-armv9-pauth-and-cpu-ids.patch
 opd2404-dynamic-vnodes.patch

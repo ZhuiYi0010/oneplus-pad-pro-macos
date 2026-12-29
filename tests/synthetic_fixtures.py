@@ -210,6 +210,9 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
         ("darwinboot-memory-size", struct.pack("<Q", 0x380000000)),
         ("random-seed", bytes(256)),
     ]
+    fixups = assemble.BOARD["payload"]["text_fixups"]
+    if fixups:
+        chosen_props.append(("text-fixups", b"".join(row.encode("ascii") + b"\0" for row in fixups)))
     asmb_props = [
         ("name", b"asmb\0"),
         ("lp-sip0", struct.pack("<Q", 0)),

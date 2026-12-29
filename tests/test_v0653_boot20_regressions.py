@@ -77,6 +77,9 @@ class Boot20RegressionTests(unittest.TestCase):
                 with self.subTest(stay=stay, ca=ca):
                     board, check = desktop_args(*stay, *ca)
                     line = check(board)
+                    self.assertEqual(len(board["payload"]["text_fixups"]), 2)
+                    self.assertNotIn("text-fixup", line)
+                    self.assertNotIn("dyld_shared_cache", line)
                     self.assertLessEqual(len(line.encode()), 1000)
                     self.assertLess(len((line + " pad-attempt=1").encode()), 1024)
                     for arg in ("serial=3", "exec-log=1", "opd2404-page-diag=1", "opd2404-boot-trace=1"):

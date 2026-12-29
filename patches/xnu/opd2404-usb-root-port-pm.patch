@@ -1,0 +1,52 @@
+Keep only the live OPD2404 xHCI root ports on while the system is awake.
+
+PowerOverrideOn masks the Driver and Children clients. A separate in-gate
+override can also cap the result at zero. Leave client votes, the saved
+ceiling, parent domain limits and the PM notification/ack path intact.
+
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -61,5 +61,20 @@
+ #include "IOServicePrivate.h"
+ #include "IOServicePMPrivate.h"
+ #include "IOKitKernelInternal.h"
++
++#if XNU_BOARD_OPD2404 && XNU_PAD_DIRECT_UFS
++extern "C" bool opd2404_pm_usb_host_active(const IOService *) __attribute__((weak_import));
++
++static bool
++opd2404_usb_root_port_on(IOService *service)
++{
++	// The virtual camera also subclasses AppleUSBHostPort. Only the live
++	// DWC3 provider is eligible, never hub ports or a terminating service.
++	return opd2404_pm_usb_host_active &&
++	       service->metaCast("AppleUSBHostPort") &&
++	       !service->isInactive() &&
++	       opd2404_pm_usb_host_active(service->getProvider());
++}
++#endif
+ 
+ #if USE_SETTLE_TIMER
+@@ -2806,4 +2821,8 @@ IOService::powerOverrideOnPriv( void )
+ 	if (gIOPMWorkLoop->inGate()) {
++#if XNU_BOARD_OPD2404 && XNU_PAD_DIRECT_UFS
++		fDeviceOverrideEnabled = !opd2404_usb_root_port_on(this);
++#else
+ 		fDeviceOverrideEnabled = true;
++#endif
+ 		return IOPMNoErr;
+ 	}
+@@ -2958,3 +2977,13 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
+ 	newPowerState = StateMin(newPowerState, fOverrideMaxPowerState);
++
++#if XNU_BOARD_OPD2404 && XNU_PAD_DIRECT_UFS
++	// Also handle queued PowerOverrideOn and RequestPowerStateOverride.
++	// Apply the floor after StateMin, without rewriting the Device client.
++	if ((fDeviceOverrideEnabled || newPowerState != fHighestPowerState) &&
++	    opd2404_usb_root_port_on(this)) {
++		fDeviceOverrideEnabled = false;
++		newPowerState = fHighestPowerState;
++	}
++#endif
+ 
+ 	// Limit check against number of power states.

@@ -175,11 +175,17 @@ int main() {
         code = r"""
 #include <cassert>
 #include <cstdint>
+#include <cstring>
+constexpr int kRoleHost=2;
+int gRoleWanted=kRoleHost;
+bool sleeping=false;
+bool opd2404_system_sleep_in_progress() { return sleeping; }
 unsigned gHostFault=5, gHostPmErrors, gHostPowerRequests, walks, now, kMillisecondScale=1;
 constexpr unsigned kIOPMPowerOn=2, kIOPMDeviceUsable=0x8000, kIOReturnSuccess=0;
 struct IOService {
     unsigned state=0, capability=0, desired=0, attempts=0, error=0, rc=7;
-    bool inactive=false;
+    bool inactive=false, pending=false;
+    unsigned deviceVotes=0;
     static IOService *getPMRootDomain();
     unsigned getPowerState() {return state;}
     unsigned getDesiredPowerState() {return desired;}
@@ -190,9 +196,14 @@ struct IOService {
         if (!rc) desired=target;
         return rc;
     }
-    unsigned getProperty(const char *) {return error;}
+    unsigned makeUsable() {++deviceVotes; return rc;}
+    unsigned getProperty(const char *key) {return strcmp(key,"OPD2404PowerPending") ? error : pending;}
+    bool setProperty(const char *, bool value) {pending=value;return true;}
     void setProperty(const char *, unsigned value, unsigned) {error=value;}
-    void removeProperty(const char *) {error=0;}
+    void removeProperty(const char *key) {
+        if (strcmp(key,"OPD2404PowerPending")) error=0;
+        else pending=false;
+    }
 } root, controller, *gHost=&controller;
 IOService *IOService::getPMRootDomain() {return &root;}
 uint64_t mach_absolute_time() { return now; }
@@ -229,6 +240,29 @@ int main() {
     root.capability=0;
     maintainHostPower(retries,deadline);
     assert(walks==1);
+    assert(!opd2404_pm_usb_host_active(gHost));
+    root.capability=kIOPMPowerOn;
+    IOService port;
+    port.rc=0;
+    assert(!opd2404_pm_usb_host_active(&port) && opd2404_pm_usb_host_active(gHost));
+    sleeping=true;
+    assert(!opd2404_pm_usb_host_active(gHost) && !powerHostChild(&port,3,true));
+    sleeping=false; gRoleWanted=0;
+    assert(!opd2404_pm_usb_host_active(gHost) && !powerHostChild(&port,3,true));
+    assert(!port.deviceVotes && !port.attempts);
+    gRoleWanted=kRoleHost;
+    // IOPM 已受理，但端口仍显示 0/0。轮询不得继续刷 Driver 或 Device 请求。
+    for (unsigned tick=0; tick<2000; ++tick) assert(!powerHostChild(&port,3,true));
+    assert(port.deviceVotes==1 && port.pending && !port.attempts && gHostPowerRequests==2);
+    port.state=3; port.capability=kIOPMDeviceUsable;
+    assert(powerHostChild(&port,3,true) && !port.pending);
+    port.state=port.capability=0; port.desired=3;
+    assert(!powerHostChild(&port,3,true) && port.deviceVotes==1);
+    port.desired=0;
+    assert(!powerHostChild(&port,3,true) && port.deviceVotes==2);
+    gHost=nullptr;
+    assert(!opd2404_pm_usb_host_active(&controller) && !opd2404_pm_usb_host_active(nullptr));
+    gHost=&controller;
     // MiniKing 配置完成后仍可能处于 0/0。断电后的下一次请求不能被旧成功状态吞掉。
     IOService dev;
     dev.rc=0;
@@ -248,6 +282,21 @@ int main() {
             subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", exe],
                            input=code, text=True, check=True)
             subprocess.run([exe], check=True, cwd=td)
+
+    def test_nub_pm_lifetime(self):
+        cleanup = part(DWC, "static void retireNub(", "static void leaveRole(")
+        self.assertLess(cleanup.index("nub->PMstop()"), cleanup.index("nub->terminate("))
+        self.assertLess(cleanup.index("nub->terminate("), cleanup.index("nub->release()"))
+        leave = part(DWC, "static void leaveRole(", "static bool setCoreRole(")
+        self.assertLess(leave.index("&gHost, nullptr"), leave.index("retireNub(gHostNub)"))
+        enter = part(DWC, "static void enterHost()", "static bool enterRole(")
+        self.assertLess(enter.index("&gHost, host"), enter.index("host->start(nub)"))
+        self.assertLess(enter.index("&gHost, nullptr"), enter.index("host->detach(nub)"))
+        self.assertIn("retireNub(nub)", enter)
+        publish = part(DWC, "void qcom_dwc3_publish(", "int opd2404_usb_get_role(")
+        self.assertEqual(publish.count("return;"), 1)
+        self.assertLess(publish.index("stage(12)"), publish.index("return;"))
+        self.assertLess(publish.index("} while (false);"), publish.index("retireNub(nub)"))
 
     def test_iopm_workloop_queues(self):
         # 仅检查真正参与构建的板级补丁，不能由未列入 series 的旧副本满足。

@@ -8,6 +8,33 @@ from tests.synthetic_fixtures import make_valid_adt_template
 
 
 class TextFixups(unittest.TestCase):
+    def test_26c62_cache_slices_and_adt_roundtrip(self):
+        records = [
+            f"dyld_shared_cache_arm64e.11,{0x1AFA1D7F4 - 0x1A8400000:x},73961d94,3b841894",
+            f"dyld_shared_cache_arm64e.07,{0x19E8963D0 - 0x198400000:x},60010036,1f2003d5",
+        ]
+        self.assertEqual(assemble.BOARD["payload"]["text_fixups"], records)
+        data, slots = make_valid_adt_template()
+        prebuilt.audit_adt_template(data, slots)
+        nodes = {}
+        self.assertEqual(assemble._walk_adt(data, 0, (), nodes)[0], len(data))
+        pos, size = nodes[("chosen",)][3]["text-fixups"]
+        first, second = [row.encode("ascii") + b"\0" for row in records]
+        self.assertEqual(data[pos:pos + size], first + second)
+        for bad in (first, second, first * 2, second + first, first + second[:-1], first + second + b"\0"):
+            tree = bytearray(data)
+            assemble._set_adt_property(tree, ("chosen",), "text-fixups", bad)
+            with self.assertRaisesRegex(prebuilt.ComplianceError, "清单"):
+                prebuilt.audit_adt_runtime(tree)
+        tree = bytearray(data)
+        assemble._set_adt_property(tree, ("defaults",), "text-fixups", first + second)
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "/chosen"):
+            prebuilt.audit_adt_runtime(tree)
+        with patch.dict(assemble.BOARD["payload"], text_fixups=[]):
+            missing, _ = make_valid_adt_template()
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "缺少"):
+            prebuilt.audit_adt_runtime(missing)
+
     def test_chosen_only_and_version(self):
         data, slots = make_valid_adt_template()
         data = bytearray(data)
@@ -29,7 +56,7 @@ class TextFixups(unittest.TestCase):
                     assemble.audit_text_fixups(data)
 
     def test_release_args_and_kernel_capacity(self):
-        for key in ("text-fixup0", "text-fixup7", "text-fixups"):
+        for key in ("text-fixup", "text-fixup0", "text-fixup7", "text-fixup31", "text-fixups"):
             for args in ({key: "fixture"}, f"-v {key}=fixture"):
                 with self.assertRaisesRegex(prebuilt.ComplianceError, "清单"):
                     prebuilt.audit_kernel_args(args)
@@ -39,6 +66,10 @@ class TextFixups(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "32"):
                 assemble.audit_text_fixups(data)
         with patch.dict(assemble.BOARD["payload"], text_fixups=rows[:1]*2):
+            with self.assertRaisesRegex(ValueError, "范围"):
+                assemble.audit_text_fixups(data)
+        with patch.dict(assemble.BOARD["payload"], text_fixups=[
+                "fixture,100,0000000000000000,1111111111111111", "fixture,104,01020304,05060708"]):
             with self.assertRaisesRegex(ValueError, "范围"):
                 assemble.audit_text_fixups(data)
         with patch.dict(assemble.BOARD["arch"], page_size=4096):

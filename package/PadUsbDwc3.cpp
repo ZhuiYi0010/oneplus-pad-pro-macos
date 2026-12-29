@@ -36,6 +36,7 @@ int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint
 int armcpu_spi_mask(uint32_t, bool);
 boolean_t ml_at_interrupt_context(void);
 bool opd2404_dp_phy_active(void) __attribute__((weak_import));
+bool opd2404_system_sleep_in_progress(void);
 volatile uint32_t native_usb_stats[54];
 }
 
@@ -829,7 +830,7 @@ extern "C" void opd2404_audio_usb_headset_notify(bool connected, uint8_t orienta
 static void wantRole(int role) {
     if (!gRoleLock) return;
     IOLockLock(gRoleLock);
-    gRoleWanted = role;
+    __atomic_store_n(&gRoleWanted, role, __ATOMIC_RELEASE);
     IOLockWakeup(gRoleLock, &gRoleWanted, false);
     IOLockUnlock(gRoleLock);
 }
@@ -874,6 +875,15 @@ static void forceHostThread(void *seconds, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+// Manually attached nubs may never receive stop(), including partial PM registration.
+static void retireNub(QcomDwc3Nub *nub) {
+    if (!nub) return;
+    nub->PMstop();
+    if (nub->getProvider()) nub->terminate(kIOServiceSynchronous);
+    if (gActiveNub == nub) QcomDwc3Nub::route(nullptr);
+    nub->release();
+}
+
 static void leaveRole(int role) {
     if (role == kRoleDevice && gController) {
         IOService::getResourceService()->removeProperty("AppleUSBCableType");
@@ -886,16 +896,14 @@ static void leaveRole(int role) {
             (void)gController->powerStateDidChangeTo(0, 0, gController);
         }
     } else if (role == kRoleHost && gHostNub) {
-        gHostNub->terminate(kIOServiceSynchronous);
-        gHostNub->release();
+        __atomic_store_n(&gHost, nullptr, __ATOMIC_RELEASE);
+        retireNub(gHostNub);
         gHostNub = nullptr;
-        gHost = nullptr;
         gHostPortsPowered = 0;
         gHostHubsPowered = 0;
         gHostDevsPowered = 0;
         gHostClassPowered = 0;
         gHostDevIdCount = 0;
-        QcomDwc3Nub::route(nullptr);
     }
 }
 
@@ -963,22 +971,34 @@ static bool attachNubPower(QcomDwc3Nub *nub) {
 
 static bool hostDomainOn() {
     auto *root = IOService::getPMRootDomain();
-    return root && root->getPowerState() && (root->currentCapability() & kIOPMPowerOn);
+    return __atomic_load_n(&gRoleWanted, __ATOMIC_ACQUIRE) == kRoleHost &&
+           !opd2404_system_sleep_in_progress() && root && root->getPowerState() &&
+           (root->currentCapability() & kIOPMPowerOn);
+}
+
+// PM runs on a different work loop. Compare identity only, never dereference a retiring host.
+extern "C" bool opd2404_pm_usb_host_active(const IOService *provider) {
+    return provider && provider == __atomic_load_n(&gHost, __ATOMIC_ACQUIRE) && hostDomainOn();
 }
 
 // 26C62 marks the controller/port (3) and device (2) usable in their on states.
 // IOPM owns the callbacks and acknowledgements. A queued request is still pending.
-static bool powerHostChild(IOService *svc, unsigned long target) {
-    if (!target || svc->isInactive()) return false;
+static bool powerHostChild(IOService *svc, unsigned long target, bool rootPort = false) {
+    if (!target || svc->isInactive() || !hostDomainOn()) return false;
     const auto state = svc->getPowerState();
     if (state >= target && (svc->currentCapability() & kIOPMDeviceUsable)) {
+        if (svc->getProperty("OPD2404PowerPending")) svc->removeProperty("OPD2404PowerPending");
         if (svc->getProperty("OPD2404PowerError")) svc->removeProperty("OPD2404PowerError");
         return true;
     }
-    // Leave in-flight transitions and USB's suspend/override policy alone.
-    if (state || svc->getDesiredPowerState()) return false;
-    const auto rc = svc->changePowerStateTo(target);
+    // A queued request can still read back as 0/0. Re-arm only after usable power.
+    if (state || svc->getDesiredPowerState() || svc->getProperty("OPD2404PowerPending") ||
+        !svc->setProperty("OPD2404PowerPending", true)) return false;
+    // A root port needs a Device vote (also expires a stale override ceiling),
+    // not a permanent Driver vote that PowerOverrideOn ignores.
+    const auto rc = rootPort ? svc->makeUsable() : svc->changePowerStateTo(target);
     if (rc != kIOReturnSuccess) {
+        svc->removeProperty("OPD2404PowerPending");
         ++gHostPmErrors;
         gHostFault = 5;
         svc->setProperty("OPD2404PowerError", uint32_t(rc), 32);
@@ -1003,7 +1023,7 @@ static void walkHostTreePower(IOService *parent, unsigned depth,
         const bool hasPm = (svc->getProperty("IOPowerManagement") != nullptr);
         if (svc->metaCast("AppleUSBHostPort")) {
             if (!depth) setHostProperties(svc);
-            if (hasPm && powerHostChild(svc, 3)) ++ports;
+            if (hasPm && powerHostChild(svc, 3, !depth)) ++ports;
         } else if (svc->metaCast("IOUSBHostDevice")) {
             if (hasPm && powerHostChild(svc, 2)) ++devs;
             if (devIdCount < 8u) {
@@ -1098,7 +1118,8 @@ static void enterHost() {
     OSArray *ranges = range ? OSArray::withObjects(&rangeObj, 1) : nullptr;
     OSData *zero = OSData::withBytes("\0\0\0\0", 4);
     bool done = false;
-    if (nub && nub->init() && ranges && zero) {
+    if (nub && !nub->init()) OSSafeReleaseNULL(nub);
+    if (nub && ranges && zero) {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
@@ -1109,11 +1130,13 @@ static void enterHost() {
             QcomDwc3Xhci *host = OSTypeAlloc(QcomDwc3Xhci);
             if (host && host->init() && host->attach(nub)) {
                 setHostProperties(host);
+                // start() can synchronously publish root ports and register their PM drivers.
+                __atomic_store_n(&gHost, host, __ATOMIC_RELEASE);
                 done = host->start(nub);
                 if (!done) {
+                    __atomic_store_n(&gHost, nullptr, __ATOMIC_RELEASE);
                     host->detach(nub);
                 } else {
-                    gHost = host;
                     if (hostDomainOn() && powerHostChild(host, 3)) ensureHostTreePower(host);
                 }
             }
@@ -1128,10 +1151,7 @@ static void enterHost() {
         gHostNub = nub;
     } else {
         gHostFault = 4;
-        if (!nub) return;
-        QcomDwc3Nub::route(nullptr);
-        nub->terminate(kIOServiceSynchronous);
-        nub->release();
+        retireNub(nub);
     }
 }
 
@@ -1245,7 +1265,7 @@ static void roleThread(void *, wait_result_t) {
                 // If CC/Altmode orientation arrived after Host mode started and SuperSpeed port
                 // has not trained yet (CCS == 0), re-orient the QMP PHY so USB 3.x works either way.
                 const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
-                if (ori >= 0 && gSuperSpeed &&
+                if (hostDomainOn() && ori >= 0 && gSuperSpeed &&
                     static_cast<uint32_t>(ori == 1 ? 1u : 0u) != native_usb_stats[34] &&
                     (native_usb_stats[50] & 1u) == 0u) {
                     followOrientation();
@@ -1416,14 +1436,22 @@ extern "C" bool opd2404_usb_device_enumerated(void) {
 extern "C" bool qcom_dwc3_bring_up(void) { return bringUp(); }
 
 extern "C" void qcom_dwc3_publish(void) {
+    QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
+    QcomDwc3Xdci *controller = nullptr;
+    if (nub && !nub->init()) OSSafeReleaseNULL(nub);
     do {
         OSData *zero = OSData::withBytes("\0\0\0\0", 1);
-        QcomDwc3Nub *nub = OSTypeAlloc(QcomDwc3Nub);
         IOService *platform = IOService::getPlatform();
         IODeviceMemory *range = IODeviceMemory::withRange(kAppleWindow, 0x1000);
         const OSObject *rangeObj = range;
         OSArray *ranges = range ? OSArray::withObjects(&rangeObj, 1) : nullptr;
-        if (!nub || !nub->init() || !ranges || !zero) { stage(-12); break; }
+        if (!nub || !ranges || !zero) {
+            OSSafeReleaseNULL(ranges);
+            OSSafeReleaseNULL(range);
+            OSSafeReleaseNULL(zero);
+            stage(-12);
+            break;
+        }
         nub->setDeviceMemory(ranges);
         nub->setName("usb-drd0");
         nub->setProperty("bus-number", zero);
@@ -1433,21 +1461,19 @@ extern "C" void qcom_dwc3_publish(void) {
         OSSafeReleaseNULL(ranges);
         OSSafeReleaseNULL(range);
         OSSafeReleaseNULL(zero);
-        if (!nub->attach(platform) || !attachNubPower(nub)) {
-            if (nub->getProvider()) nub->terminate(kIOServiceSynchronous);
-            nub->release();
+        if (!platform || !nub->attach(platform) || !attachNubPower(nub)) {
             stage(-13);
             break;
         }
         nub->registerService();
         stage(10);
 
-        QcomDwc3Xdci *controller = OSTypeAlloc(QcomDwc3Xdci);
+        controller = OSTypeAlloc(QcomDwc3Xdci);
         if (!controller || !controller->init()) { stage(-14); break; }
         if (!controller->attach(nub)) { stage(-15); break; }
         const bool started = controller->start(nub);
         native_usb_stats[19] = started ? 1u : 0u;
-        if (!started) { stage(-16); break; }
+        if (!started) { controller->detach(nub); stage(-16); break; }
         stage(11);
         gController = controller;
         gDeviceNub = nub;
@@ -1461,6 +1487,8 @@ extern "C" void qcom_dwc3_publish(void) {
             !mapRegion(gGlobals, kAppleWindow, 0x1000) ||
             !mapRegion(gXhciRegs, kCore, 0x8000) ||
             kernel_thread_start(roleThread, nullptr, &thread) != KERN_SUCCESS) {
+            gController = nullptr;
+            gDeviceNub = nullptr;
             stage(-17);
             break;
         }
@@ -1472,7 +1500,10 @@ extern "C" void qcom_dwc3_publish(void) {
         __atomic_thread_fence(__ATOMIC_RELEASE);
         cableChanged();
         stage(12);
+        return;
     } while (false);
+    retireNub(nub);
+    OSSafeReleaseNULL(controller);
 }
 
 extern "C" int opd2404_usb_get_role(void) {
