@@ -564,15 +564,17 @@ bool serviceLocked()
             const auto &slave = a.leg[1];
             for (unsigned i = 0; i < (gSc.slavePumps ? 2u : 1u); ++i) {
                 const auto &leg = a.leg[i];
-                if (leg.vbus < 2*leg.vbat - 100 || leg.vbus > 10500) return stop(PadVoocProtection);
+                const uint32_t refVbat = (leg.vbat >= 500u) ? leg.vbat : master.vbat;
+                if (leg.vbus + 100u < 2u * refVbat || leg.vbus > 10500u) return stop(PadVoocProtection);
                 if (!gSc.ucpArmed[i] && leg.ibus > 600) {
                     if (!scUpdateBits(i, 0x05u, 0x80u, 0x00u) ||
                         !scUpdateBits(i, 0x08u, 0xe0u, 0xe0u)) return stop(PadVoocIo);
                     gSc.ucpArmed[i] = true;
                 }
             }
+            const uint32_t slaveRefVbat = (slave.vbat >= 500u) ? slave.vbat : master.vbat;
             if (!gSc.slavePumps && modelCap > 30 && master.ibus > 1400 &&
-                slave.vbus >= 2*slave.vbat - 50 && slave.vbus <= 10500) {
+                slave.vbus + 50u >= 2u * slaveRefVbat && slave.vbus <= 10500u) {
                 uint8_t stale1 = 0;
                 if (!scWriteReg(1, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
                     !scUpdateBits(1, 0x08u, 0xe0u, 0x00u) ||

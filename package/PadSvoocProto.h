@@ -90,12 +90,14 @@ static inline uint8_t padVoocCeiling(const PadSvoocInputs *p) {
     const uint32_t pinLimitMv = p->tempDeciC >= 450 ? 4300u : 4550u;
     for (unsigned i = 0; i < 2; ++i) {
         const PadPumpAdc *a = &p->leg[i];
-        if (a->dieDeciC >= 950 || a->vbus < 4000 || a->vbus > 11000 ||
-            a->vbat < 3100u || a->vbat >= pinLimitMv ||
-            a->vbat > p->cellMv + 450u || a->vbat + 450u < p->cellMv) return 0;
+        if (a->dieDeciC >= 950 || a->vbus < 4000 || a->vbus > 11000) return 0;
         if (a->dieDeciC >= 850 && code > 30) code = 30;
         if (a->ibus > kScMaxLegMa) return 0; // no grace period on an overloaded leg
         if (a->ibus >= 3900 && code > 30) code = 30;
+        // On OPD2404 only the master has remote VBATSNS.
+        if (i == 1 && a->vbat < 500u) continue;
+        if (a->vbat < 3100u || a->vbat >= pinLimitMv ||
+            a->vbat > p->cellMv + 450u || a->vbat + 450u < p->cellMv) return 0;
         if (a->vbat >= 4460u && code > 15) code = 15;
     }
     if (p->leg[0].vbus > p->leg[1].vbus + 600u || p->leg[1].vbus > p->leg[0].vbus + 600u ||

@@ -3359,7 +3359,7 @@ static bool wcdRouteDpdm(bool pump, bool host) {
         !gDp.phyAuxReady && !gDp.wcdLastOri))) {
         uint8_t enables = 0, select = 0;
         if (wcdReadReg(0x0403, enables) && wcdReadReg(0x0404, select) &&
-            (!pump || !(enables & 0x67))) {
+            (!pump || !(enables & 0x60u))) {
             auto apply = [&](bool cp) {
                 PadWcdRoute r = routeDpdm(enables, select, cp);
                 uint8_t a = 0, b = 0;
