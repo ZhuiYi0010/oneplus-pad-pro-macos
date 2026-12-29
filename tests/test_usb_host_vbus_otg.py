@@ -428,15 +428,22 @@ struct IOService {
 int main() {
     IOService hs, ss;
     hs.numbers["kUSBWakePortCurrentLimit"]=500;
+    hs.numbers["kUSBWakePowerSupply"]=500;
     ss.numbers["kUSBWakePortCurrentLimit"]=1500;
+    ss.numbers["kUSBWakePowerSupply"]=1500;
+    ss.numbers["kUSBWakeExtraCurrentLimit"]=500;
+    ss.numbers["kUSBSleepPortCurrentLimit"]=500;
     ss.numbers["kUSBSleepPowerSupply"]=500;
-    for (auto *port : {&hs,&ss}) {
+    IOService empty;
+    for (auto *port : {&hs,&ss,&empty}) {
         setHostProperties(port);
-        assert(port->data.at("port-type")==2 && port->data.at("port-number")==1);
-        assert(port->numbers.at("kUSBWakePowerSupply")==900);
+        assert(port->data.empty() && port->numbers.size()==5);
+        const unsigned budget=port==&hs ? 500 : gHostBudgetMa;
+        assert(port->numbers.at("kUSBWakePortCurrentLimit")==budget);
+        assert(port->numbers.at("kUSBWakePowerSupply")==budget);
+        assert(!port->numbers.at("kUSBWakeExtraCurrentLimit"));
         assert(!port->numbers.at("kUSBSleepPortCurrentLimit") && !port->numbers.at("kUSBSleepPowerSupply"));
     }
-    assert(hs.numbers.at("kUSBWakePortCurrentLimit")==500 && ss.numbers.at("kUSBWakePortCurrentLimit")==900);
 }
 """
         with tempfile.TemporaryDirectory() as td:
@@ -446,6 +453,8 @@ int main() {
             subprocess.run([exe], check=True, cwd=td)
 
     def test_host_power_and_abi(self):
+        self.assertNotIn('"port-type"', DWC)
+        self.assertNotIn('"port-number"', DWC)
         for name in ("xdci", "xhci"):
             spec = json.loads((ROOT / f"scripts/abi-26C62/usb-{name}-26C62.json").read_bytes())
             self.assertEqual(spec["kernelcache_sha256"], BOARD["kernel"]["prelink"]["kernelcache_sha256"])

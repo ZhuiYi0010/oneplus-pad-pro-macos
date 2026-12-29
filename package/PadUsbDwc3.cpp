@@ -1088,11 +1088,8 @@ static uint32_t hostBudget() {
 }
 
 static void setHostProperties(IOService *service) {
-    // 26C62 IOPort::findPortPropertiesForRegistryEntry reads two 4-byte OSData
-    // values. Both root protocols share the board's single USB-C receptacle.
-    uint32_t type = 2, number = 1;
-    if (!service->getProperty("port-type")) service->setProperty("port-type", &type, sizeof(type));
-    if (!service->getProperty("port-number")) service->setProperty("port-number", &number, sizeof(number));
+    // 本板没有 Apple IOPort 控制器。注入 port-type 和 port-number 会让 AppleUSBHostPort
+    // 的 _portMatchingNotifier 一直等待匹配，触发传输限制并默认拒绝设备识别。
     auto cap = [service](const char *key, uint32_t ma) {
         OSObject *value = service->copyProperty(key);
         auto *limit = OSDynamicCast(OSNumber, value);
