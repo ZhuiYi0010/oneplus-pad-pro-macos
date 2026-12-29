@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -326,11 +327,15 @@ int main() {
 
     def test_nub_pm_lifetime(self):
         cleanup = part(DWC, "static void retireNub(", "static void leaveRole(")
+        self.assertLess(cleanup.index("route(nullptr)"), cleanup.index("nub->PMstop()"))
         self.assertLess(cleanup.index("nub->PMstop()"), cleanup.index("nub->terminate("))
         self.assertLess(cleanup.index("nub->terminate("), cleanup.index("nub->release()"))
         leave = part(DWC, "static void leaveRole(", "static bool setCoreRole(")
         self.assertLess(leave.index("&gHost, nullptr"), leave.index("retireNub(gHostNub)"))
         enter = part(DWC, "static void enterHost()", "static bool enterRole(")
+        self.assertLess(enter.index("nub->setHost()"), enter.index("route(nub)"))
+        self.assertLess(enter.index("route(nub)"), enter.index("host->start(nub)"))
+        self.assertLess(enter.index("route(nullptr)"), enter.index("host->detach(nub)"))
         self.assertLess(enter.index("&gHost, host"), enter.index("host->start(nub)"))
         self.assertLess(enter.index("&gHost, nullptr"), enter.index("host->detach(nub)"))
         self.assertIn("retireNub(nub)", enter)
@@ -338,6 +343,187 @@ int main() {
         self.assertEqual(publish.count("return;"), 1)
         self.assertLess(publish.index("stage(12)"), publish.index("return;"))
         self.assertLess(publish.index("} while (false);"), publish.index("retireNub(nub)"))
+
+    def test_xhci_registers_and_report(self):
+        read = part(DWC, "uint64_t XHCI_READ64(", "void XHCI_WRITE64(")
+        self.assertLess(read.index("at[0]"), read.index("at[1]"))
+        write = part(DWC, "void XHCI_WRITE64(", "OSDefineMetaClassAndStructors(QcomDwc3Xhci")
+        self.assertEqual(re.findall(r"at\[\d\] = .*?;|barrier\(\);", write), [
+            "at[1] = static_cast<uint32_t>(value >> 32);", "barrier();",
+            "at[0] = static_cast<uint32_t>(value);", "barrier();"])
+        report = part(DWC, "int n = snprintf(out, room,", "static_cast<int>(native_usb_stats[0])")
+        fmt = "".join(re.findall(r'"([^"]+)"', report)).replace(r"\n", "\n")
+        self.assertTrue(fmt.endswith(" sec=%u polls=%u iman1=0x%x iman2=0x%x\n"))
+        support = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
+        handler = part(support, "pad_usb_status SYSCTL_HANDLER_ARGS", "SYSCTL_PROC")
+        room = int(re.search(r"char text\[(\d+)\]", handler)[1])
+        widths = {"%d": 11, "%u": 10, "%x": 8, "%llx": 16, "%s": 8 * 10 - 1}
+        for token, width in widths.items():
+            fmt = fmt.replace(token, "0" * width)
+        self.assertNotIn("%", fmt)
+        self.assertLess(len(fmt.encode()), room)
+
+    @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
+    def test_xhci_interrupts_and_poll(self):
+        nub = part(DWC, "static uint32_t xhciRuntimeOffset()", "OSDefineMetaClassAndStructors(QcomDwc3Nub")
+        self.assertIn("kSources = 3", nub)
+        unregister = part(nub, "IOReturn unregisterInterrupt(", "IOReturn enableInterrupt(")
+        self.assertLess(unregister.index("enabled = false"), unregister.index("dmb ish"))
+        self.assertLess(unregister.index("dmb ish"), unregister.index("fSrc[source] = {}"))
+        self.assertLess(unregister.index("fSrc[source] = {}"), unregister.index("&gServing"))
+        nub = nub.replace('__asm__ volatile("dmb ish" ::: "memory")', 'std::atomic_thread_fence(std::memory_order_seq_cst)')
+        nub = nub.replace('__asm__ volatile("yield" ::: "memory")', 'waited = true')
+        code = r"""
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <initializer_list>
+#include <mutex>
+#include <thread>
+#define OSDeclareDefaultStructors(T)
+using IOReturn=int;
+using OSObject=int;
+struct IOService;
+using IOInterruptAction=void (*)(OSObject *,void *,IOService *,int);
+enum {kIOReturnSuccess, kIOReturnNoInterrupt, kIOReturnNoResources, kIOInterruptTypeLevel,
+      kIOInterruptTypeEdge, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE};
+struct IOService {
+    void PMstop() {}
+    virtual void stop(IOService *) {}
+    virtual int getInterruptType(int,int *)=0;
+    virtual int registerInterrupt(int,OSObject *,IOInterruptAction,void *)=0;
+    virtual int unregisterInterrupt(int)=0;
+    virtual int enableInterrupt(int)=0;
+    virtual int disableInterrupt(int)=0;
+};
+using boolean_t=bool;
+using IOInterruptState=bool;
+using IOSimpleLock=std::mutex;
+using thread_t=int *;
+thread_t current_thread() { static thread_local int id; return &id; }
+thread_local bool ints=true;
+constexpr bool FALSE=false;
+bool ml_set_interrupts_enabled(bool on) { bool prev=ints; ints=on; return prev; }
+bool IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { l->lock(); return ml_set_interrupts_enabled(false); }
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l,bool on) { l->unlock(); ints=on; }
+uint32_t native_usb_stats[54],gNubReg,gNubEn,gNubDis,regs[0x8000/4];
+struct { uint32_t *va; } gXhciRegs;
+constexpr unsigned kIrq=165, kMillisecondScale=1;
+bool masked=true, powered=true;
+bool hostDomainOn() { return powered; }
+void (*irq)(void *);
+int armcpu_spi_attach(unsigned id,bool edge,void (*fn)(void *),void *,void *,void *) {
+    assert(id==165 && !edge && !irq && ints); irq=fn; return 0;
+}
+void armcpu_spi_mask(unsigned id,bool mask) { assert(id==165); masked=mask; }
+uint64_t now,deadline;
+uint64_t mach_absolute_time() { return now; }
+void clock_interval_to_deadline(unsigned ms,unsigned,uint64_t *d) { *d=now+ms; }
+using thread_call_param_t=void *;
+using thread_call_t=void (*)(void *,void *);
+std::atomic<bool> running,waiting,waited,cancelling;
+bool allocFail=true;
+thread_call_t thread_call_allocate_with_options(thread_call_t fn,void *,int pri,int flags) {
+    assert(ints && pri==THREAD_CALL_PRIORITY_HIGH && flags==THREAD_CALL_OPTIONS_ONCE);
+    return allocFail ? nullptr : fn;
+}
+void thread_call_free(thread_call_t) { assert(false); }
+void thread_call_enter_delayed(thread_call_t fn,uint64_t d) { assert(fn); deadline=d; }
+void thread_call_cancel_wait(thread_call_t);
+""" + nub + part(DWC, "void QcomDwc3Nub::pollSecondary(", "static void enterHost()") + r"""
+void thread_call_cancel_wait(thread_call_t fn) {
+    assert(ints && !gActiveNub && !gHostNub && masked && fn==gPollCall);
+    deadline=0;
+    cancelling=true;
+    while (running) std::this_thread::yield();
+    assert(!deadline);
+}
+void poll() {
+    assert(deadline); now=deadline; deadline=0;
+    running=true; gPollCall(nullptr,nullptr); running=false;
+    assert(ints);
+}
+OSObject owners[3];
+unsigned calls[3],order;
+int block=-1;
+void handler(OSObject *o,void *ctx,IOService *nub,int s) {
+    assert(!ints && o==owners+s && ctx==&calls[s] && nub==gActiveNub);
+    ++calls[s]; order=order*10+s+1;
+    if (!s) assert(!nub->disableInterrupt(0)); // Level 回调同步屏蔽物理线
+    if (s==block) {
+        waiting=true;
+        while (!waited && !cancelling) std::this_thread::yield();
+    }
+}
+int main() {
+    IOSimpleLock lock; gIrqLock=&lock;
+    QcomDwc3Nub host,device;
+    int type;
+    auto reg=[](QcomDwc3Nub &n,int s) { return n.registerInterrupt(s,owners+s,handler,&calls[s]); };
+    assert(!reg(device,0) && reg(device,1)==kIOReturnNoInterrupt && !gPollCall);
+    assert(!device.enableInterrupt(0)); QcomDwc3Nub::route(&device);
+    assert(!masked && !gHostNub); QcomDwc3Nub::route(nullptr);
+    host.setHost(); QcomDwc3Nub::route(&host);
+    assert(host.getInterruptType(0,nullptr)==kIOReturnNoInterrupt);
+    assert(host.enableInterrupt(-1)==kIOReturnNoInterrupt && host.disableInterrupt(3)==kIOReturnNoInterrupt);
+    assert(host.unregisterInterrupt(3)==kIOReturnNoInterrupt && reg(host,1)==kIOReturnNoResources);
+    allocFail=false;
+    for (int s=0;s<3;s++) {
+        assert(!host.getInterruptType(s,&type) && type==(s ? kIOInterruptTypeEdge : kIOInterruptTypeLevel));
+        assert(!reg(host,s) && reg(host,s)==kIOReturnNoResources);
+        assert(!host.enableInterrupt(s) && !masked);
+    }
+    assert(deadline==4 && !xhciRuntimeOffset());
+    gXhciRegs.va=regs;
+    for (uint32_t off : {0u,31u,0x7fa0u,0xffffffe0u,0xffffffffu}) {
+        regs[6]=off; assert(!xhciRuntimeOffset());
+    }
+    regs[6]=0x7f9f; assert(xhciRuntimeOffset()==0x7f80);
+    ints=false; irq(nullptr); ints=true;
+    assert(order==123 && masked && gSecCalls==2);
+    assert(!host.disableInterrupt(1) && masked);
+    poll(); assert(order==1233 && deadline==now+4 && gPolls==1);
+    regs[0x7fc0/4]=2; deadline+=251; poll(); assert(deadline==now+20);
+    for (unsigned off : {0x7fc0u,0x7fe0u}) {
+        regs[off/4]=3; poll();
+        assert(deadline==now+4 && (off==0x7fc0 ? gXhciIman1 : gXhciIman2)==3);
+        regs[off/4]=0; deadline+=251; poll(); assert(deadline==now+20);
+    }
+    powered=false; unsigned count=gPolls; poll(); assert(gPolls==count && deadline);
+    powered=true; assert(!host.enableInterrupt(0) && !host.enableInterrupt(1));
+    // 轮询停在源 1：物理 IRQ 仍须处理源 0，不能重入源 1/2；注销须等待快照退出。
+    block=1;
+    std::thread worker(poll);
+    while (!waiting) std::this_thread::yield();
+    unsigned before=gSecCalls;
+    ints=false; irq(nullptr); ints=true; assert(masked && gSecCalls==before);
+    assert(!host.unregisterInterrupt(1)); worker.join();
+    assert(waited && !gServing && gSecCalls==before+1);
+    block=-1; poll(); assert(calls[1]==2);
+    assert(!host.unregisterInterrupt(2)); poll(); assert(!deadline);
+    // 在回调未返回时拔盘，取消后不能重排。切回 XDCI 也不能误派发。
+    assert(!reg(host,2) && !host.enableInterrupt(2));
+    block=2; waited=false; waiting=false;
+    std::thread retiring(poll);
+    while (!waiting) std::this_thread::yield();
+    QcomDwc3Nub::route(nullptr); retiring.join();
+    assert(cancelling && !deadline && !gServing);
+    QcomDwc3Nub::route(&device); count=gSecCalls;
+    gPollCall(nullptr,nullptr); assert(!deadline && gSecCalls==count);
+    ints=false; irq(nullptr); ints=true; assert(masked && gSecCalls==count);
+    QcomDwc3Nub::route(nullptr);
+    QcomDwc3Nub next; next.setHost(); block=-1;
+    assert(!reg(next,1) && !next.enableInterrupt(1) && !deadline);
+    QcomDwc3Nub::route(&next); assert(deadline==now+4);
+    poll(); assert(gSecCalls==count+1 && deadline);
+    QcomDwc3Nub::route(nullptr); assert(!deadline);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "xhci"
+            subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
+                            "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
+            subprocess.run([exe], cwd=td, check=True, timeout=5)
 
     def test_iopm_workloop_queues(self):
         self.assertIn(WORKLOOP_PATCH, (ROOT / "patches/xnu/series").read_text().splitlines())

@@ -23,10 +23,12 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -581,82 +583,175 @@ bool smmuIdentity() {
 
 static Region gGlobals = {}, gXhciRegs = {};
 
+static uint32_t xhciRuntimeOffset() {
+    if (!gXhciRegs.va) return 0;
+    const uint32_t rts = gXhciRegs.va[0x18 / 4] & ~0x1fu;
+    // 三个中断寄存器组必须完整落在 32 KiB 窗口内，先减后比避免加法回绕。
+    return rts != 0 && rts <= 0x8000u - 0x80u ? rts : 0;
+}
+
 // Provider nub for both device and host roles; routes shared GIC SPI 133 (INTID 165) to active role.
 class QcomDwc3Nub;
-static QcomDwc3Nub *volatile gActiveNub = nullptr;
+static QcomDwc3Nub *gActiveNub = nullptr, *gHostNub = nullptr;
 static bool gLineAttached = false;
+static IOSimpleLock *gIrqLock = nullptr;
+static thread_t gPrimary = nullptr, gServing = nullptr;
+static thread_call_t gPollCall = nullptr;
+static uint32_t gSecCalls = 0, gPolls = 0, gXhciIman1 = 0, gXhciIman2 = 0;
 
 class QcomDwc3Nub : public IOService {
     OSDeclareDefaultStructors(QcomDwc3Nub)
-    IOInterruptAction action = nullptr;
-    OSObject *target = nullptr;
-    void *refcon = nullptr;
-    bool enabled = false;
+    struct Source {
+        IOInterruptAction action;
+        OSObject *target;
+        void *refcon;
+        bool enabled;
+    };
+    static constexpr int kSources = 3;
+    Source fSrc[kSources] = {};
+    bool fHost = false;
+    uint32_t fSeenIrqs = 0;
+    uint64_t fBusyUntil = 0;
+
+    // 锁只保护路由、回调快照和轮询排队。回调可同步 disableInterrupt，必须在锁外执行。
+    struct IrqGuard {
+        IOInterruptState state = IOSimpleLockLockDisableInterrupt(gIrqLock);
+        ~IrqGuard() { IOSimpleLockUnlockEnableInterrupt(gIrqLock, state); }
+    };
+    static void waitFor(thread_t *serving) {
+        thread_t owner;
+        while ((owner = __atomic_load_n(serving, __ATOMIC_ACQUIRE)) && owner != current_thread())
+            __asm__ volatile("yield" ::: "memory");
+    }
+    bool valid(int source) const { return source >= 0 && source < (fHost ? kSources : 1); }
+    bool hasSecondary() const { return fSrc[1].action || fSrc[2].action; }
+    void applyMask() {
+        if (gActiveNub == this) armcpu_spi_mask(kIrq, !fSrc[0].enabled || !fSrc[0].action);
+    }
+    void armPollMs(uint32_t ms) {
+        if (gActiveNub != this || gHostNub != this || !hasSecondary()) return;
+        uint64_t deadline;
+        clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(__atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE), deadline);
+    }
+    static void pollSecondary(thread_call_param_t, thread_call_param_t);
+
+    void secondary() {
+        thread_t idle = nullptr;
+        if (!__atomic_compare_exchange_n(&gServing, &idle, current_thread(), false,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        for (int s = 1; s < kSources; ++s) {
+            Source src;
+            {
+                IrqGuard guard;
+                if (gActiveNub != this) break;
+                src = fSrc[s];
+            }
+            if (src.enabled && src.action) {
+                __atomic_fetch_add(&gSecCalls, 1u, __ATOMIC_RELAXED);
+                src.action(src.target, src.refcon, this, s);
+            }
+        }
+        __atomic_store_n(&gServing, nullptr, __ATOMIC_RELEASE);
+    }
 
     static void primary(void *) {
-        QcomDwc3Nub *self = gActiveNub;
-        native_usb_stats[11] = native_usb_stats[11] + 1;
-        if (self && self->action) self->action(self->target, self->refcon, self, 0);
-    }
-    void unmask() {
-        if (gActiveNub == this) armcpu_spi_mask(kIrq, !enabled);
+        QcomDwc3Nub *self;
+        Source src;
+        {
+            IrqGuard guard;
+            self = gActiveNub;
+            native_usb_stats[11] = native_usb_stats[11] + 1;
+            if (!self || !self->fSrc[0].enabled || !self->fSrc[0].action) {
+                armcpu_spi_mask(kIrq, true);
+                return;
+            }
+            __atomic_store_n(&gPrimary, current_thread(), __ATOMIC_RELEASE);
+            src = self->fSrc[0];
+        }
+        src.action(src.target, src.refcon, self, 0);
+        if (self->fHost) self->secondary();
+        __atomic_store_n(&gPrimary, nullptr, __ATOMIC_RELEASE);
     }
 public:
+    void setHost() { fHost = true; }
     void stop(IOService *provider) override {
         PMstop();
         IOService::stop(provider);
     }
     static void route(QcomDwc3Nub *nub) {
-        armcpu_spi_mask(kIrq, true);
-        gActiveNub = nub;
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (nub) nub->unmask();
+        thread_call_t poll;
+        {
+            IrqGuard guard;
+            armcpu_spi_mask(kIrq, true);
+            gActiveNub = nub;
+            gHostNub = nub && nub->fHost ? nub : nullptr;
+            if (nub) {
+                nub->applyMask();
+                nub->armPollMs(4u);
+                return;
+            }
+            poll = __atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE);
+        }
+        // 断开路由后不能再排队。轮询和物理中断都退出后才可释放 Nub。
+        if (poll) thread_call_cancel_wait(poll);
+        waitFor(&gPrimary);
     }
     IOReturn getInterruptType(int source, int *type) override {
-        if (source != 0 || !type) return kIOReturnNoInterrupt;
-        *type = kIOInterruptTypeLevel;
+        if (!valid(source) || !type) return kIOReturnNoInterrupt;
+        *type = source == 0 ? kIOInterruptTypeLevel : kIOInterruptTypeEdge;
         return kIOReturnSuccess;
     }
     IOReturn registerInterrupt(int source, OSObject *owner, IOInterruptAction handler, void *context) override {
-        if (source != 0 || !handler) return kIOReturnNoInterrupt;
-        if (action) return kIOReturnNoResources;
-        target = owner;
-        refcon = context;
-        action = handler;
-        enabled = false;
-        gNubReg = gNubReg + 1;
-        __asm__ volatile("dmb ish" ::: "memory");
-        if (!gLineAttached) {
-            if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess) {
-                action = nullptr;
-                return kIOReturnNoResources;
-            }
-            gLineAttached = true;
+        if (!valid(source) || !handler) return kIOReturnNoInterrupt;
+        if (source != 0 && !__atomic_load_n(&gPollCall, __ATOMIC_ACQUIRE)) {
+            // 与物理 SPI 一样跨插拔复用。ONCE 保证取消时也等待正在执行的回调。
+            thread_call_t call = thread_call_allocate_with_options(pollSecondary, nullptr,
+                THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+            if (!call) return kIOReturnNoResources;
+            thread_call_t empty = nullptr;
+            if (!__atomic_compare_exchange_n(&gPollCall, &empty, call, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                thread_call_free(call);
         }
-        unmask();
+        if (source == 0 && !__atomic_load_n(&gLineAttached, __ATOMIC_ACQUIRE)) {
+            if (armcpu_spi_attach(kIrq, false, primary, nullptr, nullptr, nullptr) != kIOReturnSuccess)
+                return kIOReturnNoResources;
+            __atomic_store_n(&gLineAttached, true, __ATOMIC_RELEASE);
+        }
+        IrqGuard guard;
+        if (fSrc[source].action) return kIOReturnNoResources;
+        fSrc[source] = {handler, owner, context, false};
+        gNubReg = gNubReg + 1;
+        if (source == 0) applyMask();
+        else armPollMs(4u);
         return kIOReturnSuccess;
     }
     IOReturn unregisterInterrupt(int source) override {
-        if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
-        unmask();
-        action = nullptr;
-        target = nullptr;
-        refcon = nullptr;
+        if (!valid(source)) return kIOReturnNoInterrupt;
+        {
+            IrqGuard guard;
+            fSrc[source].enabled = false;
+            if (source == 0) applyMask();
+            __asm__ volatile("dmb ish" ::: "memory");
+            fSrc[source] = {};
+        }
+        waitFor(source == 0 ? &gPrimary : &gServing);
         return kIOReturnSuccess;
     }
     IOReturn enableInterrupt(int source) override {
-        if (source != 0) return kIOReturnNoInterrupt;
-        enabled = true;
+        if (!valid(source)) return kIOReturnNoInterrupt;
+        IrqGuard guard;
+        fSrc[source].enabled = true;
         gNubEn = gNubEn + 1;
-        unmask();
+        if (source == 0) applyMask();
         return kIOReturnSuccess;
     }
     IOReturn disableInterrupt(int source) override {
-        if (source != 0) return kIOReturnNoInterrupt;
-        enabled = false;
+        if (!valid(source)) return kIOReturnNoInterrupt;
+        IrqGuard guard;
+        fSrc[source].enabled = false;
         gNubDis = gNubDis + 1;
-        unmask();
+        if (source == 0) applyMask();
         return kIOReturnSuccess;
     }
 };
@@ -743,6 +838,7 @@ class QcomDwc3Xhci : public AppleUSBXHCI {
     OSDeclareDefaultStructors(QcomDwc3Xhci)
 public:
     uint32_t XHCI_DESIRED_POWER() override { return 3u; } // kPowerStateOn
+    // DWC3 读低再读高，写高再写低，避免提交低位时仍带着旧的高 32 位 DMA 地址。
     uint64_t XHCI_READ64(void *base, uint32_t offset) override {
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(base) + offset);
         const uint64_t low = at[0];
@@ -750,21 +846,10 @@ public:
     }
     void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override {
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(base) + offset);
-        const uint32_t rel = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at) & 0x3fffu);
-        const uint32_t rts = gXhciRegs.va ? (gXhciRegs.va[0x18 / 4] & ~0x1fu) : 0x1000u;
-        const bool isErstba = (rts != 0u) && (rel >= rts + 0x20u) && (((rel - rts) & 0x1fu) == 0x10u);
-        if (isErstba) {
-            // Linux xhci-mem.c: ERSTBA writes HI then LO; other 64-bit xHCI registers write LO then HI.
-            at[1] = static_cast<uint32_t>(value >> 32);
-            barrier();
-            at[0] = static_cast<uint32_t>(value);
-            barrier();
-        } else {
-            at[0] = static_cast<uint32_t>(value);
-            barrier();
-            at[1] = static_cast<uint32_t>(value >> 32);
-            barrier();
-        }
+        at[1] = static_cast<uint32_t>(value >> 32);
+        barrier();
+        at[0] = static_cast<uint32_t>(value);
+        barrier();
     }
 };
 OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
@@ -821,7 +906,7 @@ enum Role { kRoleNone = 0, kRoleDevice = 1, kRoleHost = 2 };
 static IOLock *gRoleLock = nullptr;
 static int gRoleWanted = kRoleNone, gRoleApplied = kRoleNone, gCoreRole = kRoleDevice;
 static int gRoleOverride = 0; // 0=auto(UCSI/VBUS), 1=force device, 2=force host, 3=force none
-static QcomDwc3Nub *gDeviceNub = nullptr, *gHostNub = nullptr;
+static QcomDwc3Nub *gDeviceNub = nullptr;
 static QcomDwc3Xhci *gHost = nullptr;
 static bool gAudioAccAttached = false;
 
@@ -878,9 +963,9 @@ static void forceHostThread(void *seconds, wait_result_t) {
 // Manually attached nubs may never receive stop(), including partial PM registration.
 static void retireNub(QcomDwc3Nub *nub) {
     if (!nub) return;
+    if (gActiveNub == nub) QcomDwc3Nub::route(nullptr);
     nub->PMstop();
     if (nub->getProvider()) nub->terminate(kIOServiceSynchronous);
-    if (gActiveNub == nub) QcomDwc3Nub::route(nullptr);
     nub->release();
 }
 
@@ -898,7 +983,6 @@ static void leaveRole(int role) {
     } else if (role == kRoleHost && gHostNub) {
         __atomic_store_n(&gHost, nullptr, __ATOMIC_RELEASE);
         retireNub(gHostNub);
-        gHostNub = nullptr;
         gHostPortsPowered = 0;
         gHostHubsPowered = 0;
         gHostDevsPowered = 0;
@@ -1105,6 +1189,34 @@ static void setHostProperties(IOService *service) {
 
 static bool gHostDriverReady;
 
+void QcomDwc3Nub::pollSecondary(thread_call_param_t, thread_call_param_t) {
+    QcomDwc3Nub *self;
+    uint32_t irqs;
+    {
+        IrqGuard guard;
+        self = gActiveNub;
+        if (!self || self != gHostNub || !self->hasSecondary()) return;
+        irqs = native_usb_stats[11];
+    }
+    if (hostDomainOn()) {
+        __atomic_fetch_add(&gPolls, 1u, __ATOMIC_RELAXED);
+        const uint32_t rts = xhciRuntimeOffset();
+        const uint32_t iman1 = rts ? gXhciRegs.va[(rts + 0x40u) / 4] : 0;
+        const uint32_t iman2 = rts ? gXhciRegs.va[(rts + 0x60u) / 4] : 0;
+        __atomic_store_n(&gXhciIman1, iman1, __ATOMIC_RELAXED);
+        __atomic_store_n(&gXhciIman2, iman2, __ATOMIC_RELAXED);
+        if (irqs != self->fSeenIrqs || ((iman1 | iman2) & 1u))
+            clock_interval_to_deadline(250u, kMillisecondScale, &self->fBusyUntil);
+        self->fSeenIrqs = irqs;
+        // IP 只决定轮询间隔。完成事件可能已清 IP，仍交给驱动检查事件环。
+        const boolean_t was = ml_set_interrupts_enabled(FALSE);
+        self->secondary();
+        ml_set_interrupts_enabled(was);
+    }
+    IrqGuard guard;
+    self->armPollMs(mach_absolute_time() < self->fBusyUntil ? 4u : 20u);
+}
+
 static void enterHost() {
     if (!gHostDriverReady) { gHostFault = 6; return; }
     gHostBudgetMa = hostBudget();
@@ -1117,6 +1229,7 @@ static void enterHost() {
     bool done = false;
     if (nub && !nub->init()) OSSafeReleaseNULL(nub);
     if (nub && ranges && zero) {
+        nub->setHost();
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
@@ -1132,6 +1245,7 @@ static void enterHost() {
                 done = host->start(nub);
                 if (!done) {
                     __atomic_store_n(&gHost, nullptr, __ATOMIC_RELEASE);
+                    QcomDwc3Nub::route(nullptr);
                     host->detach(nub);
                 } else {
                     if (hostDomainOn() && powerHostChild(host, 3)) ensureHostTreePower(host);
@@ -1144,9 +1258,7 @@ static void enterHost() {
     OSSafeReleaseNULL(ranges);
     OSSafeReleaseNULL(range);
     OSSafeReleaseNULL(zero);
-    if (done) {
-        gHostNub = nub;
-    } else {
+    if (!done) {
         gHostFault = 4;
         retireNub(nub);
     }
@@ -1231,8 +1343,8 @@ static void hostStats() {
     gXhciCrcr     = static_cast<uint64_t>(op[0x18 / 4]) | (static_cast<uint64_t>(op[0x1c / 4]) << 32);
     gXhciDcbaap   = static_cast<uint64_t>(op[0x30 / 4]) | (static_cast<uint64_t>(op[0x34 / 4]) << 32);
     gXhciDbOff    = gXhciRegs.va[0x14 / 4] & ~3u;
-    gXhciRtsOff   = gXhciRegs.va[0x18 / 4] & ~0x1fu;
-    if (gXhciRtsOff && gXhciRtsOff + 0x40u <= 0x8000u) {
+    gXhciRtsOff   = xhciRuntimeOffset();
+    if (gXhciRtsOff) {
         const volatile uint32_t *ir0 = gXhciRegs.va + (gXhciRtsOff + 0x20u) / 4;
         gXhciIman   = ir0[0];
         gXhciErstsz = ir0[2];
@@ -1437,6 +1549,8 @@ extern "C" void qcom_dwc3_publish(void) {
     QcomDwc3Xdci *controller = nullptr;
     if (nub && !nub->init()) OSSafeReleaseNULL(nub);
     do {
+        if (!gIrqLock) gIrqLock = IOSimpleLockAlloc();
+        if (!gIrqLock) { stage(-12); break; }
         OSData *zero = OSData::withBytes("\0\0\0\0", 1);
         IOService *platform = IOService::getPlatform();
         IODeviceMemory *range = IODeviceMemory::withRange(kAppleWindow, 0x1000);
@@ -1474,7 +1588,7 @@ extern "C" void qcom_dwc3_publish(void) {
         stage(11);
         gController = controller;
         gDeviceNub = nub;
-        gActiveNub = nub;
+        QcomDwc3Nub::route(nub);
 
         thread_t thread = nullptr;
         unsigned forced = 0;
@@ -1551,7 +1665,7 @@ extern "C" unsigned opd2404_usb_report(char *out, size_t room) {
         "  role: applied=%d wanted=%d core=%d override=%d chg=%u vbus=%d otg=%d irqs=%u(reg=%u,en=%u,dis=%u) kext=0x%x/0x%x\n"
         "  ucsi: st=%u ver=0x%x conn=%d usb=%d partner=%d status=0x%x cci=0x%x chg=%u err=%u\n"
         "  xdci: start=%u pwr_on=%u pwr_off=%u forced=%u rc=0x%x ps=%u desc=%u/%u rst=0x%x dsts=0x%x gctl=0x%x ltssm=0x%x\n"
-        "  xhci: fault=%u pm_err=%u budget_ma=%u resources=%u st=0x%x pm_req=%u ports=%u hubs=%u devs=%u(%s) cls_pm=%u cmd=0x%x sts=0x%x pg=0x%x rts=0x%x db=0x%x p1=0x%x p2=0x%x hcs1=0x%x iman=0x%x crcr=0x%llx erdp=0x%llx\n",
+        "  xhci: fault=%u pm_err=%u budget_ma=%u resources=%u st=0x%x pm_req=%u ports=%u hubs=%u devs=%u(%s) cls_pm=%u cmd=0x%x sts=0x%x pg=0x%x rts=0x%x db=0x%x p1=0x%x p2=0x%x hcs1=0x%x iman=0x%x crcr=0x%llx erdp=0x%llx sec=%u polls=%u iman1=0x%x iman2=0x%x\n",
         static_cast<int>(native_usb_stats[0]), native_usb_stats[1], gDwc3Ver, gSuperSpeed ? 1u : 0u,
         native_usb_stats[9], native_usb_stats[5], native_usb_stats[6],
         native_usb_stats[7], gSmmuIdr2, gSmmuTcr2,
@@ -1577,6 +1691,8 @@ extern "C" unsigned opd2404_usb_report(char *out, size_t room) {
         native_usb_stats[47], native_usb_stats[48],
         gXhciPagesize, gXhciRtsOff, gXhciDbOff,
         native_usb_stats[49], native_usb_stats[50], native_usb_stats[51],
-        gXhciIman, (unsigned long long)gXhciCrcr, (unsigned long long)gXhciErdp);
+        gXhciIman, (unsigned long long)gXhciCrcr, (unsigned long long)gXhciErdp,
+        __atomic_load_n(&gSecCalls, __ATOMIC_RELAXED), __atomic_load_n(&gPolls, __ATOMIC_RELAXED),
+        __atomic_load_n(&gXhciIman1, __ATOMIC_RELAXED), __atomic_load_n(&gXhciIman2, __ATOMIC_RELAXED));
     return (n > 0 && static_cast<size_t>(n) < room) ? static_cast<unsigned>(n) : 0u;
 }
