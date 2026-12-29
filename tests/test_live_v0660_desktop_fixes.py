@@ -2,6 +2,7 @@
 """v0.6.60 桌面真机六项修复与 macOS 热推/日志通道回归测试。"""
 
 import hashlib
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -195,6 +196,29 @@ int main() {
             self.assertIn(0, slots)
             self.assertIn(5, slots)
             self.assertIn(7, slots)
+            # 校验 CoreEntitlements DER 容器标签为 0xB0 且按原始键名 UTF-8 字节序排序
+            der_check = switch.encode_der_entitlements({
+                "com.apple.PairingManager.Read": True,
+                "com.apple.PairingManager.HomeKit": True,
+            })
+            self.assertEqual(der_check[0], 0x70)
+            self.assertIn(b"\x02\x01\x01\xb0", der_check)
+            self.assertLess(
+                der_check.index(b"com.apple.PairingManager.HomeKit"),
+                der_check.index(b"com.apple.PairingManager.Read"),
+            )
+            # 校验 CodeResources rules2 不含旧版自定义 omit 规则且具备标准三条规则
+            contents = td / "Sample.app/Contents"
+            res_file = contents / "Resources/a.txt"
+            res_file.parent.mkdir(parents=True, exist_ok=True)
+            res_file.write_bytes(b"ok")
+            seal_path = switch.write_bundle_code_resources(contents)
+            seal_data = plistlib.loads(seal_path.read_bytes())
+            rules2 = seal_data["rules2"]
+            self.assertNotIn("^_CodeSignature/", rules2)
+            self.assertIn("^[^/]+$", rules2)
+            self.assertIn("^embedded\\.provisionprofile$", rules2)
+            self.assertIn("^version\\.plist$", rules2)
 
     def test_pad_update_zipapp_uses_deflated_and_imports_modules(self):
         with tempfile.TemporaryDirectory() as tmp:

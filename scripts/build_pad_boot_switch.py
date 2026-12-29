@@ -64,7 +64,9 @@ def write_bundle_code_resources(contents_dir: Path) -> Path:
             "^Resources/.*\\.lproj/": {"optional": True, "weight": 1000.0},
             "^Resources/.*\\.lproj/locversion.plist$": {"omit": True, "weight": 1100.0},
             "^Resources/Base\\.lproj/": {"weight": 1010.0},
-            "^_CodeSignature/": {"omit": True, "weight": 2000.0},
+            "^[^/]+$": {"nested": True, "weight": 10.0},
+            "^embedded\\.provisionprofile$": {"weight": 20.0},
+            "^version\\.plist$": {"weight": 20.0},
         },
     }
     seal = contents / "_CodeSignature/CodeResources"
@@ -95,6 +97,15 @@ def _der_encode_int(val: int) -> bytes:
     return _der_tlv(0x02, raw)
 
 
+def _der_encode_entitlement_dict(mapping: dict) -> bytes:
+    """将字典编码为 Apple CoreEntitlements 规范上下文构造标签 0xB0，并按原始键名 UTF-8 字节序排序。"""
+    entries = []
+    for k, v in sorted(mapping.items(), key=lambda kv: str(kv[0]).encode("utf-8")):
+        key_bytes = str(k).encode("utf-8")
+        entries.append(_der_tlv(0x30, _der_tlv(0x0C, key_bytes) + _der_encode_entitlement_value(v)))
+    return _der_tlv(0xB0, b"".join(entries))
+
+
 def _der_encode_entitlement_value(val) -> bytes:
     if isinstance(val, bool):
         return _der_tlv(0x01, b"\xff" if val else b"\x00")
@@ -105,24 +116,13 @@ def _der_encode_entitlement_value(val) -> bytes:
     if isinstance(val, (list, tuple)):
         return _der_tlv(0x30, b"".join(_der_encode_entitlement_value(v) for v in val))
     if isinstance(val, dict):
-        items = []
-        for k, v in val.items():
-            entry = _der_tlv(0x30, _der_tlv(0x0C, str(k).encode("utf-8")) + _der_encode_entitlement_value(v))
-            items.append(entry)
-        items.sort()
-        return _der_tlv(0x31, b"".join(items))
+        return _der_encode_entitlement_dict(val)
     raise TypeError(f"不支持的 Entitlement DER 值类型: {type(val).__name__}")
 
 
 def encode_der_entitlements(entitlements_dict: dict) -> bytes:
-    """将 Entitlements 字典编码为 Apple CoreEntitlements 规范 ASN.1 DER（[APPLICATION 16] { INT(1), SET }）。"""
-    entries = []
-    for k, v in entitlements_dict.items():
-        pair = _der_tlv(0x30, _der_tlv(0x0C, str(k).encode("utf-8")) + _der_encode_entitlement_value(v))
-        entries.append(pair)
-    entries.sort()
-    # CoreEntitlements DER 格式：APPLICATION 16 (0x70) = { INTEGER 1, SET { SEQUENCE(key, val), ... } }
-    return _der_tlv(0x70, _der_encode_int(1) + _der_tlv(0x31, b"".join(entries)))
+    """将 Entitlements 字典编码为 Apple CoreEntitlements 规范 ASN.1 DER（[APPLICATION 16] { INT(1), CONT [16] }）。"""
+    return _der_tlv(0x70, _der_encode_int(1) + _der_encode_entitlement_dict(entitlements_dict))
 
 
 EMPTY_REQUIREMENTS_BLOB = struct.pack(">3I", 0xFADE0C01, 12, 0)
@@ -332,6 +332,7 @@ def verify_macho_cdhash(data, expected_ident, *, special_slots=None, require_exe
         raise ValueError("无效的签名 SuperBlob")
     cd = None
     has_requirements_slot = False
+    der_ent_blob = None
     for slot, pos in struct.iter_unpack(">2I", blob[12:table_end]):
         if pos < table_end or pos + 8 > size:
             raise ValueError("签名索引越界")
@@ -344,6 +345,24 @@ def verify_macho_cdhash(data, expected_ident, *, special_slots=None, require_exe
             cd = blob[pos:pos + n]
         elif slot == 2 and tag == 0xFADE0C01:
             has_requirements_slot = True
+        elif slot == 7 and tag == 0xFADE7172:
+            der_ent_blob = blob[pos:pos + n]
+    if der_ent_blob is not None:
+        der_payload = der_ent_blob[8:]
+        if len(der_payload) < 6 or der_payload[0] != 0x70:
+            raise ValueError("DER entitlements 容器标签无效")
+        len_byte = der_payload[1]
+        if len_byte < 0x80:
+            inner_off, inner_len = 2, len_byte
+        else:
+            len_n = len_byte & 0x7F
+            if len_n == 0 or 2 + len_n > len(der_payload):
+                raise ValueError("DER entitlements 容器标签无效")
+            inner_off = 2 + len_n
+            inner_len = int.from_bytes(der_payload[2:inner_off], "big")
+        if (inner_off + inner_len != len(der_payload)
+                or der_payload[inner_off:inner_off + 4] != b"\x02\x01\x01\xb0"):
+            raise ValueError("DER entitlements 容器标签无效")
     if cd is None:
         raise ValueError("缺少主 CodeDirectory")
     cd_version = struct.unpack_from(">I", cd, 8)[0]
