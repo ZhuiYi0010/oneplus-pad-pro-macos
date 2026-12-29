@@ -384,15 +384,16 @@
          // Zero-copy linear NV12/P010 fast-path: feed the IOSurface pages directly to IRIS33 SMMU DMA.
          V4l2Buffer b = {};
          b.index = index; b.type = TypeOutputMplane; b.memory = MemoryUserPtr; b.length = 1;
-@@ -2155,7 +2245,7 @@
+@@ -2155,8 +2245,8 @@
          }
          return true;
      }
 -    IOMemoryMap *map = prepared ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
 +    IOMemoryMap *map = memory ? memory->createMappingInTask(kernel_task, 0, kCopyMapping) : nullptr;
      const uint8_t *surface = map ? reinterpret_cast<const uint8_t *>(map->getVirtualAddress()) : nullptr;
-     if (surface && need <= out.length) {
-         if (srcBgra && !s->encTenBit) {
+     const bool copied = surface && out.bytes;
+     if (copied) {
+         if (srcBgra) {
 @@ -2273,7 +2363,7 @@
          failed(84, int32_t(need));
      }
