@@ -121,7 +121,7 @@ struct Session {
     PadChargerState chg;
     // OPLUS Type-C OTG / DRP / 5V VBUS boost state
     bool pumpIcl, pumpAck, restoreAck, pumpAttempt, pumpFailed, recovering, prepareSleep, sleepSafe;
-    bool pumpPrepAck;
+    bool pumpPrepAck, pumpCandidate;
     uint32_t pumpHoldUa;
     uint64_t pollStart, pumpDeadline, retryAt, classifyUntil;
     uint32_t pumpErrors, pumpGeneration;
@@ -321,6 +321,8 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
           valid(TypecCcOrientation) && !v[TypecCcOrientation]));
     const bool at5 = valid(UsbVoltage) && v[UsbVoltage] >= 4000000 && v[UsbVoltage] <= 5500000;
     const bool iclZero = valid(UsbLimit) && !v[UsbLimit];
+    const bool buckReady = s->pumpAck && iclZero && valid(UsbCurrent) &&
+                           v[UsbCurrent] >= -5000 && v[UsbCurrent] <= 5000;
     const bool restored = valid(UsbLimit) && v[UsbLimit] > 0;
     const uint64_t now = mach_absolute_time();
     const uint32_t lastIbus = c.pumpIbusMa;
@@ -373,13 +375,16 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         s->pumpIcl = s->recovering = true;
         s->pumpFailed = true;
     }
-    const bool permitted = allow && soc >= 0 && soc < __atomic_load_n(&opd2404_charge_limit_pct,__ATOMIC_ACQUIRE) &&
-        opd2404_charge_request_code(temp) && (s->pumpAttempt || opd2404_svooc_available()) &&
+    // Share this poll's sink and cell evidence with evaluateFastCharge, even
+    // while waiting for OTG initialization or a fresh ICL readback.
+    s->pumpCandidate = wall && fresh && opd2404_charge_request_code(temp) &&
+        &opd2404_charge_limit_pct && soc < __atomic_load_n(&opd2404_charge_limit_pct,__ATOMIC_ACQUIRE);
+    const bool permitted = allow && s->pumpCandidate && (s->pumpAttempt || opd2404_svooc_available()) &&
         opd2404_sc8547_eval_policy(soc,temp,running ? PAD_CHARGE_PROTO_SVOOC_CP : PAD_CHARGE_PROTO_DCP,
                                    v[UsbVoltage]/1000,lastIbus);
     const bool idle = !s->cmdWaiting && s->cmdHead == s->cmdTail;
     if (s->pumpAttempt && (!permitted || s->pumpErrors != c.cmdErr+c.cmdTimeout ||
-        ((!s->pumpPrepAck || (s->pumpIcl && !s->pumpAck)) && now >= s->pumpDeadline))) {
+        ((!s->pumpPrepAck || (s->pumpIcl && !buckReady)) && now >= s->pumpDeadline))) {
         pumpStop(s);
         if (!c.voocFault || c.voocFault == PadVoocPort)
             c.voocFault = !wall ? PadVoocPort : !fresh ? PadVoocGauge : !permitted ? PadVoocLimit : PadVoocBuck;
@@ -389,7 +394,9 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         if (!at5 || c.pdRequestedMv > 5000 || c.qcRequestedMv > 5000) {
             if (idle) {
                 const bool pd = c.pdRequestedMv > 5000 || (v[AdapterType] >= 6 && v[AdapterType] <= 8);
-                if (pd || c.qcRequestedMv > 5000 || v[AdapterType] == 9) {
+                const bool qc = c.qcRequestedMv > 5000 || v[AdapterType] == 2 || v[AdapterType] == 9 ||
+                                (valid(AdapterSubtype) && v[AdapterSubtype] == 4);
+                if (pd || qc) {
                     enqueueSetCmd(s,kUsbSet,kUsbPropIcl,500000);
                     enqueueSetCmd(s,kBatterySet,pd ? kBattPropPdConfig : kBattPropQcConfig,5000);
                     if (pd) c.pdRequestedMv = 5000;
@@ -425,10 +432,9 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         in.fresh = fresh; in.wall = wall; in.limitOk = permitted;
         in.soc = soc; in.tempDeciC = temp; in.cellMv = v[Voltage]/1000;
         in.dual = true;
-        in.buckReady = s->pumpAck && iclZero && valid(UsbCurrent) &&
-                       v[UsbCurrent] >= 0 && v[UsbCurrent] <= 3000;
-        const bool iclOk = s->pumpIcl ? in.buckReady :
-            at5 && restored && uint32_t(v[UsbLimit]) <= s->pumpHoldUa;
+        in.buckReady = buckReady;
+        // ICL=0 ACK can precede both the limit and the current readbacks.
+        const bool iclOk = s->pumpIcl || (at5 && restored && uint32_t(v[UsbLimit]) <= s->pumpHoldUa);
         if (!iclOk || !valid(BatteryVoltageMax) || v[BatteryVoltageMax] < 4000000 ||
             uint32_t(v[BatteryVoltageMax]) > opd2404_charge_float_mv(temp)*1000u) {
             pumpStop(s);
@@ -437,7 +443,7 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
             pumpStop(s);
         } else if (c.voocIdentified && !s->pumpIcl && enqueueSetCmd(s,kUsbSet,kUsbPropIcl,0)) {
             s->pumpIcl = true;
-            clock_interval_to_deadline(600,kMillisecondScale,&s->pumpDeadline);
+            clock_interval_to_deadline(1500,kMillisecondScale,&s->pumpDeadline);
         }
     }
     if (s->pumpAttempt) {
@@ -446,7 +452,7 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         if (valid(UsbLimit) && v[UsbLimit] >= 0) c.appliedIclUa = uint32_t(v[UsbLimit]);
         if (c.mode != PadModeSupervooc) c.mode = PAD_CHARGE_PROTO_DCP;
         s->fastPollNeeded = true;
-        s->fastPollMs = s->pumpAck ? 80 : 20;
+        s->fastPollMs = buckReady ? 80 : 20;
         return true;
     }
     if (s->recovering || s->prepareSleep) {
@@ -482,7 +488,9 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
             if (online && !at5 && !source && stopped) {
                 const bool pd = valid(AdapterType) && v[AdapterType] >= 6 && v[AdapterType] <= 8;
                 if (pd || c.pdRequestedMv > 5000) enqueueSetCmd(s,kBatterySet,kBattPropPdConfig,5000);
-                else if (c.qcRequestedMv > 5000 || (valid(AdapterSubtype) && v[AdapterSubtype] == 4))
+                else if (c.qcRequestedMv > 5000 ||
+                         (valid(AdapterType) && (v[AdapterType] == 2 || v[AdapterType] == 9)) ||
+                         (valid(AdapterSubtype) && v[AdapterSubtype] == 4))
                     enqueueSetCmd(s,kBatterySet,kBattPropQcConfig,5000);
             }
             if (stopped && at5 && !fvOk && tempValid)
@@ -582,6 +590,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     const uint64_t now = mach_absolute_time();
     if (!s->classifyUntil) clock_interval_to_deadline(2000,kMillisecondScale,&s->classifyUntil);
     const bool identifying = now < s->classifyUntil || s->retryAt || s->otgInitPending ||
+        (enabled && !s->pumpFailed && s->pumpCandidate) ||
         !(valid & (1u << AdapterSubtype)) || v[AdapterSubtype] == 1 || v[AdapterSubtype] == 2;
     const bool allowHv = !identifying && normalBand && !vbusOverVolt && !isFullOrTail;
 

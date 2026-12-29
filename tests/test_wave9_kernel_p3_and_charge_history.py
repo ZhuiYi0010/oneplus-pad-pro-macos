@@ -156,7 +156,7 @@ constexpr uint8_t kHvIdle = 0u, kHvDropIcl = 1u, kHvWait9V = 2u, kHvActive9V = 3
 struct Session {
     uint32_t attachPolls = 0, hvWaitPolls = 0, fastPollMs = 2000u;
     uint64_t classifyUntil = 0, retryAt = 0;
-    bool otgInitPending = false;
+    bool otgInitPending = false, pumpFailed = false, pumpCandidate = false;
     unsigned hvRequests = 0;
     bool weSuspendedCharger = false, bypassActive = false, fccInitialized = false, fastPollNeeded = false;
     PadChargerState chg{};

@@ -3363,13 +3363,17 @@ static bool wcdRouteDpdm(bool pump, bool host) {
             auto apply = [&](bool cp) {
                 PadWcdRoute r = routeDpdm(enables, select, cp);
                 uint8_t a = 0, b = 0;
-                return wcdUpdateBits(0x0403,0x18,0) &&
-                       wcdUpdateBits(0x0404,0x3c,r.select) &&
-                       wcdUpdateBits(0x0403,0x18,r.enable) &&
-                       wcdReadReg(0x0403,a) && wcdReadReg(0x0404,b) &&
-                       a == r.enable && b == r.select;
+                // Open DNL/DPR before changing their destination, then exit standby.
+                if (!wcdWriteReg(0x0403, uint8_t(0x80u | (enables & 0x60u))) ||
+                    !wcdWriteReg(0x0404, r.select) || !wcdWriteReg(0x0403, r.enable) ||
+                    !wcdWriteReg(0x0419, 0x0du) ||
+                    !wcdReadReg(0x0403, a) || !wcdReadReg(0x0404, b)) return false;
+                gDp.wcdR403 = a;
+                gDp.wcdR404 = b;
+                return (a & 0xf8u) == (r.enable & 0xf8u) && (b & 0xfcu) == (r.select & 0xfcu);
             };
-            ok = (host && (enables & 0x18) == 0x18 && (select & 0x3c) == 0x14) || apply(pump);
+            ok = (host && (enables & 0x98) == 0x98 && (select & 0x3c) == 0x14) || apply(pump);
+            // A failed rollback keeps the bus reserved until GiveBack can verify a retry.
             const bool released = ok ? !pump : apply(false);
             if (!host) __atomic_store_n(&gDp.pumpOwned, !released, __ATOMIC_RELEASE);
         }
