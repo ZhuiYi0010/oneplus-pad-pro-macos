@@ -4,5 +4,17 @@
 <dict>
   <key>com.apple.developer.hid.virtual.device</key>
   <true/>
+  <key>com.apple.hid.manager.user-access-device</key>
+  <true/>
+  <key>com.apple.private.hid.client.admin</key>
+  <true/>
+  <key>com.apple.private.hid.client.event-dispatch</key>
+  <true/>
+  <key>com.apple.private.tcc.allow</key>
+  <array>
+    <string>kTCCServiceAccessibility</string>
+    <string>kTCCServiceListenEvent</string>
+    <string>kTCCServicePostEvent</string>
+  </array>
 </dict>
 </plist>

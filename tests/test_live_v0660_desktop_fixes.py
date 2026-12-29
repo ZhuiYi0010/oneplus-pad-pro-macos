@@ -316,6 +316,19 @@ int main() {
         scim = plistlib.loads(entries["Users/pad/Library/Preferences/com.apple.inputmethod.SCIM.plist"])
         self.assertIs(scim.get("UseCapsLockSwitchToRomanMode"), False)
 
+    def test_touch_keyboard_entitlements_and_macos27_login_state(self):
+        osk_src = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
+        at_lw = osk_src[osk_src.index("static bool atLoginWindow(void)"):osk_src.index("static bool readSessionLockState(void)")]
+        self.assertIn("geteuid() < 500", at_lw)
+        self.assertIn("kCGSessionLoginDoneKey", at_lw)
+        ent = plistlib.loads((ROOT / "userland/osk/touch-entitlements.plist").read_bytes())
+        self.assertIs(ent.get("com.apple.developer.hid.virtual.device"), True)
+        self.assertIs(ent.get("com.apple.hid.manager.user-access-device"), True)
+        self.assertIs(ent.get("com.apple.private.hid.client.admin"), True)
+        self.assertIs(ent.get("com.apple.private.hid.client.event-dispatch"), True)
+        tcc = set(ent.get("com.apple.private.tcc.allow") or ())
+        self.assertTrue({"kTCCServiceAccessibility", "kTCCServiceListenEvent", "kTCCServicePostEvent"} <= tcc)
+
 
 if __name__ == "__main__":
     unittest.main()

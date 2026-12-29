@@ -176,7 +176,18 @@ static void ensureSystemVirtualKeyboardProcess(void) {
 }
 
 static bool atLoginWindow(void) {
-    if (geteuid() == 0) return true;
+    if (geteuid() < 500) return true;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if ([session isKindOfClass:[NSDictionary class]]) {
+        id loginDone = session[(__bridge NSString *)kCGSessionLoginDoneKey];
+        if ([loginDone respondsToSelector:@selector(boolValue)]) {
+            return ![loginDone boolValue];
+        }
+        id uidNum = session[@"kCGSSessionUserIDKey"];
+        if ([uidNum respondsToSelector:@selector(unsignedIntValue)]) {
+            return [uidNum unsignedIntValue] < 500;
+        }
+    }
     return gUa.outsideLoginWindow && !gUa.outsideLoginWindow();
 }
 
@@ -224,6 +235,8 @@ static PadOskDualFacts currentFacts(void) {
     };
 }
 
+static void migrateCapsLockSwitchPreferenceOnce(void);
+static void migrateLiquidGlassDefaultOnce(void);
 static void reconcile(const char *trigger);
 
 static void scheduleTouchKeyboardRetry(void) {
@@ -334,6 +347,13 @@ static void scheduleLockVerify(void) {
 
 static void reconcile(const char *trigger) {
     if (!gRunning || !gUa.ready) return;
+    static bool sAquaMigrated;
+    if (!sAquaMigrated && !atLoginWindow()) {
+        sAquaMigrated = true;
+        migrateCapsLockSwitchPreferenceOnce();
+        migrateLiquidGlassDefaultOnce();
+        gAlwaysSystemOsk = readAlwaysSystemPref();
+    }
     const enum PadOskDualState touch = opd2404_osk_dual_target(currentFacts()).touch;
     if (touch != PAD_OSK_DUAL_LEAVE) setTouchKeyboard(touch == PAD_OSK_DUAL_ON);
     if (opd2404_osk_starts_touch(&gTouchKeyboard, touch == PAD_OSK_DUAL_ON)) startTouchKeyboard();
