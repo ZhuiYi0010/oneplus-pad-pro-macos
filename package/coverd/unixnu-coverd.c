@@ -302,6 +302,41 @@ static bool query_last_contact_addr(uint8_t addr_le[6]) {
     return ok;
 }
 
+static bool query_wireless_cover_caps_led(bool *caps_out) {
+    if (!caps_out) return false;
+    io_iterator_t iter = 0;
+    if (IOServiceGetMatchingServices(0, IOServiceMatching("PadPogoKeyboard"), &iter) != KERN_SUCCESS)
+        return false;
+    bool found = false;
+    io_object_t obj;
+    while ((obj = IOIteratorNext(iter)) != 0) {
+        CFTypeRef trans = IORegistryEntryCreateCFProperty(obj, CFSTR("Transport"), kCFAllocatorDefault, 0);
+        bool is_bt = false;
+        if (trans && CFGetTypeID(trans) == CFStringGetTypeID()) {
+            char tbuf[32];
+            if (CFStringGetCString((CFStringRef)trans, tbuf, sizeof(tbuf), kCFStringEncodingUTF8)) {
+                is_bt = (strcmp(tbuf, "Bluetooth") == 0);
+            }
+        }
+        if (trans) CFRelease(trans);
+        if (!is_bt) {
+            IOObjectRelease(obj);
+            continue;
+        }
+        CFTypeRef target = IORegistryEntryCreateCFProperty(obj, CFSTR("CaihongCapsLockTarget"),
+                                                           kCFAllocatorDefault, 0);
+        if (target && CFGetTypeID(target) == CFBooleanGetTypeID()) {
+            *caps_out = CFBooleanGetValue((CFBooleanRef)target);
+            found = true;
+        }
+        if (target) CFRelease(target);
+        IOObjectRelease(obj);
+        if (found) break;
+    }
+    IOObjectRelease(iter);
+    return found;
+}
+
 static void query_wired_cover(WiredCoverInfo *info) {
     memset(info, 0, sizeof(*info));
     info->battery_level = -1;
@@ -1703,6 +1738,7 @@ int main(int argc, char **argv) {
     double next_wired_bt_check = 0.0;
     bool needs_authentication = false, was_wired = false, initialized_wired = false;
     bool force_bt_refresh = false;
+    int last_bt_caps_led = -1;
     const bool native_bt_uart = query_native_bt_uart_mode();
     if (native_bt_uart) {
         coverd_bt_set_hid_callback(on_native_ble_hid_report);
@@ -1739,6 +1775,7 @@ int main(int argc, char **argv) {
         if (have_addr) format_mac_le(cover_addr, st.serial);
 
         if (wi.wired_attached) {
+            last_bt_caps_led = -1;
             /* Wired pogo mode owns the keyboard; release any wireless link cleanly. */
             if (__atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&g_native_kernel_attached, false, __ATOMIC_RELEASE);
@@ -1809,6 +1846,16 @@ int main(int argc, char **argv) {
                         __atomic_store_n(&g_native_kernel_attached, true, __ATOMIC_RELEASE);
                     }
                 }
+                if (__atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE)) {
+                    bool caps_on = false;
+                    if (query_wireless_cover_caps_led(&caps_on)) {
+                        const int want_led = caps_on ? 1 : 0;
+                        if (want_led != last_bt_caps_led) {
+                            (void)coverd_bt_set_caps_led(caps_on);
+                            last_bt_caps_led = want_led;
+                        }
+                    }
+                }
                 if (nst.battery_percent >= 0) {
                     battery_publisher_update(&nat, true, true, nst.battery_percent, false, st.serial);
                     if (__atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE)) {
@@ -1832,6 +1879,7 @@ int main(int argc, char **argv) {
                     __atomic_store_n(&g_native_kernel_attached, false, __ATOMIC_RELEASE);
                     kernel_wireless_detach();
                 }
+                last_bt_caps_led = -1;
                 battery_publisher_clear(&nat);
                 st.mode = "detached";
                 st.ble_state = nst.state;

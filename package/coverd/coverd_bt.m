@@ -174,8 +174,11 @@ void coverd_bt_set_hid_callback(coverd_bt_hid_cb cb) {
 @property (nonatomic, strong) CBCentralManager *central;
 @property (nonatomic, strong) id pairingAgent;
 @property (nonatomic, strong) CBPeripheral *activePeripheral;
+@property (nonatomic, strong) CBCharacteristic *ledOutputChar;
 @property (nonatomic, strong) NSMutableDictionary<NSUUID *, CBPeripheral *> *found;
 @property (nonatomic, strong) NSMutableDictionary<NSValue *, NSNumber *> *reportIds;
+@property (nonatomic, assign) int desiredCapsLed;
+@property (nonatomic, assign) int sentCapsLed;
 @property (nonatomic, assign) CBManagerState state;
 @property (nonatomic, assign) BOOL verbose;
 @property (nonatomic, assign) BOOL connectToCover;
@@ -202,6 +205,8 @@ void coverd_bt_set_hid_callback(coverd_bt_hid_cb cb) {
         _verbose = verbose;
         _found = [NSMutableDictionary dictionary];
         _reportIds = [NSMutableDictionary dictionary];
+        _desiredCapsLed = -1;
+        _sentCapsLed = -1;
         _batteryLevel = -1;
         _lastEvent = @"init";
         _central = [[CBCentralManager alloc] initWithDelegate:self queue:queue];
@@ -408,6 +413,8 @@ peerDidRequestPairing:(CBPeer *)peer
     self.connectCount += 1;
     self.pairRequested = NO;
     self.hidSubscribedCount = 0;
+    self.ledOutputChar = nil;
+    self.sentCapsLed = -1;
     [self.reportIds removeAllObjects];
     self.paired = cb_agent_is_paired(self.pairingAgent, peripheral);
     self.lastEvent = @"connected";
@@ -447,6 +454,8 @@ didFailToConnectPeripheral:(CBPeripheral *)peripheral
     (void)central;
     self.connected = NO;
     self.hidSubscribedCount = 0;
+    self.ledOutputChar = nil;
+    self.sentCapsLed = -1;
     [self.reportIds removeAllObjects];
     self.activePeripheral = nil;
     self.lastEvent = @"connect_failed";
@@ -469,6 +478,8 @@ didDisconnectPeripheral:(CBPeripheral *)peripheral
     (void)central;
     self.connected = NO;
     self.hidSubscribedCount = 0;
+    self.ledOutputChar = nil;
+    self.sentCapsLed = -1;
     [self.reportIds removeAllObjects];
     self.activePeripheral = nil;
     self.lastEvent = @"disconnected";
@@ -608,6 +619,15 @@ didUpdateValueForDescriptor:(CBDescriptor *)descriptor
                     fflush(stderr);
                     [peripheral setNotifyValue:YES forCharacteristic:ch];
                 }
+            } else if (repType == 2 && repId == 1 &&
+                       (ch.properties & (CBCharacteristicPropertyWriteWithoutResponse | CBCharacteristicPropertyWrite))) {
+                self.ledOutputChar = ch;
+                if (!self.inspectGatt) {
+                    fprintf(stderr, "coverd_bt: found 2A4D output report repId=1 props=0x%lx\n",
+                            (unsigned long)ch.properties);
+                    fflush(stderr);
+                    [self flushCapsLedIfReady];
+                }
             }
         }
     }
@@ -674,6 +694,27 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
         printf("\n");
         fflush(stdout);
     }
+}
+
+- (BOOL)flushCapsLedIfReady {
+    if (!self.connected || !self.activePeripheral || !self.ledOutputChar ||
+        self.desiredCapsLed < 0 || self.sentCapsLed == self.desiredCapsLed) {
+        return NO;
+    }
+    const uint8_t ledByte = self.desiredCapsLed ? 0x02 : 0x00;
+    NSData *payload = [NSData dataWithBytes:&ledByte length:1];
+    const CBCharacteristicWriteType writeType =
+        (self.ledOutputChar.properties & CBCharacteristicPropertyWriteWithoutResponse)
+            ? CBCharacteristicWriteWithoutResponse
+            : CBCharacteristicWriteWithResponse;
+    [self.activePeripheral writeValue:payload forCharacteristic:self.ledOutputChar type:writeType];
+    self.sentCapsLed = self.desiredCapsLed;
+    if (!self.verbose) {
+        fprintf(stderr, "coverd_bt: wrote Caps Lock LED=%d (byte=0x%02x)\n",
+                self.sentCapsLed, (unsigned)ledByte);
+        fflush(stderr);
+    }
+    return YES;
 }
 
 @end
@@ -1148,6 +1189,8 @@ void coverd_bt_on_wired_attached(const char *cover_mac) {
                 g_daemon_cb.activePeripheral = nil;
                 g_daemon_cb.connected = NO;
                 g_daemon_cb.hidSubscribedCount = 0;
+                g_daemon_cb.ledOutputChar = nil;
+                g_daemon_cb.sentCapsLed = -1;
                 [g_daemon_cb.reportIds removeAllObjects];
                 g_daemon_cb.batteryLevel = -1;
             }
@@ -1235,6 +1278,18 @@ void coverd_bt_on_detached(const char *cover_mac, CoverNativeBtStatus *out) {
             dispatch_sync(g_daemon_queue, ^{ scanning = g_daemon_cb.isScanning || (g_daemon_cb.activePeripheral != nil); });
             if (scanning) snprintf(out->state, sizeof(out->state), "native_scanning");
         }
+    }
+}
+
+bool coverd_bt_set_caps_led(bool on) {
+    @autoreleasepool {
+        if (!g_daemon_cb || !g_daemon_queue) return false;
+        __block BOOL wrote = NO;
+        dispatch_sync(g_daemon_queue, ^{
+            g_daemon_cb.desiredCapsLed = on ? 1 : 0;
+            wrote = [g_daemon_cb flushCapsLedIfReady];
+        });
+        return wrote ? true : false;
     }
 }
 

@@ -38,6 +38,7 @@ void coverd_bt_query(const char *cover_mac, CoverNativeBtStatus *out);
 void coverd_bt_on_wired_attached(const char *cover_mac);
 void coverd_bt_on_detached(const char *cover_mac, CoverNativeBtStatus *out);
 void coverd_bt_reset_backoff(void);
+bool coverd_bt_set_caps_led(bool on);
 void coverd_bt_shutdown(void);
 
 #ifdef __cplusplus

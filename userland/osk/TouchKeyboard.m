@@ -292,6 +292,9 @@ static Keyboard *keyboard;
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceWillSleepNotification object:nil];
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [workspace addObserver:self selector:@selector(syncLockState) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [workspace addObserver:self selector:@selector(syncLockState) name:NSWorkspaceDidWakeNotification object:nil];
+    [workspace addObserver:self selector:@selector(syncLockState) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
     [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(relabel)];
     [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
     [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
@@ -502,6 +505,16 @@ static Keyboard *keyboard;
 
 - (void)unlock {
     locked = NO;
+    [self settleAfter:0];
+}
+
+- (void)syncLockState {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session isKindOfClass:[NSDictionary class]]) return;
+    const BOOL nowLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+    if (nowLocked == locked) return;
+    locked = nowLocked;
+    if (locked) [self letGo];
     [self settleAfter:0];
 }
 

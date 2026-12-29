@@ -49,18 +49,33 @@ _Static_assert(OPD2404_OSK_HID_PAGE_GENERIC_DESKTOP == kHIDPage_GenericDesktop &
 #define UA_CHANGED CFSTR("UniversalAccessDomainAssistiveControlSettingsDidChangeNotification")
 #define SCREEN_LOCKED CFSTR("com.apple.screenIsLocked")
 #define SCREEN_UNLOCKED CFSTR("com.apple.screenIsUnlocked")
+#define SCREENSAVER_STARTED CFSTR("com.apple.screensaver.didstart")
+#define SCREENSAVER_STOPPED CFSTR("com.apple.screensaver.didstop")
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 extern OSStatus TISEnableInputSourceWithOptions(TISInputSourceRef source, uint32_t options);
 
 typedef Boolean (*UaGet)(void);
 typedef void (*UaSet)(Boolean, Boolean, Boolean, Boolean);
+typedef void (*UaVoidFn)(void);
+typedef void (*UaSetTypeFn)(long);
+typedef Boolean (*TisIsRomanSwitchEnabledFn)(void);
+typedef void (*TisSetRomanSwitchStateFn)(Boolean);
 
 static struct {
     bool ready;
     UaGet isEnabled, isRunning, switchControl, outsideLoginWindow;
     UaSet setEnabled;
+    UaSetTypeFn setControlType;
+    UaVoidFn startStopVirtualKeyboard;
+    UaVoidFn startStopAssistive;
 } gUa;
+
+static struct {
+    bool attempted;
+    TisIsRomanSwitchEnabledFn isRomanEnabled;
+    TisSetRomanSwitchStateFn setRomanSwitch;
+} gHitoolbox;
 
 typedef struct {
     uint64_t regId;
@@ -77,6 +92,10 @@ static IONotificationPortRef gPort;
 static os_log_t gLog;
 static bool gStderr, gRunning;
 static bool gLocked;
+static bool gScreenAsleep;
+static bool gSessionInactive;
+static bool gLockVerifyPending;
+static dispatch_source_t gLockPollTimer;
 static bool gAlwaysSystemOsk;
 static enum PadTouchKeyboardState gTouchKeyboard = PAD_TOUCH_ABSENT;
 static uint64_t gTouchDevice;
@@ -113,6 +132,9 @@ static bool loadUa(void) {
             gUa.isRunning = (UaGet)dlsym(handle, "_UniversalAccessAssistiveControlIsRunning");
             gUa.switchControl = (UaGet)dlsym(handle, "UASwitchControlIsEnabled");
             gUa.outsideLoginWindow = (UaGet)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
+            gUa.setControlType = (UaSetTypeFn)dlsym(handle, "UAAssistiveSetControlType");
+            gUa.startStopVirtualKeyboard = (UaVoidFn)dlsym(handle, "UAVirtualKeyboardStartStopProcessesAsNeeded");
+            gUa.startStopAssistive = (UaVoidFn)dlsym(handle, "UAStartStopAssistiveControlProcessAsNeeded");
             gUa.ready = true;
             return true;
         }
@@ -122,14 +144,54 @@ static bool loadUa(void) {
     return false;
 }
 
+static void loadHitoolboxRomanSwitch(void) {
+    if (gHitoolbox.attempted) return;
+    gHitoolbox.attempted = true;
+    gHitoolbox.isRomanEnabled = (TisIsRomanSwitchEnabledFn)dlsym(RTLD_DEFAULT, "TISIsRomanSwitchEnabled");
+    gHitoolbox.setRomanSwitch = (TisSetRomanSwitchStateFn)dlsym(RTLD_DEFAULT, "TISSetRomanSwitchState");
+    if (gHitoolbox.isRomanEnabled && gHitoolbox.setRomanSwitch) return;
+    static void *sHitoolboxHandle;
+    if (!sHitoolboxHandle) {
+        sHitoolboxHandle = dlopen(
+            "/System/Library/Frameworks/Carbon.framework/Frameworks/HIToolbox.framework/HIToolbox",
+            RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (!sHitoolboxHandle) return;
+    if (!gHitoolbox.isRomanEnabled) {
+        gHitoolbox.isRomanEnabled = (TisIsRomanSwitchEnabledFn)dlsym(sHitoolboxHandle, "TISIsRomanSwitchEnabled");
+    }
+    if (!gHitoolbox.setRomanSwitch) {
+        gHitoolbox.setRomanSwitch = (TisSetRomanSwitchStateFn)dlsym(sHitoolboxHandle, "TISSetRomanSwitchState");
+    }
+}
+
+static void ensureSystemVirtualKeyboardProcess(void) {
+    if (gUa.switchControl && gUa.switchControl()) return;
+    if (gUa.setControlType) gUa.setControlType(2);
+    if (gUa.startStopVirtualKeyboard) {
+        gUa.startStopVirtualKeyboard();
+    } else if (gUa.startStopAssistive) {
+        gUa.startStopAssistive();
+    }
+}
+
 static bool atLoginWindow(void) {
     if (geteuid() == 0) return true;
     return gUa.outsideLoginWindow && !gUa.outsideLoginWindow();
 }
 
-static void readLocked(void) {
+static bool readSessionLockState(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    gLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+    const bool prevLocked = gLocked;
+    const bool prevInactive = gSessionInactive;
+    if ([session isKindOfClass:[NSDictionary class]]) {
+        gLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+        id onConsole = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+        if ([onConsole isKindOfClass:[NSNumber class]]) {
+            gSessionInactive = ![(NSNumber *)onConsole boolValue];
+        }
+    }
+    return prevLocked != gLocked || prevInactive != gSessionInactive;
 }
 
 static bool readAlwaysSystemPref(void) {
@@ -156,7 +218,7 @@ static PadOskDualFacts currentFacts(void) {
     return (PadOskDualFacts){
         .switchControl = gUa.switchControl && gUa.switchControl(),
         .keyboard = coverCount() > 0 || gExternalCount > 0,
-        .loginOrLocked = gLocked || atLoginWindow(),
+        .loginOrLocked = gLocked || gScreenAsleep || gSessionInactive || atLoginWindow(),
         .alwaysSystemOsk = gAlwaysSystemOsk,
         .touchKeyboard = gTouchKeyboard,
     };
@@ -246,6 +308,34 @@ static void setTouchKeyboard(bool on) {
     }
 }
 
+static bool isLockOrWakeTrigger(const char *trigger) {
+    if (!trigger) return false;
+    return !strcmp(trigger, "screen-locked") ||
+           !strcmp(trigger, "screens-did-sleep") ||
+           !strcmp(trigger, "will-sleep") ||
+           !strcmp(trigger, "screens-did-wake") ||
+           !strcmp(trigger, "did-wake") ||
+           !strcmp(trigger, "session-resigned") ||
+           !strcmp(trigger, "lock-poll") ||
+           !strcmp(trigger, "startup") ||
+           !strcmp(trigger, "lock-verify") ||
+           !strcmp(trigger, "wake-recheck") ||
+           !strcmp(trigger, "screensaver-start");
+}
+
+static void scheduleLockVerify(void) {
+    if (gLockVerifyPending) return;
+    gLockVerifyPending = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        gLockVerifyPending = false;
+        readSessionLockState();
+        const PadOskDualFacts f = currentFacts();
+        if (f.loginOrLocked && !f.keyboard && gUa.ready && !gUa.isEnabled()) {
+            reconcile("lock-verify");
+        }
+    });
+}
+
 static void reconcile(const char *trigger) {
     if (!gRunning || !gUa.ready) return;
     const enum PadOskDualState touch = opd2404_osk_dual_target(currentFacts()).touch;
@@ -261,12 +351,24 @@ static void reconcile(const char *trigger) {
     const PadOskDualTarget target = opd2404_osk_dual_target(now);
     const bool enabled = gUa.isEnabled();
     const bool running = gUa.isRunning ? (bool)gUa.isRunning() : enabled;
-    if (!opd2404_osk_dual_switches_state(&gSystemWanted, target.system, enabled, running)) return;
-    gUa.setEnabled(target.system == PAD_OSK_DUAL_ON, false, true, true);
-    const bool afterRunning = gUa.isRunning ? (bool)gUa.isRunning() : (bool)gUa.isEnabled();
-    note("trigger=%s keyboard=%d login-or-locked=%d touch=%d -> system=%d (enabled=%d->%d running=%d->%d)",
-         trigger, now.keyboard, now.loginOrLocked, (int)now.touchKeyboard,
-         (int)target.system, enabled, gUa.isEnabled(), running, afterRunning);
+    const bool lockTrigger = isLockOrWakeTrigger(trigger);
+    if (opd2404_osk_dual_switches_state(&gSystemWanted, target.system, enabled, running)) {
+        const bool turnOn = (target.system == PAD_OSK_DUAL_ON);
+        if (turnOn && gUa.setControlType && !(gUa.switchControl && gUa.switchControl())) {
+            gUa.setControlType(2);
+        }
+        gUa.setEnabled(turnOn, false, true, true);
+        if (turnOn) ensureSystemVirtualKeyboardProcess();
+        const bool afterRunning = gUa.isRunning ? (bool)gUa.isRunning() : (bool)gUa.isEnabled();
+        note("trigger=%s keyboard=%d login-or-locked=%d touch=%d -> system=%d (enabled=%d->%d running=%d->%d)",
+             trigger, now.keyboard, now.loginOrLocked, (int)now.touchKeyboard,
+             (int)target.system, enabled, gUa.isEnabled(), running, afterRunning);
+    } else if (target.system == PAD_OSK_DUAL_ON && now.loginOrLocked && enabled && lockTrigger) {
+        ensureSystemVirtualKeyboardProcess();
+    }
+    if (now.loginOrLocked && !now.keyboard && lockTrigger) {
+        scheduleLockVerify();
+    }
 }
 
 static NSNumber *numberProp(io_service_t service, CFStringRef key) {
@@ -427,8 +529,20 @@ static void uaChanged(CFNotificationCenterRef center, void *observer, CFNotifica
 static void lockChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
                         const void *object, CFDictionaryRef userInfo) {
     (void)center; (void)observer; (void)object; (void)userInfo;
-    gLocked = CFEqual(name, SCREEN_LOCKED);
-    reconcile(gLocked ? "screen-locked" : "screen-unlocked");
+    if (CFEqual(name, SCREEN_LOCKED)) {
+        gLocked = true;
+        reconcile("screen-locked");
+    } else if (CFEqual(name, SCREEN_UNLOCKED)) {
+        gLocked = false;
+        readSessionLockState();
+        reconcile("screen-unlocked");
+    } else if (CFEqual(name, SCREENSAVER_STARTED)) {
+        readSessionLockState();
+        reconcile("screensaver-start");
+    } else if (CFEqual(name, SCREENSAVER_STOPPED)) {
+        readSessionLockState();
+        reconcile("screensaver-stop");
+    }
 }
 
 static bool watchKeyboards(void) {
@@ -461,12 +575,20 @@ static bool hasSimplifiedChineseScimInputSource(void) {
     return false;
 }
 
+static void migrateCapsLockSwitchWithRetry(unsigned attempt);
+
 static void migrateCapsLockSwitchPreferenceOnce(void) {
+    migrateCapsLockSwitchWithRetry(0);
+}
+
+static void migrateCapsLockSwitchWithRetry(unsigned attempt) {
     if (atLoginWindow()) return;
     CFPreferencesAppSynchronize(CFSTR(APP_ID));
-    id done = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("CapsLockSwitchMigratedV1"), CFSTR(APP_ID)));
+    id done = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("CapsLockSwitchMigratedV2"), CFSTR(APP_ID)));
     if ([done isKindOfClass:[NSNumber class]] && [(NSNumber *)done boolValue]) return;
-    if (!hasSimplifiedChineseScimInputSource()) return;
+    loadHitoolboxRomanSwitch();
+    const bool romanActiveBefore = gHitoolbox.isRomanEnabled && gHitoolbox.isRomanEnabled();
+    if (!hasSimplifiedChineseScimInputSource() && !romanActiveBefore) return;
     bool ok = true;
     if (!CFPreferencesAppValueIsForced(CFSTR("TISRomanSwitchState"), kCFPreferencesAnyApplication)) {
         CFPreferencesSetValue(CFSTR("TISRomanSwitchState"), (__bridge CFNumberRef)@0,
@@ -482,13 +604,44 @@ static void migrateCapsLockSwitchPreferenceOnce(void) {
             ok = false;
         }
     }
-    if (!ok) return;
-    CFPreferencesSetAppValue(CFSTR("CapsLockSwitchMigratedV1"), kCFBooleanTrue, CFSTR(APP_ID));
-    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    if (gHitoolbox.setRomanSwitch &&
+        !CFPreferencesAppValueIsForced(CFSTR("TISRomanSwitchState"), kCFPreferencesAnyApplication)) {
+        gHitoolbox.setRomanSwitch(false);
+    }
     CFNotificationCenterPostNotification(CFNotificationCenterGetDistributedCenter(),
                                          CFSTR("com.apple.HIToolbox.TISRomanSwitchStateChanged"),
                                          NULL, NULL, TRUE);
-    note("已执行简体中文 Caps Lock 默认大小写切换一次性偏好迁移");
+    const bool romanStillOn = gHitoolbox.isRomanEnabled && gHitoolbox.isRomanEnabled();
+    if (romanStillOn) {
+        if (attempt < 5) {
+            note("关闭 Caps Lock 输入源切换尚未生效，准备第 %u 次重试", attempt + 1);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                migrateCapsLockSwitchWithRetry(attempt + 1);
+            });
+        } else {
+            note("关闭 Caps Lock 输入源切换在重试上限后仍未生效，保留未迁移状态");
+        }
+        return;
+    }
+    if (!ok) return;
+    CFPreferencesSetAppValue(CFSTR("CapsLockSwitchMigratedV2"), kCFBooleanTrue, CFSTR(APP_ID));
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    note("已通过 HIToolbox SPI 执行简体中文 Caps Lock 默认大小写切换 V2 迁移");
+}
+
+static void enabledInputSourcesChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
+                                       const void *object, CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    migrateCapsLockSwitchPreferenceOnce();
+}
+
+static void scheduleWakeRechecks(void) {
+    for (NSNumber *delayMs in @[@350, @1000]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs.longLongValue * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            if (readSessionLockState()) reconcile("wake-recheck");
+        });
+    }
 }
 
 static void postPresentationCommand(uint64_t cmd) {
@@ -541,7 +694,7 @@ int main(int argc, char **argv) {
 
         const bool ready = loadUa();
         gAlwaysSystemOsk = readAlwaysSystemPref();
-        readLocked();
+        readSessionLockState();
 
         if (toggle) {
             if (!atLoginWindow() && !gLocked && !gAlwaysSystemOsk &&
@@ -608,6 +761,68 @@ int main(int argc, char **argv) {
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockChanged, SCREEN_UNLOCKED,
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockChanged, SCREENSAVER_STARTED,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockChanged, SCREENSAVER_STOPPED,
+                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, enabledInputSourcesChanged,
+                                        kTISNotifyEnabledKeyboardInputSourcesChanged, NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+        NSNotificationCenter *ws = NSWorkspace.sharedWorkspace.notificationCenter;
+        NSOperationQueue *mainQueue = NSOperationQueue.mainQueue;
+        [ws addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:mainQueue
+                    usingBlock:^(NSNotification *noteObj) {
+            (void)noteObj;
+            gScreenAsleep = true;
+            reconcile("screens-did-sleep");
+        }];
+        [ws addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:mainQueue
+                    usingBlock:^(NSNotification *noteObj) {
+            (void)noteObj;
+            gScreenAsleep = true;
+            reconcile("will-sleep");
+        }];
+        [ws addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:mainQueue
+                    usingBlock:^(NSNotification *noteObj) {
+            (void)noteObj;
+            gScreenAsleep = false;
+            readSessionLockState();
+            reconcile("screens-did-wake");
+            scheduleWakeRechecks();
+        }];
+        [ws addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:mainQueue
+                    usingBlock:^(NSNotification *noteObj) {
+            (void)noteObj;
+            gScreenAsleep = false;
+            readSessionLockState();
+            reconcile("did-wake");
+            scheduleWakeRechecks();
+        }];
+        [ws addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:mainQueue
+                    usingBlock:^(NSNotification *noteObj) {
+            (void)noteObj;
+            gSessionInactive = true;
+            readSessionLockState();
+            reconcile("session-resigned");
+        }];
+        [ws addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:mainQueue
+                    usingBlock:^(NSNotification *noteObj) {
+            (void)noteObj;
+            gSessionInactive = false;
+            readSessionLockState();
+            reconcile("session-active");
+        }];
+        gLockPollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (gLockPollTimer) {
+            dispatch_source_set_timer(gLockPollTimer,
+                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
+                                      (uint64_t)(1500 * NSEC_PER_MSEC),
+                                      (uint64_t)(300 * NSEC_PER_MSEC));
+            dispatch_source_set_event_handler(gLockPollTimer, ^{
+                if (readSessionLockState()) reconcile("lock-poll");
+            });
+            dispatch_activate(gLockPollTimer);
+        }
         notify_register_dispatch(OPD2404_OSK_NOTIFY_PREFS, &gPrefsNotifyToken, dispatch_get_main_queue(), ^(int token) {
             (void)token;
             gAlwaysSystemOsk = readAlwaysSystemPref();
@@ -615,7 +830,7 @@ int main(int argc, char **argv) {
         });
         notify_register_check(TOUCH_KEYBOARD_INHIBIT_NOTIFY, &gInhibitNotifyToken);
         migrateCapsLockSwitchPreferenceOnce();
-        readLocked();
+        readSessionLockState();
         reconcile("startup");
         CFRunLoopRun();
     }
