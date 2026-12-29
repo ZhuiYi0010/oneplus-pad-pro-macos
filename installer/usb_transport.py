@@ -414,7 +414,9 @@ def discover_posix_ports(serial=None):
                 yield name, identity, vid, pid
             for child in node.get("IORegistryEntryChildren", []):
                 yield from walk(child, identity, vid, pid)
-        entries = [row for root in tree for row in walk(root)]
+        roots = [tree] if isinstance(tree, dict) else tree
+        entries = [row for root in roots for row in walk(root)]
+        entries += [(str(q), serial if serial and serial in q.name else None, None, None) for q in Path("/dev").glob("cu.usbmodem*")]
         exact = sorted({name for name, ident, _, _ in entries if not serial or ident == serial})
         if exact or not serial:
             return exact
