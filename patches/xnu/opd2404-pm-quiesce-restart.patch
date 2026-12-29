@@ -1,27 +1,79 @@
-Run the OPD2404 IOPM queues and retain the early shutdown fallback.
+Compare checkForWork implementations on OPD2404 and retain the early restart guard.
 
-UniXNU's arm64e workloop patch covers interrupts and AppleUSBRequestCompleter.
-The four PM event sources also override checkForWork without setting kActive.
-The shared dispatch thunk otherwise puts requests (including replies), work,
-completions and root domain power events on the passive chain.
+On arm64e without __builtin_load_member_function_pointer, the member cast
+identifies the dispatch thunk, not the override. Find the base method once
+on the control gate and compare the corresponding signed vtable entries
+by address. Keep the class checks only for an unrecognized layout.
 
 --- a/iokit/Kernel/IOWorkLoop.cpp
 +++ b/iokit/Kernel/IOWorkLoop.cpp
-@@ -709,5 +709,11 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
- #if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+@@ -29,2 +29,4 @@
+ #include <pexpert/pexpert.h>
++#include <ptrauth.h>
++#include <libkern/c++/OSBoundedArrayRef.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -705,22 +707,56 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 	if (IOEventSource::kPassive & inEventSource->flags) {
+ 		result = false;
+ 	} else if (IOEventSource::kActive & inEventSource->flags) {
+ 		result = true;
+-#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
 -	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
 -	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
 -		result = true;
-+	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
-+#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
-+	    inEventSource->metaCast("IOPMRequestQueue") ||
-+	    inEventSource->metaCast("IOPMWorkQueue") ||
-+	    inEventSource->metaCast("IOPMCompletionQueue") ||
-+	    inEventSource->metaCast("IOPMPowerStateQueue") ||
+-#endif
+ 	} else if (controlG) {
++#if XNU_BOARD_OPD2404 && defined(HAS_APPLE_PAC) && \
++    __has_feature(ptrauth_member_function_pointer_type_discrimination) && \
++    !__has_builtin(__builtin_load_member_function_pointer)
++		// OSMemberFunctionCast returns the same dispatch thunk for both objects.
++		// Use the actual base implementation as an address only, never call it.
++		extern bool baseCheckForWork(IOEventSource *) __asm__("__ZN13IOEventSource12checkForWorkEv");
++		// 26C62: slot 40, within the common prefix (59 source, 75 gate slots).
++		constexpr int kScanSlots = 48;
++		const OSBoundedArrayRef<const void *const> ctlVt(
++		    (const void *const *)ptrauth_strip(*(void *const *)controlG, ptrauth_key_asda), kScanSlots);
++		static int sCheckForWorkSlot = -1;
++		int slot = __atomic_load_n(&sCheckForWorkSlot, __ATOMIC_RELAXED);
++		if (slot < 0) {
++			const void *base = ptrauth_strip((const void *)baseCheckForWork, ptrauth_key_asia);
++			for (int i = 0; i < kScanSlots; ++i) {
++				if (ptrauth_strip(ctlVt[i], ptrauth_key_asia) == base) {
++					slot = i;
++					__atomic_store_n(&sCheckForWorkSlot, slot, __ATOMIC_RELAXED);
++					break;
++				}
++			}
++		}
++		if (slot >= 0) {
++			const OSBoundedArrayRef<const void *const> srcVt(
++			    (const void *const *)ptrauth_strip(*(void *const *)inEventSource, ptrauth_key_asda), kScanSlots);
++			result = ptrauth_strip(srcVt[slot], ptrauth_key_asia) !=
++			    ptrauth_strip(ctlVt[slot], ptrauth_key_asia);
++		} else {
++			result = OSDynamicCast(IOInterruptEventSource, inEventSource) ||
++			    inEventSource->metaCast("IOPMRequestQueue") ||
++			    inEventSource->metaCast("IOPMWorkQueue") ||
++			    inEventSource->metaCast("IOPMCompletionQueue") ||
++			    inEventSource->metaCast("IOPMPowerStateQueue") ||
++			    inEventSource->metaCast("AppleUSBHostRequestCompleter") ||
++			    inEventSource->metaCast("AppleUSBRequestCompleter") ||
++			    inEventSource->metaCast("IOTimerEventSource");
++		}
++#else
+ 		void *  ptr1;
+ 		void *  ptr2;
+ 
+ 		ptr1 = OSMemberFunctionCast(void*, inEventSource, &IOEventSource::checkForWork);
+ 		ptr2 = OSMemberFunctionCast(void*, controlG, &IOEventSource::checkForWork);
+ 
+ 		if (ptr1 == ptr2) {
+ 			result = false;
+ 		}
 +#endif
-+	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
-+		result = true;
- #endif
+ 	}
+ 
+ 	return result;
 
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp

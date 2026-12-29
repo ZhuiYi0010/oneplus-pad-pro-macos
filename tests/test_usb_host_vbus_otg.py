@@ -20,6 +20,16 @@ def part(source, start, end):
     return source[a:source.index(end, a)]
 
 
+WORKLOOP_PATCH = "opd2404-pm-quiesce-restart.patch"
+
+
+def workloop_source():
+    patch = (ROOT / "patches/xnu" / WORKLOOP_PATCH).read_text()
+    diff = part(patch, "+++ b/iokit/Kernel/IOWorkLoop.cpp", "--- a/iokit/Kernel/IOServicePM.cpp")
+    # 排除删除行，避免把上游旧白名单当作修复后的代码。
+    return "\n".join(line[1:] for line in diff.splitlines()[1:] if line.startswith(("+", " ")))
+
+
 class UsbHost(unittest.TestCase):
     @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
     def test_glink_and_roles(self):
@@ -299,17 +309,89 @@ int main() {
         self.assertLess(publish.index("} while (false);"), publish.index("retireNub(nub)"))
 
     def test_iopm_workloop_queues(self):
-        # 仅检查真正参与构建的板级补丁，不能由未列入 series 的旧副本满足。
-        path = ROOT / "patches/xnu"
-        patch = "opd2404-pm-quiesce-restart.patch"
-        self.assertIn(patch, (path / "series").read_text().splitlines())
-        active = part((path / patch).read_text(), "+++ b/iokit/Kernel/IOWorkLoop.cpp",
-                      "--- a/iokit/Kernel/IOServicePM.cpp")
-        for cls in ("IOPMRequestQueue", "IOPMWorkQueue", "IOPMCompletionQueue", "IOPMPowerStateQueue"):
-            self.assertIn(f'inEventSource->metaCast("{cls}")', active)
-        self.assertIn("XNU_PAD_DIRECT_UFS", active)
-        self.assertIn("result = true", active)
+        self.assertIn(WORKLOOP_PATCH, (ROOT / "patches/xnu/series").read_text().splitlines())
+        active = workloop_source()
+        self.assertIn("#include <ptrauth.h>", active)
+        self.assertIn("defined(HAS_APPLE_PAC)", active)
+        self.assertIn("__has_feature(ptrauth_member_function_pointer_type_discrimination)", active)
+        self.assertIn("!__has_builtin(__builtin_load_member_function_pointer)", active)
+        self.assertIn('__asm__("__ZN13IOEventSource12checkForWorkEv")', active)
+        for obj in ("controlG", "inEventSource"):
+            self.assertIn(f"ptrauth_strip(*(void *const *){obj}, ptrauth_key_asda)", active)
+        for ptr in ("(const void *)baseCheckForWork", "ctlVt[i]", "ctlVt[slot]", "srcVt[slot]"):
+            self.assertIn(f"ptrauth_strip({ptr}, ptrauth_key_asia)", active)
+        self.assertIn("static int sCheckForWorkSlot = -1", active)
+        self.assertIn("__atomic_load_n(&sCheckForWorkSlot", active)
+        self.assertIn("__atomic_store_n(&sCheckForWorkSlot, slot", active)
+        fallback = part(active, "} else {", "#else")
+        self.assertIn("OSDynamicCast(IOInterruptEventSource, inEventSource)", fallback)
+        for cls in ("IOPMRequestQueue", "IOPMWorkQueue", "IOPMCompletionQueue", "IOPMPowerStateQueue",
+                    "AppleUSBHostRequestCompleter", "AppleUSBRequestCompleter", "IOTimerEventSource"):
+            self.assertIn(f'inEventSource->metaCast("{cls}")', fallback)
+        self.assertNotIn("-fno-ptrauth", active)
         self.assertNotIn("opd2404-pm-forced", DWC)
+
+    @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
+    def test_workloop_check_for_work(self):
+        active = workloop_source()
+        flags = part(active, "if (IOEventSource::kPassive", "#if XNU_BOARD_OPD2404")
+        compare = part(active, "constexpr int kScanSlots", "#else")
+        code = r"""
+#include <cassert>
+#include <cstring>
+struct IOEventSource {
+    enum { kPassive = 1, kActive = 2 };
+    const void **vt;
+    const char *name;
+    int flags = 0;
+    bool metaCast(const char *type) const { return !strcmp(type, name); }
+};
+template<class T> struct OSBoundedArrayRef {
+    T *data;
+    int size;
+    OSBoundedArrayRef(T *p, int n) : data(p), size(n) { assert(n <= 48); }
+    T operator[](int i) const { assert(i >= 0 && i < size); return data[i]; }
+};
+#define OSDynamicCast(type, obj) (obj)->metaCast(#type)
+int baseMethod, signedBase, overrideMethod;
+const void *baseCheckForWork = &baseMethod;
+enum { ptrauth_key_asda, ptrauth_key_asia };
+const void *ptrauth_strip(const void *p, int key) {
+    return key == ptrauth_key_asia && p == &signedBase ? &baseMethod : p;
+}
+bool performs(IOEventSource *controlG, IOEventSource *inEventSource) {
+    bool result = true;
+""" + flags + compare + r"""
+    }
+    return result;
+}
+int main(int argc, char **) {
+    const void *ctl[48]{}, *src[48]{};
+    IOEventSource gate{ctl, "IOCommandGate"}, event{src, "UnknownSource"};
+    assert(performs(nullptr, &gate));
+    assert(!performs(&gate, &event));
+    event.name = "AppleUSBHostRequestCompleter";
+    assert(performs(&gate, &event));  // 未找到槽位，走兜底
+    int slot = argc == 1 ? 40 : 45;   // 26C62 实测槽位和模拟的不同布局
+    ctl[slot] = &signedBase;
+    src[slot] = &baseMethod;
+    assert(!performs(&gate, &event)); // 兜底名单不能盖过槽位判定
+    assert(!performs(&gate, &gate));
+    event.name = "UnknownSource";
+    src[slot] = &overrideMethod;
+    assert(performs(&gate, &event));
+    event.flags = IOEventSource::kPassive | IOEventSource::kActive;
+    assert(!performs(&gate, &event));
+    gate.flags = IOEventSource::kActive;
+    assert(performs(&gate, &gate));
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "workloop"
+            subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-",
+                            "-o", str(exe)], text=True, input=code, check=True)
+            for args in ([], ["shifted"]):
+                subprocess.run([str(exe), *args], cwd=td, check=True, timeout=5)
 
     @unittest.skipUnless(shutil.which(CXX), "需要 C++17 编译器")
     def test_root_ports_share_one_type_c_connector(self):
