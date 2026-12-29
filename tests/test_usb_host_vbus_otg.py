@@ -171,6 +171,37 @@ int main() {
     assert(!poll(0) && !s.cmdTail && !hints);
     s.cmdTail=15;
     assert(poll(src) && s.cmdTail==15 && !s.boostTries);
+
+    // 带 U 盘启动时只有 CID，先配置 DRP，识别到 Rd 后立即升压。
+    s={};s.otgApplied=s.vbusBoostApplied=-1;
+    r={};r.valid=(1u<<FieldCount)-1;
+    r.value[CidStatus]=1;
+    assert(!poll(0) && s.cmdTail==3);
+    ack(17,1);ack(18,1);ack(22,0);
+    assert(s.otgApplied==1 && now<s.nextOtgRearm);
+    r.value[TypecMode]=1;
+    assert(poll(0) && s.cmdTail==4);
+    ack(24,1);
+
+    // 快拔快插漏掉了空口采样，有外部供电或处于 Sink 时仍须禁止重刷。
+    s={};s.otgApplied=1;s.otgDetached=s.otgRearmPending=true;
+    r.value[TypecMode]=0;
+    r.value[UsbVoltage]=5000000;
+    assert(!poll(0) && !s.cmdTail);
+    r.value[UsbVoltage]=800001;
+    assert(!poll(0) && !s.cmdTail);
+    r.value[UsbVoltage]=0;r.value[Online]=1;
+    assert(!poll(0) && !s.cmdTail);
+    r.value[Online]=0;
+    assert(!poll(sink) && !s.cmdTail && s.otgRearmPending);
+    assert(!poll(0) && s.cmdTail==3 && !s.otgRearmPending);
+    ack(17,1);ack(18,1);ack(22,0);
+    assert(s.otgApplied==1);
+
+    // 已识别 Source 时撤销重武装，不能让角色命令抢在升压之前。
+    now+=2000;s.otgRearmPending=true;
+    assert(poll(src) && !s.otgRearmPending && s.cmdTail==4);
+    ack(24,1);
 }
 """
         with tempfile.TemporaryDirectory() as td:

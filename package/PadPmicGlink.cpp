@@ -982,13 +982,17 @@ bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
         c.otgFault = 0;
         s->boostTries = 0;
     }
+    // DRP 已识别出 Source 时直接升压，避免重刷角色打断供电。
+    if (enabled && s->otgApplied == 1 && source && s->otgRearmPending)
+        s->otgRearmPending = false;
     if (idle && !want && (active || (s->vbusBoostApplied < 0 && s->boostTries))) {
         if (enqueueSetCmd(s,kUsbSet,kUsbPropOtgVbusEn,0)) ++s->vbusBoostCmdCount;
     } else if (idle && !s->otgInitPending && !active && safe && !s->prepareSleep &&
-               (!enabled || (!sink && offline && (source || unplug))) &&
-               (s->otgApplied != int(enabled) || (enabled && s->otgRearmPending && unplug)) &&
-               now >= s->nextOtgRearm) {
-        // 队列空闲时一次保留三项，按 AP 管理、开关、角色顺序提交。
+               now >= s->nextOtgRearm &&
+               ((!enabled && s->otgApplied != 0) ||
+                (enabled && !sink && canStart &&
+                 (s->otgApplied != 1 || (s->otgRearmPending && !source))))) {
+        // 带盘启动或快拔快插时 CID 可能一直为 1，须先确认无外部供电并配置 DRP 才能识别 Source。
         s->otgConfigFailed = false;
         s->otgApplied = -1;
         enqueueSetCmd(s,kUsbSet,kUsbPropOtgApEnable,1);
@@ -1630,6 +1634,10 @@ int run(Session *s) {
                     qcom_dwc3_vbus(online && !needBoost);
                 if (!pumpControl(s,s->reading,needBoost) && !needBoost)
                     evaluateFastCharge(s, s->reading);
+                if (!online && !needBoost && now < s->nextOtgRearm) {
+                    s->fastPollNeeded = true;
+                    s->fastPollMs = 250;
+                }
                 if (needBoost) {
                     s->chg.mode = 0;
                     s->fastPollNeeded = true;
