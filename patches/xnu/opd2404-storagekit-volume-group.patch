@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Portions of the modified files carry Apple Public Source License Version 2.0 (APSL-2.0) headers.
+# Synthesize cross-container APFS volume group properties and sibling links dynamically in IOUserClient
+# while excluding disk management daemons so System Settings Storage loads without stalling.
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 275224d..43bd9ba 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3651,6 +3651,309 @@ is_io_registry_entry_get_registry_entry_id(
+ }
+ 
+ 
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++extern "C" void proc_selfname(char * buf, int size);
++
++struct Opd2404VolGroupState {
++	IOService       *sys_vol;
++	IOService       *base_vol;
++	IOService       *data_vol;
++	IORegistryEntry *sys_container;
++	IORegistryEntry *base_container;
++	IORegistryEntry *data_container;
++	OSString        *group_uuid;
++	char             sys_mntfrom[128];
++	char             data_mntfrom[128];
++};
++
++static IOLock *gOpd2404VolGroupLock;
++static Opd2404VolGroupState gOpd2404VolGroup;
++
++static IOLock *
++opd2404_ensure_volgroup_lock(void)
++{
++	IOLock *lock = __atomic_load_n(&gOpd2404VolGroupLock, __ATOMIC_ACQUIRE);
++	if (lock != NULL) {
++		return lock;
++	}
++	IOLock *fresh = IOLockAlloc();
++	if (fresh == NULL) {
++		return NULL;
++	}
++	IOLock *expected = NULL;
++	if (!__atomic_compare_exchange_n(&gOpd2404VolGroupLock, &expected, fresh, false,
++	    __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
++		IOLockFree(fresh);
++		return expected;
++	}
++	return fresh;
++}
++
++static void
++opd2404_release_volgroup_state(Opd2404VolGroupState *state)
++{
++	OSSafeReleaseNULL(state->sys_vol);
++	OSSafeReleaseNULL(state->base_vol);
++	OSSafeReleaseNULL(state->data_vol);
++	OSSafeReleaseNULL(state->sys_container);
++	OSSafeReleaseNULL(state->base_container);
++	OSSafeReleaseNULL(state->data_container);
++	OSSafeReleaseNULL(state->group_uuid);
++}
++
++static bool
++opd2404_caller_excluded_from_synthetic_volgroup(void)
++{
++	static const char *const kExcluded[] = {
++		"diskutil",
++		"storagekitd",
++		"diskmanagementd",
++		"diskarbitrationd",
++		"apfsd",
++		"APFSUserAgent",
++		"Disk Utility",
++	};
++	char name[64] = {};
++	proc_selfname(name, sizeof(name));
++	if (name[0] == '\0') {
++		return false;
++	}
++	for (size_t i = 0; i < sizeof(kExcluded) / sizeof(kExcluded[0]); ++i) {
++		if (strcmp(name, kExcluded[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++extern "C" void
++opd2404_register_apfs_volume_group(IOService *sys_vol, IOService *base_vol,
++    IOService *data_vol, OSString *group_uuid, const char *sys_mntfrom,
++    const char *data_mntfrom)
++{
++	if (sys_vol == NULL || data_vol == NULL || group_uuid == NULL) {
++		return;
++	}
++	IOLock *lock = opd2404_ensure_volgroup_lock();
++	if (lock == NULL) {
++		return;
++	}
++
++	Opd2404VolGroupState next = {};
++	sys_vol->retain();
++	next.sys_vol = sys_vol;
++	data_vol->retain();
++	next.data_vol = data_vol;
++	if (base_vol != NULL && base_vol != sys_vol) {
++		base_vol->retain();
++		next.base_vol = base_vol;
++	}
++	group_uuid->retain();
++	next.group_uuid = group_uuid;
++
++	IORegistryEntry *raw_sys_container = sys_vol->copyParentEntry(gIOServicePlane);
++	if (raw_sys_container != NULL && raw_sys_container->metaCast("AppleAPFSContainer") == NULL) {
++		raw_sys_container->release();
++		raw_sys_container = NULL;
++	}
++	IORegistryEntry *raw_data_container = data_vol->copyParentEntry(gIOServicePlane);
++	if (raw_data_container != NULL && raw_data_container->metaCast("AppleAPFSContainer") == NULL) {
++		raw_data_container->release();
++		raw_data_container = NULL;
++	}
++	if (next.base_vol != NULL) {
++		IORegistryEntry *base_container = next.base_vol->copyParentEntry(gIOServicePlane);
++		if (base_container != NULL && base_container != raw_sys_container &&
++		    base_container != raw_data_container &&
++		    base_container->metaCast("AppleAPFSContainer") != NULL) {
++			next.base_container = base_container;
++			base_container = NULL;
++		}
++		OSSafeReleaseNULL(base_container);
++	}
++	if (raw_sys_container != NULL && raw_data_container != NULL &&
++	    raw_sys_container != raw_data_container) {
++		next.sys_container = raw_sys_container;
++		next.data_container = raw_data_container;
++		raw_sys_container = NULL;
++		raw_data_container = NULL;
++	}
++	OSSafeReleaseNULL(raw_data_container);
++	OSSafeReleaseNULL(raw_sys_container);
++
++	if (sys_mntfrom != NULL) {
++		strlcpy(next.sys_mntfrom, sys_mntfrom, sizeof(next.sys_mntfrom));
++	}
++	if (data_mntfrom != NULL) {
++		strlcpy(next.data_mntfrom, data_mntfrom, sizeof(next.data_mntfrom));
++	}
++
++	IOLockLock(lock);
++	Opd2404VolGroupState prev = gOpd2404VolGroup;
++	gOpd2404VolGroup = next;
++	IOLockUnlock(lock);
++
++	opd2404_release_volgroup_state(&prev);
++}
++
++static bool
++opd2404_lookup_synthetic_volgroup_role(IORegistryEntry *entry, uint16_t *role_value,
++    const char **role_name, OSString **out_uuid, char *out_mntfrom, size_t mntfrom_size)
++{
++	if (entry == NULL || opd2404_caller_excluded_from_synthetic_volgroup()) {
++		return false;
++	}
++	IOLock *lock = __atomic_load_n(&gOpd2404VolGroupLock, __ATOMIC_ACQUIRE);
++	if (lock == NULL) {
++		return false;
++	}
++	bool matched = false;
++	IOLockLock(lock);
++	if (gOpd2404VolGroup.group_uuid != NULL) {
++		if (entry == gOpd2404VolGroup.sys_vol ||
++		    (gOpd2404VolGroup.base_vol != NULL && entry == gOpd2404VolGroup.base_vol)) {
++			*role_value = 1;
++			*role_name = "System";
++			if (out_mntfrom != NULL && mntfrom_size > 0) {
++				strlcpy(out_mntfrom, gOpd2404VolGroup.sys_mntfrom, mntfrom_size);
++			}
++			matched = true;
++		} else if (entry == gOpd2404VolGroup.data_vol) {
++			*role_value = 64;
++			*role_name = "Data";
++			if (out_mntfrom != NULL && mntfrom_size > 0) {
++				strlcpy(out_mntfrom, gOpd2404VolGroup.data_mntfrom, mntfrom_size);
++			}
++			matched = true;
++		}
++		if (matched && out_uuid != NULL) {
++			gOpd2404VolGroup.group_uuid->retain();
++			*out_uuid = gOpd2404VolGroup.group_uuid;
++		}
++	}
++	IOLockUnlock(lock);
++	return matched;
++}
++
++static OSObject *
++opd2404_copy_synthetic_volgroup_property(IORegistryEntry *entry, const char *name)
++{
++	if (name == NULL) {
++		return NULL;
++	}
++	bool is_uuid = (strcmp(name, "VolGroupUUID") == 0);
++	bool is_role_val = (strcmp(name, "RoleValue") == 0);
++	bool is_role = (strcmp(name, "Role") == 0);
++	bool is_mntfrom = (strcmp(name, "VolGroupMntFromName") == 0);
++	if (!is_uuid && !is_role_val && !is_role && !is_mntfrom) {
++		return NULL;
++	}
++	uint16_t role_value = 0;
++	const char *role_name = NULL;
++	OSString *group_uuid = NULL;
++	char mntfrom[128] = {};
++	if (!opd2404_lookup_synthetic_volgroup_role(entry, &role_value, &role_name,
++	    is_uuid ? &group_uuid : NULL, is_mntfrom ? mntfrom : NULL, sizeof(mntfrom))) {
++		return NULL;
++	}
++	OSObject *result = NULL;
++	if (is_uuid) {
++		result = group_uuid;
++		group_uuid = NULL;
++	} else if (is_role_val) {
++		result = OSNumber::withNumber((unsigned long long)role_value, 16);
++	} else if (is_role) {
++		OSString *role_str = OSString::withCString(role_name);
++		OSArray *role_arr = OSArray::withCapacity(1);
++		if (role_str != NULL && role_arr != NULL && role_arr->setObject(role_str)) {
++			result = role_arr;
++			role_arr = NULL;
++		}
++		OSSafeReleaseNULL(role_arr);
++		OSSafeReleaseNULL(role_str);
++	} else if (is_mntfrom && mntfrom[0] != '\0') {
++		result = OSString::withCString(mntfrom);
++	}
++	OSSafeReleaseNULL(group_uuid);
++	return result;
++}
++
++static OSDictionary *
++opd2404_copy_synthetic_volgroup_properties(IORegistryEntry *entry)
++{
++	uint16_t role_value = 0;
++	const char *role_name = NULL;
++	OSString *group_uuid = NULL;
++	char mntfrom[128] = {};
++	if (!opd2404_lookup_synthetic_volgroup_role(entry, &role_value, &role_name,
++	    &group_uuid, mntfrom, sizeof(mntfrom))) {
++		return NULL;
++	}
++	OSDictionary *dict = OSDictionary::withCapacity(4);
++	if (dict != NULL) {
++		dict->setObject("VolGroupUUID", group_uuid);
++		OSNumber *rv = OSNumber::withNumber((unsigned long long)role_value, 16);
++		if (rv != NULL) {
++			dict->setObject("RoleValue", rv);
++			rv->release();
++		}
++		OSString *role_str = OSString::withCString(role_name);
++		OSArray *role_arr = OSArray::withCapacity(1);
++		if (role_str != NULL && role_arr != NULL && role_arr->setObject(role_str)) {
++			dict->setObject("Role", role_arr);
++		}
++		OSSafeReleaseNULL(role_arr);
++		OSSafeReleaseNULL(role_str);
++		if (mntfrom[0] != '\0') {
++			OSString *mnt_str = OSString::withCString(mntfrom);
++			if (mnt_str != NULL) {
++				dict->setObject("VolGroupMntFromName", mnt_str);
++				mnt_str->release();
++			}
++		}
++	}
++	OSSafeReleaseNULL(group_uuid);
++	return dict;
++}
++
++static IOService *
++opd2404_copy_synthetic_sibling_volume(IORegistryEntry *entry, const IORegistryPlane *planeObj)
++{
++	if (entry == NULL || planeObj != gIOServicePlane ||
++	    opd2404_caller_excluded_from_synthetic_volgroup()) {
++		return NULL;
++	}
++	IOLock *lock = __atomic_load_n(&gOpd2404VolGroupLock, __ATOMIC_ACQUIRE);
++	if (lock == NULL) {
++		return NULL;
++	}
++	IOService *sibling = NULL;
++	IOLockLock(lock);
++	if (gOpd2404VolGroup.group_uuid != NULL) {
++		if (entry == gOpd2404VolGroup.sys_container &&
++		    gOpd2404VolGroup.data_container != gOpd2404VolGroup.sys_container &&
++		    gOpd2404VolGroup.data_vol != NULL) {
++			sibling = gOpd2404VolGroup.data_vol;
++		} else if (entry == gOpd2404VolGroup.data_container &&
++		    gOpd2404VolGroup.sys_container != gOpd2404VolGroup.data_container &&
++		    gOpd2404VolGroup.sys_vol != NULL) {
++			sibling = gOpd2404VolGroup.sys_vol;
++		} else if (gOpd2404VolGroup.base_container != NULL &&
++		    entry == gOpd2404VolGroup.base_container &&
++		    gOpd2404VolGroup.base_container != gOpd2404VolGroup.sys_container &&
++		    gOpd2404VolGroup.base_container != gOpd2404VolGroup.data_container &&
++		    gOpd2404VolGroup.data_vol != NULL) {
++			sibling = gOpd2404VolGroup.data_vol;
++		}
++		if (sibling != NULL) {
++			sibling->retain();
++		}
++	}
++	IOLockUnlock(lock);
++	return sibling;
++}
++#endif /* defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX */
++
+ static OSObject *
+ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ {
+@@ -3679,6 +3982,12 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ 		compatProperties->release();
+ 	}
+ 
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	if (!obj) {
++		obj = opd2404_copy_synthetic_volgroup_property(regEntry, name);
++	}
++#endif
++
+ 	return obj;
+ }
+ 
+@@ -3823,8 +4132,30 @@ is_io_registry_entry_get_property_recursively(
+ 	}
+ #endif
+ 
+-	obj = entry->copyProperty( property_name,
+-	    IORegistryEntry::getPlane( plane ), options );
++	const IORegistryPlane * planeObj = IORegistryEntry::getPlane( plane );
++	obj = entry->copyProperty( property_name, planeObj, options );
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	if (!obj) {
++		obj = opd2404_copy_synthetic_volgroup_property(entry, property_name);
++		if (!obj && (options & kIORegistryIterateParents) && planeObj != NULL) {
++			IORegistryIterator * iter = IORegistryIterator::iterateOver(entry, planeObj, options);
++			if (iter) {
++				IORegistryEntry * cur;
++				while ((obj == NULL) && (cur = iter->getNextObject())) {
++					OSObject * candidate = opd2404_copy_synthetic_volgroup_property(cur, property_name);
++#if CONFIG_MACF
++					if (candidate != NULL && 0 != mac_iokit_check_get_property(kauth_cred_get(), cur, property_name)) {
++						OSSafeReleaseNULL(candidate);
++						continue;
++					}
++#endif
++					obj = candidate;
++				}
++				iter->release();
++			}
++		}
++	}
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -3933,22 +4264,41 @@ is_io_registry_entry_get_properties_bin_buf(
+ 		compatProperties = entry->copyProperty(gIOCompatibilityPropertiesKey);
+ 	}
+ 
+-	if (compatProperties) {
++	OSDictionary * vgProps = NULL;
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	vgProps = opd2404_copy_synthetic_volgroup_properties(entry);
++#endif
++	if (compatProperties || vgProps) {
+ 		OSDictionary * dict;
+ 
+ 		dict = entry->dictionaryWithProperties();
+ 		if (!dict) {
+ 			err = kIOReturnNoMemory;
+ 		} else {
+-			dict->removeObject(gIOUserServicePropertiesKey);
+-			dict->removeObject(gIOCompatibilityPropertiesKey);
+-			dict->merge(OSDynamicCast(OSDictionary, compatProperties));
++			if (compatProperties) {
++				dict->removeObject(gIOUserServicePropertiesKey);
++				dict->removeObject(gIOCompatibilityPropertiesKey);
++				dict->merge(OSDynamicCast(OSDictionary, compatProperties));
++			}
++			if (vgProps) {
++				OSCollectionIterator * iter = OSCollectionIterator::withCollection(vgProps);
++				if (iter) {
++					OSSymbol * key;
++					while ((key = OSDynamicCast(OSSymbol, iter->getNextObject()))) {
++						if (!dict->getObject(key)) {
++							dict->setObject(key, vgProps->getObject(key));
++						}
++					}
++					iter->release();
++				}
++			}
+ 			if (!dict->serialize(s)) {
+ 				err = kIOReturnUnsupported;
+ 			}
+ 			dict->release();
+ 		}
+-		compatProperties->release();
++		OSSafeReleaseNULL(compatProperties);
++		OSSafeReleaseNULL(vgProps);
+ 	} else if (!entry->serializeProperties(s)) {
+ 		err = kIOReturnUnsupported;
+ 	}
+@@ -4231,8 +4581,42 @@ is_io_registry_entry_get_child_iterator(
+ {
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
+-	*iterator = IOUserIterator::withIterator(entry->getChildIterator(
+-		    IORegistryEntry::getPlane( plane )));
++	const IORegistryPlane * planeObj = IORegistryEntry::getPlane( plane );
++	OSIterator * baseIter = entry->getChildIterator( planeObj );
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	IOService * sibling = opd2404_copy_synthetic_sibling_volume(entry, planeObj);
++	if (sibling != NULL) {
++		OSArray * arr = OSArray::withCapacity(4);
++		if (arr != NULL) {
++			bool seen = false;
++			if (baseIter != NULL) {
++				OSObject * child;
++				while ((child = baseIter->getNextObject()) != NULL) {
++					if (child == sibling) {
++						seen = true;
++					}
++					arr->setObject(child);
++				}
++				baseIter->release();
++				baseIter = NULL;
++			}
++			if (!seen) {
++				arr->setObject(sibling);
++			}
++			OSCollectionIterator * colIter = OSCollectionIterator::withCollection(arr);
++			arr->release();
++			sibling->release();
++			if (colIter != NULL) {
++				*iterator = IOUserIterator::withIterator(colIter);
++				return kIOReturnSuccess;
++			}
++			*iterator = IOUserIterator::withIterator(entry->getChildIterator( planeObj ));
++			return kIOReturnSuccess;
++		}
++		sibling->release();
++	}
++#endif
++	*iterator = IOUserIterator::withIterator(baseIter);
+ 
+ 	return kIOReturnSuccess;
+ }
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2ee3c7a..67d8d95 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1990,27 +1990,9 @@ native_copy_apfs_volume(const char *mntfrom)
+ 	return found;
+ }
+ 
+-static void
+-native_set_apfs_volume_group_props(IOService *vol, OSString *group_uuid,
+-    uint16_t role_value, const char *role_name, const char *mntfrom)
+-{
+-	if (vol == NULL || group_uuid == NULL) {
+-		return;
+-	}
+-	vol->setProperty("VolGroupUUID", group_uuid);
+-	vol->setProperty("RoleValue", (unsigned long long)role_value, 16);
+-	OSString *role_str = OSString::withCString(role_name);
+-	OSArray *role_arr = OSArray::withCapacity(1);
+-	if (role_str != NULL && role_arr != NULL && role_arr->setObject(role_str)) {
+-		vol->setProperty("Role", role_arr);
+-	}
+-	OSSafeReleaseNULL(role_arr);
+-	OSSafeReleaseNULL(role_str);
+-	if (mntfrom != NULL && mntfrom[0] != '\0') {
+-		vol->setProperty("VolGroupMntFromName", mntfrom);
+-	}
+-}
+-
++extern "C" void opd2404_register_apfs_volume_group(IOService *sys_vol, IOService *base_vol,
++    IOService *data_vol, OSString *group_uuid, const char *sys_mntfrom,
++    const char *data_mntfrom);
+ extern "C" void native_owner_macos_data_device_internal(const char *data_mntfrom);
+ extern "C" void native_owner_macos_volume_group(const char *sys_mntfrom,
+     const char *base_mntfrom, const char *data_mntfrom);
+@@ -2068,30 +2050,8 @@ native_owner_macos_volume_group(const char *sys_mntfrom, const char *base_mntfro
+ 		OSObject *uuid_obj = data_vol->copyProperty("UUID");
+ 		OSString *group_uuid = OSDynamicCast(OSString, uuid_obj);
+ 		if (group_uuid != NULL) {
+-			native_set_apfs_volume_group_props(sys_vol, group_uuid, 1, "System", sys_mntfrom);
+-			native_set_apfs_volume_group_props(data_vol, group_uuid, 64, "Data", data_mntfrom);
+-			if (base_vol != NULL && base_vol != sys_vol) {
+-				native_set_apfs_volume_group_props(base_vol, group_uuid, 1, "System", sys_mntfrom);
+-			}
+-			IORegistryEntry *sys_container = sys_vol->copyParentEntry(gIOServicePlane);
+-			IORegistryEntry *data_container = data_vol->copyParentEntry(gIOServicePlane);
+-			if (sys_container != NULL && data_container != NULL && sys_container != data_container &&
+-			    sys_container->metaCast("AppleAPFSContainer") != NULL &&
+-			    data_container->metaCast("AppleAPFSContainer") != NULL) {
+-				data_vol->attachToParent(sys_container, gIOServicePlane);
+-				sys_vol->attachToParent(data_container, gIOServicePlane);
+-			}
+-			if (base_vol != NULL && base_vol != sys_vol) {
+-				IORegistryEntry *base_container = base_vol->copyParentEntry(gIOServicePlane);
+-				if (base_container != NULL && base_container != sys_container &&
+-				    base_container != data_container &&
+-				    base_container->metaCast("AppleAPFSContainer") != NULL) {
+-					data_vol->attachToParent(base_container, gIOServicePlane);
+-				}
+-				OSSafeReleaseNULL(base_container);
+-			}
+-			OSSafeReleaseNULL(data_container);
+-			OSSafeReleaseNULL(sys_container);
++			opd2404_register_apfs_volume_group(sys_vol, base_vol, data_vol,
++			    group_uuid, sys_mntfrom, data_mntfrom);
+ 			IOLog("owner Data: APFS volume group %s (%s System, %s Data)\n",
+ 			    group_uuid->getCStringNoCopy(),
+ 			    sys_mntfrom != NULL ? sys_mntfrom : "?",

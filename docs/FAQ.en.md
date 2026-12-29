@@ -35,6 +35,11 @@ This guide answers common questions for **OnePlus Pad Pro (`OPD2404`)** and glob
 - In Windows Device Manager, if an `Android` or `ADB Interface` device shows a warning icon in Fastboot mode, install the Microsoft-signed **Google Android USB Driver (WinUSB)** and select **Android Bootloader Interface** manually.
 - Plug directly into a native host USB port with a reliable cable instead of an unpowered hub.
 
+### 5. Why does my tablet fail to stay in Fastboot on ColorOS 17 (`OPD2404_17.0.0.x` / Android 17)?
+- The ColorOS 17 stock bootloader (`abl`) disables traditional Bootloader USB Fastboot enumeration and automatically reboots back to Android after roughly 25 seconds. Userspace `fastbootd` does not support `fastboot boot installer.img`.
+- Roll back to ColorOS 16 first using the official OnePlus downgrade tool or a model-matched official ColorOS 16 downgrade full package before installing.
+- **Never flash an older `abl.img` by itself**, as that risks triggering Snapdragon 8 Gen 3 hardware Anti-Rollback (ARB) lockout.
+
 ---
 
 ## 2. Partitioning & Installation

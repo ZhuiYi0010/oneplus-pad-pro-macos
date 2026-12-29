@@ -29,7 +29,7 @@
 | 存储 | **128 GB / 256 GB / 512 GB**（及第三方 **1 TB** 扩容版）UFS 4.0（要求总可用空间不低于 100 GiB） |
 | Bootloader | 已解锁（`fastboot getvar unlocked` 显示 `yes`） |
 | 活动槽位 | 自动识别并跟随当前活动槽位（**A 槽或 B 槽均可**，且要求无未合并完成的系统 OTA 动态快照） |
-| 原厂系统基线 | 推荐使用 **ColorOS 16（Android 16，GKI v4 引导镜像）**，兼容 ColorOS 15（Android 15） |
+| 原厂系统基线 | 推荐使用 **ColorOS 16（Android 16，GKI v4 引导镜像）**，兼容 ColorOS 15（Android 15）；**暂不支持在 ColorOS 17（`OPD2404_17.0.0.x` / Android 17）原厂引导加载程序下直接引导安装** |
 | 电量 | 未接充电器时电量不低于 **30%**；连接充电器时不低于 **15%** |
 
 当前已完成实机全链路验证的配置为国行 `OPD2404` 16 GB + 512 GB（华星光电 `NT36532` 内屏、六路 `AW882xx` 音频功放、前后 `SC820CS` / `SC1320CS` 摄像头模组）。`OPD2403` 与同型号其他存储容量按板级项目号动态识别，若遇到不同供应链批次的屏幕曲线、功放或相机模组，驱动将安全跳过未确认配置，请勿混刷其他机型的触控固件或私自替换校准参数。
@@ -69,6 +69,7 @@ python3 scripts/pad_install.py inspect
 
 1. **首选：使用官方降级助手或机型专用降级全量包**
    - 无论 Bootloader 是否解锁，优先通过一加官方 ColorOS 升级/降级助手，或在开发者选项开启后使用官方发布的 `OPD2404` 专用降级全量包回退到 **ColorOS 16 稳定版**。官方降级包经过同代或递增防回滚签名，不会触发 ARB 熔断。
+   - **ColorOS 17（`OPD2404_17.0.0.x` / Android 17）原厂引导限制**：该版本原厂 `abl` 已关闭传统 Bootloader USB Fastboot 枚举，进入约 25 秒后会自动重启回 Android，而用户态 `fastbootd` 不支持 `fastboot boot installer.img` 临时内存引导。请务必先通过一加官方降级工具或机型匹配的官方 ColorOS 16 降级全量包回退至 ColorOS 16 后再执行安装；**严禁单刷旧版 `abl.img`**，以免触发骁龙 8 Gen 3 硬件防回滚（ARB）锁死。
 2. **次选（仅限已解锁 BL）：先运行防回滚预检，再通过 Fastboot / Fastbootd 平刷对齐**
    - 下载对应机型官方全量包并解包出镜像目录（或直接指定 `payload.bin`），先执行只读预检：
      ```sh

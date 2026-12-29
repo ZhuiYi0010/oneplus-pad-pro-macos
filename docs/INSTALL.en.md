@@ -29,7 +29,7 @@ Choose the path that matches your goal so you do not have to read low-level buil
 | Storage | **128 GB / 256 GB / 512 GB** (plus third-party **1 TB** upgraded) UFS 4.0 (minimum 100 GiB total usable storage) |
 | Bootloader | Unlocked (`fastboot getvar unlocked` reports `yes`) |
 | Active A/B Slot | Automatically detected and tracked (**either Slot A or Slot B** works; no unmerged Android OTA dynamic snapshots allowed) |
-| Stock OS Baseline | **OxygenOS / ColorOS 16 (Android 16, GKI v4 boot image)** recommended; compatible with Android 15 (ColorOS / OxygenOS 15) |
+| Stock OS Baseline | **OxygenOS / ColorOS 16 (Android 16, GKI v4 boot image)** recommended; compatible with Android 15 (ColorOS / OxygenOS 15); **ColorOS 17 (`OPD2404_17.0.0.x` / Android 17) stock bootloader is not currently supported for direct `fastboot boot` installation** |
 | Battery | At least **30%** when unplugged, or **15%** when plugged into a charger |
 
 The reference unit verified end-to-end by maintainers is `OPD2404` 16 GB + 512 GB (CSOT `NT36532` panel, 6× `AW882xx` amps, `SC820CS`/`SC1320CS` cameras). On `OPD2403` and other storage SKUs, drivers match hardware dynamically by project ID and safely skip unconfirmed supply-chain variants; never flash touch firmware or calibration blobs from other devices.
@@ -66,6 +66,7 @@ python3 scripts/pad_install.py inspect
 Snapdragon 8 Gen 3 enforces hardware Anti-Rollback (ARB):
 
 1. Prefer official OnePlus downgrade/full OTA packages when aligning stock firmware.
+   - **ColorOS 17 (`OPD2404_17.0.0.x` / Android 17) stock bootloader limitation**: The stock `abl` disables traditional Bootloader USB Fastboot enumeration and automatically reboots back to Android after roughly 25 seconds, while userspace `fastbootd` does not support `fastboot boot installer.img`. Roll back to ColorOS 16 first using the official OnePlus downgrade tool or a model-matched official ColorOS 16 downgrade full package. **Never flash an older `abl.img` alone**, as doing so can trigger Snapdragon 8 Gen 3 hardware Anti-Rollback (ARB) lockout.
 2. On an unlocked bootloader before manual Fastboot flashing, run a read-only ARB check:
    ```sh
    python3 scripts/pad_install.py baseline-check --ota /path/to/ota-package-or-payload.bin

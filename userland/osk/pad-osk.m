@@ -58,7 +58,7 @@ typedef void (*UaSet)(Boolean, Boolean, Boolean, Boolean);
 
 static struct {
     bool ready;
-    UaGet isEnabled, switchControl, outsideLoginWindow;
+    UaGet isEnabled, isRunning, switchControl, outsideLoginWindow;
     UaSet setEnabled;
 } gUa;
 
@@ -110,6 +110,7 @@ static bool loadUa(void) {
         gUa.isEnabled = (UaGet)dlsym(handle, "UAVirtualKeyboardIsEnabled");
         gUa.setEnabled = (UaSet)dlsym(handle, "UAVirtualKeyboardSetEnabled");
         if (gUa.isEnabled && gUa.setEnabled) {
+            gUa.isRunning = (UaGet)dlsym(handle, "_UniversalAccessAssistiveControlIsRunning");
             gUa.switchControl = (UaGet)dlsym(handle, "UASwitchControlIsEnabled");
             gUa.outsideLoginWindow = (UaGet)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
             gUa.ready = true;
@@ -259,11 +260,13 @@ static void reconcile(const char *trigger) {
     }
     const PadOskDualTarget target = opd2404_osk_dual_target(now);
     const bool enabled = gUa.isEnabled();
-    if (!opd2404_osk_dual_switches(&gSystemWanted, target.system, enabled)) return;
-    gUa.setEnabled(!enabled, false, true, true);
-    note("trigger=%s keyboard=%d login-or-locked=%d touch=%d -> system=%d (%d->%d)",
+    const bool running = gUa.isRunning ? (bool)gUa.isRunning() : enabled;
+    if (!opd2404_osk_dual_switches_state(&gSystemWanted, target.system, enabled, running)) return;
+    gUa.setEnabled(target.system == PAD_OSK_DUAL_ON, false, true, true);
+    const bool afterRunning = gUa.isRunning ? (bool)gUa.isRunning() : (bool)gUa.isEnabled();
+    note("trigger=%s keyboard=%d login-or-locked=%d touch=%d -> system=%d (enabled=%d->%d running=%d->%d)",
          trigger, now.keyboard, now.loginOrLocked, (int)now.touchKeyboard,
-         (int)target.system, enabled, gUa.isEnabled());
+         (int)target.system, enabled, gUa.isEnabled(), running, afterRunning);
 }
 
 static NSNumber *numberProp(io_service_t service, CFStringRef key) {
@@ -585,10 +588,11 @@ int main(int argc, char **argv) {
         if (probe) {
             const PadOskDualFacts f = currentFacts();
             const PadOskDualTarget t = opd2404_osk_dual_target(f);
-            printf("session=%s locked=%d covers=%u external=%u touch=%d always_sys=%d target_touch=%d target_sys=%d ua=%d\n",
+            printf("session=%s locked=%d covers=%u external=%u touch=%d always_sys=%d target_touch=%d target_sys=%d ua=%d running=%d\n",
                    atLoginWindow() ? "loginwindow" : "aqua", gLocked, coverCount(), gExternalCount,
                    (int)gTouchKeyboard, gAlwaysSystemOsk, (int)t.touch, (int)t.system,
-                   ready ? (int)gUa.isEnabled() : -1);
+                   ready ? (int)gUa.isEnabled() : -1,
+                   (ready && gUa.isRunning) ? (int)gUa.isRunning() : -1);
             return ready ? 0 : 1;
         }
 

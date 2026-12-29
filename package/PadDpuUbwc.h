@@ -65,4 +65,46 @@ bool releaseDirect(UbwcEntry (&entries)[N], uint64_t physical) {
     }
     return false;
 }
+
+enum class AnchorClear { None, Direct, Companion };
+
+// 按锚点物理页清理条目：companion 直接清空并返回旧描述符供调用方在锁外释放，
+// direct 按引用计数递减，归零时清空。
+template<unsigned N>
+AnchorClear clearByAnchor(UbwcEntry (&entries)[N], uint64_t physical,
+                          IOMemoryDescriptor **outDetachedComp = nullptr) {
+    if (outDetachedComp) *outDetachedComp = nullptr;
+    if (!physical) return AnchorClear::None;
+    for (auto &entry:entries) {
+        if (entry.physical!=physical) continue;
+        if (entry.compDesc) {
+            if (outDetachedComp) *outDetachedComp = entry.compDesc;
+            entry = {};
+            return AnchorClear::Companion;
+        }
+        if (entry.users) {
+            if (!--entry.users) {
+                entry = {};
+                return AnchorClear::Direct;
+            }
+        }
+        return AnchorClear::None;
+    }
+    return AnchorClear::None;
+}
+
+// 当同一锚点物理页被新的线性或 companion IOSurface 复用时，摘除陈旧的 companion 条目
+// 并返回其描述符（供调用方在锁外 complete + release），避免花块与 128 槽位表耗尽。
+template<unsigned N>
+IOMemoryDescriptor *detachStaleCompanion(UbwcEntry (&entries)[N], uint64_t physical,
+                                         const IOMemoryDescriptor *incomingComp) {
+    if (!physical) return nullptr;
+    for (auto &entry:entries) {
+        if (entry.physical!=physical || !entry.compDesc || entry.compDesc==incomingComp) continue;
+        IOMemoryDescriptor *stale = entry.compDesc;
+        entry = {};
+        return stale;
+    }
+    return nullptr;
+}
 } // namespace pad_dpu

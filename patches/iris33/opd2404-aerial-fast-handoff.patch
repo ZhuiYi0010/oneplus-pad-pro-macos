@@ -1,0 +1,408 @@
+diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
+index c851c7d..14aedfb 100644
+--- a/kernel/VtHost.cpp
++++ b/kernel/VtHost.cpp
+@@ -531,6 +531,33 @@ struct Client {
+ IOLock *gTableLock;
+ Session *gTable[32];
+ 
++// 后台异步设备回收状态（完全不持有 Session * 或 Client *，与客户端生命周期解耦）
++struct ReapJob {
++    ReapJob *next = nullptr;
++    bool open = false;
++    bool outputStreaming = false;
++    bool captureStreaming = false;
++    unsigned device = 0;
++    uint32_t v4l2 = 0;
++    Mapped output[OutputBuffers];
++    Mapped capture[MaxCaptureBuffers];
++    unsigned captureCount = 0;
++    IOUserClient *surfaces = nullptr;
++    IOUserClient *oldSurfaces = nullptr;
++    IOUserClient *holder = nullptr;
++};
++IOLock *gReapLock;
++ReapJob *gReapHead = nullptr, *gReapTail = nullptr;
++unsigned gReapingCount = 0;
++bool gReaperRunning = false;
++
++void ensureReapLock() {
++    if (!gReapLock) {
++        IOLock *lock = IOLockAlloc();
++        if (!OSCompareAndSwapPtr(nullptr, lock, &gReapLock)) IOLockFree(lock);
++    }
++}
++
+ void registerSession(Session *s) {
+     IOLockLock(gTableLock);
+     for (Session *&slot : gTable) if (!slot) { slot = s; break; }
+@@ -630,7 +657,7 @@ void giveSgList(IOBufferMemoryDescriptor *list) {
+     IOLockUnlock(gSgLock);
+ }
+ 
+-void unmapBuffer(Session *s, Mapped &m) {
++void unmapMapped(Mapped &m) {
+     if (m.buffer) { m.buffer->complete(); m.buffer->release(); }
+     if (m.memory) { m.memory->complete(); m.memory->release(); }
+     if (m.sharedSg && m.sg) { giveSgList(m.sg); m.sg = nullptr; }
+@@ -638,6 +665,8 @@ void unmapBuffer(Session *s, Mapped &m) {
+     m = Mapped();
+ }
+ 
++void unmapBuffer(Session *, Mapped &m) { unmapMapped(m); }
++
+ // Buffer `index` of the queue (after REQBUFS with USERPTR): as long as the device says (QUERYBUF's plane length, the queue's
+ // sizeimage, which a USERPTR buffer must give exactly), wired, and the list of its pages, adjacent ones merged.
+ // Pageable kernel memory that prepare() wires: the wiring waits for the pageout daemon to reclaim and compress pages where few are
+@@ -788,6 +817,10 @@ void replyStatus(Client *c, const Header &h, int32_t error) {
+ // A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds).
+ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request) {
+     IOLockLock(s->lock);
++    if (s->stopping) {
++        IOLockUnlock(s->lock);
++        return false;
++    }
+     s->awaitedRequest = request;
+     s->replied = false;
+     s->replyHasSurface = false;
+@@ -798,7 +831,7 @@ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request)
+     clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+     while (!s->replied && !s->stopping && !s->evict)
+         if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+-    const bool replied = s->replied;
++    const bool replied = s->replied && !s->stopping;
+     s->awaitedRequest = 0;
+     IOLockUnlock(s->lock);
+     if (!replied) failed(30, int32_t(request));
+@@ -906,8 +939,11 @@ void giveSurfacesBack(Session *s) {
+     forgetSurfaces(s, uuids, count);
+ }
+ 
+-// The CAPTURE slots in direct mode: each with a pool surface, queued. Slot 0 decides: a surface that does not fit (or none)
+-// leaves the session copying into buffers of its own.
++// 直通模式首帧启动时仅同步预取少量 surface，其余槽位由 workerMain 在后续 Dqbuf 事件中按需补齐。
++constexpr unsigned InitialDirectSurfaces = 2;
++
++// The CAPTURE slots in direct mode: query every slot's length first, prefetch InitialDirectSurfaces
++// so STREAMON starts fast, and let workerMain lazily fill the rest. Slot 0 decides whether direct mode works.
+ bool setUpDirect(Session *s) {
+     // The device's P010 into a 10-bit stream's x420 surfaces, its NV12 into an 8-bit stream's 420v ones.
+     if (s->captureP010 != s->tenBit || !directAllowed()) return false;
+@@ -922,19 +958,21 @@ bool setUpDirect(Session *s) {
+         b.index = i; b.type = TypeCaptureMplane; b.memory = MemoryUserPtr; b.length = 1;
+         const int r = ioctl(s, IocQuerybuf, &b, sizeof b, sizeof b);
+         if (r || !b.plane.length) { failed(10, r ? r : -1); return false; }
+-        Mapped &m = s->capture[i];
+-        m.length = b.plane.length;
++        s->capture[i].length = b.plane.length;
++    }
++    const unsigned initial = s->captureCount < InitialDirectSurfaces ? s->captureCount : InitialDirectSurfaces;
++    unsigned ready = 0;
++    for (unsigned i = 0; i < initial; ++i) {
+         // scatter() is a no-op because iris_media_qbuf maps IOMemoryDescriptor directly;
+         // no 128 KiB contiguous gSgLists allocation is needed.
+         if (!takeSurface(s, i)) {
+             if (i == 0) return false;
+-            giveSurfacesBack(s);
+-            for (unsigned j = 0; j < i; ++j) dropSurface(s->capture[j]);
+-            return false;
++            break;
+         }
++        ++ready;
+     }
+     s->direct = true;
+-    IOLog("vt %u direct, %u surfaces\n", s->v4l2, s->captureCount);
++    IOLog("vt %u direct, %u/%u surfaces\n", s->v4l2, ready, s->captureCount);
+     return true;
+ }
+ 
+@@ -974,6 +1012,7 @@ bool setUpCapture(Session *s, bool change = false) {
+     s->captureCount = request[0] < CaptureInFlight ? request[0] : CaptureInFlight;
+     const bool direct = setUpDirect(s);
+     for (unsigned i = 0; i < s->captureCount; ++i) {
++        if (direct && !s->capture[i].memory) continue;
+         if (!direct && !mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return false;
+         V4l2Buffer b = {};
+         b.index = i; b.type = TypeCaptureMplane;
+@@ -2800,17 +2839,71 @@ void closeDevice(Session *s) {
+     forgetGuestSurfaces(s);
+ }
+ 
+-void teardown(Session *s) {
+-    if (s->workerRunning) {
+-        IOLockLock(s->lock);
+-        s->stopping = true;
+-        IOLockWakeup(s->lock, &s->events, false);
+-        IOLockWakeup(s->lock, &s->replied, false);
+-        while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
+-        IOLockUnlock(s->lock);
+-        s->stopping = false;
++void finishReapJob(ReapJob *job) {
++    if (job->open) {
++        uint32_t typeOut = TypeOutputMplane;
++        if (job->outputStreaming) iris_media_ioctl(job->device, job->v4l2, IocStreamoff, &typeOut, 4, 0);
++        uint32_t typeCap = TypeCaptureMplane;
++        if (job->captureStreaming) iris_media_ioctl(job->device, job->v4l2, IocStreamoff, &typeCap, 4, 0);
++        iris_media_close(job->device, job->v4l2);
++        // 仅在 iris_media_close 返回后释放 DMA 缓冲，确保硬件和固件已停止访问。
++        for (Mapped &m : job->output) unmapMapped(m);
++        for (Mapped &m : job->capture) unmapMapped(m);
++    }
++    closeSurfaceClient(job->surfaces);
++    closeSurfaceClient(job->oldSurfaces);
++    OSSafeReleaseNULL(job->holder);
++    IOFree(job, sizeof(ReapJob));
++}
++
++void reaperWorker(void *, wait_result_t) {
++    for (;;) {
++        IOLockLock(gReapLock);
++        ReapJob *job = gReapHead;
++        if (job) {
++            gReapHead = job->next;
++            if (!gReapHead) gReapTail = nullptr;
++        } else {
++            gReaperRunning = false;
++            IOLockUnlock(gReapLock);
++            break;
++        }
++        IOLockUnlock(gReapLock);
++
++        finishReapJob(job);
++
++        IOLockLock(gReapLock);
++        if (gReapingCount) --gReapingCount;
++        IOLockWakeup(gReapLock, &gReapingCount, false);
++        if (!gReapHead) {
++            gReaperRunning = false;
++            IOLockUnlock(gReapLock);
++            break;
++        }
++        IOLockUnlock(gReapLock);
+     }
+-    closeDevice(s);
++    thread_terminate(current_thread());
++}
++
++bool waitReapingOne(uint32_t maxMs = 250) {
++    ensureReapLock();
++    IOLockLock(gReapLock);
++    const unsigned before = gReapingCount;
++    if (!before) {
++        IOLockUnlock(gReapLock);
++        return false;
++    }
++    AbsoluteTime deadline;
++    clock_interval_to_deadline(maxMs, kMillisecondScale, &deadline);
++    while (gReapingCount >= before) {
++        if (IOLockSleepDeadline(gReapLock, &gReapingCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
++    }
++    const bool done = gReapingCount < before;
++    IOLockUnlock(gReapLock);
++    return done;
++}
++
++void resetSessionStateAfterClose(Session *s) {
+     s->decodeOrder = false;
+     s->sentDemtCount = 0;
+     s->idleClosed = s->finished = s->evict = s->resync = false;
+@@ -2836,6 +2929,134 @@ void teardown(Session *s) {
+     s->finishWanted = s->draining = false;
+ }
+ 
++// 将解码器的设备关闭与表面客户端回收移交后台线程，主线程立即返回以消除会话重建空档。
++bool handOffDeviceClose(Session *s) {
++    if (s->encoder) return false;
++    if (!s->workerRunning && !s->open && !s->surfaces && !s->oldSurfaces && !s->holder) return false;
++    ensureReapLock();
++    if (s->workerRunning) {
++        IOLockLock(s->lock);
++        s->stopping = true;
++        s->replied = true;
++        s->replyError = -12903;
++        IOLockWakeup(s->lock, &s->events, false);
++        IOLockWakeup(s->lock, &s->replied, false);
++        while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
++        IOLockUnlock(s->lock);
++        s->stopping = false;
++    }
++    // 主线程仍持有有效 Client *，此时归还直通 surfaces（只发送 Dfub 通知，微秒级完成）。
++    if (s->open && s->direct) giveSurfacesBack(s);
++    if (s->open) unregisterSession(s);
++
++    ReapJob *job = static_cast<ReapJob *>(IOMallocZero(sizeof(ReapJob)));
++    if (!job) {
++        if (s->open) {
++            uint32_t typeOut = TypeOutputMplane;
++            if (s->outputStreaming) ioctl(s, IocStreamoff, &typeOut, 4, 0);
++            uint32_t typeCap = TypeCaptureMplane;
++            if (s->captureStreaming) ioctl(s, IocStreamoff, &typeCap, 4, 0);
++            iris_media_close(s->device, s->v4l2);
++            for (Mapped &m : s->output) unmapMapped(m);
++            for (Mapped &m : s->capture) unmapMapped(m);
++        }
++        s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
++        s->captureCount = 0;
++        forgetGuestSurfaces(s);
++        resetSessionStateAfterClose(s);
++        return true;
++    }
++
++    job->next = nullptr;
++    job->open = s->open;
++    job->outputStreaming = s->outputStreaming;
++    job->captureStreaming = s->captureStreaming;
++    job->device = s->device;
++    job->v4l2 = s->v4l2;
++    job->captureCount = s->captureCount;
++    for (unsigned i = 0; i < OutputBuffers; ++i) {
++        job->output[i] = s->output[i];
++        s->output[i] = Mapped();
++    }
++    for (unsigned i = 0; i < MaxCaptureBuffers; ++i) {
++        job->capture[i] = s->capture[i];
++        s->capture[i] = Mapped();
++    }
++    s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
++    s->captureCount = 0;
++    if (s->surfaceLock) {
++        IOLockLock(s->surfaceLock);
++        job->surfaces = s->surfaces;
++        job->oldSurfaces = s->oldSurfaces;
++        job->holder = s->holder;
++        s->surfaces = nullptr;
++        s->oldSurfaces = nullptr;
++        s->holder = nullptr;
++        s->knownCount = s->knownNext = 0;
++        IOLockUnlock(s->surfaceLock);
++    }
++
++    if (!job->open && !job->surfaces && !job->oldSurfaces && !job->holder) {
++        IOFree(job, sizeof(ReapJob));
++        resetSessionStateAfterClose(s);
++        return true;
++    }
++
++    bool needStart = false;
++    IOLockLock(gReapLock);
++    if (gReapTail) gReapTail->next = job;
++    else gReapHead = job;
++    gReapTail = job;
++    ++gReapingCount;
++    if (!gReaperRunning) {
++        gReaperRunning = true;
++        needStart = true;
++    }
++    IOLockUnlock(gReapLock);
++
++    if (needStart) {
++        thread_t t = nullptr;
++        if (kernel_thread_start(reaperWorker, nullptr, &t) == KERN_SUCCESS) {
++            thread_deallocate(t);
++        } else {
++            IOLockLock(gReapLock);
++            ReapJob *pending = gReapHead;
++            gReapHead = gReapTail = nullptr;
++            gReaperRunning = false;
++            IOLockUnlock(gReapLock);
++            while (pending) {
++                ReapJob *next = pending->next;
++                finishReapJob(pending);
++                IOLockLock(gReapLock);
++                if (gReapingCount) --gReapingCount;
++                IOLockWakeup(gReapLock, &gReapingCount, false);
++                IOLockUnlock(gReapLock);
++                pending = next;
++            }
++        }
++    }
++    resetSessionStateAfterClose(s);
++    return true;
++}
++
++void teardown(Session *s) {
++    if (s->workerRunning) {
++        IOLockLock(s->lock);
++        s->stopping = true;
++        IOLockWakeup(s->lock, &s->events, false);
++        IOLockWakeup(s->lock, &s->replied, false);
++        while (s->workerRunning) IOLockSleep(s->lock, &s->workerRunning, THREAD_UNINT);
++        IOLockUnlock(s->lock);
++        s->stopping = false;
++    }
++    closeDevice(s);
++    resetSessionStateAfterClose(s);
++}
++
++void fastTeardown(Session *s) {
++    if (!handOffDeviceClose(s)) teardown(s);
++}
++
+ // dsup/esup: the properties the codec has, by name, each {PropertyType, ReadWriteStatus} (as macOS's host lists its
+ // hardware codecs'). VideoToolbox answers a property missing here itself (kVTPropertyNotSupportedErr) and sends no dcop/ecop
+ // or dset/eset for it: only that the codec runs on hardware, which dcop/ecop answer, is listed.
+@@ -3217,10 +3438,15 @@ void resumeSession(Session *s) {
+ // `self`, the least recently fed other session goes whatever the counts. Whether any went.
+ bool makeRoom(Session *self, bool force = false) {
+     bool any = false;
++    bool waitedReap = false;
++    ensureReapLock();
+     uint64_t idleTicks;
+     nanoseconds_to_absolutetime(uint64_t(EvictIdleMs) * 1000000, &idleTicks);
+     for (;;) {
+         const uint64_t now = mach_absolute_time();
++        IOLockLock(gReapLock);
++        const unsigned reaping = gReapingCount;
++        IOLockUnlock(gReapLock);
+         IOLockLock(gTableLock);
+         unsigned open = 0;
+         Session *oldest = nullptr, *oldestIdle = nullptr, *oldestDone = nullptr;
+@@ -3238,6 +3464,15 @@ bool makeRoom(Session *self, bool force = false) {
+                  (s->finished == oldestIdle->finished && s->lastInputAt < oldestIdle->lastInputAt)))
+                 oldestIdle = s;
+         }
++        if (!waitedReap && (open + reaping >= HardDeviceSessions || (force && reaping > 0))) {
++            IOLockUnlock(gTableLock);
++            waitedReap = true;
++            if (waitReapingOne()) {
++                any = true;
++                waitedReap = false;
++            }
++            continue;
++        }
+         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
+         // after reading it in, and a clip on screen whose frames all came back without pixels killed it (11-04 on the reference device, v3:
+         // dropped or failed alike). Past HardDeviceSessions, the least recently fed of those, idle or not (it starts again).
+@@ -3293,6 +3528,7 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
+     if (s->device == ~0u) return -12906;
+     makeRoom(s);
+     int r = iris_media_open(s->device, &s->v4l2);
++    if (r && waitReapingOne()) r = iris_media_open(s->device, &s->v4l2);
+     if (r) { failed(1, r); return -12911; }
+     s->open = true;
+     // A session that does not start lets its device session go at once (VideoToolbox decodes in software then; held, it was a
+@@ -3626,6 +3862,7 @@ void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *,
+         IOLock *lock = IOLockAlloc();
+         if (!OSCompareAndSwapPtr(nullptr, lock, &gSgLock)) IOLockFree(lock);
+     }
++    ensureReapLock();
+     Client *c = new Client();
+     if (!c) return nullptr;
+     c->transport = transport;
+@@ -3891,14 +4128,14 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+     case cc("dinv"):
+         if (s) logEnd(s, "dinv");
+-        if (s) teardown(s);
++        if (s) fastTeardown(s);
+         if (s) s->pieces.drop();
+         if (s) answerAllFrames(s, -12903);   // kVTInvalidSessionErr: never coming (not at startSession's teardown: a resume's)
+         replyStatus(c, h, 0);
+         break;
+     case cc("-dec"):
+         if (s) {
+             logEnd(s, "-dec");
+-            teardown(s);
++            fastTeardown(s);
+             answerAllFrames(s, -12903);
+             IOLockLock(c->listLock);
+             for (Session **at = &c->sessions; *at; at = &(*at)->next)

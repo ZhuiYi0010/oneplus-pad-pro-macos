@@ -28,8 +28,8 @@ typedef uint64_t AbsoluteTime;
 typedef void *task_t, *ipc_space_t;
 typedef std::thread *thread_t;
 enum { kIOReturnSuccess = 0, KERN_SUCCESS = 0, THREAD_TIMED_OUT = 1, THREAD_AWAKENED = 0, THREAD_UNINT = 0, kIODirectionInOut = 3, kIODirectionIn = 1, kIODirectionOut = 2,
-       kIOMemoryPageable = 0x10000, kIOMemoryIncoherentIOFlush = 1, kIOMemoryPhysicallyContiguous = 16, kIOMemoryKernelUserShared = 0, kMillisecondScale = 1000000, kIOMapAnywhere = 1,
-       kIOExternalMethodArgumentsCurrentVersion = 2 };
+       kIOMemoryPageable = 0x10000, kIOMemoryPersistent = 0x00010000, kIOMemoryIncoherentIOFlush = 1, kIOMemoryPhysicallyContiguous = 16, kIOMemoryKernelUserShared = 0, kMillisecondScale = 1000000, kIOMapAnywhere = 1,
+       kIOMapPrefault = 0x10000000, kIOExternalMethodArgumentsCurrentVersion = 2 };
 static task_t kernel_task;
 static uint64_t mach_absolute_time() { return uint64_t(steady_clock::now().time_since_epoch().count()) * Speed; }
 static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *t) { *t = n; }
@@ -60,6 +60,79 @@ static int kernel_thread_start(void (*f)(void *, int), void *a, thread_t *t) { s
 static void thread_deallocate(thread_t) {}
 static thread_t current_thread() { return nullptr; }
 static void thread_terminate(thread_t) {}
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+struct thread_call {
+    thread_call_func_t func = nullptr;
+    thread_call_param_t param0 = nullptr;
+    std::mutex m;
+    std::condition_variable cv;
+    bool active = false;
+    bool cancelled = false;
+    uint64_t deadline = 0;
+    std::thread worker;
+};
+typedef thread_call *thread_call_t;
+static thread_call_t thread_call_allocate(thread_call_func_t func, thread_call_param_t param0) {
+    auto *tc = new thread_call;
+    tc->func = func;
+    tc->param0 = param0;
+    return tc;
+}
+static bool thread_call_enter_delayed(thread_call_t tc, uint64_t deadline) {
+    if (!tc) return false;
+    std::unique_lock<std::mutex> u(tc->m);
+    const bool wasPending = tc->active;
+    tc->deadline = deadline;
+    tc->cancelled = false;
+    if (!tc->active) {
+        if (tc->worker.joinable()) tc->worker.join();
+        tc->active = true;
+        tc->worker = std::thread([tc] {
+            for (;;) {
+                std::unique_lock<std::mutex> l(tc->m);
+                if (tc->cancelled) { tc->active = false; tc->cv.notify_all(); return; }
+                const uint64_t now = mach_absolute_time();
+                if (now >= tc->deadline) {
+                    l.unlock();
+                    tc->func(tc->param0, nullptr);
+                    l.lock();
+                    tc->active = false;
+                    tc->cv.notify_all();
+                    return;
+                }
+                const uint64_t waitNs = (tc->deadline - now) / Speed;
+                tc->cv.wait_for(l, std::chrono::nanoseconds(waitNs));
+            }
+        });
+    } else {
+        tc->cv.notify_all();
+    }
+    return wasPending;
+}
+static bool thread_call_cancel_wait(thread_call_t tc) {
+    if (!tc) return false;
+    std::thread toJoin;
+    bool result = false;
+    {
+        std::unique_lock<std::mutex> u(tc->m);
+        if (tc->active) {
+            result = true;
+            tc->cancelled = true;
+            tc->cv.notify_all();
+            tc->cv.wait(u, [tc] { return !tc->active; });
+        }
+        if (tc->worker.joinable()) toJoin = std::move(tc->worker);
+    }
+    if (toJoin.joinable()) toJoin.join();
+    return result;
+}
+static bool thread_call_free(thread_call_t tc) {
+    if (!tc) return false;
+    thread_call_cancel_wait(tc);
+    delete tc;
+    return true;
+}
 static task_t current_task() { return nullptr; }
 static bool OSCompareAndSwapPtr(void *a, void *b, void *p) { return __sync_bool_compare_and_swap(static_cast<void **>(p), a, b); }
 template <class T> static bool PE_parse_boot_argn(const char *name, T *v, size_t) { if (strcmp(name, "vt-direct")) return false; *v = 0; return true; }      // copied, not in place
@@ -310,6 +383,8 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 40; ++i) CHECK(decode(i, i % 30 ? 'P' : 'K', false));
         CHECK(shown() == (deaf ? 30 : 39)); CHECK(slowest < 6000);
     } else return 2;
-    CHECK(!crashes); CHECK(send(cc("dinv"), {}, 3000)); CHECK(openNow() == 0);
+    CHECK(!crashes); CHECK(send(cc("dinv"), {}, 3000));
+    for (int w = 0; w < 200 && openNow() != 0; ++w) IOSleep(10);
+    CHECK(openNow() == 0);
     puts("ok"); fflush(stdout); _Exit(0);
 }

@@ -713,6 +713,7 @@ def preflight_bootstrap(args, *, adb=None, fastboot=None):
                               ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
                               **hardware, project_explicit=bool(hardware["project_id"]),
                               current_slot=current_slot,
+                              display_id=(props.get("ro.build.display.id") or "").strip() or None,
                               battery_percent=percent, charging=charging), action=args.action)
 
 
@@ -2111,15 +2112,30 @@ def _maybe_fix_windows_fastboot_guid() -> bool:
     return False
 
 
-def _wait_for_fastboot_device(serial: str, fastboot, *, timeout: float = 75.0) -> None:
-    if fastboot is not subprocess.run:
+def _wait_for_fastboot_device(
+    serial: str,
+    fastboot,
+    *,
+    timeout: float = 75.0,
+    adb=None,
+    expect_bootloader_from_adb: bool = False,
+    info=None,
+    run_probe=None,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+) -> None:
+    _ = adb
+    if run_probe is None and fastboot is not subprocess.run:
         return
-    deadline = time.monotonic() + timeout
-    start = time.monotonic()
+    probe = run_probe if run_probe is not None else subprocess.run
+    start = monotonic()
+    deadline = start + timeout
     driver_attempted = False
-    while time.monotonic() < deadline:
+    last_adb_probe: float | None = None
+    is_c17 = bool(info and baseline.is_coloros17_or_newer(info))
+    while (now := monotonic()) < deadline:
         try:
-            res = subprocess.run(
+            res = probe(
                 ["fastboot", "devices"],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False,
             )
@@ -2129,10 +2145,41 @@ def _wait_for_fastboot_device(serial: str, fastboot, *, timeout: float = 75.0) -
                     return
         except OSError:
             pass
-        if not driver_attempted and (time.monotonic() - start) >= 10.0:
+        elapsed = now - start
+        if not driver_attempted and run_probe is None and elapsed >= 10.0:
             driver_attempted = True
             _maybe_fix_windows_fastboot_guid()
-        time.sleep(1.0)
+        if expect_bootloader_from_adb and elapsed >= 15.0 and (
+            last_adb_probe is None or (now - last_adb_probe) >= 3.0
+        ):
+            last_adb_probe = now
+            try:
+                adb_res = probe(
+                    ["adb", "devices"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False,
+                )
+                for line in (adb_res.stdout or "").splitlines():
+                    fields = line.split()
+                    if len(fields) >= 2 and fields[0] == serial and fields[1] in ("device", "recovery"):
+                        if is_c17:
+                            raise RuntimeError(
+                                f"设备 {serial} 未能停留在 Fastboot 模式，已自动重启回 Android（{fields[1]}）。"
+                                f"{baseline.COLOROS17_FASTBOOT_NOTICE}"
+                            )
+                        raise RuntimeError(
+                            f"设备 {serial} 未能停留在 Fastboot 模式，已自动重启回 Android（{fields[1]}）。"
+                            "请检查物理按键、USB 连接或系统引导限制后重试。"
+                        )
+            except OSError:
+                pass
+        sleep(1.0)
+    msg = (
+        f"等待设备 {serial} 进入 Fastboot 模式超时（{int(timeout)} 秒）。"
+        "请检查 USB 数据线连接，并在 Windows 设备管理器中确认已安装 Google Android Bootloader Interface 驱动。"
+    )
+    if is_c17:
+        msg += f"\n{baseline.COLOROS17_FASTBOOT_NOTICE}"
+    raise TimeoutError(msg)
 
 
 def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=None):
@@ -2157,7 +2204,9 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
         _log("  -> 正在等待 Fastboot 设备上线并复查解锁状态与活动槽位...")
         with _ActivityHeartbeat("正在等待平板进入 Fastboot 模式"):
             if info["mode"] != "fastboot":
-                _wait_for_fastboot_device(serial, fastboot)
+                _wait_for_fastboot_device(
+                    serial, fastboot, adb=adb, expect_bootloader_from_adb=True, info=info
+                )
             live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
         if live["current_slot"] != info["current_slot"]:
             raise ValueError("引导加载程序活动槽位与预检不一致")
@@ -2199,6 +2248,8 @@ def execute_bootstrap(args, plan=None, *, adb=None, fastboot=None,
     print(f"缓存目录  {plan['cache']}")
     state = "已存在" if plan["image"].is_file() else "待下载"
     print(f"安装镜像  {plan['image']}（{state}）")
+    if info.get("mode") != "fastboot" and baseline.is_coloros17_or_newer(info):
+        print(f"注意：{baseline.COLOROS17_FASTBOOT_NOTICE}")
     if args.action == "install":
         _print_install_partition_summary(args, plan, budget)
     if args.action == "install":

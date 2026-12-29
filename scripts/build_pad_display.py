@@ -608,7 +608,7 @@ def main():
              "        }",
              "        } else {\n"
              "            const int hardware = padQuerySwapFences(request,&submitted,&retired);\n"
-             "            if (hardware < 0) { padForgetSwapFence(request); return true; }\n"
+             "            if (hardware < 0 && !fenceCaptured && !fenceSince) { padForgetSwapFence(request); return true; }\n"
              "            known = hardware == 1;\n"
              "        }"),
             ("        const bool ready=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;\n"
