@@ -75,6 +75,11 @@ UniXNU/UniXNU (BSD-2-Clause-Patent)
   DarwinBoot, XnuPrelink, AppleKeyStoreState, SoftwareAES, VerifiedRoot,
   HTTP Range IPSW fetching model (installer/apple_inputs.py) and reusable
   ARM64/UEFI support components.
+  Additional sync from commit 44ed3bf26dbbb74b9711cd4b975dabee67ca78bf (#452,
+  APSL-2.0 / BSD-2-Clause-Patent): bindfs root vnode va_name case retention
+  (patches/xnu/upstream-macos-owner-volume-group.patch) and post-unlock
+  PerfPowerServices restart LaunchDaemon for automatic login PowerLog
+  recording (installer/macos_seed.py).
 
 UniXNU/NativeMetal & UniXNU/Adreno740 (BSD-2-Clause-Patent / MIT)
   https://github.com/UniXNU/NativeMetal
@@ -120,6 +125,14 @@ yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, with standalone GPL-2.0-only
   attribution to Project-SunUEFI (e195e1c7f11a2beb89648abf5c74b72d9071a66d)
   and lenzhang/UniXNU-xiaomipad8pro (626df2c13c9c7af5fab29d2bdb9c8386e18b1e47)
   in boot/stage0/.
+  Additional sync from commits:
+  - eb92e70ef22b46dfae3e7e89e967851d2fb401f2: Assistive Control process-state
+    reconciliation for accessibility keyboard recovery (userland/osk/).
+  - 75c4e56e665d0e38b6e274ccdda2048ddb7b81c5: distinct Android OTA update
+    diagnostic when protected A/B partition attributes differ from backup
+    (installer/executor.py).
+  - 0b860d3a6c2854904583360677c0b757bf83ca1a: FDT ramoops base relocation helper
+    for 8 GB memory layout compatibility (tools/boot_hook.py).
 
 limingerf/UniXNU-tb710fu (BSD-2-Clause-Patent)
   https://github.com/limingerf/UniXNU-tb710fu
@@ -155,6 +168,21 @@ GuangYiDing/OPPO-Pad-Mini-macOS-Release (BSD-2-Clause-Patent)
   recompression, native macOS Bluetooth A2DP AAC and HFP 16 kHz mSBC (0x0428 ->
   0x043D) protocol translation, Apple 17-point audio volume curve, and UFS
   post-sleep SMMU coherence verification.
+  Additional sync from commits:
+  - 2e9f51f297f4827fb3033c44af6e26f6836e9218 (#282, APSL-2.0): read-only
+    EVFILT_WORKLOOP discover-only owner probe handling without tentative owner
+    assignment (patches/xnu/upstream-kqueue-wl-discover-only.patch).
+  - 0c1f86f21b244346ef7d22958d731fa2f96757b1 (#213), ce9a17922882b1513bd64d57e88248e99c03a90f (#323),
+    d6faedddefc51ebe393699ac3a36b853708e96a9 (#272), e46e92d73699d77e6bbfd1d6ca030092a7571be0 (#271):
+    Iris33 VtParavirt surface slot clearing, prefaulted persistent frame copy
+    mappings, post-drain sync-sample session renewal, and close-time Demt drain
+    waiting (patches/iris33/opd2404-upstream-vt-hardening.patch).
+  - a070c3de83b61cdbd32e26483eaa9940d2eba81b (#286): read-only built-in
+    microphone/speaker AudioDataSource controls ('imic'/'ispk') for Siri
+    recognition (drivers/PadAudioHal/PadAudioPlugIn.c).
+  - 1a69ffdb46942c7b5679783b435024f41a8dbbd5 (#224): x18-safe qsort Bionic shim
+    and nested outermost Darwin x18 slot preservation for Apple Music 7.1.0+
+    CoreFP (package/corefp-helper/).
 
 yzddmr6/ErhaiStatus & yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
   https://github.com/yzddmr6/ErhaiStatus

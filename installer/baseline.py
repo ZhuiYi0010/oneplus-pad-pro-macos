@@ -20,6 +20,11 @@ RECOMMENDED_ANDROID_MAJOR = 16
 VALID_SLOTS = ("a", "b")
 OTA_SNAPSHOT_MESSAGE = "检测到未合并完成的系统 OTA 动态分区快照，请先正常开机进入 Android 桌面等待后台合并完成后再执行安装。"
 OTA_UNKNOWN_MESSAGE = "无法读取 metadata 分区以确认系统 OTA 快照状态，已保持只读以保护数据；请先正常开机进入 Android 桌面确认系统状态。"
+COLOROS17_FASTBOOT_NOTICE = (
+    "检测到 ColorOS 17（Android 17）系统：该版本原厂引导加载程序已关闭传统 Bootloader USB Fastboot 接口并在进入后自动重启回 Android，"
+    "而用户态 fastbootd 不支持 fastboot boot 临时内存引导。受骁龙 8 Gen 3 硬件防回滚（ARB）保护限制，"
+    "切勿单刷旧版 abl 分区；请先使用一加官方降级工具或机型匹配的 ColorOS 16 官方降级全量包回退至 ColorOS 16 后再执行安装。"
+)
 _MAX_MANIFEST = 64 << 20
 _NAME = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
 _SLOT_ARG_RE = re.compile(r"\b(?:androidboot|oplusboot)\.(?:slot_suffix|slot)=([^\s\"']+)")
@@ -492,9 +497,34 @@ def android_version_fields(props, *, required=False):
         raise ValueError("Android 系统版本格式无效")
     api = int(api) if api else None
     major = int(release.split(".")[0]) if release else None
-    if api and major and ((api in (34, 35, 36) or major in (14, 15, 16)) and api != major + 20):
+    if api and major and ((api in (34, 35, 36, 37) or major in (14, 15, 16, 17)) and api != major + 20):
         raise ValueError("Android API 与系统版本冲突")
     return dict(android_api=api, os_version=release or None)
+
+
+def is_coloros17_or_newer(obj) -> bool:
+    """兼容 info 字典/对象或原始 props 字典，判断是否为 ColorOS 17 / Android 17 及以上版本。"""
+    if obj is None:
+        return False
+    raw_api = _get(obj, "android_api")
+    if raw_api is None:
+        raw_api = _get(obj, "ro.build.version.sdk")
+    if raw_api is not None:
+        api_text = str(raw_api).strip()
+        if api_text.isdecimal() and int(api_text) >= 37:
+            return True
+    for key in ("os_version", "android_major", "ro.build.version.release"):
+        val = _get(obj, key)
+        if val is None:
+            continue
+        match = re.match(r"^([1-9][0-9]*)(?:\.[0-9]+)*$", str(val).strip())
+        if match and int(match.group(1)) >= 17:
+            return True
+    for key in ("display_id", "ro.build.display.id"):
+        val = _get(obj, key)
+        if val and re.search(r"(?:^|_)(?:17|[2-9][0-9])\.\d+\.\d+", str(val).strip()):
+            return True
+    return False
 
 
 def check_android_version(fields):
@@ -589,7 +619,7 @@ def evaluate_baseline_and_downgrade(device_state, package_info=None):
         check_android_version(dict(android_api=api, os_version=get("android_major") or get("os_version")))
     except ValueError as exc:
         return BaselineResult("BLOCKED_BASELINE", str(exc))
-    current = _major(device_state) or ({35: 15, 36: 16}.get(api))
+    current = _major(device_state) or ({35: 15, 36: 16, 37: 17}.get(api))
     if package_info is not None:
         old, new = get("rollback_index"), _get(package_info, "rollback_index")
         patch, target = get("security_patch"), _get(package_info, "security_patch")

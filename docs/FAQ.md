@@ -35,6 +35,11 @@
 - 进入 Fastboot 后，如果在 Windows 设备管理器中看到带黄色叹号的 `Android` 或 `ADB Interface` 设备，请安装微软签名的 **Google Android USB Driver（WinUSB）** 并在更新驱动时手动选择 **Android Bootloader Interface / ADB Device**，切勿直接选通用大容量存储驱动。
 - 建议使用主板原生 USB 接口与高质量数据线，避开供电不稳的扩展坞。
 
+### 5. 升级到 ColorOS 17（`OPD2404_17.0.0.x` / Android 17）后无法进入 Fastboot 引导安装怎么办？
+- ColorOS 17 原厂引导加载程序（`abl`）已关闭传统 Bootloader USB Fastboot 枚举，进入约 25 秒后会自动重启回 Android，且用户态 `fastbootd` 不支持 `fastboot boot installer.img` 临时内存引导。
+- 请先使用一加官方降级工具或机型匹配的官方 ColorOS 16 降级全量包安全回退至 ColorOS 16 后再执行安装。
+- **严禁单独刷入旧版 `abl.img`**，以免触发骁龙 8 Gen 3 硬件防回滚（ARB）锁死。
+
 ---
 
 ## 二、双系统空间分配与安装过程

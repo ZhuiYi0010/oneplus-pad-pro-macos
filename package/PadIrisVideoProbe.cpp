@@ -218,6 +218,45 @@ struct Video {
     uint32_t workPending;
 } v;
 
+// 有界已映射 DMA 热缓冲池（仅缓存内核自有缓冲 b->cpu != nullptr，并在挂起或恢复时全量清空）
+constexpr unsigned kWarmPoolSlots = 24;
+constexpr uint64_t kWarmPoolMaxBytes = 256ULL << 20;
+constexpr uint64_t kWarmZeroMaxBytes = 2ULL << 20;
+struct WarmBufferEntry {
+    QcomIrisBuffer buf;
+    uint64_t stamp;
+};
+IOLock *warmLock;
+WarmBufferEntry warmPool[kWarmPoolSlots];
+uint64_t warmTotalBytes;
+uint64_t warmClock;
+
+void releaseBufferNow(QcomIrisBuffer *b)
+{
+    if (!b || !b->memory) return;
+    if (qcom_iris_mmu_unmap(&v.mmu, b->iova, (b->bytes + 4095) & ~UINT64_C(4095))) { *b = {}; return; }
+    b->memory->complete(kIODirectionInOut);
+    b->memory->release();
+    opd2404_video_stats[17] = opd2404_video_stats[17] - 1;
+    *b = {};
+}
+
+void flushWarmBufferPool()
+{
+    if (!warmLock) return;
+    QcomIrisBuffer doomed[kWarmPoolSlots] = {};
+    unsigned count = 0;
+    IOLockLock(warmLock);
+    for (unsigned i = 0; i < kWarmPoolSlots; ++i) {
+        if (!warmPool[i].buf.memory) continue;
+        doomed[count++] = warmPool[i].buf;
+        warmPool[i] = {};
+    }
+    warmTotalBytes = 0;
+    IOLockUnlock(warmLock);
+    for (unsigned i = 0; i < count; ++i) releaseBufferNow(&doomed[i]);
+}
+
 uint32_t vpuRead(void *, uint32_t offset) { return rd(v.vpu, offset); }
 void vpuWrite(void *, uint32_t offset, uint32_t value) { wr(v.vpu, offset, value); }
 void delayUs(void *, unsigned us) { IODelay(us); }
@@ -563,12 +602,14 @@ void workThread(void *, wait_result_t)
         if (v.recoveryAt && now >= v.recoveryAt) {
             v.recoveryAt = 0;
             qcom_iris_core_recover(&v.core);
+            flushWarmBufferPool();
         }
         if (v.suspendAt && nowMs() >= v.suspendAt) {
             v.suspendAt = 0;
             const bool was = v.core.suspended;
             qcom_iris_core_autosuspend(&v.core);
             if (!was && v.core.suspended) opd2404_video_stats[8] = opd2404_video_stats[8] + 1;
+            if ((!was && v.core.suspended) || v.core.state != QcomIrisCoreInit) flushWarmBufferPool();
         }
         note();
         uint64_t next = UINT64_MAX;
@@ -639,7 +680,8 @@ bool startPlatform()
     }
     v.lock = IOLockAlloc();
     v.irqLock = IOSimpleLockAlloc();
-    if (!v.lock || !v.irqLock) { fail(StMapped, -ENOMEM); return false; }
+    warmLock = IOLockAlloc();
+    if (!v.lock || !v.irqLock || !warmLock) { fail(StMapped, -ENOMEM); return false; }
     v.vpuIo = {nullptr, vpuRead, vpuWrite, delayUs};
     v.ccIo = {nullptr, ccRead, ccWrite, delayUs};
     opd2404_video_stats[0] = StMapped;
@@ -750,6 +792,23 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
 {
     *b = {};
     bytes = (bytes + 4095) & ~UINT64_C(4095);
+    if (warmLock && bytes) {
+        QcomIrisBuffer hit = {};
+        IOLockLock(warmLock);
+        for (unsigned i = 0; i < kWarmPoolSlots; ++i) {
+            if (!warmPool[i].buf.memory || warmPool[i].buf.bytes != bytes) continue;
+            hit = warmPool[i].buf;
+            warmTotalBytes -= hit.bytes;
+            warmPool[i] = {};
+            break;
+        }
+        IOLockUnlock(warmLock);
+        if (hit.memory) {
+            if (bytes <= kWarmZeroMaxBytes && hit.cpu) bzero(hit.cpu, (size_t)bytes);
+            *b = hit;
+            return 0;
+        }
+    }
     const uint64_t limit = UINT64_C(1) << v.mmu.arena.config.output_bits;
     IOBufferMemoryDescriptor *memory = limit >= (UINT64_C(1) << 36)
         ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPageable, bytes, 4096)
@@ -784,11 +843,41 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
 void QcomIrisDeviceRelease(QcomIrisBuffer *b)
 {
     if (!b->memory) return;
-    if (qcom_iris_mmu_unmap(&v.mmu, b->iova, (b->bytes + 4095) & ~UINT64_C(4095))) { *b = {}; return; }
-    b->memory->complete(kIODirectionInOut);
-    b->memory->release();
-    opd2404_video_stats[17] = opd2404_video_stats[17] - 1;
+    // 外部 QcomIrisDeviceMap 缓冲（cpu == nullptr）绝不入池，立即解除映射并释放。
+    if (!b->cpu || !warmLock || v.core.state != QcomIrisCoreInit || v.core.suspended ||
+        !b->bytes || b->bytes > kWarmPoolMaxBytes) {
+        releaseBufferNow(b);
+        return;
+    }
+    const QcomIrisBuffer incoming = *b;
     *b = {};
+    QcomIrisBuffer evicted[kWarmPoolSlots + 1] = {};
+    unsigned evictCount = 0;
+    IOLockLock(warmLock);
+    int freeSlot = -1;
+    for (unsigned i = 0; i < kWarmPoolSlots; ++i) {
+        if (!warmPool[i].buf.memory) { freeSlot = (int)i; break; }
+    }
+    while (freeSlot < 0 || warmTotalBytes > kWarmPoolMaxBytes - incoming.bytes) {
+        int oldest = -1;
+        for (unsigned i = 0; i < kWarmPoolSlots; ++i) {
+            if (!warmPool[i].buf.memory) continue;
+            if (oldest < 0 || warmPool[i].stamp < warmPool[oldest].stamp) oldest = (int)i;
+        }
+        if (oldest < 0) break;
+        evicted[evictCount++] = warmPool[oldest].buf;
+        warmTotalBytes -= warmPool[oldest].buf.bytes;
+        warmPool[oldest] = {};
+        if (freeSlot < 0) freeSlot = oldest;
+    }
+    if (freeSlot >= 0 && warmTotalBytes <= kWarmPoolMaxBytes - incoming.bytes) {
+        warmPool[freeSlot] = {incoming, ++warmClock};
+        warmTotalBytes += incoming.bytes;
+    } else {
+        evicted[evictCount++] = incoming;
+    }
+    IOLockUnlock(warmLock);
+    for (unsigned i = 0; i < evictCount; ++i) releaseBufferNow(&evicted[i]);
 }
 
 int QcomIrisDeviceSend(const void *message, uint32_t size) { return qcom_iris_core_send(&v.core, message, size); }

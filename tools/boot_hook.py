@@ -519,6 +519,48 @@ def compose_standalone(stage0, meta_pos, shim, board):
     return bytes(out)
 
 
+def place_ramoops(dtb: bytes, base: int) -> bytes:
+    """将 FDT v17 设备树中 /reserved-memory/ramoops@* 节点的 64 位起始物理地址更新为 base。"""
+    need(isinstance(base, int) and not isinstance(base, bool) and base >= 0 and base % PAGE == 0,
+         f'ramoops 基地址无效或未按 4 KiB 对齐: {base!r}')
+    need(len(dtb) >= 40 and dtb[:4] == b'\xd0\x0d\xfe\xed', '无效的 FDT 设备树数据')
+    off_struct, off_strings = struct.unpack_from('>2I', dtb, 8)
+    size_struct = struct.unpack_from('>I', dtb, 36)[0]
+    end = off_struct + size_struct
+    need(off_struct <= end <= len(dtb) and off_strings <= len(dtb), 'FDT 结构块或字符串表越界')
+    pos, path = off_struct, []
+    while pos + 4 <= end:
+        tag = struct.unpack_from('>I', dtb, pos)[0]
+        pos += 4
+        if tag == 1:  # FDT_BEGIN_NODE
+            stop = dtb.index(b'\0', pos, end)
+            path.append(dtb[pos:stop].decode('utf-8', errors='replace'))
+            pos = align(stop + 1, 4)
+        elif tag == 2:  # FDT_END_NODE
+            need(bool(path), 'FDT 节点嵌套不平衡')
+            path.pop()
+        elif tag == 3:  # FDT_PROP
+            need(pos + 8 <= end, 'FDT 属性头截断')
+            length, name_off = struct.unpack_from('>2I', dtb, pos)
+            val_start = pos + 8
+            val_end = val_start + length
+            need(val_end <= end, 'FDT 属性数据截断')
+            if (path[:2] == ['', 'reserved-memory'] and len(path) == 3
+                    and path[2].startswith('ramoops@')
+                    and off_strings + name_off < len(dtb)
+                    and dtb.startswith(b'reg\0', off_strings + name_off)):
+                need(length == 16, 'ramoops 节点的 reg 属性长度必须为 16 字节 (<base64 size64>)')
+                return dtb[:val_start] + struct.pack('>Q', base) + dtb[val_start + 8:]
+            pos = align(val_end, 4)
+        elif tag == 4:  # FDT_NOP
+            continue
+        elif tag == 9:  # FDT_END
+            break
+        else:
+            fail(f'未知的 FDT 结构标签: {tag}')
+    fail('设备树中未找到 /reserved-memory/ramoops@* 节点')
+
+
 def write_file(payload, output_path):
     output_path = Path(output_path)
     if os.path.lexists(output_path):

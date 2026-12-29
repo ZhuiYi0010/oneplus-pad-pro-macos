@@ -300,6 +300,25 @@ bool padStoreUbwcEntry(uint64_t physical, IOMemoryDescriptor *compDesc, uint32_t
         }
     }
     IOLockLock(l);
+    IOMemoryDescriptor *staleComp = nullptr;
+    bool incomingAllowed = physical && !(physical & 4095u) &&
+        pad_dpu::ubwcCovers(totalBytes, pixelOffset, pixelPitch, flagPitch, pixelPitch / 4, 1);
+    if (incomingAllowed && compDesc) {
+        for (const auto &entry : padUbwcSurfaces) {
+            if (entry.physical && entry.physical != physical && entry.compDesc == compDesc) {
+                incomingAllowed = false;
+                break;
+            }
+        }
+    }
+    if (incomingAllowed) {
+        staleComp = pad_dpu::detachStaleCompanion(padUbwcSurfaces, physical, compDesc);
+        if (staleComp) {
+            if (__atomic_load_n(&opd2404_ubwc_table_stats[1], __ATOMIC_RELAXED))
+                __atomic_fetch_sub(&opd2404_ubwc_table_stats[1], 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&opd2404_ubwc_table_stats[5], 1u, __ATOMIC_RELAXED);
+        }
+    }
     const auto status=pad_dpu::registerUbwc(padUbwcSurfaces,
         {physical,compDesc,totalBytes,pixelOffset,pixelPitch,flagPitch,1});
     if (status == pad_dpu::Registration::Added) {
@@ -312,6 +331,10 @@ bool padStoreUbwcEntry(uint64_t physical, IOMemoryDescriptor *compDesc, uint32_t
         __atomic_fetch_add(&opd2404_ubwc_table_stats[4], 1u, __ATOMIC_RELAXED);
     }
     IOLockUnlock(l);
+    if (staleComp) {
+        staleComp->complete();
+        staleComp->release();
+    }
     if (compDesc && status!=pad_dpu::Registration::Added) {
         compDesc->complete();
         compDesc->release();
@@ -344,6 +367,30 @@ extern "C" void opd2404_clear_ubwc_surface(uint64_t physical)
         __atomic_fetch_add(&opd2404_ubwc_table_stats[5], 1u, __ATOMIC_RELAXED);
     }
     IOLockUnlock(l);
+}
+
+extern "C" void opd2404_clear_ubwc_by_anchor(uint64_t anchor_pa)
+{
+    if (!anchor_pa) return;
+    IOLock *l = __atomic_load_n(&padUbwcLock, __ATOMIC_ACQUIRE);
+    if (!l) return;
+    IOMemoryDescriptor *detached = nullptr;
+    IOLockLock(l);
+    const auto cleared = pad_dpu::clearByAnchor(padUbwcSurfaces, anchor_pa, &detached);
+    if (cleared == pad_dpu::AnchorClear::Direct) {
+        if (__atomic_load_n(&opd2404_ubwc_table_stats[0], __ATOMIC_RELAXED))
+            __atomic_fetch_sub(&opd2404_ubwc_table_stats[0], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&opd2404_ubwc_table_stats[5], 1u, __ATOMIC_RELAXED);
+    } else if (cleared == pad_dpu::AnchorClear::Companion) {
+        if (__atomic_load_n(&opd2404_ubwc_table_stats[1], __ATOMIC_RELAXED))
+            __atomic_fetch_sub(&opd2404_ubwc_table_stats[1], 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&opd2404_ubwc_table_stats[5], 1u, __ATOMIC_RELAXED);
+    }
+    IOLockUnlock(l);
+    if (detached) {
+        detached->complete();
+        detached->release();
+    }
 }
 
 extern "C" void opd2404_clear_ubwc_by_companion(IOMemoryDescriptor *compDesc)
@@ -499,7 +546,7 @@ extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
 }
 extern "C" void native_adreno_clear_ubwc_by_anchor(uint64_t anchor_pa)
 {
-    opd2404_clear_ubwc_surface(anchor_pa);
+    opd2404_clear_ubwc_by_anchor(anchor_pa);
 }
 
 IOReturn padMaintainGpuRanges(const NativeAdrenoPhysicalSpan *spans, size_t count, size_t offset,

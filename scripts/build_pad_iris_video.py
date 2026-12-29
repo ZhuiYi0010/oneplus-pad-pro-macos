@@ -29,6 +29,8 @@ IRIS_PATCHES = (
     "opd2404-surface-size.patch",
     "opd2404-step-decode.patch",
     "opd2404-realtime-encode.patch",
+    "opd2404-aerial-fast-handoff.patch",
+    "opd2404-upstream-vt-hardening.patch",
 )
 
 

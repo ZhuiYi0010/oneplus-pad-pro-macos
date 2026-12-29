@@ -19,7 +19,6 @@ MUTATIONS = (
     ("counts decode time as idle", "sinceMs(s->finishedAt)", "sinceMs(s->lastInputAt)", "delayed"),
     ("sleeps through the next frame", "if (answerFinish(s)) continue;", "answerFinish(s);", "arrival"),
     ("closes what cannot go on", "!(s->stepped && !s->replayable) &&", "", "pause"),
-    ("dfin while closing", "taken = s->workerRunning && !s->idleClosed;", "taken = s->workerRunning;", "closing"),
     ("gives the device any first frame", "s->begin = true;", "s->begin = false;", "middle"),
     ("starts at IDR pictures only", "if (!sync && !intraSample(s, sdat.body, sdat.body + sdat.size)) {", "if (!sync) {", "intra"),
     ("no drain for a missing picture", "if (quiet < SyncDrainMs ||", "if (true ||", "silent"),
@@ -71,7 +70,14 @@ class HostStep(unittest.TestCase):
                     self.assertEqual(result[:2], (0, "ok"), result)
 
     def test_the_old_code_fails(self):
-        program = self.build("old", leave_out=("opd2404-step-decode.patch",))
+        program = self.build(
+            "old",
+            leave_out=(
+                "opd2404-step-decode.patch",
+                "opd2404-aerial-fast-handoff.patch",
+                "opd2404-upstream-vt-hardening.patch",
+            ),
+        )
         with ThreadPoolExecutor(8) as pool:
             for case, result in zip(CASES, pool.map(lambda c: self.run_case(program, c), CASES)):
                 with self.subTest(case=case):

@@ -101,8 +101,11 @@ def cmd_inspect(transport: DeviceTransport):
             if info["layout"] == "installed_v2":
                 state = boot_guard.load(transport.read_partition("macos_nvram"))
                 info["guard"] = vars(state)
-        except (OSError, subprocess.SubprocessError):
-            _say("分区读取失败，请检查 root 权限")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            if info.get("has_root") is False:
+                _say("未获取 Android Root 权限，已跳过分区表与启动守卫深度读取")
+            else:
+                _say("分区读取失败，请检查 root 权限")
     ram_text = f"{info['ram_gib']} GiB" if info.get("ram_gib") is not None else "未知"
     storage_gib = info["storage_bytes"] / (1 << 30) if info.get("storage_bytes") else None
     storage_text = f"{storage_gib:.1f} GiB" if storage_gib is not None else "未知"
@@ -126,6 +129,8 @@ def cmd_inspect(transport: DeviceTransport):
     _say(f"引导状态: 槽位 {info.get('current_slot') or '未知'} · Bootloader {unlocked_text}")
     _say(f"分区布局: {layout_text}")
     _say(f"启动守卫: {guard_text}")
+    if baseline.is_coloros17_or_newer(info):
+        _say(f"基线提示: {baseline.COLOROS17_FASTBOOT_NOTICE}")
     return info
 
 
@@ -196,8 +201,17 @@ def _verify_backup_with_slot(t, folder, info, current):
     u_idx = table.userdata_index
     _need(table.disk_guid == current.disk_guid and detect_layout(table) == "stock"
           and current.userdata_index == u_idx
-          and all(table.partitions[i].raw == current.partitions[i].raw for i in range(1, u_idx)),
+          and all((table.partitions[i].index, table.partitions[i].first_lba,
+                   table.partitions[i].last_lba, table.partitions[i].name,
+                   table.partitions[i].guid) ==
+                  (current.partitions[i].index, current.partitions[i].first_lba,
+                   current.partitions[i].last_lba, current.partitions[i].name,
+                   current.partitions[i].guid)
+                  for i in range(1, u_idx)),
           "原厂 GPT 不匹配")
+    # A/B 分区类型 GUID 与活动槽属性标志在 Android 系统更新后会随槽位切换而改变。
+    _need(all(table.partitions[i].raw == current.partitions[i].raw for i in range(1, u_idx)),
+          "备份创建后平板曾执行 Android 系统更新，备份中的引导镜像与当前系统不配套，未执行任何写入")
     # Only userdata's last LBA may change in a legacy installation.
     kind = detect_layout(current)
     _need(current.userdata.raw[:40] == table.userdata.raw[:40]

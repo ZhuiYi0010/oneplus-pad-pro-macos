@@ -375,9 +375,16 @@ static inline PadOskDualTarget opd2404_osk_dual_target(PadOskDualFacts now) {
     return target;
 }
 
-static inline bool opd2404_osk_dual_switches(enum PadOskDualState *last, enum PadOskDualState wanted, bool enabled) {
+/* 根据偏好开关（enabled）与 Assistive Control 进程存活状态（running）综合判断是否需要切换系统软键盘。 */
+static inline bool opd2404_osk_dual_switches_state(enum PadOskDualState *last, enum PadOskDualState wanted,
+                                                   bool enabled, bool running) {
     if (!last) return false;
     const bool changed = (wanted != *last);
     *last = wanted;
-    return wanted == PAD_OSK_DUAL_ON ? !enabled : (wanted == PAD_OSK_DUAL_OFF && enabled && changed);
+    return wanted == PAD_OSK_DUAL_ON ? !(enabled && running)
+                                     : (wanted == PAD_OSK_DUAL_OFF && (enabled || running) && changed);
+}
+
+static inline bool opd2404_osk_dual_switches(enum PadOskDualState *last, enum PadOskDualState wanted, bool enabled) {
+    return opd2404_osk_dual_switches_state(last, wanted, enabled, enabled);
 }

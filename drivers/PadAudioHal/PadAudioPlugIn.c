@@ -4,6 +4,7 @@
 //   - Device 19 ("OnePlus Pad Pro Microphone"): stereo 48 kHz dual-mic (AMIC1+AMIC3) WCD939x input
 //   - Device 6 ("DisplayPort Audio" / EDID monitor name): dynamic stereo 48 kHz DisplayPort external audio output
 //   - Device 9 ("External Headphones"): dynamic stereo 48 kHz USB-C analog headset (WCD939x RX + WCD-USBSS) output
+#include <CoreAudio/AudioHardware.h>
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -49,8 +50,13 @@ enum {
     kDpMute       = 17,
     kHphMute      = 18,
     kMicDevice    = 19,
-    kMaxObject    = 19,
+    kOutDataSource = 20,
+    kMicDataSource = 21,
+    kMaxObject    = 21,
 };
+
+static const UInt32 kPadDataSourceInternalSpeaker = 0x6973706bu; /* 'ispk' */
+static const UInt32 kPadDataSourceInternalMic     = 0x696d6963u; /* 'imic' */
 
 #define kDeviceUID "ShengAudioDevice"
 #define kModelUID "ShengAudioModel"
@@ -504,6 +510,17 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
     if (!a || !size) return kAudioHardwareBadObjectError;
+    const AudioObjectPropertySelector s = a->mSelector;
+    if (s == kAudioSelectorControlPropertyItemName && (o == kOutDataSource || o == kMicDataSource) && (!q || qs == 0)) {
+        *size = sizeof(CFStringRef);
+        return 0;
+    }
+    if (s == kAudioDevicePropertyDataSourceNameForIDCFString &&
+        ((o == kDevice && a->mScope != kAudioObjectPropertyScopeInput) ||
+         (o == kMicDevice && a->mScope != kAudioObjectPropertyScopeOutput))) {
+        *size = sizeof(AudioValueTranslation);
+        return 0;
+    }
     UInt8 scratch[1024];
     UInt32 written = 0;
     OSStatus r = GetPropertyData(d, o, pid, a, qs, q, sizeof scratch, &written, scratch);
@@ -525,12 +542,14 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
             list[n++] = kMute;
             list[n++] = kVolumeL;
             list[n++] = kVolumeR;
+            list[n++] = kOutDataSource;
         }
     } else if (o == kMicDevice) {
         if (scope != kAudioObjectPropertyScopeOutput) {
             list[n++] = kInStream;
             list[n++] = kInVolume;
             list[n++] = kInMute;
+            list[n++] = kMicDataSource;
         }
     } else if (o == kDpDevice) {
         if (scope != kAudioObjectPropertyScopeInput) {
@@ -699,6 +718,39 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             *outDataSize = bytes;
             return 0;
         }
+        case kAudioDevicePropertyDataSource:
+        case kAudioDevicePropertyDataSources:
+            if ((o != kDevice && o != kMicDevice) ||
+                (isMic && a->mScope == kAudioObjectPropertyScopeOutput) ||
+                (!isMic && a->mScope == kAudioObjectPropertyScopeInput)) {
+                return kAudioHardwareUnknownPropertyError;
+            }
+            REPLY(UInt32, isMic ? kPadDataSourceInternalMic : kPadDataSourceInternalSpeaker);
+        case kAudioDevicePropertyDataSourceNameForIDCFString: {
+            if ((o != kDevice && o != kMicDevice) ||
+                (isMic && a->mScope == kAudioObjectPropertyScopeOutput) ||
+                (!isMic && a->mScope == kAudioObjectPropertyScopeInput)) {
+                return kAudioHardwareUnknownPropertyError;
+            }
+            if (inDataSize < sizeof(AudioValueTranslation)) return kAudioHardwareBadPropertySizeError;
+            AudioValueTranslation *tv = (AudioValueTranslation *)outData;
+            if (!tv->mInputData || tv->mInputDataSize < sizeof(UInt32)) {
+                return kAudioHardwareBadPropertySizeError;
+            }
+            if (!tv->mOutputData || tv->mOutputDataSize < sizeof(CFStringRef)) {
+                return kAudioHardwareBadPropertySizeError;
+            }
+            const UInt32 itemId = isMic ? kPadDataSourceInternalMic : kPadDataSourceInternalSpeaker;
+            if (*(const UInt32 *)tv->mInputData != itemId) {
+                return kAudioHardwareIllegalOperationError;
+            }
+            CFStringRef name = isMic ? CFSTR("OnePlus Pad Pro Microphone") : CFSTR("OnePlus Pad Pro Speakers");
+            CFRetain(name);
+            *(CFStringRef *)tv->mOutputData = name;
+            tv->mOutputDataSize = sizeof(CFStringRef);
+            *outDataSize = sizeof(AudioValueTranslation);
+            return 0;
+        }
         case kAudioObjectPropertyOwnedObjects:
         case kAudioDevicePropertyStreams:
         case kAudioObjectPropertyControlList: {
@@ -816,6 +868,34 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             REPLY(AudioObjectPropertyScope, (o == kInMute) ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
         case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
         case kAudioBooleanControlPropertyValue: REPLY(UInt32, muted);
+        default: return kAudioHardwareUnknownPropertyError;
+        }
+    }
+    case kOutDataSource:
+    case kMicDataSource: {
+        const int isMicSrc = (o == kMicDataSource);
+        const UInt32 itemId = isMicSrc ? kPadDataSourceInternalMic : kPadDataSourceInternalSpeaker;
+        switch (s) {
+        case kAudioObjectPropertyBaseClass: REPLY(AudioClassID, kAudioSelectorControlClassID);
+        case kAudioObjectPropertyClass: REPLY(AudioClassID, kAudioDataSourceControlClassID);
+        case kAudioObjectPropertyOwner: REPLY(AudioObjectID, isMicSrc ? kMicDevice : kDevice);
+        case kAudioObjectPropertyOwnedObjects: *outDataSize = 0; return 0;
+        case kAudioControlPropertyScope:
+            REPLY(AudioObjectPropertyScope, isMicSrc ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput);
+        case kAudioControlPropertyElement: REPLY(AudioObjectPropertyElement, kAudioObjectPropertyElementMain);
+        case kAudioSelectorControlPropertyCurrentItem:
+        case kAudioSelectorControlPropertyAvailableItems:
+            REPLY(UInt32, itemId);
+        case kAudioSelectorControlPropertyItemName: {
+            if (!q || qs < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+            if (*(const UInt32 *)q != itemId) return kAudioHardwareIllegalOperationError;
+            if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+            CFStringRef name = isMicSrc ? CFSTR("OnePlus Pad Pro Microphone") : CFSTR("OnePlus Pad Pro Speakers");
+            CFRetain(name);
+            *(CFStringRef *)outData = name;
+            *outDataSize = sizeof(CFStringRef);
+            return 0;
+        }
         default: return kAudioHardwareUnknownPropertyError;
         }
     }

@@ -64,6 +64,7 @@ WIFI_PROFILE_DIR = "private/var/db/opd2404-wifi"
 WIFI_PROFILE = WIFI_PROFILE_DIR + "/profile"
 SYSTEM_PREFS = "Library/Preferences/SystemConfiguration/preferences.plist"
 MIGRATION_UNBLOCK_PLIST = "Library/LaunchDaemons/org.opd2404.migration-unblock.plist"
+POWERLOG_UNLOCK_PLIST = "Library/LaunchDaemons/org.opd2404.powerlog-after-unlock.plist"
 IMMUTABLE_PATHS = frozenset({SETUP, "private/var/db/.AppleSetupDone"})
 SYMLINK = 0o120755
 KCPASSWORD_KEY = bytes.fromhex("7d895223d2bcddeaa3b91f")
@@ -329,6 +330,31 @@ def generate_seed_entries(settings, originals=None, *, now=None):
     if settings["auto_login"]:
         login["autoLoginUser"] = name
         yield "private/etc/kcpassword", encode_kcpassword(settings["password"]), 0o600, 0, 0
+        # 自动登录时 PerfPowerServices 常在 keybag 解锁前启动并停留在 lite 模式，
+        # 等待控制台会话出现后重启一次以确保正常打开 CurrentPowerlog.PLSQL。
+        powerlog_command = (
+            'while :; do\n'
+            '    /usr/bin/who 2>/dev/null | /usr/bin/grep -q " console" && break\n'
+            '    /bin/sleep 2\n'
+            'done\n'
+            'for attempt in 1 2 3; do\n'
+            '    /bin/sleep 3\n'
+            '    pid=$(/usr/bin/pgrep -x PerfPowerServices)\n'
+            '    if [ -n "$pid" ] && /usr/sbin/lsof -p "$pid" 2>/dev/null | '
+            '/usr/bin/grep -q "CurrentPowerlog.PLSQL"; then\n'
+            '        exit 0\n'
+            '    fi\n'
+            '    [ -n "$pid" ] && /bin/kill "$pid"\n'
+            '    /bin/sleep 5\n'
+            'done\n'
+            'exit 0'
+        )
+        powerlog_daemon = {
+            "Label": "org.opd2404.powerlog-after-unlock",
+            "RunAtLoad": True,
+            "ProgramArguments": ["/bin/sh", "-c", powerlog_command],
+        }
+        yield POWERLOG_UNLOCK_PLIST, plistlib.dumps(powerlog_daemon, fmt=plistlib.FMT_XML), 0o644, 0, 0
     else:
         login.pop("autoLoginUser", None)
     if settings["accessibility_keyboard"]:
@@ -558,6 +584,7 @@ def seed_mounted_data(data_mount, os_mount, settings=None, *, apply_ownership=No
     apply_links(data, apply_ownership=ownership)
     if not settings["auto_login"]:
         _checked_path(data, "private/etc/kcpassword").unlink(missing_ok=True)
+        _checked_path(data, POWERLOG_UNLOCK_PLIST).unlink(missing_ok=True)
     for relative, content, mode, uid, gid in generate_seed_entries(settings, originals):
         path = _checked_path(data, relative)
         _make_parents(data, path, home, ownership)

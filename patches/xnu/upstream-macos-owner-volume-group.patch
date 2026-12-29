@@ -56,6 +56,21 @@ index 51f9cdf..ed7412f 100644
  	}
  	if (!error) native_owner_macos_hardware_volume(p, scratch);
  	if (!error) native_owner_macos_vm_volume(p, scratch);
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+index 0c659c7..227a2d1 100644
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -124,6 +124,10 @@ bindfs_getattr(struct vnop_getattr_args * args)
+ 			struct vnode * parent = vnode_parent(args->a_vp);
+ 			if (vnode_isvroot(args->a_vp)) {
+ 				// We can use the lower answers for most questions about the root vnode but need to fix up a few things
++				if (VATTR_IS_ACTIVE(args->a_vap, va_name)) {
++					/* Report f_mntonname's case (e.g. Preboot, not preboot). */
++					VATTR_CLEAR_SUPPORTED(args->a_vap, va_name);
++				}
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_fileid)) {
+ 					VATTR_RETURN(args->a_vap, va_fileid, BIND_ROOT_INO);
+ 				}
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 index bf861ec..77f1503 100644
 --- a/bsd/vfs/vfs_attrlist.c

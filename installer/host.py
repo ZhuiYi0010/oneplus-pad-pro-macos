@@ -423,12 +423,22 @@ class HostTransport:
         if os.name == "nt" and real_adb and "input" not in kwargs and "stdin" not in kwargs:
             if "stdout" in kwargs:
                 return self._adb("exec-out", f"({command}) 2>/dev/null", stdin=subprocess.DEVNULL, **kwargs)
-            marker = b"__PAD_BIN_OK__"
-            wrapped = f"({command}) 2>/dev/null && printf '__PAD_BIN_OK__'"
-            raw = self._adb("exec-out", wrapped, stdin=subprocess.DEVNULL, **kwargs)
-            if not raw.endswith(marker):
-                raise subprocess.CalledProcessError(1, ["adb", "-s", self.serial, "exec-out", command], output=raw)
-            return raw[:-len(marker)]
+            check = kwargs.pop("check", True)
+            wrapped = f"({command}) 2>/dev/null; printf '__PAD_BIN_RC_%d__' $?"
+            res = self._run("adb", "exec-out", wrapped, stdin=subprocess.DEVNULL, check=check, **kwargs)
+            raw = res.stdout or b""
+            if res.returncode != 0:
+                return raw
+            match = re.search(rb"__PAD_BIN_RC_(\d+)__\Z", raw[-64:])
+            if not match:
+                if check:
+                    raise subprocess.CalledProcessError(1, ["adb", "-s", self.serial, "exec-out", command], output=raw)
+                return raw
+            payload = raw[:len(raw) - len(match.group(0))]
+            rc = int(match.group(1))
+            if rc != 0 and check:
+                raise subprocess.CalledProcessError(rc, ["adb", "-s", self.serial, "exec-out", command], output=payload)
+            return payload
         return self._adb("shell", "-T", command, **kwargs)
 
     def _text(self, command, **kwargs):
@@ -501,19 +511,43 @@ class HostTransport:
         gib = ram_class(ram) if ram > 0 else (nominal if nominal in (8, 12, 16, 24) else 0)
         battery = _integer(self._text("cat /sys/class/power_supply/battery/capacity", root=False, check=False))
         status = self._text("cat /sys/class/power_supply/battery/status", root=False, check=False)
+        if battery is None or not status:
+            dump = self._text("dumpsys battery", root=False, check=False)
+            if battery is None:
+                lvl = re.search(r"\blevel:\s*(\d+)", dump)
+                battery = int(lvl[1]) if lvl else None
+            if not status:
+                st = re.search(r"\bstatus:\s*(\d+)", dump)
+                if st:
+                    status = {"2": "Charging", "5": "Full"}.get(st[1], status)
         sector = _integer(self._text("cat /sys/class/block/sda/queue/logical_block_size", root=False, check=False))
         blocks = _integer(self._text("cat /sys/class/block/sda/size", root=False, check=False))
         if not sector or not blocks:
-            sector = int(self._text(f"blockdev --getss {DISK}"))
-            blocks = int(self._text(f"blockdev --getsz {DISK}"))
-        self.total = blocks * 512 // sector
+            if self.su is not None:
+                sector = int(self._text(f"blockdev --getss {DISK}"))
+                blocks = int(self._text(f"blockdev --getsz {DISK}"))
+            else:
+                parts_text = self._text("cat /proc/partitions", root=False, check=False)
+                for line in parts_text.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3] == "sda" and parts[2].isdecimal():
+                        blocks = int(parts[2]) * 2
+                        sector = SECTOR
+                        break
+                if not sector or not blocks:
+                    sector = SECTOR
+                    blocks = 0
+        self.total = (blocks * 512 // sector) if blocks and sector else 0
         self.active_slot = slot
         return dict(mode=self.mode, serial=self.serial, **hardware, ram_gib=gib, ram_bytes=ram,
-                    storage_bytes=blocks*512, total_sectors=self.total, sector_size=sector,
+                    storage_bytes=(blocks * 512 if blocks > 0 else None),
+                    total_sectors=self.total, sector_size=sector,
                     ota_snapshot_pending=pending,
                     ota_snapshot_unknown=ota_unknown, ota_unknown_reason=ota_reason,
                     current_slot=slot, unlocked=flash_unlocked(props.items()),
                     battery_percent=battery, charging=status in ("Charging", "Full"),
+                    has_root=(self.su is not None),
+                    display_id=(props.get("ro.build.display.id") or "").strip() or None,
                     **android_version_fields(props),
                     security_patch=props.get("ro.build.version.security_patch"),
                     rollback_index=_integer(props.get("ro.boot.rollback_index", "")))
