@@ -938,8 +938,8 @@ class BootstrapTests(TemporaryCase):
 
         # 5. 设备名包含目标序列号时的 /dev/cu.usbmodem* 兜底匹配
         self.assertEqual(
-            run_darwin({}, "5E07380E", dev_names=("cu.usbmodem5e07380e1", "cu.usbmodemother2")),
-            [str(Path("/dev/cu.usbmodem5e07380e1"))],
+            run_darwin({}, "PAD98765", dev_names=("cu.usbmodempad987651", "cu.usbmodemother2")),
+            [str(Path("/dev/cu.usbmodempad987651"))],
         )
 
     def test_interactive_partition_allocation_and_explicit_auto_summary(self):
