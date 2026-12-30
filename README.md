@@ -7,11 +7,15 @@
 
 不是虚拟机、远程桌面或模拟器：macOS 的 XNU 内核直接运行在平板硬件之上。
 
-![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/) [![QQ 交流群](https://img.shields.io/badge/QQ%20群-904586236-12B7F5?logo=tencentqq&logoColor=white)](#交流与反馈)
 
 **简体中文** | [English](README.en.md)
 
-[亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [安装](#安装) · [常见问题](docs/FAQ.md) · [更新记录](CHANGELOG.md) · [工作原理](#工作原理) · [致谢](#致谢) · [许可](#许可)
+[亮点](#亮点) · [支持状态](#支持状态) · [实机性能参考](#实机性能参考) · [安装](#安装) · [常见问题](docs/FAQ.md) · [更新记录](CHANGELOG.md) · [工作原理](#工作原理) · [交流与反馈](#交流与反馈) · [致谢](#致谢) · [许可](#许可)
+
+<br />
+
+<img src="docs/images/macos-desktop-preview.jpg" alt="一加平板 Pro 原生运行 macOS 27.3 实机桌面" width="820" />
 
 </div>
 
@@ -213,11 +217,21 @@ python3 tools/build_installer_rootfs.py --check-lock
 
 参与贡献请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)；安全边界与漏洞报告请见 [SECURITY.md](SECURITY.md)。
 
+## 交流与反馈
+
+欢迎通过 [GitHub Issues](https://github.com/xin1104/oneplus-pad-pro-macos/issues) 提交缺陷报告与日志，也可以加入 QQ 交流群反馈使用体验、交流适配进展：
+
+- **QQ 交流群**：`904586236`
+
+<p>
+  <img src="docs/images/qq-group-qr.jpg" alt="一加平板 Pro macOS QQ 交流群（904586236）" width="240" />
+</p>
+
 ## 致谢
 
 本项目站在开源社区多位开发者的成果之上，特此致谢：
 
-- [**breezeczz/UniXNU-caihong**](https://github.com/breezeczz/UniXNU-caihong)：提供一加平板 Pro（`OPD2404`）原生 16 KiB 页 macOS 27.3、Adreno 750 `NativeMetal`、DPU 10.0、USB-C 外接显示与全套核心硬件驱动底座；
+- [**breezeczz/UniXNU-caihong**](https://github.com/breezeczz/UniXNU-caihong)：提供早期开源阶段的一加平板 Pro（`OPD2404`）原生 16 KiB 页 macOS 27.3、Adreno 750 `NativeMetal`、DPU 10.0、USB-C 外接显示与全套核心硬件驱动底座；
 - [**UniXNU**](https://github.com/UniXNU/UniXNU) 与 [**NativeMetal**](https://github.com/UniXNU/NativeMetal)：提供跨设备通用框架、XNU 补丁、DarwinBoot 与零 Vulkan Metal 编译器栈；
 - [**yzddmr6/onepluspad-2pro-macos**](https://github.com/yzddmr6/onepluspad-2pro-macos)：提供成熟的工程文档范式、一加平板外设参考及多系统一键安装器设计参照；
 - [**limingerf/UniXNU-tb710fu**](https://github.com/limingerf/UniXNU-tb710fu)、[**Axiang-dev/UniXNU-caihong**](https://github.com/Axiang-dev/UniXNU-caihong) 与 [**Project-Silicium/Mu-Silicium**](https://github.com/Project-Silicium/Mu-Silicium)。

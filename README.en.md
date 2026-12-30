@@ -7,11 +7,15 @@ Bare-metal native macOS 27.3 on **OnePlus Pad Pro (`OPD2404`)** and **OnePlus Pa
 
 Not a virtual machine, remote desktop, or emulator: the macOS XNU kernel runs directly on the tablet hardware.
 
-![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![release](https://img.shields.io/github/v/release/xin1104/oneplus-pad-pro-macos?include_prereleases&label=release&color=orange) ![macOS](https://img.shields.io/badge/macOS-27.3%20(26C62)-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/) [![QQ Group](https://img.shields.io/badge/QQ%20Group-904586236-12B7F5?logo=tencentqq&logoColor=white)](#community--feedback)
 
 [简体中文](README.md) | **English**
 
-[Highlights](#highlights) · [Hardware Support](#hardware-support) · [Measured Benchmarks](#measured-benchmarks) · [Installation](#installation) · [FAQ](docs/FAQ.en.md) · [Changelog](CHANGELOG.md) · [How It Works](#how-it-works) · [Credits](#credits) · [License](#license)
+[Highlights](#highlights) · [Hardware Support](#hardware-support) · [Measured Benchmarks](#measured-benchmarks) · [Installation](#installation) · [FAQ](docs/FAQ.en.md) · [Changelog](CHANGELOG.md) · [How It Works](#how-it-works) · [Community & Feedback](#community--feedback) · [Credits](#credits) · [License](#license)
+
+<br />
+
+<img src="docs/images/macos-desktop-preview.jpg" alt="Native macOS 27.3 desktop running on OnePlus Pad Pro" width="820" />
 
 </div>
 
@@ -226,11 +230,21 @@ OnePlus Pad Pro / Pad 2 (OPD2404 / OPD2403 · Snapdragon 8 Gen 3)
 
 Please read [CONTRIBUTING.md](CONTRIBUTING.md) before contributing and [SECURITY.md](SECURITY.md) for security boundaries and vulnerability reporting.
 
+## Community & Feedback
+
+Feel free to report bugs or share logs via [GitHub Issues](https://github.com/xin1104/oneplus-pad-pro-macos/issues), or join the QQ group for feedback and community discussion:
+
+- **QQ Group**: `904586236`
+
+<p>
+  <img src="docs/images/qq-group-qr.jpg" alt="OnePlus Pad Pro macOS QQ Group (904586236)" width="240" />
+</p>
+
 ## Credits
 
 This project builds directly upon the work of open-source contributors:
 
-- [**breezeczz/UniXNU-caihong**](https://github.com/breezeczz/UniXNU-caihong): Native 16 KiB macOS 27.3, Adreno 750 `NativeMetal`, DPU 10.0, USB-C DisplayPort, and core hardware drivers for `OPD2404`;
+- [**breezeczz/UniXNU-caihong**](https://github.com/breezeczz/UniXNU-caihong): Early open-source foundation for native 16 KiB macOS 27.3, Adreno 750 `NativeMetal`, DPU 10.0, USB-C DisplayPort, and core hardware drivers on `OPD2404`;
 - [**UniXNU**](https://github.com/UniXNU/UniXNU) & [**NativeMetal**](https://github.com/UniXNU/NativeMetal): Cross-device framework, XNU patches, DarwinBoot, and zero-Vulkan Metal compiler stack;
 - [**yzddmr6/onepluspad-2pro-macos**](https://github.com/yzddmr6/onepluspad-2pro-macos): Engineering documentation conventions, OnePlus tablet peripheral references, and dual-boot installer design inspiration;
 - [**limingerf/UniXNU-tb710fu**](https://github.com/limingerf/UniXNU-tb710fu), [**Axiang-dev/UniXNU-caihong**](https://github.com/Axiang-dev/UniXNU-caihong), and [**Project-Silicium/Mu-Silicium**](https://github.com/Project-Silicium/Mu-Silicium).
