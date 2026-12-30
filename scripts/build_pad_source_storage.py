@@ -395,7 +395,7 @@ if direct_ufs:
             "  gSlotOpcode[slot.index] = slot.ucd[slot.ucd[0] == 1 ? 16 : 12];\n"
             "  gSlotFua[slot.index] = (slot.ucd[0] == 1 && slot.ucd[16] == 0x2aU && (slot.ucd[17] & 0x08U) != 0U) ? 1U : 0U;\n",
         "  *scsiStatus = (uint32_t (rsp[6]) << 8) | rsp[7];\n":
-            "  if (!padMcqActive ()) padUfsObserveResponse (gSlotOpcode[slot.index], rsp, gSlotFua[slot.index] != 0U);\n"
+            "  if (!padMcqActive ()) padUfsObserveResponse (gSlotOpcode[slot.index], rsp, gSlotFua[slot.index] != 0U, slot.index);\n"
             "  *scsiStatus = (uint32_t (rsp[6]) << 8) | rsp[7];\n",
         "uint32_t interrupt () { return read32 (gHost.hc, 0x20); }":
             "uint32_t interrupt () { PadUfsRegsGate gate (slot.index); return gate.open ? read32 (gHost.hc, 0x20) : 0U; }",

@@ -17,7 +17,7 @@ BUILD_DISPLAY_PATH = REPO_ROOT / "scripts" / "build_pad_display.py"
 UBWC_HEADER_PATH = REPO_ROOT / "package" / "PadDpuUbwc.h"
 CACHE_RANGES_PATH = REPO_ROOT / "package" / "PadA750CacheRanges.inc"
 
-EXCLUDED_DAEMONS = (
+EXCLUDED_VOLGROUP_DAEMONS = (
     "diskutil",
     "storagekitd",
     "diskmanagementd",
@@ -25,6 +25,27 @@ EXCLUDED_DAEMONS = (
     "apfsd",
     "APFSUserAgent",
     "Disk Utility",
+    "fsck_apfs",
+    "mount_apfs",
+    "newfs_apfs",
+)
+
+EXCLUDED_SIBLING_DAEMONS = (
+    "DiskManagementSubscriber",
+    "DiskArbitrationAgent",
+    "system_profiler",
+    "System Information",
+    "ioreg",
+)
+
+DATA_ONLY_SIBLING_DAEMONS = (
+    "Storage",
+    "StorageManagementService",
+    "StorageSettingsIntentsExtension",
+    "StorageDESSD",
+    "StorageDESDXC",
+    "diskspaced",
+    "storaged",
 )
 
 WSL_REF_TREE = (
@@ -93,9 +114,11 @@ class TestIssue25StorageKitAndWebRender(unittest.TestCase):
         self.assertTrue(uc_section, "补丁必须修改 iokit/Kernel/IOUserClient.cpp")
         for fn in (
             "IOCopyPropertyCompatible",
+            "is_io_registry_entry_create_iterator",
             "is_io_registry_entry_get_property_recursively",
             "is_io_registry_entry_get_properties_bin_buf",
             "is_io_registry_entry_get_child_iterator",
+            "opd2404_wrap_synthetic_sibling_iterator",
         ):
             self.assertIn(fn, uc_section)
         self.assertIn("kIORegistryIterateParents", uc_section)
@@ -103,8 +126,29 @@ class TestIssue25StorageKitAndWebRender(unittest.TestCase):
         self.assertIn("IOUserIterator::withIterator", uc_section)
         self.assertIn("proc_selfname", uc_section)
         self.assertIn("opd2404_caller_excluded_from_synthetic_volgroup", uc_section)
-        for daemon in EXCLUDED_DAEMONS:
+        self.assertIn("opd2404_caller_excluded_from_synthetic_sibling", uc_section)
+        self.assertIn("opd2404_caller_prefers_data_container_only_sibling", uc_section)
+        self.assertIn("opd2404_volgroup_prop_needs_override", uc_section)
+        self.assertIn("data_media", uc_section)
+        self.assertIn("opd2404_is_data_media_entry", uc_section)
+        self.assertIn('"AppleAPFSMedia"', uc_section)
+        self.assertIn('"Base"', uc_section)
+        self.assertIn('"BSD Unit"', uc_section)
+        self.assertIn('"00000000-0000-0000-0000-000000000000"', uc_section)
+        # 确保 IOCopyPropertyCompatible 不再在 copyProperty 后无条件提前 return 而跳过全零属性覆写
+        self.assertIn("-\tif (obj) {\n-\t\treturn obj;\n+\tif (!obj) {", uc_section)
+        for daemon in (*EXCLUDED_VOLGROUP_DAEMONS, *EXCLUDED_SIBLING_DAEMONS, *DATA_ONLY_SIBLING_DAEMONS):
             self.assertIn(f'"{daemon}"', uc_section)
+        # StorageManagementService 须位于 kDataOnlySibling 中（仅在 Data 容器可见 System 卷，消除 SYS: 0 且不重复）
+        kdata_block = uc_section.split("kDataOnlySibling[] = {", 1)[1].split("};", 1)[0]
+        kexcl_block = uc_section.split("kExcluded[] = {", 1)[1].split("};", 1)[0]
+        kexcl_sib_block = uc_section.split("kExcludedSibling[] = {", 1)[1].split("};", 1)[0]
+        self.assertIn('"StorageManagementService"', kdata_block)
+        self.assertNotIn('"StorageManagementService"', kexcl_block)
+        self.assertNotIn('"StorageManagementService"', kexcl_sib_block)
+        # 不再向 14.4 GB 只读底座容器 base_container 注入 data_vol
+        self.assertNotIn("base_container", uc_section)
+        self.assertIn("!data_only && entry == gOpd2404VolGroup.sys_container", uc_section)
 
     def test_storagekit_patch_applies_zero_fuzz_on_reference_tree(self) -> None:
         if not shutil.which("wsl"):

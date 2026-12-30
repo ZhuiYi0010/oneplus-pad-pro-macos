@@ -69,7 +69,7 @@ struct Hardware {
   std::map<uint32_t, std::vector<uint8_t>> flash, cache;   // by LBA
   uint32_t head[4] = {}, cqTail[4] = {};
   bool coreReset = false, linked = true, inited = true, hung = false, broken = false, quietEnd = false;
-  bool attention = false, linkResets = false;     // the storage chip has a reset to report; it resets itself with every new link
+  bool attention = false, linkResets = false, wbEn = true;     // wbEn: volatile fWriteBoosterEn (flag 0x0e), cleared only by a real chip reset
   std::atomic<bool> masked { true }, stop { false }, forgets { false };   // forgets: the chip has lost writes on its own
   unsigned pins = 0, cores = 0;
   std::mt19937 rng { 1 };
@@ -94,7 +94,7 @@ struct Hardware {
     for (unsigned q = 0; q < 4; ++q) if (a == SQD + q * 0x100 + 0xc0) { r[a] &= ~v; return; }
     if (a == HC + 0x90) {
       const uint32_t id = r[HC + 0x94] >> 16;
-      if (v == 1 || v == 3) r[HC + 0x9c] = attr[id]; else if (v == 2 || v == 4) attr[id] = r[HC + 0x9c]; else linked = !broken;
+      if (v == 1 || v == 3) r[HC + 0x9c] = attr[id]; else if (v == 2 || v == 4) attr[id] = r[HC + 0x9c]; else { linked = !broken; if (v == 0x16 && !broken) attention = true; }
       if (v == 2 && id == 0x1571) r[HC + 0x20] |= 1u << 4;
       r[HC + 0x98] = v == 0x16 && broken;
       r[HC + 0x20] |= 1u << 10;
@@ -116,7 +116,7 @@ struct Hardware {
     if (a == 0x0f1df000 && !(v & 1) && (r[a] & 1)) { ++pins; chipReset (); inited = false; }
     r[a] = v;
   }
-  void chipReset () { cache.clear (); attention = true; }     // what was not flushed is gone, and the next command is told so
+  void chipReset () { cache.clear (); attention = true; wbEn = false; }     // what was not flushed is gone, and the next command is told so
   uint8_t *at (const uint32_t *w) { return reinterpret_cast<uint8_t *> (uint64_t (w[0]) | uint64_t (w[1]) << 32); }
   void execute (unsigned q) {
     const uint32_t *w = reinterpret_cast<uint32_t *> (uint64_t (r[CFG + q * 0x40 + 4]) | uint64_t (r[CFG + q * 0x40 + 8]) << 32) + head[q] * 8;
@@ -124,7 +124,12 @@ struct Hardware {
     memset (rsp, 0, 64);
     rsp[2] = u[2]; rsp[3] = u[3];
     if (u[0] == 0x00) rsp[0] = 0x20;
-    else if (u[0] == 0x16) { rsp[0] = 0x36; memcpy (rsp + 12, u + 12, 4); if (u[12] == 6 && u[13] == 1) inited = true; }
+    else if (u[0] == 0x16) {
+      rsp[0] = 0x36; memcpy (rsp + 12, u + 12, 4);
+      if (u[12] == 6 && u[13] == 1) inited = true;
+      else if (u[12] == 5 && u[13] == 0x0e) rsp[23] = wbEn ? 1 : 0;
+      else if (u[12] == 6 && u[13] == 0x0e) wbEn = true;
+    }
     else {
       CHECK (u[0] == 1 && inited);
       rsp[0] = 0x21;
@@ -348,6 +353,7 @@ int main (int argc, char **argv)
   padUfsRecoverInit ();
   for (unsigned i = 0; i < 1000 && !padUfsRecoverReady (); ++i) IOSleep (1);
   CHECK (padUfsRecoverReady ());
+  __atomic_store_n (&gPadChipVolatileMarker, true, __ATOMIC_RELEASE);
   {
     const uint8_t okRsp[64] = { 0x21 };
     const uint64_t markBefore = gPadUnsaved.mark ();

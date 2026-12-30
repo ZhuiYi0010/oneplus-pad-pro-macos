@@ -467,6 +467,13 @@ def _bootstrap_options(sub):
     mode = sub.add_mutually_exclusive_group()
     mode.add_argument("--keep-android-data", action="store_true", help="保留 Android 数据（安装默认）")
     mode.add_argument("--erase-userdata", action="store_true", help="清空 Android 数据")
+    sub.add_argument("--allow-mismatched-baseline", action="store_true",
+                     help="仅用于 restore：在已确认底包兼容时放行基线不匹配恢复")
+    init_boot_mode = sub.add_mutually_exclusive_group()
+    init_boot_mode.add_argument("--allow-modified-init-boot", action="store_true",
+                                help="在 boot 与 vendor_boot 完全匹配时放行被 Magisk/Root 改写的 init_boot")
+    init_boot_mode.add_argument("--strict-init-boot", action="store_true",
+                                help="恢复单系统时严格校验 init_boot 哈希一致（拒绝已被 Root 改写的 init_boot）")
     sub.add_argument("--dry-run", action="store_true", help="只读预览")
     sub.add_argument("--yes", action="store_true", help="预览后直接执行")
 
@@ -740,6 +747,11 @@ def plan_bootstrap(args, info):
         raise ValueError("恢复原厂布局需要清空数据")
     if args.action in ("upgrade", "reinstall") and args.erase_userdata:
         raise ValueError("升级或仅重装 macOS 不允许清空 Android 数据")
+    if getattr(args, "allow_mismatched_baseline", False) and args.action != "restore":
+        raise ValueError("--allow-mismatched-baseline 仅支持 restore 恢复单系统操作")
+    if ((getattr(args, "strict_init_boot", False) or getattr(args, "allow_modified_init_boot", False))
+            and args.action != "restore"):
+        raise ValueError("--strict-init-boot / --allow-modified-init-boot 仅支持 restore 恢复单系统操作")
     erase = args.action == "restore" or args.erase_userdata
     if args.android_gib is not None and (args.action != "install" or
                                          args.android_gib < layout.CFG["min_android_gib"]):
@@ -2284,6 +2296,13 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
                   keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
                   android_gib=plan["android_gib"], data_gib=plan["data_gib"],
                   host_utc=int(time.time()))
+    if args.action == "restore":
+        if getattr(args, "allow_mismatched_baseline", False):
+            params["allow_mismatched_baseline"] = True
+        if getattr(args, "strict_init_boot", False):
+            params["allow_modified_init_boot"] = False
+        elif getattr(args, "allow_modified_init_boot", False):
+            params["allow_modified_init_boot"] = True
     if args.action in ("install", "reinstall"):
         params.update(account_user=args.account_user, account_password=args.account_password,
                       auto_login=not args.no_auto_login)
@@ -2917,6 +2936,8 @@ def parser():
     update.add_argument("--boot-image", type=Path, help="更新为指定的挂接镜像")
     restore.add_argument("--backup", required=True, type=Path, help="含 manifest.json 的原厂备份目录")
     restore.add_argument("--erase-userdata", action="store_true", help="清除 Android 数据")
+    restore.add_argument("--allow-modified-init-boot", action="store_true",
+                         help="当原厂 boot 与 vendor_boot 完全匹配时，放行已被 Magisk/Root 改写的 init_boot 恢复")
     restore.add_argument("--allow-mismatched-baseline", action="store_true",
                          help="仅用于明确核实兼容性的手动恢复，允许引导三件套和版本不匹配，仍严格检查 GPT")
     return root

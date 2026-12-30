@@ -481,6 +481,76 @@ class ReleaseTests(TempCase):
         with self.assertRaisesRegex(prebuilt.ComplianceError, "bt_mac"):
             release._audit_adt(boot_dir)
 
+    def test_release_version_parity_gate(self):
+        import hashlib
+        import io
+        import zipfile
+        from scripts import pad_adt_identity
+
+        # 1. build_release 自动向模板 ADT 写入 opd2404-project-version 并重算 identity-offsets.json
+        manifest = release.build_release(**self.args)
+        self.assertEqual(manifest["version"], "1.2.3")
+        with prebuilt._audited(self.output / manifest["archives"]["boot"]["filename"], "boot") as (tar, members):
+            adt_member = next(m for m in members if m.isfile() and m.name == "kernel.macho.adt")
+            adt_bytes = tar.extractfile(adt_member).read()
+            self.assertEqual(pad_adt_identity.read_board_project_version(adt_bytes), "1.2.3")
+            offsets_member = next(m for m in members if m.isfile() and m.name == "identity-offsets.json")
+            offsets_json = json.loads(tar.extractfile(offsets_member).read())
+            self.assertEqual(offsets_json, pad_adt_identity.recompute_identity_offsets(bytearray(adt_bytes)))
+
+        # 2. 篡改 boot 归档中 kernel.macho.adt 版本为旧版本时 verify_release 必须拦截
+        tampered = self.root / "tampered-boot-ver"
+        shutil.copytree(self.output, tampered)
+        boot_stage = self.root / "tampered-boot-stage"
+        prebuilt.extract_archive(tampered / manifest["archives"]["boot"]["filename"], boot_stage, kind="boot")
+        adt_buf = bytearray((boot_stage / "kernel.macho.adt").read_bytes())
+        pad_adt_identity.add_board_project_version(adt_buf, version="1.2.2")
+        (boot_stage / "kernel.macho.adt").write_bytes(bytes(adt_buf))
+        (boot_stage / "identity-offsets.json").write_text(
+            json.dumps(pad_adt_identity.recompute_identity_offsets(adt_buf), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        boot_arc = tampered / manifest["archives"]["boot"]["filename"]
+        prebuilt.pack_archive(boot_stage, boot_arc, kind="boot")
+        new_sha = hashlib.sha256(boot_arc.read_bytes()).hexdigest()
+        m_json = json.loads((tampered / prebuilt.MANIFEST_NAME).read_bytes())
+        m_json["archives"]["boot"]["sha256"] = new_sha
+        m_json["archives"]["boot"]["size"] = boot_arc.stat().st_size
+        (tampered / prebuilt.MANIFEST_NAME).write_text(json.dumps(m_json, indent=2) + "\n", encoding="utf-8")
+        sums_lines = []
+        for entry_name in sorted(p.name for p in tampered.iterdir() if p.name != prebuilt.SUMS_NAME):
+            sums_lines.append(f"{hashlib.sha256((tampered / entry_name).read_bytes()).hexdigest()}  {entry_name}")
+        (tampered / prebuilt.SUMS_NAME).write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "ADT 版本"):
+            release.verify_release(tampered)
+
+        # 3. 传入含旧版本 project_version 的 pad-companion 时 build_release 必须拦截
+        stale_comp = self.root / "stale-companion"
+        shutil.copytree(self.root / "pad-companion", stale_comp)
+        comp_report = json.loads((stale_comp / "report.json").read_text(encoding="utf-8"))
+        comp_report["project_version"] = "1.2.2"
+        (stale_comp / "report.json").write_text(json.dumps(comp_report), encoding="utf-8")
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "pad-companion 版本"):
+            release.build_release(**dict(self.args, output=self.root / "bad-comp-ver", companion=stale_comp))
+
+        # 4. 传入含旧版本 VERSION 的 pad-update zipapp 时 build_release 必须拦截
+        stale_upd_comp = self.root / "stale-upd-companion"
+        shutil.copytree(self.root / "pad-companion", stale_upd_comp)
+        upd_file = stale_upd_comp / "bin/pad-update"
+        upd_buf = io.BytesIO()
+        upd_buf.write(b"#!/usr/bin/env python3\n")
+        with zipfile.ZipFile(upd_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("__main__.py", b"print('ok')\n")
+            zf.writestr("VERSION", b"1.2.2\n")
+        upd_bytes = upd_buf.getvalue()
+        upd_file.write_bytes(upd_bytes)
+        comp_report2 = json.loads((stale_upd_comp / "report.json").read_text(encoding="utf-8"))
+        comp_report2["project_version"] = "1.2.3"
+        comp_report2["files"]["bin/pad-update"] = hashlib.sha256(upd_bytes).hexdigest()
+        (stale_upd_comp / "report.json").write_text(json.dumps(comp_report2), encoding="utf-8")
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "pad-update 内置版本"):
+            release.build_release(**dict(self.args, output=self.root / "bad-upd-ver", companion=stale_upd_comp))
+
 
 if __name__ == "__main__":
     unittest.main()

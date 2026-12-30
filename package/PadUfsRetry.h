@@ -26,18 +26,41 @@ inline uint32_t senseKey(const uint8_t *rsp)
 }
 
 // True when LUN 0 says that writes it had already reported as done may be gone from its cache: it was reset (UNIT ATTENTION, additional
-// sense code 29h, SPC-4), an earlier command failed (deferred error), or a CHECK CONDITION without sense data. Said once, to whichever
-// command comes first. The stock kernel sends that command again and the next flush succeeds; here the loss is not hidden.
-inline bool cacheGone(const uint8_t *rsp)
+// sense code 29h/00h..04h, SPC-4), an earlier command failed with a medium/hardware deferred error, or a non-optional command returned
+// CHECK CONDITION without sense data. Link-level events (29h/05h..07h), recovered/illegal deferred errors, and optional UNMAP rejections
+// without explicit reset/media sense must not lock the whole disk read-only.
+inline bool cacheGone(const uint8_t *rsp, uint8_t opcode = 0)
 {
     if (rsp[0] != 0x21 || rsp[2] || rsp[7] != CheckCondition) return false;
+    const bool optionalCmd = (opcode == 0x42U);
     const uint32_t segment = uint32_t(rsp[10]) << 8 | rsp[11], length = uint32_t(rsp[32]) << 8 | rsp[33];
-    if (segment < 2 || length > segment - 2 || length < 2) return true;
+    if (segment < 2 || length > segment - 2 || length < 2) return !optionalCmd;
     const uint8_t *sense = rsp + 34;
     const uint8_t format = sense[0] & 0x7f;
-    if (format == 0x70) return length < 3 || ((sense[2] & 15) == UnitAttention && (length < 13 || sense[12] == 0x29));
-    if (format == 0x72) return (sense[1] & 15) == UnitAttention && (length < 3 || sense[2] == 0x29);
-    return true;
+    if (format == 0x70) {
+        if (length < 3) return !optionalCmd;
+        if ((sense[2] & 15) != UnitAttention) return false;
+        if (length < 13) return true;
+        if (sense[12] != 0x29) return false;
+        // SPC-4: 29h/05h..06h (transceiver mode changed) 与 29h/07h (I_T nexus loss) 仅为传输层事件，非设备复位。
+        return length < 14 || sense[13] < 0x05;
+    }
+    if (format == 0x72) {
+        if ((sense[1] & 15) != UnitAttention) return false;
+        if (length < 3) return true;
+        if (sense[2] != 0x29) return false;
+        return length < 4 || sense[3] < 0x05;
+    }
+    if (format == 0x71) {
+        if (length < 3) return !optionalCmd;
+        const uint8_t key = sense[2] & 15;
+        return key == 3 || key == 4;
+    }
+    if (format == 0x73) {
+        const uint8_t key = sense[1] & 15;
+        return key == 3 || key == 4;
+    }
+    return !optionalCmd;
 }
 
 // A status with the sense key above its 16 bits (response and SCSI status), for `again`.

@@ -405,19 +405,31 @@ _WIN_USB_DEVICE_RE = re.compile(r"VID_(?:1D6B&PID_0104|18D1&PID_D001)(?:&MI_\w+)
 def discover_posix_ports(serial=None):
     if sys.platform == "darwin":
         tree = plistlib.loads(subprocess.check_output(["ioreg", "-a", "-p", "IOService"]))
+        roots = [tree] if isinstance(tree, dict) else (tree if isinstance(tree, list) else [])
         def walk(node, identity=None, vid=None, pid=None):
-            identity = node.get("USB Serial Number", identity)
+            if not isinstance(node, dict):
+                return
+            identity = node.get("USB Serial Number") or node.get("kUSBSerialNumberString") or identity
             vid = node.get("idVendor", vid)
             pid = node.get("idProduct", pid)
             name = node.get("IOCalloutDevice", "")
-            if name.startswith("/dev/cu.usbmodem"):
+            if isinstance(name, str) and name.startswith("/dev/cu.usbmodem"):
                 yield name, identity, vid, pid
-            for child in node.get("IORegistryEntryChildren", []):
+            for child in (node.get("IORegistryEntryChildren") or []):
                 yield from walk(child, identity, vid, pid)
-        entries = [row for root in tree for row in walk(root)]
+        entries = [row for root in roots for row in walk(root)]
         exact = sorted({name for name, ident, _, _ in entries if not serial or ident == serial})
-        if exact or not serial:
+        if not serial:
+            dev_glob = sorted(str(p) for p in Path("/dev").glob("cu.usbmodem*"))
+            return sorted(set(exact) | set(dev_glob))
+        if exact:
             return exact
+        dev_serial_hits = sorted(
+            str(p) for p in Path("/dev").glob("cu.usbmodem*")
+            if serial.lower() in p.name.lower()
+        )
+        if dev_serial_hits:
+            return dev_serial_hits
         fallback = sorted({
             name for name, ident, vid, pid in entries
             if (ident == "caihong-installer"

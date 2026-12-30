@@ -130,7 +130,7 @@ static unsigned padMcqDrainCq (PadMcqHwQueue &hwq, bool fromIrq)
       if (!ocs) {
         const uint8_t *rsp = gSlotGeom[s].ucd + kRspOffset;
         cacheInvalidate (rsp, 64);
-        padUfsObserveResponse (gSlotOpcode[s], rsp, gSlotFua[s] != 0U);
+        padUfsObserveResponse (gSlotOpcode[s], rsp, gSlotFua[s] != 0U, s);
       }
       __atomic_store_n (&gPadMcq.slotOcs[s], ocs, __ATOMIC_RELEASE);
       __atomic_and_fetch (&gPadMcq.activeMask, ~(1U << s), __ATOMIC_RELEASE);

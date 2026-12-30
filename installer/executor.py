@@ -286,7 +286,13 @@ def verify_install_boot(info, stock):
     _check_versions(info, parse_boot_header(stock), require=True)
 
 
-def verify_restore_source(t, folder, info, slot, hashes, *, force=False, supplied=None):
+def _is_valid_android_init_boot(live: bytes, backup_len: int) -> bool:
+    """校验当前 init_boot 仍保留原分区长度与合法 ANDROID! 引导头，排除分区损坏或擦空。"""
+    return len(live) == backup_len and live[:8] == b"ANDROID!"
+
+
+def verify_restore_source(t, folder, info, slot, hashes, *, force=False, supplied=None,
+                          allow_modified_init_boot=False):
     # A normal installed Stage 0 image differs from the archived boot by design.
     # Compare its reconstructed stock bytes, including the original footer.
     if force:
@@ -294,9 +300,14 @@ def verify_restore_source(t, folder, info, slot, hashes, *, force=False, supplie
     manifest = json.loads((folder / "manifest.json").read_bytes())
     recorded = manifest.get("baseline") or {}
     _need(isinstance(recorded, dict), "原厂备份基线无效")
-    for name in slot_triplet(slot):
+    init_name = f"init_boot_{slot}"
+    boot_name = slot_boot_partition(slot)
+    triplet = slot_triplet(slot)
+    # 先校验 boot 与 vendor_boot 及版本/安全补丁/回滚索引，确保任何 Android OTA 变动仍无条件拦截。
+    check_order = [n for n in triplet if n != init_name] + [n for n in triplet if n == init_name]
+    for name in check_order:
         live = _full_read(t, name)
-        if name == slot_boot_partition(slot):
+        if name == boot_name:
             live = _stock(live, supplied)
             header = parse_boot_header(live)
             normalized_rec = dict(recorded)
@@ -314,8 +325,25 @@ def verify_restore_source(t, folder, info, slot, hashes, *, force=False, supplie
                     _need(str(expected) == str(actual), f"备份 {field} 与原厂启动头不匹配")
                 if field == "rollback_index" and expected is not None and info.get(field) is not None:
                     _need(str(info[field]) == str(expected), "Android 回滚索引与原厂备份不匹配")
-        _need(sha256(live) == hashes[name + ".img"],
-              f"当前槽位的 {name} 在安装后已被改写，旧备份与现有 Android 底包不配套，已中止恢复")
+        if sha256(live) == hashes[name + ".img"]:
+            continue
+        if name == init_name:
+            backup_init_len = (folder / (name + ".img")).stat().st_size
+            if allow_modified_init_boot:
+                if _is_valid_android_init_boot(live, backup_init_len):
+                    _say(f"检测到当前槽位的 {name} 已被改写（常见于刷入 Magisk/Root），"
+                         "原厂 boot 与 vendor_boot 基线完全一致，继续执行")
+                    continue
+                raise ValueError(
+                    f"当前槽位的 {name} 在安装后已被改写且缺少有效 ANDROID! 启动头（可能已损坏），"
+                    "旧备份与现有 Android 底包不配套，已中止恢复"
+                )
+            raise ValueError(
+                f"当前槽位的 {name} 在安装后已被改写（常见于刷入 Magisk/Root 或重刷 init_boot）；"
+                "若确认未升级 Android 底包，请使用 --allow-modified-init-boot 放行恢复，"
+                "旧备份与现有 Android 底包不配套，已中止恢复"
+            )
+        raise ValueError(f"当前槽位的 {name} 在安装后已被改写，旧备份与现有 Android 底包不配套，已中止恢复")
 
 
 def _backup(t, folder, info, gpt, supplied):
@@ -1157,7 +1185,9 @@ def _restore(tx):
     table, hashes, target_slot = _verify_backup_with_slot(t, folder, tx.info, tx.before)
     triplet = slot_triplet(target_slot)
     force = _opt(opts, "allow_mismatched_baseline") is True
-    verify_restore_source(t, folder, tx.info, target_slot, hashes, force=force)
+    allow_modified_init_boot = _opt(opts, "allow_modified_init_boot") is True
+    verify_restore_source(t, folder, tx.info, target_slot, hashes, force=force,
+                          allow_modified_init_boot=allow_modified_init_boot)
     _say(f"恢复 {'、'.join(triplet)}，恢复 GPT，清除 userdata 和 metadata")
     if not tx.execute:
         _say("只读预览")
@@ -1177,7 +1207,8 @@ def _restore(tx):
     _need(t.read_gpt() == tx.live, "恢复前 GPT 发生变化")
     _preflight(live_restore, expected_slot=target_slot,
                allow_erased_metadata=erased_meta or tx.blank_restore)
-    verify_restore_source(t, folder, live_restore, target_slot, hashes, force=force)
+    verify_restore_source(t, folder, live_restore, target_slot, hashes, force=force,
+                          allow_modified_init_boot=allow_modified_init_boot)
     for name in triplet:
         filename = name + ".img"
         if "restore_" + name in tx.state.completed_steps:

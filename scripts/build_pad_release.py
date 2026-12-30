@@ -3,6 +3,7 @@
 """组装、审计 OPD2404 发布目录，只有显式指定 --publish 才调用 GitHub CLI。"""
 
 import argparse
+import io
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -19,7 +21,7 @@ if __name__ == "__main__":
 from installer import prebuilt
 from installer.assemble import PRELINK_FILES, derive_device_identity, validate_prelink_inputs
 from installer.prebuilt import ComplianceError
-from scripts import build_pad_companion, stage_pad_dualmode as stage
+from scripts import build_pad_companion, pad_adt_identity, stage_pad_dualmode as stage
 from tools.build_installer_img import RUNTIME, extract_ramdisk_file, inspect_installer_img
 
 PROFILE = "profiles/os/macos-27.3-26C5035r/profile.toml"
@@ -49,12 +51,22 @@ def _audit_adt(boot):
     prebuilt.audit_adt_template(data, offsets)
 
 
-def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies):
+def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies, *, version=None):
     for source, name in ((stage0, "stage0.bin"), (uefi, "uefi.bin"), (adt, "kernel.macho.adt"),
                          (identity_offsets, "identity-offsets.json"), (unixnu_toml, "unixnu.toml"),
                          (root_policies, "root-policies.bin")):
         _copy(source, boot / name)
     _audit_adt(boot)
+    if version:
+        adt_path = boot / "kernel.macho.adt"
+        adt_buf = bytearray(adt_path.read_bytes())
+        pad_adt_identity.add_board_project_version(adt_buf, version=version)
+        new_offsets = pad_adt_identity.recompute_identity_offsets(adt_buf)
+        adt_path.write_bytes(bytes(adt_buf))
+        (boot / "identity-offsets.json").write_text(
+            json.dumps(new_offsets, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        _audit_adt(boot)
     prebuilt.audit_boot_config((boot / "unixnu.toml").read_bytes().decode("utf-8"))
     for table in Path(root_policies).parent.glob("*.vroot"):
         _copy(table, boot / table.name)
@@ -162,6 +174,8 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         report = validate(verified, hashes, package, required=True)
         folder.mkdir()
         summary = {key: report[key] for key in ("built", "files", "sha256", "cdhash")}
+        if report.get("project_version"):
+            summary["project_version"] = report["project_version"]
         if report.get("extra_binaries"):
             summary["extra_binaries"] = report["extra_binaries"]
         if report.get("extra_cdhashes"):
@@ -234,7 +248,7 @@ def _say(message):
 
 def _audit_userland_archive(archive_path, *, require_all_packages=False,
                             require_audio_hal=False, require_video_service=False,
-                            kernel_path=None):
+                            kernel_path=None, expected_version=None):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
@@ -263,6 +277,41 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
             all_hashes = [report["cdhash"], *(report.get("extra_cdhashes") or ())]
             if any(h.lower() not in hash_set for h in all_hashes):
                 raise ComplianceError(f"发布用户态组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
+        if expected_version is not None:
+            exp_ver = prebuilt._version(expected_version)
+            comp_dir = dest / "pad-companion"
+            comp_report = comp_dir / "report.json"
+            if comp_report.is_file():
+                meta = json.loads(comp_report.read_text(encoding="utf-8"))
+                raw_pv = meta.get("project_version")
+                if raw_pv is not None:
+                    try:
+                        comp_ver = prebuilt._version(str(raw_pv))
+                    except ValueError as exc:
+                        raise ComplianceError(f"发布 pad-companion project_version 无效: {raw_pv!r}") from exc
+                    if comp_ver != exp_ver:
+                        raise ComplianceError(
+                            f"发布 pad-companion 版本 {comp_ver!r} 与发布版本 {exp_ver!r} 不一致"
+                        )
+            upd_bin = comp_dir / "bin/pad-update"
+            if upd_bin.is_file():
+                upd_bytes = upd_bin.read_bytes()
+                zstart = upd_bytes.find(b"PK\x03\x04")
+                if zstart < 0:
+                    raise ComplianceError("发布 pad-companion/bin/pad-update 不是有效的 zipapp")
+                try:
+                    with zipfile.ZipFile(io.BytesIO(upd_bytes[zstart:])) as zf:
+                        raw_uv = zf.read("VERSION").decode("utf-8").strip()
+                except (KeyError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+                    raise ComplianceError(f"发布 pad-companion/bin/pad-update 缺少有效的 VERSION: {exc}") from exc
+                try:
+                    upd_ver = prebuilt._version(raw_uv)
+                except ValueError as exc:
+                    raise ComplianceError(f"发布 pad-update 内置 VERSION 无效: {raw_uv!r}") from exc
+                if upd_ver != exp_ver:
+                    raise ComplianceError(
+                        f"发布 pad-update 内置版本 {upd_ver!r} 与发布版本 {exp_ver!r} 不一致"
+                    )
         for label, validate in OPTIONAL_USERLAND_PACKAGES:
             folder = dest / label
             if not folder.is_dir():
@@ -301,13 +350,33 @@ def verify_release(directory, *, require_audio_hal=False, require_video_service=
             require_all_packages=True,
             require_audio_hal=require_audio_hal, require_video_service=require_video_service,
             kernel_path=kernel_mach,
+            expected_version=manifest["version"],
         )
         if measured != manifest["components"]["native_metal"]:
             raise ComplianceError("正式发布清单 native_metal 与实测插件不一致")
-    with prebuilt._audited(directory / manifest["archives"]["boot"]["filename"], "boot") as (_, members):
+    with prebuilt._audited(directory / manifest["archives"]["boot"]["filename"], "boot") as (tar, members):
         names = {m.name for m in members if m.isfile()}
         if not {"kernel.macho.adt", "identity-offsets.json"} <= names:
             raise ComplianceError("发布目录启动包缺少 kernel.macho.adt 或 identity-offsets.json")
+        adt_member = next(m for m in members if m.isfile() and m.name == "kernel.macho.adt")
+        adt_file = tar.extractfile(adt_member)
+        if adt_file is None:
+            raise ComplianceError("发布目录启动包无法读取 kernel.macho.adt")
+        adt_bytes = adt_file.read()
+        try:
+            adt_ver_raw = pad_adt_identity.read_board_project_version(adt_bytes)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ComplianceError(f"发布目录启动包 ADT 版本解析失败: {exc}") from exc
+        if not adt_ver_raw:
+            raise ComplianceError("发布目录启动包 ADT 缺少 /chosen/opd2404-project-version")
+        try:
+            adt_ver = prebuilt._version(adt_ver_raw)
+        except ValueError as exc:
+            raise ComplianceError(f"发布目录启动包 ADT 版本无效: {adt_ver_raw!r}") from exc
+        if adt_ver != manifest["version"]:
+            raise ComplianceError(
+                f"发布目录启动包 ADT 版本 {adt_ver!r} 与发布版本 {manifest['version']!r} 不一致"
+            )
     has_installer = "installer" in manifest
     if has_installer:
         _audit_image(directory / prebuilt.INSTALLER_NAME, expected_version=manifest["version"])
@@ -355,7 +424,8 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
                             "OBJDUMP=" + cross_prefix + "objdump", "TARGET_FLAGS=",
                             "OUT=" + str(stage0.parent)], check=True)
         stages = {kind: work / kind for kind in ("boot", "kernel", "userland")}
-        _stage_boot(stages["boot"], stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies)
+        _stage_boot(stages["boot"], stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies,
+                    version=version)
         _stage_kernel(stages["kernel"], kernel, startup_json, unixnu_root)
         userland_components = _stage_userland(
             stages["userland"], userland_addon, cdhashes, boot_switch, companion, osk, wifi_service,

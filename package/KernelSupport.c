@@ -170,6 +170,9 @@ extern int opd2404_ufs_reset_trigger(int) __attribute__((weak_import));
 extern int opd2404_ufs_reset_enabled(void) __attribute__((weak_import));
 extern unsigned opd2404_ufs_ice_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_ufs_ice_trigger(int) __attribute__((weak_import));
+extern volatile int32_t opd2404_aks_id_source __attribute__((weak_import));
+extern volatile int32_t opd2404_aks_id_err __attribute__((weak_import));
+extern volatile uint32_t opd2404_aks_id_stage __attribute__((weak_import));
 
 #include "PadCoverProtocol.h"
 
@@ -1517,14 +1520,18 @@ static int
 pad_aks_status SYSCTL_HANDLER_ARGS
 {
     char text[256];
+    const int32_t id_src = &opd2404_aks_id_source ? __atomic_load_n(&opd2404_aks_id_source, __ATOMIC_ACQUIRE) : 0;
+    const uint32_t id_stage = &opd2404_aks_id_stage ? __atomic_load_n(&opd2404_aks_id_stage, __ATOMIC_ACQUIRE) : 0;
+    const int32_t id_err = &opd2404_aks_id_err ? __atomic_load_n(&opd2404_aks_id_err, __ATOMIC_ACQUIRE) : 0;
     snprintf(text, sizeof(text),
-        "aks: total=%llu new_sel=%llu unsupported=%llu last_unsup=%llu notify_state=%llu cfg31=%llu\n",
+        "aks: total=%llu new_sel=%llu unsupported=%llu last_unsup=%llu notify_state=%llu cfg31=%llu id_src=%d id_stage=%u id_err=%d\n",
         (unsigned long long)__atomic_load_n(&opd2404_aks_stats[0], __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&opd2404_aks_stats[1], __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&opd2404_aks_stats[2], __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&opd2404_aks_stats[3], __ATOMIC_RELAXED),
         (unsigned long long)__atomic_load_n(&opd2404_aks_stats[4], __ATOMIC_RELAXED),
-        (unsigned long long)__atomic_load_n(&opd2404_aks_stats[5], __ATOMIC_RELAXED));
+        (unsigned long long)__atomic_load_n(&opd2404_aks_stats[5], __ATOMIC_RELAXED),
+        id_src, id_stage, id_err);
     return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_aks_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

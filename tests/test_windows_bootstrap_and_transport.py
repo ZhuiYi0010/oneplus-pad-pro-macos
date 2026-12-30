@@ -881,6 +881,67 @@ class BootstrapTests(TemporaryCase):
         }
         self.assertEqual(run_with_fake_registry(["COM9", "COM10"], tree_multi, "DEMO-PAD-01"), [])
 
+    def test_macos_ioreg_dict_and_list_port_discovery(self):
+        import plistlib
+
+        def run_darwin(tree, target_serial, dev_names=()):
+            blob = plistlib.dumps(tree)
+            dev_paths = [Path("/dev") / name for name in dev_names]
+            with (
+                patch.object(usb_transport.sys, "platform", "darwin"),
+                patch.object(usb_transport.subprocess, "check_output", return_value=blob),
+                patch.object(Path, "glob", side_effect=lambda pat: dev_paths if pat == "cu.usbmodem*" else []),
+            ):
+                return usb_transport.discover_posix_ports(target_serial)
+
+        # 1. 真实 macOS ioreg -a -p IOService 顶层为 dict（非 list），子节点继承父节点序列号
+        tree_dict = {
+            "IOObjectClass": "IORegistryEntry",
+            "IORegistryEntryChildren": [
+                {
+                    "kUSBSerialNumberString": "DEMO-PAD-MAC",
+                    "idVendor": 0x1D6B,
+                    "idProduct": 0x0104,
+                    "IORegistryEntryChildren": [
+                        {"IOCalloutDevice": "/dev/cu.usbmodem14101"},
+                    ],
+                }
+            ],
+        }
+        self.assertEqual(run_darwin(tree_dict, "DEMO-PAD-MAC"), ["/dev/cu.usbmodem14101"])
+
+        # 2. 兼容顶层为 list 且带 USB Serial Number 的格式
+        tree_list = [
+            {
+                "USB Serial Number": "DEMO-PAD-LIST",
+                "IORegistryEntryChildren": [{"IOCalloutDevice": "/dev/cu.usbmodem2201"}],
+            }
+        ]
+        self.assertEqual(run_darwin(tree_list, "DEMO-PAD-LIST"), ["/dev/cu.usbmodem2201"])
+
+        # 3. 无序列号但仅存在唯一 1d6b:0104 安装器端口时允许 fallback
+        tree_fallback = {
+            "IORegistryEntryChildren": [
+                {"idVendor": 0x1D6B, "idProduct": 0x0104, "IOCalloutDevice": "/dev/cu.usbmodem9001"}
+            ]
+        }
+        self.assertEqual(run_darwin(tree_fallback, "OTHER-SERIAL"), ["/dev/cu.usbmodem9001"])
+
+        # 4. 多个未匹配安装器端口时拒绝盲选，防止多设备串机
+        tree_multi = {
+            "IORegistryEntryChildren": [
+                {"idVendor": 0x1D6B, "idProduct": 0x0104, "IOCalloutDevice": "/dev/cu.usbmodem9001"},
+                {"idVendor": 0x1D6B, "idProduct": 0x0104, "IOCalloutDevice": "/dev/cu.usbmodem9002"},
+            ]
+        }
+        self.assertEqual(run_darwin(tree_multi, "OTHER-SERIAL"), [])
+
+        # 5. 设备名包含目标序列号时的 /dev/cu.usbmodem* 兜底匹配
+        self.assertEqual(
+            run_darwin({}, "5E07380E", dev_names=("cu.usbmodem5e07380e1", "cu.usbmodemother2")),
+            [str(Path("/dev/cu.usbmodem5e07380e1"))],
+        )
+
     def test_interactive_partition_allocation_and_explicit_auto_summary(self):
         # 构造 512 GB 机型原厂 GPT（约 457.83 GiB userdata）与约 171.21 GiB 已用数据预算
         sectors_512g = 123_786_240

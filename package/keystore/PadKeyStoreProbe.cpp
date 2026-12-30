@@ -47,6 +47,26 @@ volatile uint32_t native_aks_user_sel_count[SHENG_AKS_DIAG_SELECTORS];
 volatile int32_t native_aks_user_sel_rc[SHENG_AKS_DIAG_SELECTORS];
 volatile uint32_t native_aks_ring_seq;
 struct sheng_aks_ring_entry native_aks_ring[SHENG_AKS_DIAG_RING];
+// 钥匙包设备身份来源与状态诊断（0=pending, 1=file, 2=ecid, -1=error）
+volatile int32_t opd2404_aks_id_source = 0;
+volatile int32_t opd2404_aks_id_err = 0;
+volatile uint32_t opd2404_aks_id_stage = 0;
+static void pad_aks_record_id_diag(int32_t src, uint32_t stage, int32_t err, unsigned mode) {
+    __atomic_store_n(&opd2404_aks_id_source, src, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2404_aks_id_stage, stage, __ATOMIC_RELEASE);
+    __atomic_store_n(&opd2404_aks_id_err, err, __ATOMIC_RELEASE);
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+    static volatile uint32_t gAksIdLastSig = 0;
+    const uint32_t sig = (static_cast<uint32_t>(src + 2) << 24) |
+                         ((stage & 0xffu) << 16) |
+                         (static_cast<uint32_t>(err) & 0xffffu);
+    if (src != 0 && __atomic_exchange_n(&gAksIdLastSig, sig, __ATOMIC_ACQ_REL) != sig) {
+        IOLog("OPD2404 AKS device_id: src=%d stage=%u err=%d mode=%u\n", src, stage, err, mode);
+    }
+#else
+    (void)mode;
+#endif
+}
 bool native_aks_state_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -298,47 +318,69 @@ static void aks_publish(void) {
 // 每用户钥匙包首次使用时固定身份来源，运行中不能因文件变化而切换设备身份。
 size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     if (!out || capacity < 8) return 0;
+    unsigned fileMode = 0;
 #ifdef SHENG_HAVE_AKS_IDENTITY_FILE
     static uint8_t cachedFileId[unixnu::aks_identity::kIdentityBytes];
     static int fileStatus = EAGAIN;
-    unsigned fileMode = 0;
     if (!PE_parse_boot_argn("aks-data-identity", &fileMode, sizeof(fileMode)))
         PE_get_default("aks-data-identity", &fileMode, sizeof(fileMode));
     if (fileMode != 0) {
-        if (capacity < sizeof(cachedFileId) || fileMode > 2 || !keybag_data_ready()) return 0;
+        if (capacity < sizeof(cachedFileId) || fileMode > 2 || !keybag_data_ready()) {
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+            const uint32_t st = (fileMode > 2) ? 8u : (!keybag_data_ready() ? 1u : 8u);
+            pad_aks_record_id_diag(-1, st, EAGAIN, fileMode);
+#endif
+            return 0;
+        }
 #if defined(OPD2404_PER_UID_KEYBAGS)
         // 本板只支持既有的只读身份。内核在启动用户空间前核实 APFS Data 卷的设备号。
-        if (fileMode != 1) return 0;
+        if (fileMode != 1) {
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+            pad_aks_record_id_diag(-1, 8u, EINVAL, fileMode);
+#endif
+            return 0;
+        }
         IOLock *lock = keybag_lock_get();
         if (!lock) return 0;
         IOLockLock(lock);
 #endif
+        int lastErr = 0;
+        uint32_t lastStage = 0;
         if (fileStatus == EAGAIN) {
             uint8_t loaded[sizeof(cachedFileId)] = {};
 #if defined(OPD2404_PER_UID_KEYBAGS)
             // 旧版每用户记录由系统管理，不能靠枚举已挂载的用户目录判断是否存在。
             // 仅新装或受控迁移完成后写入来源标记，复用身份文件的卷、权限和链接校验。
             static constexpr char source[sizeof(loaded)] = "opd2404-aks-data-identity-v1";
+            lastStage = 2u;
             int err = unixnu::aks_identity::loadOrCreateDataIdentity(
                 native_owner_data_device, loaded, false, "/private/var/.unixnu-aks-source-v1");
             if (!err) {
-                if (memcmp(loaded, source, sizeof(loaded))) err = EINVAL;
-                else {
+                if (memcmp(loaded, source, sizeof(loaded))) {
+                    err = EINVAL;
+                    lastStage = 3u;
+                } else {
+                    lastStage = 4u;
                     err = unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, false);
                     if (err == ENOENT) err = EINVAL; // 已绑定文件的卷缺失身份时禁止改用 ECID。
                 }
             }
 #else
+            lastStage = 4u;
             int err = unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, fileMode == 2);
 #endif
             if (!err) {
                 uint8_t nonzero = 0;
                 for (size_t i = 0; i < sizeof(loaded); ++i) nonzero |= loaded[i];
                 if (nonzero) memcpy(cachedFileId, loaded, sizeof(loaded));
-                else err = EINVAL;
+                else {
+                    err = EINVAL;
+                    lastStage = 5u;
+                }
             }
             volatile uint8_t *vp = loaded;
             for (size_t i = 0; i < sizeof(loaded); ++i) vp[i] = 0;
+            lastErr = err;
             // 仅来源标记确实不存在时沿用原有 ECID。读取错误不允许换用另一把钥匙。
             if (!err || err == ENOENT) fileStatus = err;
         }
@@ -347,8 +389,23 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
 #if defined(OPD2404_PER_UID_KEYBAGS)
         IOLockUnlock(lock);
 #endif
-        if (status == 0) return sizeof(cachedFileId);
-        if (status != ENOENT) return 0;
+        if (status == 0) {
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+            pad_aks_record_id_diag(1, 0u, 0, fileMode);
+#endif
+            return sizeof(cachedFileId);
+        }
+        if (status != ENOENT) {
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+            pad_aks_record_id_diag(-1, lastStage ? lastStage : 4u, (status == EAGAIN && lastErr) ? lastErr : status, fileMode);
+#else
+            (void)lastErr;
+            (void)lastStage;
+#endif
+            return 0;
+        }
+        (void)lastErr;
+        (void)lastStage;
     }
 #endif
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
@@ -363,6 +420,11 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
         if (nonzero) n = id->getLength();
     }
     if (chosen) chosen->release();
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
+    pad_aks_record_id_diag(n ? 2 : -1, n ? 6u : 7u, n ? 0 : ENOENT, fileMode);
+#else
+    (void)fileMode;
+#endif
     return n;
 }
 void native_aks_opened(void) {

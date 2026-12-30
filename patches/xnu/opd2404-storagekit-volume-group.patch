@@ -3,10 +3,39 @@
 # Synthesize cross-container APFS volume group properties and sibling links dynamically in IOUserClient
 # while excluding disk management daemons so System Settings Storage loads without stalling.
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 275224d..43bd9ba 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -3651,6 +3651,309 @@ is_io_registry_entry_get_registry_entry_id(
+@@ -3362,16 +3362,26 @@ is_io_registry_create_iterator(
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++static OSIterator *opd2404_wrap_synthetic_sibling_iterator(OSIterator *baseIter,
++    IORegistryEntry *entry, const IORegistryPlane *planeObj, uint32_t options);
++#endif
++
+ /* Routine io_registry_entry_create_iterator */
+ kern_return_t
+ is_io_registry_entry_create_iterator(
+ 	io_object_t registry_entry,
+ 	io_name_t plane,
+ 	uint32_t options,
+ 	io_object_t *iterator )
+ {
+ 	CHECK( IORegistryEntry, registry_entry, entry );
+ 
+-	*iterator = IOUserIterator::withIterator(
+-		IORegistryIterator::iterateOver( entry,
+-		IORegistryEntry::getPlane( plane ), options ));
++	const IORegistryPlane * planeObj = IORegistryEntry::getPlane( plane );
++	OSIterator * iter = IORegistryIterator::iterateOver( entry, planeObj, options );
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	if (iter != NULL && (options & kIORegistryIterateParents) == 0) {
++		iter = opd2404_wrap_synthetic_sibling_iterator(iter, entry, planeObj, options);
++	}
++#endif
++	*iterator = IOUserIterator::withIterator( iter );
+ 
+ 	return *iterator ? kIOReturnSuccess : kIOReturnBadArgument;
+ }
+@@ -3651,6 +3661,505 @@ is_io_registry_entry_get_registry_entry_id(
  }
  
  
@@ -18,8 +47,8 @@ index 275224d..43bd9ba 100644
 +	IOService       *base_vol;
 +	IOService       *data_vol;
 +	IORegistryEntry *sys_container;
-+	IORegistryEntry *base_container;
 +	IORegistryEntry *data_container;
++	IORegistryEntry *data_media;
 +	OSString        *group_uuid;
 +	char             sys_mntfrom[128];
 +	char             data_mntfrom[128];
@@ -55,14 +84,31 @@ index 275224d..43bd9ba 100644
 +	OSSafeReleaseNULL(state->base_vol);
 +	OSSafeReleaseNULL(state->data_vol);
 +	OSSafeReleaseNULL(state->sys_container);
-+	OSSafeReleaseNULL(state->base_container);
 +	OSSafeReleaseNULL(state->data_container);
++	OSSafeReleaseNULL(state->data_media);
 +	OSSafeReleaseNULL(state->group_uuid);
++}
++
++static bool
++opd2404_caller_name_in(const char *const *list, size_t count)
++{
++	char name[64] = {};
++	proc_selfname(name, sizeof(name));
++	if (name[0] == '\0') {
++		return false;
++	}
++	for (size_t i = 0; i < count; ++i) {
++		if (strcmp(name, list[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
 +}
 +
 +static bool
 +opd2404_caller_excluded_from_synthetic_volgroup(void)
 +{
++	/* 仅排除底层磁盘/容器管理守护进程，保留储存空间与缓存清理服务获取正确的卷组标识与角色。 */
 +	static const char *const kExcluded[] = {
 +		"diskutil",
 +		"storagekitd",
@@ -71,18 +117,44 @@ index 275224d..43bd9ba 100644
 +		"apfsd",
 +		"APFSUserAgent",
 +		"Disk Utility",
++		"fsck_apfs",
++		"mount_apfs",
++		"newfs_apfs",
 +	};
-+	char name[64] = {};
-+	proc_selfname(name, sizeof(name));
-+	if (name[0] == '\0') {
-+		return false;
++	return opd2404_caller_name_in(kExcluded, sizeof(kExcluded) / sizeof(kExcluded[0]));
++}
++
++static bool
++opd2404_caller_excluded_from_synthetic_sibling(void)
++{
++	/* 仅对不应看到跨容器合成 sibling 的底层管理/诊断/系统信息进程屏蔽节点注入。 */
++	if (opd2404_caller_excluded_from_synthetic_volgroup()) {
++		return true;
 +	}
-+	for (size_t i = 0; i < sizeof(kExcluded) / sizeof(kExcluded[0]); ++i) {
-+		if (strcmp(name, kExcluded[i]) == 0) {
-+			return true;
-+		}
-+	}
-+	return false;
++	static const char *const kExcludedSibling[] = {
++		"DiskManagementSubscriber",
++		"DiskArbitrationAgent",
++		"system_profiler",
++		"System Information",
++		"ioreg",
++	};
++	return opd2404_caller_name_in(kExcludedSibling, sizeof(kExcludedSibling) / sizeof(kExcludedSibling[0]));
++}
++
++static bool
++opd2404_caller_prefers_data_container_only_sibling(void)
++{
++	/* 储存空间界面与容量统计进程仅在 Data 容器可见 System 卷，避免重复枚举并合并为单一系统+数据卷。 */
++	static const char *const kDataOnlySibling[] = {
++		"Storage",
++		"StorageManagementService",
++		"StorageSettingsIntentsExtension",
++		"StorageDESSD",
++		"StorageDESDXC",
++		"diskspaced",
++		"storaged",
++	};
++	return opd2404_caller_name_in(kDataOnlySibling, sizeof(kDataOnlySibling) / sizeof(kDataOnlySibling[0]));
 +}
 +
 +extern "C" void
@@ -120,16 +192,6 @@ index 275224d..43bd9ba 100644
 +		raw_data_container->release();
 +		raw_data_container = NULL;
 +	}
-+	if (next.base_vol != NULL) {
-+		IORegistryEntry *base_container = next.base_vol->copyParentEntry(gIOServicePlane);
-+		if (base_container != NULL && base_container != raw_sys_container &&
-+		    base_container != raw_data_container &&
-+		    base_container->metaCast("AppleAPFSContainer") != NULL) {
-+			next.base_container = base_container;
-+			base_container = NULL;
-+		}
-+		OSSafeReleaseNULL(base_container);
-+	}
 +	if (raw_sys_container != NULL && raw_data_container != NULL &&
 +	    raw_sys_container != raw_data_container) {
 +		next.sys_container = raw_sys_container;
@@ -139,6 +201,23 @@ index 275224d..43bd9ba 100644
 +	}
 +	OSSafeReleaseNULL(raw_data_container);
 +	OSSafeReleaseNULL(raw_sys_container);
++
++	if (next.data_container != NULL) {
++		IORegistryEntry *cur = next.data_container;
++		cur->retain();
++		for (int depth = 0; depth < 8 && cur != NULL; ++depth) {
++			IORegistryEntry *parent = cur->copyParentEntry(gIOServicePlane);
++			cur->release();
++			cur = parent;
++			if (cur != NULL && cur->metaCast("IOMedia") != NULL &&
++			    cur->metaCast("AppleAPFSMedia") == NULL) {
++				next.data_media = cur;
++				cur = NULL;
++				break;
++			}
++		}
++		OSSafeReleaseNULL(cur);
++	}
 +
 +	if (sys_mntfrom != NULL) {
 +		strlcpy(next.sys_mntfrom, sys_mntfrom, sizeof(next.sys_mntfrom));
@@ -153,6 +232,23 @@ index 275224d..43bd9ba 100644
 +	IOLockUnlock(lock);
 +
 +	opd2404_release_volgroup_state(&prev);
++}
++
++static bool
++opd2404_is_data_media_entry(IORegistryEntry *entry)
++{
++	if (entry == NULL || !opd2404_caller_prefers_data_container_only_sibling()) {
++		return false;
++	}
++	IOLock *lock = __atomic_load_n(&gOpd2404VolGroupLock, __ATOMIC_ACQUIRE);
++	if (lock == NULL) {
++		return false;
++	}
++	IOLockLock(lock);
++	bool matched = (gOpd2404VolGroup.data_media != NULL &&
++	    entry == gOpd2404VolGroup.data_media);
++	IOLockUnlock(lock);
++	return matched;
 +}
 +
 +static bool
@@ -194,11 +290,51 @@ index 275224d..43bd9ba 100644
 +	return matched;
 +}
 +
++static bool
++opd2404_volgroup_prop_needs_override(const char *name, OSObject *existing)
++{
++	if (existing == NULL) {
++		return true;
++	}
++	if (name == NULL) {
++		return false;
++	}
++	if (strcmp(name, "VolGroupUUID") == 0) {
++		OSString *s = OSDynamicCast(OSString, existing);
++		if (s != NULL && (s->getLength() == 0 ||
++		    strcmp(s->getCStringNoCopy(), "00000000-0000-0000-0000-000000000000") == 0)) {
++			return true;
++		}
++	} else if (strcmp(name, "RoleValue") == 0) {
++		OSNumber *n = OSDynamicCast(OSNumber, existing);
++		if (n != NULL && n->unsigned64BitValue() == 0) {
++			return true;
++		}
++	} else if (strcmp(name, "Role") == 0) {
++		OSArray *a = OSDynamicCast(OSArray, existing);
++		if (a != NULL && a->getCount() == 0) {
++			return true;
++		}
++	} else if (strcmp(name, "VolGroupMntFromName") == 0) {
++		OSString *s = OSDynamicCast(OSString, existing);
++		if (s != NULL && s->getLength() == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
 +static OSObject *
 +opd2404_copy_synthetic_volgroup_property(IORegistryEntry *entry, const char *name)
 +{
 +	if (name == NULL) {
 +		return NULL;
++	}
++	if (strcmp(name, "Base") == 0) {
++		if (!opd2404_is_data_media_entry(entry)) {
++			return NULL;
++		}
++		return OSNumber::withNumber((unsigned long long)0, 64);
 +	}
 +	bool is_uuid = (strcmp(name, "VolGroupUUID") == 0);
 +	bool is_role_val = (strcmp(name, "RoleValue") == 0);
@@ -246,6 +382,17 @@ index 275224d..43bd9ba 100644
 +	char mntfrom[128] = {};
 +	if (!opd2404_lookup_synthetic_volgroup_role(entry, &role_value, &role_name,
 +	    &group_uuid, mntfrom, sizeof(mntfrom))) {
++		if (opd2404_is_data_media_entry(entry)) {
++			OSDictionary *media_dict = OSDictionary::withCapacity(1);
++			if (media_dict != NULL) {
++				OSNumber *base = OSNumber::withNumber((unsigned long long)0, 64);
++				if (base != NULL) {
++					media_dict->setObject("Base", base);
++					base->release();
++				}
++			}
++			return media_dict;
++		}
 +		return NULL;
 +	}
 +	OSDictionary *dict = OSDictionary::withCapacity(4);
@@ -279,7 +426,7 @@ index 275224d..43bd9ba 100644
 +opd2404_copy_synthetic_sibling_volume(IORegistryEntry *entry, const IORegistryPlane *planeObj)
 +{
 +	if (entry == NULL || planeObj != gIOServicePlane ||
-+	    opd2404_caller_excluded_from_synthetic_volgroup()) {
++	    opd2404_caller_excluded_from_synthetic_sibling()) {
 +		return NULL;
 +	}
 +	IOLock *lock = __atomic_load_n(&gOpd2404VolGroupLock, __ATOMIC_ACQUIRE);
@@ -287,9 +434,10 @@ index 275224d..43bd9ba 100644
 +		return NULL;
 +	}
 +	IOService *sibling = NULL;
++	bool data_only = opd2404_caller_prefers_data_container_only_sibling();
 +	IOLockLock(lock);
 +	if (gOpd2404VolGroup.group_uuid != NULL) {
-+		if (entry == gOpd2404VolGroup.sys_container &&
++		if (!data_only && entry == gOpd2404VolGroup.sys_container &&
 +		    gOpd2404VolGroup.data_container != gOpd2404VolGroup.sys_container &&
 +		    gOpd2404VolGroup.data_vol != NULL) {
 +			sibling = gOpd2404VolGroup.data_vol;
@@ -297,12 +445,6 @@ index 275224d..43bd9ba 100644
 +		    gOpd2404VolGroup.sys_container != gOpd2404VolGroup.data_container &&
 +		    gOpd2404VolGroup.sys_vol != NULL) {
 +			sibling = gOpd2404VolGroup.sys_vol;
-+		} else if (gOpd2404VolGroup.base_container != NULL &&
-+		    entry == gOpd2404VolGroup.base_container &&
-+		    gOpd2404VolGroup.base_container != gOpd2404VolGroup.sys_container &&
-+		    gOpd2404VolGroup.base_container != gOpd2404VolGroup.data_container &&
-+		    gOpd2404VolGroup.data_vol != NULL) {
-+			sibling = gOpd2404VolGroup.data_vol;
 +		}
 +		if (sibling != NULL) {
 +			sibling->retain();
@@ -311,25 +453,144 @@ index 275224d..43bd9ba 100644
 +	IOLockUnlock(lock);
 +	return sibling;
 +}
++
++static OSIterator *
++opd2404_wrap_synthetic_sibling_iterator(OSIterator *baseIter,
++    IORegistryEntry *entry, const IORegistryPlane *planeObj, uint32_t options)
++{
++	if (baseIter == NULL) {
++		return NULL;
++	}
++	IOService *sibling = opd2404_copy_synthetic_sibling_volume(entry, planeObj);
++	if (sibling == NULL) {
++		if (planeObj == gIOServicePlane &&
++		    (options & kIORegistryIterateRecursively) != 0 &&
++		    (options & kIORegistryIterateParents) == 0 &&
++		    opd2404_is_data_media_entry(entry)) {
++			OSArray *arr = OSArray::withCapacity(8);
++			if (arr == NULL) {
++				return baseIter;
++			}
++			OSNumber *entryUnit = OSDynamicCast(OSNumber, entry->getProperty("BSD Unit"));
++			bool has_real_part = false;
++			OSObject *child;
++			while ((child = baseIter->getNextObject()) != NULL) {
++				IORegistryEntry *chEntry = OSDynamicCast(IORegistryEntry, child);
++				if (chEntry != NULL && chEntry != entry &&
++				    chEntry->metaCast("IOMedia") != NULL && entryUnit != NULL) {
++					OSNumber *chUnit = OSDynamicCast(OSNumber, chEntry->getProperty("BSD Unit"));
++					if (chUnit != NULL &&
++					    chUnit->unsigned64BitValue() == entryUnit->unsigned64BitValue()) {
++						has_real_part = true;
++					}
++				}
++				arr->setObject(child);
++			}
++			baseIter->release();
++			if (!has_real_part) {
++				arr->setObject(entry);
++			}
++			OSCollectionIterator *colIter = OSCollectionIterator::withCollection(arr);
++			arr->release();
++			if (colIter != NULL) {
++				return colIter;
++			}
++			return IORegistryIterator::iterateOver(entry, planeObj, options);
++		}
++		return baseIter;
++	}
++	OSArray *arr = OSArray::withCapacity(4);
++	if (arr == NULL) {
++		sibling->release();
++		return baseIter;
++	}
++	bool seen = false;
++	OSObject *child;
++	while ((child = baseIter->getNextObject()) != NULL) {
++		if (child == sibling) {
++			seen = true;
++		}
++		arr->setObject(child);
++	}
++	baseIter->release();
++	if (!seen) {
++		arr->setObject(sibling);
++		if ((options & kIORegistryIterateRecursively) != 0) {
++			IORegistryIterator *subIter = IORegistryIterator::iterateOver(sibling, planeObj, options);
++			if (subIter != NULL) {
++				OSObject *sub;
++				while ((sub = subIter->getNextObject()) != NULL) {
++					if (arr->getNextIndexOfObject(sub, 0) == (unsigned int)-1) {
++						arr->setObject(sub);
++					}
++				}
++				subIter->release();
++			}
++		}
++	}
++	OSCollectionIterator *colIter = OSCollectionIterator::withCollection(arr);
++	arr->release();
++	sibling->release();
++	if (colIter != NULL) {
++		return colIter;
++	}
++	return IORegistryIterator::iterateOver(entry, planeObj, options);
++}
 +#endif /* defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX */
 +
  static OSObject *
  IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
  {
-@@ -3679,6 +3982,12 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
- 		compatProperties->release();
+@@ -3659,25 +4168,33 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ 	OSDictionary * props;
+ 
+ 	obj = regEntry->copyProperty(name);
+-	if (obj) {
+-		return obj;
++	if (!obj) {
++		compatProperties = regEntry->copyProperty(gIOUserServicePropertiesKey);
++		if (!compatProperties
++		    && IOTaskRegistryCompatibility(current_task())) {
++			compatProperties = regEntry->copyProperty(gIOCompatibilityPropertiesKey);
++		}
++		if (compatProperties) {
++			props = OSDynamicCast(OSDictionary, compatProperties);
++			if (props) {
++				obj = props->getObject(name);
++				if (obj) {
++					obj->retain();
++				}
++			}
++			compatProperties->release();
++		}
  	}
  
+-	compatProperties = regEntry->copyProperty(gIOUserServicePropertiesKey);
+-	if (!compatProperties
+-	    && IOTaskRegistryCompatibility(current_task())) {
+-		compatProperties = regEntry->copyProperty(gIOCompatibilityPropertiesKey);
+-	}
+-	if (compatProperties) {
+-		props = OSDynamicCast(OSDictionary, compatProperties);
+-		if (props) {
+-			obj = props->getObject(name);
+-			if (obj) {
+-				obj->retain();
+-			}
 +#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-+	if (!obj) {
-+		obj = opd2404_copy_synthetic_volgroup_property(regEntry, name);
-+	}
++	if (opd2404_volgroup_prop_needs_override(name, obj)) {
++		OSObject *synth = opd2404_copy_synthetic_volgroup_property(regEntry, name);
++		if (synth != NULL) {
++			OSSafeReleaseNULL(obj);
++			obj = synth;
+ 		}
+-		compatProperties->release();
+ 	}
 +#endif
-+
+ 
  	return obj;
  }
- 
-@@ -3823,8 +4132,30 @@ is_io_registry_entry_get_property_recursively(
+@@ -3823,8 +4340,34 @@ is_io_registry_entry_get_property_recursively(
  	}
  #endif
  
@@ -338,13 +599,13 @@ index 275224d..43bd9ba 100644
 +	const IORegistryPlane * planeObj = IORegistryEntry::getPlane( plane );
 +	obj = entry->copyProperty( property_name, planeObj, options );
 +#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-+	if (!obj) {
-+		obj = opd2404_copy_synthetic_volgroup_property(entry, property_name);
-+		if (!obj && (options & kIORegistryIterateParents) && planeObj != NULL) {
++	if (opd2404_volgroup_prop_needs_override(property_name, obj)) {
++		OSObject *synth = opd2404_copy_synthetic_volgroup_property(entry, property_name);
++		if (synth == NULL && (options & kIORegistryIterateParents) && planeObj != NULL) {
 +			IORegistryIterator * iter = IORegistryIterator::iterateOver(entry, planeObj, options);
 +			if (iter) {
 +				IORegistryEntry * cur;
-+				while ((obj == NULL) && (cur = iter->getNextObject())) {
++				while ((synth == NULL) && (cur = iter->getNextObject())) {
 +					OSObject * candidate = opd2404_copy_synthetic_volgroup_property(cur, property_name);
 +#if CONFIG_MACF
 +					if (candidate != NULL && 0 != mac_iokit_check_get_property(kauth_cred_get(), cur, property_name)) {
@@ -352,17 +613,21 @@ index 275224d..43bd9ba 100644
 +						continue;
 +					}
 +#endif
-+					obj = candidate;
++					synth = candidate;
 +				}
 +				iter->release();
 +			}
++		}
++		if (synth != NULL) {
++			OSSafeReleaseNULL(obj);
++			obj = synth;
 +		}
 +	}
 +#endif
  	if (!obj) {
  		return kIOReturnNotFound;
  	}
-@@ -3933,22 +4264,41 @@ is_io_registry_entry_get_properties_bin_buf(
+@@ -3933,22 +4476,41 @@ is_io_registry_entry_get_properties_bin_buf(
  		compatProperties = entry->copyProperty(gIOCompatibilityPropertiesKey);
  	}
  
@@ -391,7 +656,7 @@ index 275224d..43bd9ba 100644
 +				if (iter) {
 +					OSSymbol * key;
 +					while ((key = OSDynamicCast(OSSymbol, iter->getNextObject()))) {
-+						if (!dict->getObject(key)) {
++						if (opd2404_volgroup_prop_needs_override(key->getCStringNoCopy(), dict->getObject(key))) {
 +							dict->setObject(key, vgProps->getObject(key));
 +						}
 +					}
@@ -409,7 +674,7 @@ index 275224d..43bd9ba 100644
  	} else if (!entry->serializeProperties(s)) {
  		err = kIOReturnUnsupported;
  	}
-@@ -4231,8 +4581,42 @@ is_io_registry_entry_get_child_iterator(
+@@ -4231,8 +4793,12 @@ is_io_registry_entry_get_child_iterator(
  {
  	CHECK( IORegistryEntry, registry_entry, entry );
  
@@ -418,37 +683,7 @@ index 275224d..43bd9ba 100644
 +	const IORegistryPlane * planeObj = IORegistryEntry::getPlane( plane );
 +	OSIterator * baseIter = entry->getChildIterator( planeObj );
 +#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-+	IOService * sibling = opd2404_copy_synthetic_sibling_volume(entry, planeObj);
-+	if (sibling != NULL) {
-+		OSArray * arr = OSArray::withCapacity(4);
-+		if (arr != NULL) {
-+			bool seen = false;
-+			if (baseIter != NULL) {
-+				OSObject * child;
-+				while ((child = baseIter->getNextObject()) != NULL) {
-+					if (child == sibling) {
-+						seen = true;
-+					}
-+					arr->setObject(child);
-+				}
-+				baseIter->release();
-+				baseIter = NULL;
-+			}
-+			if (!seen) {
-+				arr->setObject(sibling);
-+			}
-+			OSCollectionIterator * colIter = OSCollectionIterator::withCollection(arr);
-+			arr->release();
-+			sibling->release();
-+			if (colIter != NULL) {
-+				*iterator = IOUserIterator::withIterator(colIter);
-+				return kIOReturnSuccess;
-+			}
-+			*iterator = IOUserIterator::withIterator(entry->getChildIterator( planeObj ));
-+			return kIOReturnSuccess;
-+		}
-+		sibling->release();
-+	}
++	baseIter = opd2404_wrap_synthetic_sibling_iterator(baseIter, entry, planeObj, 0);
 +#endif
 +	*iterator = IOUserIterator::withIterator(baseIter);
  

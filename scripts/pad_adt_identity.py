@@ -245,6 +245,56 @@ def add_board_project_version(data, *, version=None):
     return ver
 
 
+def read_board_project_version(data):
+    """读取 ADT /chosen/opd2404-project-version 字符串；不存在时返回 None。"""
+    nodes = {}
+    if _walk_adt_all(data, 0, (), nodes) != len(data):
+        raise ValueError("Unexpected ADT length while reading opd2404-project-version")
+    chosen = nodes.get(("chosen",))
+    if not chosen or "opd2404-project-version" not in chosen[3]:
+        return None
+    off, length, _prop_start, _prop_span = chosen[3]["opd2404-project-version"]
+    raw = bytes(data[off:off + length]).rstrip(b"\x00")
+    if not raw:
+        return None
+    return raw.decode("ascii")
+
+
+def recompute_identity_offsets(data):
+    """重新计算 ADT 中 6 类身份占位字段的字节偏移表，与 audit_adt_template 保持一致。"""
+    nodes = {}
+    if _walk_adt_all(data, 0, (), nodes) != len(data):
+        raise ValueError("Unexpected ADT length while recomputing identity offsets")
+    mapping = {
+        "board_serial": [((), ("serial-number",))],
+        "mlb": [(("chosen",), ("mlb-serial-number", "mlb"))],
+        "system_uuid": [(("chosen",), ("system-uuid", "system-id"))],
+        "unique_chip_id": [(("chosen",), ("unique-chip-id",))],
+        "wifi_mac": [(("chosen",), ("mac-address-wifi0",))],
+        "bt_mac": [
+            (("chosen",), ("mac-address-bluetooth0",)),
+            (("arm-io", "bluetooth"), ("local-mac-address",)),
+        ],
+    }
+    offsets = {}
+    for field_name, locations in mapping.items():
+        found = []
+        for node_path, prop_candidates in locations:
+            node = nodes.get(node_path)
+            if node is None:
+                raise ValueError(f"Missing {'/' + '/'.join(node_path) or '/'} node for identity field {field_name}")
+            props = node[3]
+            matched = [p for p in prop_candidates if p in props]
+            if not matched:
+                raise ValueError(
+                    f"Missing identity property {prop_candidates} under {'/' + '/'.join(node_path) or '/'}"
+                )
+            for prop_name in matched:
+                found.append(props[prop_name][0])
+        offsets[field_name] = sorted(found)
+    return offsets
+
+
 SM8650_CPU_CLUSTERS = (2, 3, 2, 1)  # 2x A520 (E) + 3x A720 + 2x A720 + 1x X4 (P)
 
 

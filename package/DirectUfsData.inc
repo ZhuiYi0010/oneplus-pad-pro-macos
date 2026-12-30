@@ -443,7 +443,7 @@ static IOReturn padUfsQuery (uint8_t queryFunc, uint8_t opcode, uint8_t idn, uin
     putBe32 (ucd + 20, *valInOut);
   }
   uint32_t ocs = 0xf;
-  IOReturn status = hostSubmit (slot, 0, 0, 1000000, &ocs);
+  IOReturn status = hostSubmit (slot, 0, 0, 5000000, &ocs);
   if (status != kIOReturnSuccess) {
     hostSlotGive (slot, pooled);
     return status;
@@ -539,11 +539,28 @@ static void padUfsWbFlusherThread (void *, wait_result_t)
       uint32_t v = 0, icc = gPadWb.iccLevel;
       if (gPadWb.iccKnown && padUfsQuery (0x01, 0x03, 0x03, 0, 0, &v, nullptr, 0, nullptr) == kIOReturnSuccess && v != icc)
         (void) padUfsQuery (0x81, 0x04, 0x03, 0, 0, &icc, nullptr, 0, nullptr);
-      (void) padUfsQuery (0x81, 0x06, 0x0e, 0, 0, &v, nullptr, 0, nullptr);
+      if (padUfsQuery (0x81, 0x06, 0x0e, 0, 0, &v, nullptr, 0, nullptr) == kIOReturnSuccess) {
+        __atomic_store_n (&gPadChipVolatileMarker, true, __ATOMIC_RELEASE);
+      }
       (void) padUfsQuery (0x81, 0x06, 0x10, 0, 0, &v, nullptr, 0, nullptr);
       gPadWb.flushActive = false;
       ++gPadWb.restores;
     }
+    const uint64_t now = mach_absolute_time ();
+    const uint64_t last = __atomic_load_n (&gPadUfsLastIoTick, __ATOMIC_RELAXED);
+    uint64_t idleNs = 0;
+    if (now > last) absolutetime_to_nanoseconds (now - last, &idleNs);
+    const uint64_t idleMs = idleNs / 1000000ULL;
+    const bool busIdle = (__atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED) == 0U);
+    if (gPadWb.flushActive && (!busIdle || idleMs < 500ULL)) {
+      uint32_t v = 0;
+      if (padUfsQuery (0x81, 0x07, 0x0f, 0, 0, &v, nullptr, 0, nullptr) == kIOReturnSuccess) {
+        gPadWb.flushActive = false;
+        ++gPadWb.flushStops;
+      }
+      continue;
+    }
+    if (!gPadWb.flushActive && (!busIdle || idleMs < 1000ULL)) continue;
     padUfsWbSampleLive ();
     if (gPadWb.lifetimeEst >= 0x0b) {
       uint32_t v = 0;
@@ -552,15 +569,10 @@ static void padUfsWbFlusherThread (void *, wait_result_t)
         gPadWb.flushActive = false;
       }
       (void) padUfsQuery (0x81, 0x07, 0x0e, 0, 0, &v, nullptr, 0, nullptr);
+      __atomic_store_n (&gPadChipVolatileMarker, false, __ATOMIC_RELEASE);
       gPadWb.enabled = false;
       continue;
     }
-    const uint64_t now = mach_absolute_time ();
-    const uint64_t last = __atomic_load_n (&gPadUfsLastIoTick, __ATOMIC_RELAXED);
-    uint64_t idleNs = 0;
-    if (now > last) absolutetime_to_nanoseconds (now - last, &idleNs);
-    const uint64_t idleMs = idleNs / 1000000ULL;
-    const bool busIdle = (__atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED) == 0U);
     if (!gPadWb.flushActive) {
       if (gPadWb.availPct10 <= 4U && idleMs >= 1000ULL && busIdle) {
         uint32_t v = 0;
@@ -570,7 +582,7 @@ static void padUfsWbFlusherThread (void *, wait_result_t)
         }
       }
     } else {
-      if (gPadWb.availPct10 >= 8U || gPadWb.flushStatus == 3U || !busIdle || idleMs < 500ULL) {
+      if (gPadWb.availPct10 >= 8U || gPadWb.flushStatus == 3U) {
         uint32_t v = 0;
         if (padUfsQuery (0x81, 0x07, 0x0f, 0, 0, &v, nullptr, 0, nullptr) == kIOReturnSuccess) {
           gPadWb.flushActive = false;
@@ -635,6 +647,7 @@ static void padUfsWbInit (void)
     (void) padUfsQuery (0x81, 0x06, 0x10, 0, 0, &flagVal, nullptr, 0, nullptr); // FlushDuringHibernate
     uint32_t verifyEn = 0;
     if (padUfsQuery (0x01, 0x05, 0x0e, 0, 0, &verifyEn, nullptr, 0, nullptr) == kIOReturnSuccess && verifyEn) {
+      __atomic_store_n (&gPadChipVolatileMarker, true, __ATOMIC_RELEASE);
       gPadWb.enabled = true;
       thread_t th = nullptr;
       if (kernel_thread_start (padUfsWbFlusherThread, nullptr, &th) == KERN_SUCCESS) {
@@ -1113,7 +1126,8 @@ IOReturn NativeUfsBlock::doUnmap (IOBlockStorageDeviceExtent *extents, UInt32 ex
     if (gStoreRegionFirst + start > 0xffffffffULL || cnt > 0xffffffffULL) return kIOReturnBadArgument;
     if (!hostInWindow (gStoreRegionFirst + start, static_cast<uint32_t> (cnt))) return kIOReturnBadArgument;
   }
-  constexpr UInt32 kMaxBatch = 16;
+  // 遵循 JEDEC UFS 单描述符上限（多数 UFS 4.0 颗粒 VPD 0xB0 限制每次仅 1 个描述符）。
+  constexpr UInt32 kMaxBatch = 1;
   UInt32 idx = 0;
   uint64_t batchExtents = 0, batchBlocks = 0;
   while (idx < extentsCount) {
@@ -1157,8 +1171,14 @@ IOReturn NativeUfsBlock::doUnmap (IOBlockStorageDeviceExtent *extents, UInt32 ex
     hostSlotGive (slot, pooled);
     if (status != kIOReturnSuccess) {
       __atomic_fetch_add (&opd2404_ufs_unmap_errs, 1, __ATOMIC_RELAXED);
-      // If device reports Check Condition (0x02) on UNMAP, treat softly as unsupported rather than IO error.
-      return (status == kIOReturnNotReady && (scsi & 0xff) == 0x02) ? kIOReturnUnsupported : status;
+      // If device reports Check Condition (0x02) on UNMAP, disable further UNMAP and treat softly as unsupported.
+      if (status == kIOReturnNotReady && (scsi & 0xff) == 0x02) {
+        if (!PadUfsRetry::attention (scsi)) {
+          __atomic_store_n (&opd2404_ufs_unmap_enable, 0, __ATOMIC_RELEASE);
+        }
+        return kIOReturnUnsupported;
+      }
+      return status;
     }
     __atomic_fetch_add (&opd2404_ufs_unmap_ops, 1, __ATOMIC_RELAXED);
     batchExtents += n;
@@ -1463,6 +1483,22 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
   padUfsIceInit ();
   padUfsAsyncInit ();
   padUfsParkInit ();
+  // 在启动后台恢复线程及挂载 Data 卷产生任何写入之前，消费掉冷启动可能残留的 UNIT ATTENTION 状态。
+  for (unsigned tries = 0; tries < 5U; ++tries) {
+    bool pooled = false;
+    const UfsSlot slot = hostSlotTake (&pooled);
+    gPadSlotCrypto[slot.index].enabled = false;
+    const uint8_t cdb[6] = {};
+    uint32_t scsi = 0;
+    const IOReturn tur = hostScsiDir (slot, 0, cdb, 6, 0, 0, 200000U, &scsi);
+    hostSlotGive (slot, pooled);
+    if (tur == kIOReturnSuccess) break;
+    if (PadUfsRetry::attention (scsi)) {
+      __atomic_fetch_add (&opd2404_ufs_unit_attentions, 1, __ATOMIC_RELAXED);
+      continue;
+    }
+    IOSleep (10);
+  }
   padUfsRecoverInit ();
   __atomic_store_n (&gPadDataTransportReady, 1U, __ATOMIC_RELEASE);
 

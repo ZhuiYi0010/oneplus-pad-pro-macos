@@ -44,16 +44,28 @@ int main()
     const unsigned pauses[] = {50, 100, 200, 400, 1000, 1000};
     for (unsigned i = 0; i < 6; ++i) assert(pauseUs(0x08, i) == pauses[i] && pauseUs(0x28, i) == pauses[i] && !pauseUs(attended, i));
     {   // Whether writes may be gone from the cache of the chip.
-        const auto gone = [](uint8_t format, uint8_t key, uint8_t code, unsigned length = 18, uint8_t lun = 0) {
+        const auto gone = [](uint8_t format, uint8_t key, uint8_t code, unsigned length = 18, uint8_t lun = 0, uint8_t ascq = 0, uint8_t opcode = 0) {
             Response r(format, key, length); r.b[0] = 0x21; r.b[2] = lun; r.b[7] = 2;
             r.b[(format & 0x7f) >= 0x72 ? 36 : 46] = code;
-            return cacheGone(r.b);
+            r.b[(format & 0x7f) >= 0x72 ? 37 : 47] = ascq;
+            return cacheGone(r.b, opcode);
         };
         for (uint8_t format : {0x70, 0xf0, 0x72}) {
             assert(gone(format, 6, 0x29) && !gone(format, 6, 0x2a) && !gone(format, 6, 0x3f) && !gone(format, 3, 0x11) && !gone(format, 5, 0x20));
             assert(!gone(format, 6, 0x29, 18, 0xd0));      // another logical unit
+            // SPC-4: 29h/05h..07h (transceiver mode / I_T nexus loss) are link events, not a chip reset.
+            assert(gone(format, 6, 0x29, 18, 0, 0x00) && gone(format, 6, 0x29, 18, 0, 0x04));
+            assert(!gone(format, 6, 0x29, 18, 0, 0x05) && !gone(format, 6, 0x29, 18, 0, 0x06) && !gone(format, 6, 0x29, 18, 0, 0x07));
         }
-        assert(gone(0x71, 3, 0x0c) && gone(0x73, 3, 0x0c) && gone(0x70, 0, 0, 0) && gone(0x70, 6, 0x2a, 8));
+        // Deferred sense only signals cache loss for MEDIUM ERROR (3) or HARDWARE ERROR (4).
+        for (uint8_t format : {0x71, 0x73}) {
+            assert(gone(format, 3, 0x0c) && gone(format, 4, 0x00));
+            assert(!gone(format, 0, 0x00) && !gone(format, 1, 0x18) && !gone(format, 5, 0x20) && !gone(format, 0x0b, 0x00));
+        }
+        // Optional UNMAP (0x42): missing/truncated sense or illegal request must not lock the disk, but explicit reset/media errors still do.
+        assert(!gone(0x70, 0, 0, 0, 0, 0, 0x42) && !gone(0x70, 0, 0, 2, 0, 0, 0x42) && !gone(0x70, 5, 0x20, 18, 0, 0, 0x42));
+        assert(gone(0x70, 6, 0x29, 18, 0, 0, 0x42) && gone(0x71, 3, 0x0c, 18, 0, 0, 0x42) && gone(0x73, 3, 0x0c, 18, 0, 0, 0x42));
+        assert(gone(0x70, 0, 0, 0) && gone(0x70, 6, 0x2a, 8));
         assert(gone(0x70, 0, 0, 2));  // truncated fixed sense has no key
         Response good(0x70, 6); good.b[0] = 0x21; good.b[46] = 0x29; assert(!cacheGone(good.b));    // GOOD: what is behind it means nothing
     }

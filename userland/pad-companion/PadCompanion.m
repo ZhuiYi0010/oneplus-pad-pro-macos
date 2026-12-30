@@ -39,6 +39,39 @@
 #endif
 
 static NSString *PadCurrentProjectVersion(void) {
+    io_registry_entry_t chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
+    if (chosen != IO_OBJECT_NULL) {
+        CFTypeRef raw = IORegistryEntryCreateCFProperty(chosen, CFSTR("opd2404-project-version"),
+                                                        kCFAllocatorDefault, 0);
+        IOObjectRelease(chosen);
+        if (raw) {
+            id obj = CFBridgingRelease(raw);
+            NSString *ver = nil;
+            if ([obj isKindOfClass:[NSData class]]) {
+                NSData *data = (NSData *)obj;
+                const char *bytes = (const char *)data.bytes;
+                size_t len = data.length;
+                while (len > 0 && bytes[len - 1] == '\0') --len;
+                if (len > 0) {
+                    ver = [[NSString alloc] initWithBytes:bytes length:len encoding:NSASCIIStringEncoding];
+                }
+            } else if ([obj isKindOfClass:[NSString class]]) {
+                ver = (NSString *)obj;
+            }
+            if (ver.length > 0) {
+                ver = [ver stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if ([ver hasPrefix:@"v"] && ver.length > 1) {
+                    ver = [ver substringFromIndex:1];
+                }
+                const char *cstr = ver.UTF8String;
+                PadGhPart core[3];
+                const char *pre = NULL;
+                if (cstr && padGhVersion(cstr, core, &pre)) {
+                    return ver;
+                }
+            }
+        }
+    }
     NSString *bundleVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     if ([bundleVer isKindOfClass:[NSString class]] && bundleVer.length > 0) {
         return bundleVer;

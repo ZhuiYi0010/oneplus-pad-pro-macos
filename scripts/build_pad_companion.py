@@ -153,7 +153,7 @@ def main():
         files[UPDATE_BIN] = hashlib.sha256(upd_bytes).hexdigest()
 
     report = dict(built=True, target="macos27", binary=BINARY, source=SRC.relative_to(build.ROOT).as_posix(),
-                  **info, files=files)
+                  project_version=project_ver, **info, files=files)
     manifest = json.dumps(report, indent=2) + "\n"
     (out / "cdhashes.txt").write_bytes((info["cdhash"] + "\n").encode("ascii"))
     (out / "manifest.json").write_text(manifest, encoding="utf-8")

@@ -1756,7 +1756,12 @@ class TabletRuntime:
             original, backup_hashes = executor._verify_backup(self.disk, self.backup, self.device, self.before)
             if action == "restore":
                 self.after = original
-                executor.verify_restore_source(self.disk, self.backup, self.device, self.slot, backup_hashes)
+                force = bool(params.get("allow_mismatched_baseline", False))
+                allow_init_boot = bool(params.get("allow_modified_init_boot", True))
+                executor.verify_restore_source(
+                    self.disk, self.backup, self.device, self.slot, backup_hashes,
+                    force=force, allow_modified_init_boot=allow_init_boot,
+                )
                 if self.resume_receipt:
                     self._verify_restore_commit()
                 if isinstance(self.disk, LocalDisk) and not self.resume_receipt and not shutil.which("blkdiscard"):
@@ -1766,7 +1771,11 @@ class TabletRuntime:
             stock = (self.backup / (boot_name + ".img")).read_bytes()
             executor.verify_install_boot(self.device, stock)
             if action in ("upgrade", "reinstall"):
-                executor.verify_restore_source(self.disk, self.backup, self.device, self.slot, backup_hashes)
+                # 升级与重装 macOS 不改写 init_boot，只要原厂 boot 与 vendor_boot 吻合即可放行被 Root 改写的 init_boot。
+                executor.verify_restore_source(
+                    self.disk, self.backup, self.device, self.slot, backup_hashes,
+                    allow_modified_init_boot=True,
+                )
             if isinstance(self.disk, LocalDisk):
                 self.disk.preflight_boot_slot(self.slot)
         if action != "restore" and self._needs_hardware():
@@ -1845,7 +1854,10 @@ class TabletRuntime:
             # and both boot-slot mappings again before relaxing the read-only lock.
             if self.action != "restore" and isinstance(self.disk, LocalDisk):
                 _, hashes = executor._verify_backup(self.disk, self.backup, current, self.before)
-                executor.verify_restore_source(self.disk, self.backup, current, self.slot, hashes)
+                executor.verify_restore_source(
+                    self.disk, self.backup, current, self.slot, hashes,
+                    allow_modified_init_boot=True,
+                )
                 self.disk.preflight_boot_slot(self.slot)
             # 即使工具在切换后返回错误，也必须进入只读锁回流程；并建立独立 install-pending 事务锁。
             boot_slot.set_install_pending(f"action={self.action} slot={self.slot}", root=RUN)

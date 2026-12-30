@@ -195,14 +195,60 @@ bool PadUfsResetPort::deviceInit ()
 bool PadUfsResetPort::unitReady ()
 {
   const UfsSlot slot = ufsSlot (gSlotCount - 1U);
+  const bool softLink = !gPadRecover.lastPin;
+  if (softLink) {
+    __atomic_store_n (&gPadResetSawAttention, false, __ATOMIC_RELEASE);
+    __atomic_store_n (&gPadResetProbeSlot, slot.index, __ATOMIC_RELEASE);
+  }
+  bool ready = false;
   for (unsigned tries = 0; tries < 20; ++tries) {
     const uint8_t cdb[6] = {};
     uint32_t scsi = 0;
-    if (hostScsiDir (slot, 0, cdb, 6, 0, 0, 200000U, &scsi) == kIOReturnSuccess) return true;
+    if (hostScsiDir (slot, 0, cdb, 6, 0, 0, 200000U, &scsi) == kIOReturnSuccess) { ready = true; break; }
     if (PadUfsRetry::attention (scsi)) __atomic_fetch_add (&opd2404_ufs_unit_attentions, 1, __ATOMIC_RELAXED);
     else IOSleep (10);
   }
-  return false;
+  if (softLink) {
+    __atomic_store_n (&gPadResetProbeSlot, 0xffffffffU, __ATOMIC_RELEASE);
+  }
+  if (ready && __atomic_load_n (&gPadChipVolatileMarker, __ATOMIC_ACQUIRE)) {
+    if (softLink) {
+      if (__atomic_load_n (&gPadResetSawAttention, __ATOMIC_ACQUIRE)) {
+        // 通过 JEDEC UFS 易失标志 fWriteBoosterEn (0x0e) 交叉判定芯片是否真发生了内部复位。
+        uint8_t wbNow = 1U;
+        if (padResetUpiu (0x16, 0x01, 0x05, 0x0e, 500000U, &wbNow) && wbNow == 0U) {
+          const bool hadUnsaved = gPadUnsaved.any ();
+          gPadUnsaved.lose ();
+          __atomic_store_n (&gPadWbRestore, true, __ATOMIC_RELEASE);
+          if (!padResetUpiu (0x16, 0x81, 0x06, 0x0e, 500000U, nullptr)) {
+            __atomic_store_n (&gPadChipVolatileMarker, false, __ATOMIC_RELEASE);
+          }
+          if (gPadUnsaved.lost && __atomic_exchange_n (&gPadCacheLossDiag.recorded, 1U, __ATOMIC_ACQ_REL) == 0U) {
+            gPadCacheLossDiag.opcode = 0x00U;
+            gPadCacheLossDiag.rsp0 = 0x21U;
+            gPadCacheLossDiag.rsp6 = 0x00U;
+            gPadCacheLossDiag.rsp7 = 0x02U;
+            gPadCacheLossDiag.senseFmt = 0x70U;
+            gPadCacheLossDiag.senseKey = 6U;
+            gPadCacheLossDiag.asc = 0x29U;
+            gPadCacheLossDiag.ascq = 0xffU;
+            gPadCacheLossDiag.unsavedBefore = hadUnsaved ? 1U : 0U;
+#ifdef KERNEL
+            IOLog ("OPD2404 UFS cache_lost: soft-reset chip flag 0x0e cleared (unsaved=%u)\n", hadUnsaved ? 1U : 0U);
+#endif
+          }
+        }
+      }
+    } else {
+      // 硬复位（r.lastPin == true）清除了芯片易失标志：在开门放行新 I/O 前立即同步重新置位 0x0e，消除 5 秒恢复盲窗。
+      if (padResetUpiu (0x16, 0x81, 0x06, 0x0e, 500000U, nullptr)) {
+        (void) padResetUpiu (0x16, 0x81, 0x06, 0x10, 500000U, nullptr);
+      } else {
+        __atomic_store_n (&gPadChipVolatileMarker, false, __ATOMIC_RELEASE);
+      }
+    }
+  }
+  return ready;
 }
 
 static void padUfsResetOpen (void)
@@ -354,17 +400,25 @@ extern "C" unsigned opd2404_ufs_reset_report (char *out, size_t size)
   if (!out || !size) return 0;
   const PadUfsRecoverState &r = gPadRecover;
   const PadUfsReset::Snapshot &s = gPadReset.snap;
-  const int n = snprintf (out, size,
-                          "OPD2404 UFS reset: on=%u ready=%u good=%u failed=%u refused=%u resent=%u/%u unsaved=%u cache_lost=%u\n"
-                          "  last: %s at \"%s\" code=%x tries=%u device=%u unsaved=%u lost=%08x %u ms is=%08x hcs=%08x uic=%x/%x/%x/%x/%x\n"
-                          "  link: complete=%u missing=%u G%u/%u L%u/%u rate=%u power=%x mhz=%u cfg=%08x/%08x/%08x/%08x ahit=%08x hce=%x ver=%08x pin=%x\n"
-                          "  attributes: d002=%x 9007=%x a00b=%x 9004=%x (%x) 15a8=%x 15a7=%x device %x/%x (%x) phy_other=%u first=%08x",
-                          r.off ? 0U : 1U, padUfsRecoverReady () ? 1U : 0U, r.good, r.failed, r.refused, r.resentSync, r.resentAsync, gPadUnsaved.any () ? 1U : 0U, gPadUnsaved.lost ? 1U : 0U,
-                          kPadResetReasons[r.lastReason], PadUfsReset::kStepNames[r.lastStep], r.lastCode, r.lastTries, r.lastPin ? 1U : 0U, r.lastUnsaved ? 1U : 0U,
-                          r.lastLost, r.lastMs, r.status, r.host, r.uic[0], r.uic[1], r.uic[2], r.uic[3], r.uic[4],
-                          s.complete ? 1U : 0U, s.missing, s.speed[0], s.speed[1], s.speed[2], s.speed[3], s.speed[4], s.power, s.coreMhz, s.cfg0, s.cfg1, s.cfg2, s.ah8Cfg,
-                          s.ahit, s.control, s.version, gPadResetPort.pinBase ? read32 (gPadResetPort.pinBase, 0) : 0xffffffffU,
-                          s.before[0], s.before[1], s.before[2], s.before[3], s.beforeHave, s.after[0], s.after[1], s.after[2], s.after[3], s.afterHave,
-                          s.phyOther, s.phyFirst);
+  int n = snprintf (out, size,
+                    "OPD2404 UFS reset: on=%u ready=%u good=%u failed=%u refused=%u resent=%u/%u unsaved=%u cache_lost=%u\n"
+                    "  last: %s at \"%s\" code=%x tries=%u device=%u unsaved=%u lost=%08x %u ms is=%08x hcs=%08x uic=%x/%x/%x/%x/%x\n"
+                    "  link: complete=%u missing=%u G%u/%u L%u/%u rate=%u power=%x mhz=%u cfg=%08x/%08x/%08x/%08x ahit=%08x hce=%x ver=%08x pin=%x\n"
+                    "  attributes: d002=%x 9007=%x a00b=%x 9004=%x (%x) 15a8=%x 15a7=%x device %x/%x (%x) phy_other=%u first=%08x",
+                    r.off ? 0U : 1U, padUfsRecoverReady () ? 1U : 0U, r.good, r.failed, r.refused, r.resentSync, r.resentAsync, gPadUnsaved.any () ? 1U : 0U, gPadUnsaved.lost ? 1U : 0U,
+                    kPadResetReasons[r.lastReason], PadUfsReset::kStepNames[r.lastStep], r.lastCode, r.lastTries, r.lastPin ? 1U : 0U, r.lastUnsaved ? 1U : 0U,
+                    r.lastLost, r.lastMs, r.status, r.host, r.uic[0], r.uic[1], r.uic[2], r.uic[3], r.uic[4],
+                    s.complete ? 1U : 0U, s.missing, s.speed[0], s.speed[1], s.speed[2], s.speed[3], s.speed[4], s.power, s.coreMhz, s.cfg0, s.cfg1, s.cfg2, s.ah8Cfg,
+                    s.ahit, s.control, s.version, gPadResetPort.pinBase ? read32 (gPadResetPort.pinBase, 0) : 0xffffffffU,
+                    s.before[0], s.before[1], s.before[2], s.before[3], s.beforeHave, s.after[0], s.after[1], s.after[2], s.after[3], s.afterHave,
+                    s.phyOther, s.phyFirst);
+  if (n > 0 && static_cast<size_t> (n) < size && __atomic_load_n (&gPadCacheLossDiag.recorded, __ATOMIC_ACQUIRE)) {
+    const int extra = snprintf (out + n, size - static_cast<size_t> (n),
+                                "\n  cache_lost_diag: op=%02x rsp=%02x/%02x/%02x fmt=%02x sk=%u asc=%02x/%02x unsaved=%u",
+                                gPadCacheLossDiag.opcode, gPadCacheLossDiag.rsp0, gPadCacheLossDiag.rsp6,
+                                gPadCacheLossDiag.rsp7, gPadCacheLossDiag.senseFmt, gPadCacheLossDiag.senseKey,
+                                gPadCacheLossDiag.asc, gPadCacheLossDiag.ascq, gPadCacheLossDiag.unsavedBefore);
+    if (extra > 0) n += extra;
+  }
   return n > 0 ? static_cast<unsigned> (n < static_cast<int> (size) ? n : static_cast<int> (size - 1)) : 0;
 }
