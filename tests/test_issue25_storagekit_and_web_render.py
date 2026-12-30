@@ -79,7 +79,11 @@ class TestIssue25StorageKitAndWebRender(unittest.TestCase):
             if line.strip() and not line.strip().startswith("#")
         ]
         self.assertIn("opd2404-storagekit-volume-group.patch", series_lines)
-        self.assertEqual(series_lines[-1], "opd2404-storagekit-volume-group.patch")
+        self.assertIn("opd2404-vmm-hide-apple-bt-airdrop.patch", series_lines)
+        self.assertGreater(
+            series_lines.index("opd2404-storagekit-volume-group.patch"),
+            series_lines.index("opd2404-vmm-hide-apple-bt-airdrop.patch"),
+        )
 
         patch_bytes = PATCH_PATH.read_bytes()
         self.assertNotIn(b"\r\n", patch_bytes, "补丁必须使用纯 LF 换行")
