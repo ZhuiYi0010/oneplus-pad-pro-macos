@@ -590,6 +590,8 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "afterPressed",
         ):
             self.assertIn(token, mt)
+        # 禁止双重翻转（PadMultiTouchView 已 isFlipped=YES，子容器不可再设 geometryFlipped=YES）
+        self.assertNotIn("geometryFlipped = YES", mt)
 
         focus = (ROOT / "userland/osk/app/PadFocusMonitor.mm").read_text(encoding="utf-8")
         for token in (
@@ -635,8 +637,12 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "addContentSubview:_keyView",
             "syncLockState",
             "multiTouchViewDidCancelActiveModifiers:",
+            "focusMonitorCanAutoDismissOnExternalTap:",
+            "focusMonitorIsKeyboardVisible:",
         ):
             self.assertIn(token, main_mm)
+        self.assertNotIn("NSStatusBar", main_mm)
+        self.assertNotIn("_statusItem", main_mm)
         globe_idx = main_mm.index("multiTouchViewDidRequestGlobeCycle:")
         self.assertIn("clearQuickTypeContext", main_mm[globe_idx:globe_idx + 220])
 

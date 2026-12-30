@@ -60,6 +60,8 @@ extern "C" volatile uint64_t armcpu_wdt_panic_cnt __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_gpu_reset_cnt __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_cpu0_cnt __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_core_cnt[8] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_irq_phase __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_irq_id __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_set_1ofn(uint32_t, uint64_t *) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_route_core(uint32_t, uint32_t, uint8_t, uint64_t *, uint32_t *) __attribute__((weak_import));
 extern "C" void armcpu_wdt_ping_core(uint32_t) __attribute__((weak_import));
@@ -583,10 +585,19 @@ static void __attribute__((noreturn)) padSafeEmergencyReset(uint32_t eoiIntId, b
     }
 }
 
+extern "C" void opd2404_wdt_irq_dump(uint32_t reasonMask, uint32_t cpuIdx, uint64_t nowCnt,
+    uint64_t lastPet, uint64_t cpu0Cnt, uint64_t panicCnt, uint64_t gpuResetCnt);
+
 static void padWatchdogBarkIrq(void *)
 {
     // Gunyah watchdog 28s Bark hardware IRQ (GIC SPI 0 = INTID 32).
-    // Route through the unified single-CPU EOI + 4s PMIC hard-reset + SDI-disable + PSCI path.
+    // Route through the unified single-CPU EOI + 6s PMIC hard-reset + dump + SDI-disable + PSCI path.
+    opd2404_pmic_wdt_arm_emergency(6u);
+    opd2404_wdt_irq_dump(0x20u, 0xffu, PadGunyahWatchdog::counter(),
+        &armcpu_wdt_last_pet_cnt ? __atomic_load_n(&armcpu_wdt_last_pet_cnt, __ATOMIC_RELAXED) : 0ULL,
+        &armcpu_wdt_cpu0_cnt ? __atomic_load_n(&armcpu_wdt_cpu0_cnt, __ATOMIC_RELAXED) : 0ULL,
+        &armcpu_wdt_panic_cnt ? __atomic_load_n(&armcpu_wdt_panic_cnt, __ATOMIC_RELAXED) : 0ULL,
+        &armcpu_wdt_gpu_reset_cnt ? __atomic_load_n(&armcpu_wdt_gpu_reset_cnt, __ATOMIC_RELAXED) : 0ULL);
     padSafeEmergencyReset(32u, true);
 }
 extern "C" void opd2404_display_wait_snapshot(bool);
@@ -729,6 +740,72 @@ static void padWriteNvramMsgbuf(bool emergency)
         }
     }
     __atomic_store_n(&padMsgBufLock, 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2404_wdt_irq_dump(uint32_t reasonMask, uint32_t cpuIdx, uint64_t nowCnt,
+    uint64_t lastPet, uint64_t cpu0Cnt, uint64_t panicCnt, uint64_t gpuResetCnt)
+{
+    if (!padNvramLayoutValid() || !gHost.ready || gHost.poisoned || gSlotCount < 2) return;
+    if (__atomic_exchange_n(&padPanicStarted, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    auto &sample = padPanicSample;
+    memset(&sample, 0, sizeof(sample));
+    memcpy(sample.magic, "PADBTPAN", sizeof(sample.magic));
+    const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
+    sample.token = token ? token : 0x4f50443234303450ULL;
+    sample.sequence = kPadPanicSector;
+    sample.displayStage = &native_legacy_stage ? native_legacy_stage : 0;
+    sample.ufsStep = native_ufs_root_step;
+    const uint64_t freq = PadGunyahWatchdog::frequency();
+    auto ageMs = [&](uint64_t ref) -> unsigned long long {
+        if (!freq || !ref || nowCnt <= ref) return 0ULL;
+        return static_cast<unsigned long long>((nowCnt - ref) * 1000ULL / freq);
+    };
+    unsigned long long coresMs[8] = {};
+    if (&armcpu_wdt_core_cnt) {
+        for (unsigned c = 0; c < 8u; ++c) {
+            coresMs[c] = ageMs(__atomic_load_n(&armcpu_wdt_core_cnt[c], __ATOMIC_RELAXED));
+        }
+    }
+    uint64_t uptimeMs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeMs);
+    uptimeMs /= 1000000ULL;
+    uint32_t gpuSub = 0, gpuDone = 0;
+#if defined(XNU_PAD_A750_GRAPHICS)
+    if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) {
+        (void)native_adreno_fences(&gpuSub, &gpuDone);
+    }
+#endif
+    const uint32_t irqPhase = &armcpu_irq_phase ? __atomic_load_n(&armcpu_irq_phase, __ATOMIC_RELAXED) : 0u;
+    const uint32_t irqId = &armcpu_irq_id ? __atomic_load_n(&armcpu_irq_id, __ATOMIC_RELAXED) : 0u;
+    snprintf(sample.text, sizeof(sample.text),
+        "OPD2404 LAYER1/2 WDT RESET: mask=0x%x(panic=%u gpu=%u pet=%u arm=%u cpu0=%u bark=%u) "
+        "cpu=%u uptime_ms=%llu freq=%llu\n"
+        "pet_ms=%llu cpu0_ms=%llu panic_ms=%llu gpu_ms=%llu\n"
+        "cores_ms=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]\n"
+        "irq_phase=%u irq_id=%u display_stage=%u frames=%u gpu_fence=%u:%u "
+        "wdtd_ext=%u ufs_p=%u ufs_l=%u\n",
+        reasonMask,
+        (reasonMask & 1u) ? 1u : 0u, (reasonMask & 2u) ? 1u : 0u,
+        (reasonMask & 4u) ? 1u : 0u, (reasonMask & 8u) ? 1u : 0u,
+        (reasonMask & 16u) ? 1u : 0u, (reasonMask & 32u) ? 1u : 0u,
+        cpuIdx,
+        static_cast<unsigned long long>(uptimeMs),
+        static_cast<unsigned long long>(freq),
+        ageMs(lastPet), ageMs(cpu0Cnt), ageMs(panicCnt), ageMs(gpuResetCnt),
+        coresMs[0], coresMs[1], coresMs[2], coresMs[3],
+        coresMs[4], coresMs[5], coresMs[6], coresMs[7],
+        irqPhase, irqId,
+        &native_legacy_stage ? native_legacy_stage : 0u,
+        &native_legacy_frame_count ? native_legacy_frame_count : 0u,
+        gpuSub, gpuDone,
+        __atomic_load_n(&opd2404_watchdog_extend_count, __ATOMIC_RELAXED),
+        gHost.poisoned ? 1u : 0u,
+        __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) ? 1u : 0u);
+    sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
+    gHostPanic = true;
+    if (opd2404_nvram_panic_write(&sample) == 0) {
+        padWriteNvramMsgbuf(true);
+    }
 }
 
 extern "C" void opd2404_nvram_halt_trace(unsigned int type)

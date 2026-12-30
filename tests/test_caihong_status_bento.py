@@ -317,7 +317,7 @@ class CaihongStatusBentoTests(unittest.TestCase):
         names.update(re.findall(r'"((?:hw|machdep)\.opd2404_\w+)"', metrics))
         # 显式列出消费端字段。删掉一个读数也应触发检查。
         hw = ("bluetooth_status brightness charge_limit_pct charge_policy_status cpufreq_status "
-              "display_pacing gpu_max_level lpm night_shift_kelvin panel_auto_min_hz panel_hz "
+              "crashlog_status display_pacing gpu_max_level lpm night_shift_kelvin panel_auto_min_hz panel_hz "
               "pen_status pencil_status pogo_mac_mods thermal_status torch wifi_status")
         self.assertEqual(names, {"hw.opd2404_" + key for key in hw.split()} | {"machdep.opd2404_wifi_ready"})
         for name in sorted(names):
@@ -416,13 +416,22 @@ class CaihongStatusBentoTests(unittest.TestCase):
             "onSegTorchChanged:",
             "onSegNightShiftChanged:",
             "onSegChargeLimitChanged:",
-            "onShowClassicMenu:",
+            "onSegRotateChanged:",
+            "onSegOskModeChanged:",
+            "onToggleAutoFitWindows:",
+            "onFitWindowsNow:",
+            "onOpenReleases:",
+            "onQuitApp:",
+            "currentLayoutKey",
+            "updateDynamicViewsInPlace",
             "onBootAndroid:",
             "onBootMenu:",
             "onBootFastboot:",
             "onShutdown:",
         ):
             self.assertIn(token, popover)
+        self.assertNotIn("onShowClassicMenu:", popover)
+        self.assertNotIn("popoverRequestShowClassicMenuFromView:", popover)
 
         main_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
         for token in (
@@ -432,8 +441,15 @@ class CaihongStatusBentoTests(unittest.TestCase):
             "NSPopoverDelegate",
             "CaihongStatusPopoverDelegate",
             "handleStatusBarClick:",
-            "NSEventMaskRightMouseDown",
-            "showClassicMenuAtView:",
+            "PadMigrateDockThreeFingerGesturesOnce",
+            "DockThreeFingerGesturesMigratedV1",
+            "popoverSetRotateModeAuto:(BOOL)autoRotate degrees:(int)degrees",
+            "popoverSetOskLayoutMode:",
+            "popoverToggleAutoFitRotatedWindows",
+            "popoverFitRotatedWindowsNow",
+            "popoverOpenReleasesPage",
+            "popoverQuitApp",
+            "refreshAfterControlChange",
             "NSWorkspaceScreensDidSleepNotification",
             "NSWorkspaceWillSleepNotification",
             "NSWorkspaceSessionDidResignActiveNotification",
@@ -444,6 +460,8 @@ class CaihongStatusBentoTests(unittest.TestCase):
             "actionSetPanelMinHz:",
         ):
             self.assertIn(token, main_m)
+        self.assertNotIn("showClassicMenuAtView:", main_m)
+        self.assertNotIn("rebuildMenu", main_m)
 
 
 if __name__ == "__main__":

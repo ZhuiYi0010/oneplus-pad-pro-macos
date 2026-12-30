@@ -29,7 +29,14 @@ KEEP = ("private/", "Users/", "Library/Preferences/", "Library/Keychains/")
 DESKTOP_DISABLED = ("com.apple.watchdogd", "com.apple.mobileactivationd", "com.apple.prngseedd",
                     "com.apple.security.xprotectd", "com.apple.endpointsecurity.endpointsecurityd",
                     "com.apple.modelcatalogd")
-USER_DISABLED = ("com.apple.ModelCatalogAgent", "com.apple.SoftwareUpdateNotificationManager")
+USER_DISABLED = (
+    "com.apple.ModelCatalogAgent",
+    "com.apple.SoftwareUpdateNotificationManager",
+    "com.apple.SafariBookmarksSyncAgent",
+    "com.apple.guidedbrowsingd",
+    "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+    "com.apple.Safari.PasswordBreachAgent",
+)
 RESERVED_USERS = frozenset((
     "root daemon nobody shared amavisd appowner appserver atsserver calendar clamav cyrusimap devdocs eppc "
     "ftp jabber lp mailman mcxalr mysql postfix qtss sandbox securityagent spotlight sshd teamsserver "

@@ -19,6 +19,7 @@ PATCHES = (
     "02-a750-fs-prefetch-and-fp16.patch",
     "03-shared-8bpp-linear-and-view-swizzle.patch",
     "04-hdr-opengl-iosurface-sync.patch",
+    "05-xpc-compiler-for-external-llvm.patch",
 )
 
 

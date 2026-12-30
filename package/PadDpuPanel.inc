@@ -592,6 +592,7 @@ bool padPulsePanelReset() {
         __asm__ volatile("dsb sy" ::: "memory");
         IOSleep(padResetSequence[2*i+1]);
     }
+    __atomic_fetch_add(&opd2404_panel_reset_gen, 1u, __ATOMIC_RELEASE);
     return true;
 }
 bool padRestorePanel(bool reset) {
@@ -675,6 +676,7 @@ bool padPanelStandby(bool sleep) {
             if (willCollapse) padSuspendIrqs(true);
             IOSleep(2);
             opd2404_dpu_dsi_power_off();
+            __atomic_fetch_add(&opd2404_panel_reset_gen, 1u, __ATOMIC_RELEASE);
             padDsiAsleep = true;
         } else if (!padSendDcs(padDcsOff)) {
             (void)padRestorePanel(false);

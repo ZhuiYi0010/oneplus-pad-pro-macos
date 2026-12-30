@@ -46,3 +46,4 @@ opd2404-os-name-view.patch
 opd2404-dynamic-compressor-limit.patch
 opd2404-vmm-hide-apple-bt-airdrop.patch
 opd2404-storagekit-volume-group.patch
+opd2404-hide-no-effaceable-storage.patch

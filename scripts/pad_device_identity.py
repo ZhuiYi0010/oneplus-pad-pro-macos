@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Generic tablet identity loader, local override manager and USB serial resolver."""
 
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path

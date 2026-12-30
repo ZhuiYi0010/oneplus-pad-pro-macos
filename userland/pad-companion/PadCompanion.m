@@ -150,17 +150,6 @@ static void PadLoadDynamicSymbols(void) {
     });
 }
 
-static NSImage *PadSymbolImage(NSString *symbolName) {
-    if (!symbolName.length) return nil;
-    if (@available(macOS 11.0, *)) {
-        NSImage *img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:nil];
-        if (img) {
-            img.template = YES;
-            return img;
-        }
-    }
-    return nil;
-}
 
 static BOOL PadPrefersChinese(void) {
     NSArray<NSString *> *langs = [NSLocale preferredLanguages];
@@ -251,28 +240,6 @@ static BOOL PadReadControlValue(const char *key, int expected, int *value) {
     return PadReadSysctlInt(key, value);
 }
 
-static NSString *PadLocalIpv4Address(void) {
-    struct ifaddrs *ifaddr = NULL;
-    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return nil;
-    NSString *preferred = nil;
-    NSString *fallback = nil;
-    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
-        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
-        char buf[INET_ADDRSTRLEN] = {0};
-        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
-        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
-        NSString *ip = [NSString stringWithUTF8String:buf];
-        if (!ip || [ip hasPrefix:@"169.254."] || [ip hasPrefix:@"127."]) continue;
-        if (ifa->ifa_name && strcmp(ifa->ifa_name, "en0") == 0) {
-            preferred = ip;
-            break;
-        }
-        if (!fallback) fallback = ip;
-    }
-    freeifaddrs(ifaddr);
-    return preferred ?: fallback;
-}
 
 static NSString *PadReadSysctlString(const char *name, size_t maxBytes) {
     if (!name || maxBytes < 2) return nil;
@@ -445,30 +412,6 @@ static PadCpuTicks PadReadCpuTicks(void) {
     return ticks;
 }
 
-static NSString *PadMemorySummary(void) {
-    uint64_t totalBytes = 0;
-    size_t len = sizeof(totalBytes);
-    if (sysctlbyname("hw.memsize", &totalBytes, &len, NULL, 0) != 0 || totalBytes == 0) {
-        return nil;
-    }
-    vm_statistics64_data_t vm;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t pageSize = 16384;
-    mach_port_t host = mach_host_self();
-    host_page_size(host, &pageSize);
-    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
-    mach_port_deallocate(mach_task_self(), host);
-    if (kr == KERN_SUCCESS) {
-        uint64_t usedBytes = ((uint64_t)vm.active_count + (uint64_t)vm.wire_count +
-                              (uint64_t)vm.compressor_page_count) * (uint64_t)pageSize;
-        double usedGiB = (double)usedBytes / (1024.0 * 1024.0 * 1024.0);
-        double totalGiB = (double)totalBytes / (1024.0 * 1024.0 * 1024.0);
-        return [NSString stringWithFormat:PadL(@"内存 %.1f / %.1f GB", @"Memory %.1f / %.1f GB"),
-                                           usedGiB, totalGiB];
-    }
-    double totalGiB = (double)totalBytes / (1024.0 * 1024.0 * 1024.0);
-    return [NSString stringWithFormat:PadL(@"内存 %.1f GB", @"Memory %.1f GB"), totalGiB];
-}
 
 static NSString *PadThermalLabel(void) {
     switch ([NSProcessInfo processInfo].thermalState) {
@@ -576,30 +519,6 @@ static NSString *PadChargerSummaryText(const PadBatteryMetrics *m, const PadChar
                                       [parts componentsJoinedByString:@" · "]];
 }
 
-static NSString *PadCpuFreqSummaryText(void) {
-    NSString *raw = PadReadSysctlString("hw.opd2404_cpufreq_status", 2048);
-    PadCpuFreqSummary freq;
-    if (!raw || !opd2404_parse_cpufreq_summary(raw.UTF8String, &freq)) {
-        return nil;
-    }
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    if (freq.min_mhz > 0 && freq.max_mhz > freq.min_mhz) {
-        [parts addObject:[NSString stringWithFormat:PadL(@"CPU 频率 %.2f–%.2f GHz", @"CPU Freq %.2f–%.2f GHz"),
-                          freq.min_mhz / 1000.0, freq.max_mhz / 1000.0]];
-    } else if (freq.max_mhz > 0) {
-        [parts addObject:[NSString stringWithFormat:PadL(@"CPU 频率 %.2f GHz", @"CPU Freq %.2f GHz"),
-                          freq.max_mhz / 1000.0]];
-    }
-    if (freq.l3_mhz > 0) {
-        [parts addObject:[NSString stringWithFormat:@"L3 %.2f GHz", freq.l3_mhz / 1000.0]];
-    }
-    if (freq.active_gaming > 0) {
-        [parts addObject:PadL(@"性能调度", @"Performance")];
-    } else if (freq.ui_boost > 0) {
-        [parts addObject:PadL(@"界面加速", @"UI Boost")];
-    }
-    return parts.count > 0 ? [parts componentsJoinedByString:@" · "] : nil;
-}
 
 /* 触控键盘发布实际可见性及进程号，进程退出后不沿用旧状态。 */
 static BOOL PadOskVisible(void) {
@@ -677,6 +596,137 @@ static int PadCurrentBuiltinRotationDegrees(void) {
     if (target == kCGNullDirectDisplay) target = CGMainDisplayID();
     int deg = (((int)(CGDisplayRotation(target) + 0.5)) % 360 + 360) % 360;
     return opd2404_rotate_deg_is_valid(deg) ? deg : 0;
+}
+
+static BOOL PadHasSignedInICloudAccount(void) {
+    NSString *plistPath = [NSHomeDirectory() stringByAppendingPathComponent:
+                           @"Library/Preferences/MobileMeAccounts.plist"];
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    if (![dict isKindOfClass:[NSDictionary class]]) return NO;
+    NSArray *accounts = dict[@"Accounts"];
+    if (![accounts isKindOfClass:[NSArray class]]) return NO;
+    for (id item in accounts) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *accountId = item[@"AccountID"];
+        NSNumber *loggedIn = item[@"LoggedIn"];
+        BOOL hasId = [accountId isKindOfClass:[NSString class]] && accountId.length > 0;
+        BOOL isActive = (loggedIn == nil) || ![loggedIn respondsToSelector:@selector(boolValue)] || loggedIn.boolValue;
+        if (hasId && isActive) return YES;
+    }
+    return NO;
+}
+
+static NSString *PadRunLaunchctlCapture(NSArray<NSString *> *args, int *outStatus) {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/bin/launchctl";
+    task.arguments = args;
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @try {
+        [task launch];
+    } @catch (NSException *ex) {
+        (void)ex;
+        if (outStatus) *outStatus = -1;
+        return @"";
+    }
+    NSData *data = [pipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (outStatus) *outStatus = task.terminationStatus;
+    return data.length > 0 ? ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"") : @"";
+}
+
+/* Issue #35: 未登录 iCloud 时可逆禁用 4 个会循环崩溃的同步代理，登录后自动恢复。 */
+static void PadReconcileICloudSyncAgents(void) {
+    static NSArray<NSString *> *kAgents = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kAgents = @[
+            @"com.apple.SafariBookmarksSyncAgent",
+            @"com.apple.guidedbrowsingd",
+            @"com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+            @"com.apple.Safari.PasswordBreachAgent",
+        ];
+    });
+    NSString *domain = [NSString stringWithFormat:@"gui/%u", (unsigned)getuid()];
+    int status = -1;
+    NSString *disabledDump = PadRunLaunchctlCapture(@[@"print-disabled", domain], &status);
+    if (status != 0) return;
+    BOOL signedIn = PadHasSignedInICloudAccount();
+    for (NSString *label in kAgents) {
+        NSString *needleTrue = [NSString stringWithFormat:@"\"%@\" => disabled", label];
+        NSString *needleAlt = [NSString stringWithFormat:@"\"%@\" => true", label];
+        BOOL currentlyDisabled = [disabledDump containsString:needleTrue] ||
+                                 [disabledDump containsString:needleAlt];
+        NSString *target = [NSString stringWithFormat:@"%@/%@", domain, label];
+        if (!signedIn && !currentlyDisabled) {
+            (void)PadRunLaunchctlCapture(@[@"disable", target], NULL);
+        } else if (signedIn && currentlyDisabled) {
+            (void)PadRunLaunchctlCapture(@[@"enable", target], NULL);
+        }
+    }
+}
+
+/* PR #19 老用户一次性自动迁移：仅在键值缺失时补写 Dock 四向三指手势与触控板三指偏好，不覆盖用户显式设置。 */
+static void PadMigrateDockThreeFingerGesturesOnce(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults boolForKey:@"DockThreeFingerGesturesMigratedV1"]) return;
+
+    BOOL dockUpdated = NO;
+    CFStringRef dockDomain = CFSTR("com.apple.dock");
+    CFStringRef dockKeys[] = {
+        CFSTR("showMissionControlGestureEnabled"),
+        CFSTR("showAppExposeGestureEnabled"),
+        CFSTR("showDesktopGestureEnabled"),
+        CFSTR("showLaunchpadGestureEnabled"),
+    };
+    CFPreferencesAppSynchronize(dockDomain);
+    for (size_t i = 0; i < sizeof(dockKeys) / sizeof(dockKeys[0]); ++i) {
+        id cur = CFBridgingRelease(CFPreferencesCopyAppValue(dockKeys[i], dockDomain));
+        if (!cur) {
+            CFPreferencesSetAppValue(dockKeys[i], kCFBooleanTrue, dockDomain);
+            dockUpdated = YES;
+        }
+    }
+    if (dockUpdated) {
+        CFPreferencesAppSynchronize(dockDomain);
+    }
+
+    CFStringRef tpDomains[] = {
+        CFSTR("com.apple.AppleMultitouchTrackpad"),
+        CFSTR("com.apple.driver.AppleBluetoothMultitouch.trackpad"),
+    };
+    CFStringRef tpKeys[] = {
+        CFSTR("TrackpadThreeFingerHorizSwipeGesture"),
+        CFSTR("TrackpadThreeFingerVertSwipeGesture"),
+    };
+    int two = 2;
+    CFNumberRef twoNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &two);
+    if (twoNum) {
+        for (size_t d = 0; d < sizeof(tpDomains) / sizeof(tpDomains[0]); ++d) {
+            BOOL tpUpdated = NO;
+            CFPreferencesAppSynchronize(tpDomains[d]);
+            for (size_t k = 0; k < sizeof(tpKeys) / sizeof(tpKeys[0]); ++k) {
+                id cur = CFBridgingRelease(CFPreferencesCopyAppValue(tpKeys[k], tpDomains[d]));
+                if (!cur) {
+                    CFPreferencesSetAppValue(tpKeys[k], twoNum, tpDomains[d]);
+                    tpUpdated = YES;
+                }
+            }
+            if (tpUpdated) CFPreferencesAppSynchronize(tpDomains[d]);
+        }
+        CFRelease(twoNum);
+    }
+
+    [defaults setBool:YES forKey:@"DockThreeFingerGesturesMigratedV1"];
+    if (dockUpdated) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSTask *killDock = [[NSTask alloc] init];
+            killDock.executableURL = [NSURL fileURLWithPath:@"/usr/bin/killall"];
+            killDock.arguments = @[@"Dock"];
+            [killDock launchAndReturnError:nil];
+        });
+    }
 }
 
 static BOOL PadSetAutoRotateMode(BOOL locked, int lockedDegrees) {
@@ -862,9 +912,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     return image;
 }
 
-@interface PadCompanionController : NSObject <NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate, CaihongStatusPopoverDelegate, CaihongUpdateWindowDelegate>
+@interface PadCompanionController : NSObject <NSApplicationDelegate, NSPopoverDelegate, CaihongStatusPopoverDelegate, CaihongUpdateWindowDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
-@property (nonatomic, strong) NSMenu *menu;
 @property (nonatomic, strong) NSPopover *popover;
 @property (nonatomic, strong) CaihongStatusPopoverController *popoverController;
 @property (nonatomic, strong) CaihongUpdateWindowController *updateWindowController;
@@ -889,7 +938,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) int otaPercent;
 @property (nonatomic, copy) NSString *otaStage;
 @property (nonatomic, strong) NSTimer *otaPollTimer;
+@property (nonatomic, strong) NSTimer *icloudSyncTimer;
 @property (nonatomic, strong) dispatch_queue_t otaPollQueue;
+@property (nonatomic, strong) dispatch_queue_t telemetryQueue;
+@property (nonatomic, assign) BOOL telemetryInFlight;
 @property (nonatomic, assign) BOOL otaPollInFlight;
 @property (nonatomic, assign) BOOL bootPollInFlight;
 @property (nonatomic, assign) BOOL otaCommandPending;
@@ -994,19 +1046,18 @@ static NSImage *PadCreateMenuBarIcon(void) {
     self.metricsCollector = [[CaihongMetricsCollector alloc] init];
     self.barRenderer = [[CaihongMenuBarRenderer alloc] init];
     self.otaPollQueue = dispatch_queue_create("org.opd2404.companion.ota-poll", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t teleAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    self.telemetryQueue = dispatch_queue_create("org.opd2404.companion.telemetry", teleAttr);
 
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton *btn = self.statusItem.button;
     btn.image = PadCreateMenuBarIcon();
     btn.imagePosition = NSImageOnly;
-    btn.toolTip = PadL(@"一加平板 Pro 控制面板（左键面板 / 右键菜单）",
-                       @"OnePlus Pad Pro Control Panel (Left: Panel / Right: Menu)");
+    btn.toolTip = PadL(@"一加平板 Pro 控制面板",
+                       @"OnePlus Pad Pro Control Panel");
     btn.target = self;
     btn.action = @selector(handleStatusBarClick:);
     [btn sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
-
-    self.menu = [[NSMenu alloc] initWithTitle:@""];
-    self.menu.delegate = self;
 
     self.popoverController = [[CaihongStatusPopoverController alloc] init];
     self.popoverController.delegate = self;
@@ -1042,9 +1093,22 @@ static NSImage *PadCreateMenuBarIcon(void) {
            selector:@selector(handleDisplayRotatedNotification:)
                name:@OPD2404_ROTATE_DID_CHANGE_NOTIFY
              object:nil];
+    PadMigrateDockThreeFingerGesturesOnce();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        PadReconcileICloudSyncAgents();
+    });
+    self.icloudSyncTimer = [NSTimer scheduledTimerWithTimeInterval:600.0
+                                                           repeats:YES
+                                                             block:^(NSTimer * _Nonnull timer) {
+        (void)timer;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            PadReconcileICloudSyncAgents();
+        });
+    }];
+    self.icloudSyncTimer.tolerance = 60.0;
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
-    [self rebuildMenu];
 
     /* 启动时主动探查后台是否已有进行中或刚完成的更新任务，恢复实时进度显示 */
     [self pollOtaStatus];
@@ -1062,6 +1126,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [self.liveTimer invalidate];
     self.liveTimer = nil;
+    [self.icloudSyncTimer invalidate];
+    self.icloudSyncTimer = nil;
     [self.otaPollTimer invalidate];
     self.otaPollTimer = nil;
     [self setKeepAwakeEnabled:NO persist:NO];
@@ -1179,19 +1245,22 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (!popoverOpen && !self.showLiveTelemetry) {
         return;
     }
-    /* 面板打开时 1.0s 高频刷新，关闭时降频至后台设定间隔省电 */
-    NSTimeInterval interval = popoverOpen ? 1.0 : fmax(1.0, self.refreshIntervalSec);
+    /* 面板打开时 2.0s 刷新，关闭时降频至后台设定间隔省电 */
+    NSTimeInterval interval = popoverOpen ? 2.0 : fmax(1.0, self.refreshIntervalSec);
     __weak typeof(self) weakSelf = self;
     self.liveTimer = [NSTimer scheduledTimerWithTimeInterval:interval
                                                      repeats:YES
                                                        block:^(NSTimer * _Nonnull timer) {
         (void)timer;
         if (weakSelf.popover.isShown) {
-            [weakSelf refreshPopoverAndBar];
+            if (!weakSelf.popoverController.isLiveScrolling) {
+                [weakSelf refreshPopoverAndBarAsync];
+            }
         } else {
-            [weakSelf refreshStatusBarTitle];
+            [weakSelf refreshStatusBarTitleAsync];
         }
     }];
+    self.liveTimer.tolerance = 0.25;
 }
 
 - (void)sampleCpu {
@@ -1242,13 +1311,50 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self renderStatusBarWidgetFromSnapshot:&_latestSnapshot];
 }
 
+- (void)refreshStatusBarTitleAsync {
+    _barPrefs.liveBarEnabled = self.showLiveTelemetry ? true : false;
+    if (!self.showLiveTelemetry) {
+        [self renderStatusBarWidgetFromSnapshot:&_latestSnapshot];
+        return;
+    }
+    if (self.telemetryInFlight || !self.telemetryQueue) return;
+    self.telemetryInFlight = YES;
+    CaihongBarDisplayPrefs prefsCopy = _barPrefs;
+    CaihongMetricsCollector *collector = self.metricsCollector;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.telemetryQueue, ^{
+        @autoreleasepool {
+            CaihongTelemetrySnapshot snap;
+            memset(&snap, 0, sizeof(snap));
+            [collector sampleBarMetricsInto:&snap prefs:prefsCopy];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) owner = weakSelf;
+                if (!owner) return;
+                owner.telemetryInFlight = NO;
+                owner->_latestSnapshot = snap;
+                if (snap.cpuTotalPct >= 0) {
+                    owner.lastCpuPercent = snap.cpuTotalPct;
+                }
+                [owner renderStatusBarWidgetFromSnapshot:&owner->_latestSnapshot];
+            });
+        }
+    });
+}
+
 - (CaihongPanelControlState)currentPanelControlState {
     CaihongPanelControlState ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.keepAwake = self.keepAwakeActive;
-    ctrl.autoRotateUnlocked = !PadAutoRotateIsLocked();
+    BOOL rotLocked = PadAutoRotateIsLocked();
+    int lockedDeg = PadAutoRotateLockedDegrees();
+    int shownDeg = PadCurrentBuiltinRotationDegrees();
+    ctrl.autoRotateUnlocked = !rotLocked;
+    ctrl.rotateLocked = rotLocked;
+    ctrl.rotateDegrees = (lockedDeg >= 0) ? lockedDeg : shownDeg;
+    ctrl.autoFitRotatedWindows = self.autoFitRotatedWindows;
     ctrl.oskFocusMode = PadOskFocusModeEnabled();
     ctrl.oskVisible = PadOskVisible();
+    ctrl.oskFloating = [self.oskLayoutMode isEqualToString:@"floating"];
     ctrl.bootStatusKnown = self.currentNextTarget.length > 0;
     ctrl.reverseMouse = _scrollCtx.reverseMouse;
     ctrl.reverseTrackpad = _scrollCtx.reverseTrackpad;
@@ -1293,7 +1399,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
                              hasPendingBootReq:pendingBoot];
     NSScreen *scr = self.statusItem.button.window.screen ?: [NSScreen mainScreen];
     CGFloat h = [self.popoverController preferredPopoverHeightForScreen:scr];
-    if (!self.popover.isShown || (!self.popoverController.transitioning && !CaihongInteractionInProgress())) {
+    if (!self.popover.isShown ||
+        (!self.popoverController.transitioning && !self.popoverController.isLiveScrolling && !CaihongInteractionInProgress())) {
         NSSize size = NSMakeSize(kCaihongPopoverWidth, h);
         if (!NSEqualSizes(self.popover.contentSize, size)) self.popover.contentSize = size;
     }
@@ -1309,15 +1416,47 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self pushSnapshotToPopover];
 }
 
-- (void)showClassicMenuAtView:(NSView *)anchorView {
-    if (self.popover.isShown) {
-        [self.popover performClose:nil];
+- (void)refreshPopoverAndBarAsync {
+    [self refreshBootStatus];
+    if (self.telemetryInFlight || !self.telemetryQueue) return;
+    self.telemetryInFlight = YES;
+    BOOL includeExpanded = self.expandDetails;
+    int cachedW = _latestSnapshot.screenWidthPx;
+    int cachedH = _latestSnapshot.screenHeightPx;
+    if (includeExpanded) {
+        NSScreen *mainScreen = self.statusItem.button.window.screen ?: [NSScreen mainScreen];
+        if (mainScreen.backingScaleFactor > 0.0) {
+            CGFloat scale = mainScreen.backingScaleFactor;
+            cachedW = (int)(mainScreen.frame.size.width * scale + 0.5);
+            cachedH = (int)(mainScreen.frame.size.height * scale + 0.5);
+        }
     }
-    [self rebuildMenu];
-    NSView *targetView = self.statusItem.button ?: anchorView;
-    if (!targetView) return;
-    NSPoint loc = NSMakePoint(0.0, targetView.bounds.size.height + 4.0);
-    [self.menu popUpMenuPositioningItem:nil atLocation:loc inView:targetView];
+    CaihongMetricsCollector *collector = self.metricsCollector;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.telemetryQueue, ^{
+        @autoreleasepool {
+            CaihongTelemetrySnapshot snap;
+            memset(&snap, 0, sizeof(snap));
+            [collector sampleFullPanelInto:&snap includeExpanded:includeExpanded];
+            if (includeExpanded && snap.screenWidthPx <= 0 && cachedW > 0 && cachedH > 0) {
+                snap.screenWidthPx = cachedW;
+                snap.screenHeightPx = cachedH;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) owner = weakSelf;
+                if (!owner) return;
+                owner.telemetryInFlight = NO;
+                owner->_latestSnapshot = snap;
+                if (snap.cpuTotalPct >= 0) {
+                    owner.lastCpuPercent = snap.cpuTotalPct;
+                }
+                [owner renderStatusBarWidgetFromSnapshot:&owner->_latestSnapshot];
+                if (owner.popover.isShown && !owner.popoverController.isLiveScrolling) {
+                    [owner pushSnapshotToPopover];
+                }
+            });
+        }
+    });
 }
 
 - (void)openPopoverInCustomizeMode:(BOOL)customize {
@@ -1336,14 +1475,6 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)handleStatusBarClick:(id)sender {
     (void)sender;
-    NSEvent *ev = [NSApp currentEvent];
-    BOOL isRightClick = (ev.type == NSEventTypeRightMouseDown ||
-                         ev.type == NSEventTypeRightMouseUp ||
-                         (ev.modifierFlags & NSEventModifierFlagControl) != 0);
-    if (isRightClick) {
-        [self showClassicMenuAtView:self.statusItem.button];
-        return;
-    }
     if (self.popover.isShown) {
         [self.popover performClose:nil];
     } else {
@@ -1367,16 +1498,6 @@ static NSImage *PadCreateMenuBarIcon(void) {
     (void)notification;
     [self.popoverController setCustomizeMode:NO];
     [self updateLiveTimer];
-}
-
-- (void)actionOpenPopover:(id)sender {
-    (void)sender;
-    [self openPopoverInCustomizeMode:NO];
-}
-
-- (void)actionOpenCustomize:(id)sender {
-    (void)sender;
-    [self openPopoverInCustomizeMode:YES];
 }
 
 - (NSString *)displayNameForTarget:(NSString *)target {
@@ -1437,581 +1558,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }];
 }
 
-- (NSMenuItem *)disabledInfoItem:(NSString *)title {
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
-    item.enabled = NO;
-    return item;
-}
-
-- (NSMenuItem *)toggleItem:(NSString *)title action:(SEL)action checked:(BOOL)checked {
-    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
-    item.target = self;
-    item.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
-    return item;
-}
-
-- (NSMenuItem *)toggleItem:(NSString *)title symbol:(NSString *)symbol action:(SEL)action checked:(BOOL)checked {
-    NSMenuItem *item = [self toggleItem:title action:action checked:checked];
-    item.image = PadSymbolImage(symbol);
-    return item;
-}
-
-- (void)rebuildMenu {
+- (void)refreshAfterControlChange {
     if (self.popover.isShown) {
         [self refreshPopoverAndBar];
     } else {
         [self refreshBootStatus];
-        [self sampleCpu];
         [self refreshStatusBarTitle];
     }
-    [self.menu removeAllItems];
-
-    /* 零、快捷打开 Bento 面板与自定义设置 */
-    NSMenuItem *openPanelItem = [[NSMenuItem alloc] initWithTitle:PadL(@"打开 Bento 控制面板…", @"Open Bento Control Panel…")
-                                                           action:@selector(actionOpenPopover:)
-                                                    keyEquivalent:@""];
-    openPanelItem.target = self;
-    [self.menu addItem:openPanelItem];
-
-    NSMenuItem *custItem = [[NSMenuItem alloc] initWithTitle:PadL(@"自定义状态栏微件…", @"Customize Menu Bar…")
-                                                      action:@selector(actionOpenCustomize:)
-                                               keyEquivalent:@""];
-    custItem.target = self;
-    [self.menu addItem:custItem];
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    /* 一、设备与实时硬件遥测概览 */
-    NSString *ver = PadCurrentProjectVersion();
-    NSString *title = ver.length > 0
-        ? [NSString stringWithFormat:PadL(@"一加平板 Pro  v%@", @"OnePlus Pad Pro  v%@"), ver]
-        : PadL(@"一加平板 Pro", @"OnePlus Pad Pro");
-    [self.menu addItem:[self disabledInfoItem:title]];
-
-    PadBatteryMetrics bat = PadReadBatteryMetrics();
-    NSString *batteryText = PadBatterySummaryText(&bat);
-    if (batteryText) {
-        [self.menu addItem:[self disabledInfoItem:batteryText]];
-    }
-
-    PadChargerDetail chg = PadReadChargerDetail();
-    NSString *chargerText = PadChargerSummaryText(&bat, &chg);
-    if (chargerText) {
-        [self.menu addItem:[self disabledInfoItem:chargerText]];
-    } else if (!bat.external_power) {
-        NSString *policyRaw = PadReadSysctlString(OPD2404_SYSCTL_CHARGE_POLICY_STATUS, 1024);
-        PadChargePolicySummary cpHist;
-        if (policyRaw && opd2404_parse_charge_policy_summary(policyRaw.UTF8String, &cpHist) &&
-            (cpHist.last_proto[0] != '\0' || cpHist.last_peak_deci_w > 0)) {
-            NSMutableArray<NSString *> *histParts = [NSMutableArray array];
-            if (cpHist.last_proto[0] != '\0') {
-                [histParts addObject:[NSString stringWithUTF8String:cpHist.last_proto]];
-            }
-            if (cpHist.last_peak_deci_w > 0) {
-                [histParts addObject:[NSString stringWithFormat:PadL(@"峰值 %.1f W", @"Peak %.1f W"),
-                                      cpHist.last_peak_deci_w / 10.0]];
-            }
-            NSString *histText = [NSString stringWithFormat:PadL(@"上次充电：%@", @"Last Charge: %@"),
-                                                            [histParts componentsJoinedByString:@" · "]];
-            [self.menu addItem:[self disabledInfoItem:histText]];
-        }
-    }
-
-    NSMutableArray<NSString *> *sysParts = [NSMutableArray array];
-    if (self.lastCpuPercent >= 0) {
-        [sysParts addObject:[NSString stringWithFormat:@"CPU %d%%", self.lastCpuPercent]];
-    }
-    NSString *mem = PadMemorySummary();
-    if (mem) [sysParts addObject:mem];
-    if (sysParts.count > 0) {
-        [self.menu addItem:[self disabledInfoItem:[sysParts componentsJoinedByString:@" · "]]];
-    }
-
-    NSString *cpuFreqText = PadCpuFreqSummaryText();
-    if (cpuFreqText) {
-        [self.menu addItem:[self disabledInfoItem:cpuFreqText]];
-    }
-
-    NSMutableArray<NSString *> *stateParts = [NSMutableArray array];
-    NSString *thermalRaw = PadReadSysctlString("hw.opd2404_thermal_status", 2048);
-    PadThermalSummary therm;
-    if (thermalRaw && opd2404_parse_thermal_summary(thermalRaw.UTF8String, &therm)) {
-        if (therm.has_cpu) {
-            [stateParts addObject:[NSString stringWithFormat:@"CPU %.1f°C", therm.cpu_deci_c / 10.0]];
-        }
-        if (therm.has_gpu) {
-            [stateParts addObject:[NSString stringWithFormat:@"GPU %.1f°C", therm.gpu_deci_c / 10.0]];
-        }
-    } else {
-        [stateParts addObject:[NSString stringWithFormat:PadL(@"温控 %@", @"Thermal %@"), PadThermalLabel()]];
-    }
-    int panelHz = 0;
-    if (PadReadSysctlInt("hw.opd2404_panel_hz", &panelHz) && panelHz > 0) {
-        [stateParts addObject:[NSString stringWithFormat:@"%d Hz", panelHz]];
-    }
-    if ([NSProcessInfo processInfo].lowPowerModeEnabled) {
-        [stateParts addObject:PadL(@"低电量模式", @"Low Power")];
-    }
-    [self.menu addItem:[self disabledInfoItem:[stateParts componentsJoinedByString:@" · "]]];
-
-    NSString *pencilRaw = PadReadSysctlString(OPD2404_SYSCTL_PEN_STATUS, 1024);
-    if (!pencilRaw || pencilRaw.length == 0) {
-        pencilRaw = PadReadSysctlString("hw.opd2404_pencil_status", 1024);
-    }
-    PadPencilSummary pen;
-    if (pencilRaw && opd2404_parse_pencil_summary(pencilRaw.UTF8String, &pen) && pen.attached) {
-        NSString *penText = (pen.soc_percent >= 0)
-            ? [NSString stringWithFormat:PadL(@"手写笔磁吸充电中 · %d%%", @"Stylus Charging · %d%%"), pen.soc_percent]
-            : PadL(@"手写笔已磁吸充电", @"Stylus Attached & Charging");
-        [self.menu addItem:[self disabledInfoItem:penText]];
-    }
-
-    int torchPct = 0;
-    BOOL torchAvailable = PadReadSysctlInt("hw.opd2404_torch", &torchPct);
-    torchPct = opd2404_torch_clamp_percent(torchPct);
-
-    NSString *nextLabel = [NSString stringWithFormat:PadL(@"下次启动：%@", @"Next Boot: %@"),
-                           [self displayNameForTarget:self.currentNextTarget]];
-    [self.menu addItem:[self disabledInfoItem:nextLabel]];
-
-    NSString *lanIp = PadLocalIpv4Address();
-    if (lanIp.length > 0) {
-        NSString *ipLabel = [NSString stringWithFormat:PadL(@"本机 IP：%@", @"Local IP: %@"), lanIp];
-        [self.menu addItem:[self disabledInfoItem:ipLabel]];
-    }
-
-    /* 二、常用平板快捷开关 */
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    [self.menu addItem:[self toggleItem:PadL(@"保持唤醒（防自动休眠）", @"Keep Awake (Prevent Sleep)")
-                                 symbol:@"cup.and.saucer"
-                                 action:@selector(actionToggleKeepAwake:)
-                                checked:self.keepAwakeActive]];
-
-    /* 屏幕方向分组控制（100% 原生 SF Symbols，中英文双语对称） */
-    [self.menu addItem:[NSMenuItem separatorItem]];
-    BOOL rotLocked = PadAutoRotateIsLocked();
-    int lockedDeg = PadAutoRotateLockedDegrees();
-    int shownDeg = PadCurrentBuiltinRotationDegrees();
-    int effectiveLockedDeg = (lockedDeg >= 0) ? lockedDeg : shownDeg;
-
-    NSMenuItem *orientHeader = [self disabledInfoItem:
-        [NSString stringWithFormat:PadL(@"屏幕方向（当前 %d°）", @"Screen Orientation (%d°)"), shownDeg]];
-    orientHeader.image = PadSymbolImage(@"display");
-    [self.menu addItem:orientHeader];
-
-    [self.menu addItem:[self toggleItem:PadL(@"自动旋转（跟随重力）", @"Auto-Rotate (Follow Gravity)")
-                                 symbol:@"arrow.triangle.2.circlepath"
-                                 action:@selector(actionSetRotateAuto:)
-                                checked:!rotLocked]];
-
-    NSMenuItem *lock0 = [self toggleItem:PadL(@"锁定横屏 (0°)", @"Lock Landscape (0°)")
-                                  symbol:@"rectangle"
-                                  action:@selector(actionSetRotateLockedDegrees:)
-                                 checked:(rotLocked && effectiveLockedDeg == 0)];
-    lock0.representedObject = @(0);
-    [self.menu addItem:lock0];
-
-    NSMenuItem *lock90 = [self toggleItem:PadL(@"切换并锁定竖屏 (90° · 接口朝下)", @"Lock Portrait (90° · Port Down)")
-                                   symbol:@"rectangle.portrait"
-                                   action:@selector(actionSetRotateLockedDegrees:)
-                                  checked:(rotLocked && effectiveLockedDeg == 90)];
-    lock90.representedObject = @(90);
-    [self.menu addItem:lock90];
-
-    NSString *moreOrientTitle = PadL(@"更多方向与窗口适应", @"More Orientations & Window Fit");
-    NSMenuItem *moreOrientRoot = [[NSMenuItem alloc] initWithTitle:moreOrientTitle action:nil keyEquivalent:@""];
-    moreOrientRoot.image = PadSymbolImage(@"rotate.right");
-    NSMenu *moreOrientSub = [[NSMenu alloc] initWithTitle:moreOrientTitle];
-
-    NSMenuItem *lock180 = [self toggleItem:PadL(@"倒置横屏 (180°)", @"Inverted Landscape (180°)")
-                                    symbol:@"rectangle"
-                                    action:@selector(actionSetRotateLockedDegrees:)
-                                   checked:(rotLocked && effectiveLockedDeg == 180)];
-    lock180.representedObject = @(180);
-    [moreOrientSub addItem:lock180];
-
-    NSMenuItem *lock270 = [self toggleItem:PadL(@"反向竖屏 (270° · 接口朝上)", @"Reverse Portrait (270° · Port Up)")
-                                    symbol:@"rectangle.portrait"
-                                    action:@selector(actionSetRotateLockedDegrees:)
-                                   checked:(rotLocked && effectiveLockedDeg == 270)];
-    lock270.representedObject = @(270);
-    [moreOrientSub addItem:lock270];
-
-    [moreOrientSub addItem:[NSMenuItem separatorItem]];
-    [moreOrientSub addItem:[self toggleItem:PadL(@"旋屏后自动收拢越界窗口", @"Auto-Fit Off-Screen Windows After Rotation")
-                                     symbol:@"macwindow.on.rectangle"
-                                     action:@selector(actionToggleAutoFitWindows:)
-                                    checked:self.autoFitRotatedWindows]];
-
-    NSMenuItem *fitNowItem = [[NSMenuItem alloc] initWithTitle:PadL(@"立即收拢越界窗口", @"Fit Off-Screen Windows Now")
-                                                        action:@selector(actionFitWindowsNow:)
-                                                 keyEquivalent:@""];
-    fitNowItem.target = self;
-    fitNowItem.image = PadSymbolImage(@"rectangle.compress.vertical");
-    [moreOrientSub addItem:fitNowItem];
-
-    moreOrientRoot.submenu = moreOrientSub;
-    [self.menu addItem:moreOrientRoot];
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    /* 后置手电筒图形开关与多档亮度子菜单 */
-    NSString *torchTitle = torchPct > 0
-        ? [NSString stringWithFormat:PadL(@"后置手电筒（%d%%）", @"Rear Torch (%d%%)"), torchPct]
-        : (torchAvailable ? PadL(@"后置手电筒（已关闭）", @"Rear Torch (Off)")
-                          : PadL(@"后置手电筒", @"Rear Torch"));
-    NSMenuItem *torchRoot = [[NSMenuItem alloc] initWithTitle:torchTitle action:nil keyEquivalent:@""];
-    NSMenu *torchSub = [[NSMenu alloc] initWithTitle:torchTitle];
-
-    NSString *toggleTorchTitle = torchPct > 0
-        ? PadL(@"关闭手电筒", @"Turn Off Torch")
-        : PadL(@"开启手电筒（50%）", @"Turn On Torch (50%)");
-    NSMenuItem *torchToggleItem = [[NSMenuItem alloc] initWithTitle:toggleTorchTitle
-                                                             action:@selector(actionToggleTorch:)
-                                                      keyEquivalent:@""];
-    torchToggleItem.target = self;
-    [torchSub addItem:torchToggleItem];
-    [torchSub addItem:[NSMenuItem separatorItem]];
-
-    int currentBucket = opd2404_torch_bucket_percent(torchPct);
-    static const int kTorchLevels[5] = { 25, 50, 75, 100, 0 };
-    for (int i = 0; i < 5; ++i) {
-        int lvl = kTorchLevels[i];
-        NSString *lvlTitle = nil;
-        if (lvl == 25) lvlTitle = PadL(@"微亮（25%）", @"Low (25%)");
-        else if (lvl == 50) lvlTitle = PadL(@"中亮（50%）", @"Medium (50%)");
-        else if (lvl == 75) lvlTitle = PadL(@"较亮（75%）", @"High (75%)");
-        else if (lvl == 100) lvlTitle = PadL(@"最亮（100%）", @"Max (100%)");
-        else lvlTitle = PadL(@"关闭（0%）", @"Off (0%)");
-
-        NSMenuItem *lvlItem = [[NSMenuItem alloc] initWithTitle:lvlTitle
-                                                         action:@selector(actionSetTorchLevel:)
-                                                  keyEquivalent:@""];
-        lvlItem.target = self;
-        lvlItem.representedObject = @(lvl);
-        lvlItem.state = (torchAvailable && currentBucket == lvl) ? NSControlStateValueOn : NSControlStateValueOff;
-        [torchSub addItem:lvlItem];
-    }
-    torchRoot.submenu = torchSub;
-    [self.menu addItem:torchRoot];
-
-    NSMenuItem *toggleOsk = [[NSMenuItem alloc] initWithTitle:PadL(@"显示 / 隐藏屏幕软键盘", @"Show / Hide On-Screen Keyboard")
-                                                       action:@selector(actionToggleOsk:)
-                                                keyEquivalent:@""];
-    toggleOsk.target = self;
-    toggleOsk.image = PadSymbolImage(@"keyboard");
-    [self.menu addItem:toggleOsk];
-
-    [self.menu addItem:[self toggleItem:PadL(@"软键盘按需升降（点输入框唤出）", @"Auto-Show Keyboard on Text Focus")
-                                 symbol:@"text.cursor"
-                                 action:@selector(actionToggleOskFocusMode:)
-                                checked:PadOskFocusModeEnabled()]];
-
-    NSString *oskModeTitle = PadL(@"软键盘快捷形态切换", @"On-Screen Keyboard Mode");
-    NSMenuItem *oskModeRoot = [[NSMenuItem alloc] initWithTitle:oskModeTitle action:nil keyEquivalent:@""];
-    oskModeRoot.image = PadSymbolImage(@"rectangle.3.group");
-    NSMenu *oskModeSub = [[NSMenu alloc] initWithTitle:oskModeTitle];
-    NSString *curOskLayout = self.oskLayoutMode ?: @"docked";
-
-    NSMenuItem *oskDocked = [self toggleItem:PadL(@"停靠模式", @"Docked")
-                                      symbol:@"dock.rectangle"
-                                      action:@selector(actionSelectOskLayoutMode:)
-                                     checked:[curOskLayout isEqualToString:@"docked"]];
-    oskDocked.representedObject = @"docked";
-    [oskModeSub addItem:oskDocked];
-
-    NSMenuItem *oskFloating = [self toggleItem:PadL(@"悬浮迷你", @"Floating Mini")
-                                        symbol:@"pip"
-                                        action:@selector(actionSelectOskLayoutMode:)
-                                       checked:[curOskLayout isEqualToString:@"floating"]];
-    oskFloating.representedObject = @"floating";
-    [oskModeSub addItem:oskFloating];
-
-    NSMenuItem *oskPortrait = [self toggleItem:PadL(@"竖屏自适应", @"Portrait Adaptive")
-                                        symbol:@"rectangle.portrait"
-                                        action:@selector(actionSelectOskLayoutMode:)
-                                       checked:[curOskLayout isEqualToString:@"portrait"]];
-    oskPortrait.representedObject = @"portrait";
-    [oskModeSub addItem:oskPortrait];
-
-    oskModeRoot.submenu = oskModeSub;
-    [self.menu addItem:oskModeRoot];
-
-    int macKeysVal = 0;
-    if (PadReadSysctlInt(OPD2404_SYSCTL_POGO_MAC_KEYS, &macKeysVal)) {
-        [self.menu addItem:[self toggleItem:PadL(@"磁吸键盘 Mac 键位归位（Command/Option）", @"Mac Keyboard Modifier Layout (Cmd/Opt)")
-                                     action:@selector(actionToggleMacKeys:)
-                                    checked:(macKeysVal != 0)]];
-    } else {
-        [self.menu addItem:[self disabledInfoItem:PadL(@"磁吸键盘 Mac 键位归位（需新版键盘驱动）",
-                                                       @"Mac Keyboard Layout (Driver Update Required)")]];
-    }
-
-    int autoMinHz = 0;
-    if (PadReadSysctlInt(OPD2404_SYSCTL_PANEL_AUTO_MIN, &autoMinHz)) {
-        BOOL idleDrop = opd2404_panel_idle_drop_is_enabled(autoMinHz);
-        NSString *hzTitle = idleDrop
-            ? [NSString stringWithFormat:PadL(@"屏幕空闲自适应降频（下限 %d Hz）", @"Adaptive Idle Refresh (Min %d Hz)"), autoMinHz]
-            : [NSString stringWithFormat:PadL(@"提笔防断触模式（锁定 ≥%d Hz）", @"Stylus Anti-Drop Mode (≥%d Hz)"),
-                                         autoMinHz > 0 ? autoMinHz : 120];
-        [self.menu addItem:[self toggleItem:hzTitle
-                                     action:@selector(actionToggleIdleDrop:)
-                                    checked:!idleDrop]];
-    } else {
-        [self.menu addItem:[self disabledInfoItem:PadL(@"提笔防断触 / 空闲降频（当前内核不支持）",
-                                                       @"Stylus Anti-Drop / Idle Refresh (Unsupported Kernel)")]];
-    }
-
-    int chargeLimitPct = 100;
-    if (PadReadSysctlInt(OPD2404_SYSCTL_CHARGE_LIMIT_PCT, &chargeLimitPct)) {
-        int clampedLimit = opd2404_charge_limit_clamp_pct(chargeLimitPct);
-        int bucketLimit = opd2404_charge_limit_bucket_pct(clampedLimit);
-        NSString *limitTitle = [NSString stringWithFormat:
-            PadL(@"电池养护上限（%d%%）", @"Battery Charge Limit (%d%%)"), clampedLimit];
-        NSMenuItem *limitRoot = [[NSMenuItem alloc] initWithTitle:limitTitle action:nil keyEquivalent:@""];
-        NSMenu *limitSub = [[NSMenu alloc] initWithTitle:limitTitle];
-
-        NSString *policyRaw = PadReadSysctlString(OPD2404_SYSCTL_CHARGE_POLICY_STATUS, 1024);
-        PadChargePolicySummary cp;
-        if (policyRaw && opd2404_parse_charge_policy_summary(policyRaw.UTF8String, &cp)) {
-            NSMutableArray<NSString *> *cpParts = [NSMutableArray array];
-            if (cp.peak_deci_w > 0) {
-                [cpParts addObject:[NSString stringWithFormat:PadL(@"峰值 %.1f W", @"Peak %.1f W"), cp.peak_deci_w / 10.0]];
-            }
-            if (cp.holding) {
-                [cpParts addObject:PadL(@"已达上限保护中", @"Cap Hold Active")];
-            }
-            if (cpParts.count > 0) {
-                [limitSub addItem:[self disabledInfoItem:[NSString stringWithFormat:
-                    PadL(@"充电策略：%@", @"Charge Policy: %@"), [cpParts componentsJoinedByString:@" · "]]]];
-                [limitSub addItem:[NSMenuItem separatorItem]];
-            }
-        }
-
-        static const int kLimitPresets[3] = { 80, 90, 100 };
-        for (int i = 0; i < 3; ++i) {
-            int p = kLimitPresets[i];
-            NSString *pTitle = nil;
-            if (p == 80) pTitle = PadL(@"80%（长效养护）", @"80% (Longevity)");
-            else if (p == 90) pTitle = PadL(@"90%（均衡养护）", @"90% (Balanced)");
-            else pTitle = PadL(@"100%（充满无限制）", @"100% (Full Charge)");
-
-            NSMenuItem *pItem = [[NSMenuItem alloc] initWithTitle:pTitle
-                                                           action:@selector(actionSetChargeLimit:)
-                                                    keyEquivalent:@""];
-            pItem.target = self;
-            pItem.representedObject = @(p);
-            pItem.state = (bucketLimit == p) ? NSControlStateValueOn : NSControlStateValueOff;
-            [limitSub addItem:pItem];
-        }
-        limitRoot.submenu = limitSub;
-        [self.menu addItem:limitRoot];
-    } else {
-        [self.menu addItem:[self disabledInfoItem:PadL(@"电池养护上限（需新版充电驱动）",
-                                                       @"Battery Charge Limit (Driver Update Required)")]];
-    }
-
-    int nightShiftK = 0;
-    if (PadReadSysctlInt(OPD2404_SYSCTL_NIGHT_SHIFT_K, &nightShiftK)) {
-        int clampedK = opd2404_night_shift_clamp_kelvin(nightShiftK);
-        int bucketK = opd2404_night_shift_bucket_kelvin(clampedK);
-        NSString *nsTitle = (clampedK > 0)
-            ? [NSString stringWithFormat:PadL(@"夜览护眼（%dK）", @"Night Shift (%dK)"), clampedK]
-            : PadL(@"夜览护眼（已关闭）", @"Night Shift (Off)");
-        NSMenuItem *nsRoot = [[NSMenuItem alloc] initWithTitle:nsTitle action:nil keyEquivalent:@""];
-        NSMenu *nsSub = [[NSMenu alloc] initWithTitle:nsTitle];
-
-        static const int kNightPresets[4] = { 0, 4800, 3800, 3000 };
-        for (int i = 0; i < 4; ++i) {
-            int k = kNightPresets[i];
-            NSString *kTitle = nil;
-            if (k == 0) kTitle = PadL(@"关闭（标准色温）", @"Off (Standard)");
-            else if (k == 4800) kTitle = PadL(@"4800K（柔和暖色）", @"4800K (Mild Warm)");
-            else if (k == 3800) kTitle = PadL(@"3800K（舒适护眼）", @"3800K (Comfortable)");
-            else kTitle = PadL(@"3000K（深度暖色）", @"3000K (Deep Warm)");
-
-            NSMenuItem *kItem = [[NSMenuItem alloc] initWithTitle:kTitle
-                                                           action:@selector(actionSetNightShift:)
-                                                    keyEquivalent:@""];
-            kItem.target = self;
-            kItem.representedObject = @(k);
-            kItem.state = (bucketK == k) ? NSControlStateValueOn : NSControlStateValueOff;
-            [nsSub addItem:kItem];
-        }
-        nsRoot.submenu = nsSub;
-        [self.menu addItem:nsRoot];
-    } else {
-        [self.menu addItem:[self disabledInfoItem:PadL(@"夜览护眼（需新版显示驱动）",
-                                                       @"Night Shift (Display Driver Update Required)")]];
-    }
-
-    [self.menu addItem:[self toggleItem:PadL(@"反转鼠标滚动方向", @"Reverse Mouse Scroll")
-                                 action:@selector(actionToggleReverseMouse:)
-                                checked:_scrollCtx.reverseMouse]];
-
-    [self.menu addItem:[self toggleItem:PadL(@"反转触控板滚动方向", @"Reverse Trackpad Scroll")
-                                 action:@selector(actionToggleReverseTrackpad:)
-                                checked:_scrollCtx.reverseTrackpad]];
-
-    [self.menu addItem:[self toggleItem:PadL(@"在状态栏显示实时功耗与 CPU", @"Show Live Power & CPU in Menu Bar")
-                                 action:@selector(actionToggleLiveTelemetry:)
-                                checked:self.showLiveTelemetry]];
-
-    /* 三、双系统启动切换 */
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *toAndroid = [[NSMenuItem alloc] initWithTitle:PadL(@"重启至 Android…", @"Restart to Android…")
-                                                       action:@selector(actionRestartAndroid:)
-                                                keyEquivalent:@""];
-    toAndroid.target = self;
-    [self.menu addItem:toAndroid];
-
-    NSMenuItem *toMenu = [[NSMenuItem alloc] initWithTitle:PadL(@"重启至启动菜单…", @"Restart to Boot Menu…")
-                                                    action:@selector(actionRestartMenu:)
-                                             keyEquivalent:@""];
-    toMenu.target = self;
-    [self.menu addItem:toMenu];
-
-    NSMenuItem *toFastboot = [[NSMenuItem alloc] initWithTitle:PadL(@"重启至 Fastboot…", @"Restart to Fastboot…")
-                                                        action:@selector(actionRestartFastboot:)
-                                                 keyEquivalent:@""];
-    toFastboot.target = self;
-    [self.menu addItem:toFastboot];
-
-    if (self.currentNextTarget && ![self.currentNextTarget isEqualToString:@"none"]) {
-        [self.menu addItem:[NSMenuItem separatorItem]];
-        NSMenuItem *clearItem = [[NSMenuItem alloc] initWithTitle:PadL(@"恢复默认启动 macOS", @"Keep Default macOS Boot")
-                                                           action:@selector(actionClearNext:)
-                                                    keyEquivalent:@""];
-        clearItem.target = self;
-        [self.menu addItem:clearItem];
-    }
-
-    /* 四、诊断、维护引导与项目更新 */
-    [self.menu addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *diagItem = [[NSMenuItem alloc] initWithTitle:PadL(@"导出硬件诊断报告…", @"Export Hardware Diagnostics…")
-                                                      action:@selector(actionExportDiagnostics:)
-                                               keyEquivalent:@""];
-    diagItem.target = self;
-    [self.menu addItem:diagItem];
-
-    PadMaintenancePreflight pf = {
-        .state = self.lastUpdateState,
-        .has_remote_tag = (self.lastCheckedTag.length > 0),
-        .remote_is_prerelease = self.lastCheckedPrerelease ? true : false,
-        .can_reboot_to_menu = true
-    };
-    NSString *maintTitle = opd2404_maintenance_should_suggest_upgrade(&pf)
-        ? [NSString stringWithFormat:PadL(@"重装 / 升级维护引导（有新版 %@）", @"Reinstall / Upgrade Guide (New %@)"),
-                                     self.lastCheckedTag]
-        : PadL(@"重装 / 升级维护引导", @"Reinstall / Upgrade Maintenance");
-    NSMenuItem *maintRoot = [[NSMenuItem alloc] initWithTitle:maintTitle action:nil keyEquivalent:@""];
-    NSMenu *maintSub = [[NSMenu alloc] initWithTitle:maintTitle];
-
-    NSString *curVerLabel = [NSString stringWithFormat:
-        PadL(@"当前已安装版本：v%@", @"Installed Version: v%@"),
-        ver.length > 0 ? ver : @"unknown"];
-    [maintSub addItem:[self disabledInfoItem:curVerLabel]];
-
-    NSString *channelLabel = self.allowPrereleaseUpdates
-        ? PadL(@"当前更新渠道：预览版（含 -beta.x Pre-release）",
-               @"Update Channel: Pre-release (includes -beta.x)")
-        : PadL(@"当前更新渠道：正式版（仅稳定版）",
-               @"Update Channel: Stable Only");
-    [maintSub addItem:[self disabledInfoItem:channelLabel]];
-
-    NSString *remoteStatusLabel = nil;
-    if (self.checkingUpdate) {
-        remoteStatusLabel = PadL(@"版本预检：正在查询 GitHub Releases…", @"Update Preflight: Checking GitHub Releases…");
-    } else if (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE && self.lastCheckedTag.length > 0) {
-        remoteStatusLabel = [NSString stringWithFormat:
-            PadL(@"版本预检：发现新版本 %@（可保留数据无损升级）", @"Update Preflight: %@ available (data-preserving upgrade)"),
-            self.lastCheckedTag];
-    } else if (self.lastUpdateState == PAD_UPDATE_STATE_UP_TO_DATE && self.lastCheckedTag.length > 0) {
-        remoteStatusLabel = [NSString stringWithFormat:
-            PadL(@"版本预检：当前已是最新（远端 %@）", @"Update Preflight: Up to date (remote %@)"),
-            self.lastCheckedTag];
-    } else if (self.lastUpdateState == PAD_UPDATE_STATE_ERROR) {
-        remoteStatusLabel = PadL(@"版本预检：上次查询失败（可点击下方重试）", @"Update Preflight: Last check failed (retry below)");
-    } else {
-        remoteStatusLabel = PadL(@"版本预检：尚未检测（点击下方检查更新）", @"Update Preflight: Not checked yet");
-    }
-    [maintSub addItem:[self disabledInfoItem:remoteStatusLabel]];
-    [maintSub addItem:[NSMenuItem separatorItem]];
-
-    NSMenuItem *maintOnline = [[NSMenuItem alloc] initWithTitle:(self.updatingOnline || (self.otaSnapshot && self.otaSnapshot.state >= CaihongOtaRunning))
-                                                                    ? PadL(@"打开系统更新看板…", @"Open Update Progress Window…")
-                                                                    : (self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE && self.lastCheckedTag.length > 0
-                                                                       ? [NSString stringWithFormat:PadL(@"立即从 GitHub 更新至 %@…", @"Update from GitHub to %@…"), self.lastCheckedTag]
-                                                                       : PadL(@"从 GitHub 拉取并在线更新…", @"Update Directly from GitHub…"))
-                                                         action:(self.updatingOnline || (self.otaSnapshot && self.otaSnapshot.state >= CaihongOtaRunning))
-                                                                    ? @selector(actionShowUpdateWindow:)
-                                                                    : @selector(actionOnlineUpgradeNow:)
-                                                  keyEquivalent:@""];
-    maintOnline.target = self;
-    maintOnline.enabled = (self.updatingOnline || (self.otaSnapshot && self.otaSnapshot.state >= CaihongOtaRunning))
-        || (access(PAD_UPDATE_BIN_PATH, X_OK) == 0);
-    [maintSub addItem:maintOnline];
-
-    NSMenuItem *maintCheck = [[NSMenuItem alloc] initWithTitle:self.checkingUpdate
-                                                                   ? PadL(@"正在检查远端新版本…", @"Checking Remote Releases…")
-                                                                   : PadL(@"立即检查远端新版本…", @"Check Remote Releases Now…")
-                                                        action:self.checkingUpdate ? nil : @selector(actionCheckUpdates:)
-                                                 keyEquivalent:@""];
-    maintCheck.target = self;
-    maintCheck.enabled = !self.checkingUpdate;
-    [maintSub addItem:maintCheck];
-
-    [maintSub addItem:[self toggleItem:PadL(@"接收预览版更新（Beta 渠道）", @"Receive Pre-release Updates (Beta)")
-                                action:@selector(actionToggleBetaChannel:)
-                               checked:self.allowPrereleaseUpdates]];
-
-    NSMenuItem *maintReleases = [[NSMenuItem alloc] initWithTitle:PadL(@"打开项目 Releases 下载页面…", @"Open Project Releases Page…")
-                                                           action:@selector(actionOpenReleasesPage:)
-                                                    keyEquivalent:@""];
-    maintReleases.target = self;
-    [maintSub addItem:maintReleases];
-
-    NSMenuItem *maintGuide = [[NSMenuItem alloc] initWithTitle:PadL(@"查看无损升级与重装维护说明…", @"View Upgrade & Maintenance Guide…")
-                                                        action:@selector(actionShowMaintenanceGuide:)
-                                                 keyEquivalent:@""];
-    maintGuide.target = self;
-    [maintSub addItem:maintGuide];
-
-    [maintSub addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *maintRebootMenu = [[NSMenuItem alloc] initWithTitle:PadL(@"重启至启动菜单（进入维护/切系统）…", @"Restart to Boot Menu (Maintenance)…")
-                                                             action:@selector(actionRestartMenu:)
-                                                      keyEquivalent:@""];
-    maintRebootMenu.target = self;
-    [maintSub addItem:maintRebootMenu];
-
-    maintRoot.submenu = maintSub;
-    [self.menu addItem:maintRoot];
-
-    NSMenuItem *updItem = [[NSMenuItem alloc] initWithTitle:self.checkingUpdate
-                                                                ? PadL(@"正在检查更新…", @"Checking for Updates…")
-                                                                : PadL(@"检查项目更新…", @"Check for Updates…")
-                                                     action:self.checkingUpdate ? nil : @selector(actionCheckUpdates:)
-                                              keyEquivalent:@""];
-    updItem.target = self;
-    updItem.enabled = !self.checkingUpdate;
-    [self.menu addItem:updItem];
-
-    [self.menu addItem:[self toggleItem:PadL(@"接收预览版更新（Beta 渠道）", @"Receive Pre-release Updates (Beta)")
-                                 action:@selector(actionToggleBetaChannel:)
-                                checked:self.allowPrereleaseUpdates]];
-
-    [self.menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:PadL(@"退出状态栏工具", @"Quit PadCompanion")
-                                                      action:@selector(terminate:)
-                                               keyEquivalent:@"q"];
-    quitItem.target = NSApp;
-    [self.menu addItem:quitItem];
-}
-
-- (void)menuWillOpen:(NSMenu *)menu {
-    (void)menu;
-    [self rebuildMenu];
 }
 
 - (void)actionToggleKeepAwake:(id)sender {
@@ -2021,7 +1574,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (self.keepAwakeActive != requested) {
         [self presentControlError:PadL(@"保持唤醒设置未生效。", @"Unable to change the keep-awake assertion.")];
     }
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionToggleAutoRotate:(id)sender {
@@ -2031,13 +1584,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
         PadAutoRotateIsLocked() == currentlyLocked) {
         [self presentControlError:PadL(@"自动旋转偏好未生效。", @"Could not apply rotation preferences.")];
     }
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionSetRotateAuto:(id)sender {
     (void)sender;
     PadSetAutoRotateMode(NO, -1);
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionSetRotateLockedDegrees:(id)sender {
@@ -2047,7 +1600,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     int deg = num.intValue;
     if (!opd2404_rotate_deg_is_valid(deg)) return;
     PadSetAutoRotateMode(YES, deg);
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)promptAccessibilityForWindowFit {
@@ -2077,7 +1630,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (next && (!gAxTrusted || !gAxTrusted())) {
         [self promptAccessibilityForWindowFit];
     }
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionFitWindowsNow:(id)sender {
@@ -2096,7 +1649,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     self.oskLayoutMode = modeKey;
     [[NSUserDefaults standardUserDefaults] setObject:modeKey forKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
     PadPostOskLayoutMode(modeKey);
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)handleDisplayRotatedNotification:(NSNotification *)notification {
@@ -2276,7 +1829,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
     [[NSUserDefaults standardUserDefaults] setBool:_scrollCtx.reverseMouse
                                             forKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionToggleReverseTrackpad:(id)sender {
@@ -2290,7 +1843,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     }
     [[NSUserDefaults standardUserDefaults] setBool:_scrollCtx.reverseTrackpad
                                             forKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionToggleLiveTelemetry:(id)sender {
@@ -2302,7 +1855,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self.barRenderer invalidateCache];
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionSetPanelMinHz:(int)hz {
@@ -2350,7 +1903,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
                        errText:(NSString *)errText
                       expected:(int)expected
                         actual:(int)actual {
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
     if (outcome == PAD_PRIV_OK) return;
 
     [NSApp activateIgnoringOtherApps:YES];
@@ -2646,7 +2199,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (!PadSetOskFocusModeEnabled(next) || PadOskFocusModeEnabled() != next) {
         [self presentControlError:PadL(@"软键盘偏好未生效。", @"Could not apply keyboard preferences.")];
     }
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 }
 
 - (void)actionToggleOsk:(id)sender {
@@ -2757,6 +2310,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [out appendFormat:@"Wi-Fi Ready: %@ (airportd_pid=%@)\n",
                       hasWifiReady ? (wifiReady ? @"yes" : @"no") : @"unavailable",
                       hasAirportdPid ? [NSString stringWithFormat:@"%d", airportdPid] : @"unavailable"];
+    NSString *crashSummary = PadReadSysctlString(OPD2404_SYSCTL_CRASHLOG_STATUS, 512);
+    [out appendFormat:@"Crash Blackbox: %@\n",
+                      crashSummary.length > 0
+                          ? [crashSummary stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                          : @"unavailable"];
     [out appendFormat:@"Update Preflight: state=%s channel=%s remote=%@ prerelease=%@\n\n",
                       updStateStr, self.allowPrereleaseUpdates ? "beta" : "stable",
                       self.lastCheckedTag ?: @"none", self.lastCheckedPrerelease ? @"yes" : @"no"];
@@ -2968,7 +2526,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
                     strongSelf.updatingOnline = NO;
                     [strongSelf.otaPollTimer invalidate];
                     strongSelf.otaPollTimer = nil;
-                    [strongSelf rebuildMenu];
+                    [strongSelf refreshAfterControlChange];
                     if (strongSelf.updateWindowController) {
                         [strongSelf.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
                     }
@@ -2992,7 +2550,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
             [strongSelf.otaPollTimer invalidate];
             strongSelf.otaPollTimer = nil;
             strongSelf.updatingOnline = NO;
-            [strongSelf rebuildMenu];
+            [strongSelf refreshAfterControlChange];
 
             [strongSelf ensureUpdateWindowController];
             [strongSelf.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
@@ -3038,7 +2596,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self ensureUpdateWindowController];
     [self.updateWindowController applySnapshot:initSnap currentVersion:PadCurrentProjectVersion()];
     [self.updateWindowController showAndFocus];
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
     [self requestBootCommand:cmd completion:^(NSString *reply, NSString *err) {
         self.otaCommandPending = NO;
         if (!reply) {
@@ -3054,7 +2612,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
             [self ensureUpdateWindowController];
             [self.updateWindowController applySnapshot:failSnap currentVersion:PadCurrentProjectVersion()];
             [self.updateWindowController showAndFocus];
-            [self rebuildMenu];
+            [self refreshAfterControlChange];
             if ([err isEqualToString:@"busy"]) [self pollOtaStatus];
             return;
         }
@@ -3160,20 +2718,41 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)actionShowMaintenanceGuide:(id)sender {
     (void)sender;
     NSString *ver = PadCurrentProjectVersion();
+    PadUpdateState effState = self.lastCheckedTag.length > 0
+        ? opd2404_classify_update_state(ver.UTF8String, self.lastCheckedTag.UTF8String)
+        : self.lastUpdateState;
+    PadMaintenancePreflight pf = {
+        .state = effState,
+        .has_remote_tag = (self.lastCheckedTag.length > 0),
+        .remote_is_prerelease = self.lastCheckedPrerelease,
+        .can_reboot_to_menu = true
+    };
+    NSString *preflightLine = opd2404_maintenance_should_suggest_upgrade(&pf)
+        ? [NSString stringWithFormat:
+            PadL(@"当前已安装版本 v%@，检测到新版本 %@，可保留数据无损升级。",
+                 @"Installed version v%@. Update %@ is available for data-preserving upgrade."),
+            ver, self.lastCheckedTag.length > 0 ? self.lastCheckedTag : @""]
+        : [NSString stringWithFormat:
+            PadL(@"当前已安装版本 v%@，暂未检测到待升级版本。",
+                 @"Installed version v%@. No pending upgrade detected."),
+            ver];
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = [NSString stringWithFormat:
         PadL(@"无损升级与重装维护指引（当前 v%@）", @"Upgrade & Maintenance Guide (Current v%@)"), ver];
-    alert.informativeText = PadL(
-        @"推荐在当前 macOS 内直接完成 GitHub 在线更新，完整保留 macOS 与 Android 个人数据：\n\n"
-        @"1. 平板本机 GitHub 在线更新（推荐）：点击菜单栏“从 GitHub 拉取并在线更新…”，无需退回 Android、无需第二台电脑，自动备份旧版至 EFI/PREV。\n\n"
-        @"2. Fastboot 触控 / USB 引导维护：进入 Fastboot 后通过 installer.img 或电脑端脚本无损升级或恢复原厂。\n\n"
-        @"提示：升级前请确保电量充足，并保留重要文件备份。",
-        @"Update directly from GitHub in macOS while preserving all macOS and Android data:\n\n"
-        @"1. On-Device GitHub Update (Recommended): Click 'Update Directly from GitHub…' in the menu bar. No Android reboot or second computer required; automatically backs up to EFI/PREV.\n\n"
-        @"2. Fastboot Touch Wizard / USB CLI: Boot installer.img in Fastboot to upgrade or restore stock.\n\n"
-        @"Tip: Keep sufficient battery charge and maintain backups before upgrading.");
+    alert.informativeText = [NSString stringWithFormat:
+        @"%@\n\n%@",
+        preflightLine,
+        PadL(
+            @"操作步骤：\n"
+            @"1. 平板本机在线更新：在控制面板点击“检查 GitHub 更新”或“立即在线升级”，完整保留个人数据，旧版本自动备份至 EFI/PREV。\n\n"
+            @"2. Fastboot / USB 引导维护：进入 Fastboot 后通过 installer.img 或电脑端脚本无损升级或恢复原厂。\n\n"
+            @"提示：升级前请确保电量充足，并保留重要文件备份。",
+            @"Steps:\n"
+            @"1. On-Device Online Update: Click 'Check Updates' or 'Upgrade Now' in the panel to upgrade while preserving all data; previous boot files are backed up to EFI/PREV.\n\n"
+            @"2. Fastboot / USB Maintenance: Boot installer.img in Fastboot to upgrade or restore stock.\n\n"
+            @"Tip: Keep sufficient battery charge and maintain backups before upgrading.")];
     [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
     [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
     if ([alert runModal] == NSAlertFirstButtonReturn) {
@@ -3190,7 +2769,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     self.lastCheckedUrl = htmlUrl;
     self.lastCheckedPrerelease = isPrerelease;
     self.lastUpdateState = opd2404_classify_update_state(currentVer.UTF8String, tag ? tag.UTF8String : NULL);
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
 
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
@@ -3252,7 +2831,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)presentUpdateUnavailableAlert {
     self.checkingUpdate = NO;
     self.lastUpdateState = PAD_UPDATE_STATE_ERROR;
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
@@ -3334,7 +2913,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
         return;
     }
     self.checkingUpdate = YES;
-    if (!silent) [self rebuildMenu];
+    if (!silent) [self refreshAfterControlChange];
 
     NSString *currentVer = PadCurrentProjectVersion();
     BOOL allowPre = self.allowPrereleaseUpdates;
@@ -3355,7 +2934,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
                 if (!silent) {
                     [strongSelf presentUpdateUnavailableAlert];
                 } else {
-                    [strongSelf rebuildMenu];
+                    [strongSelf refreshAfterControlChange];
                 }
                 return;
             }
@@ -3372,7 +2951,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
                 strongSelf.lastCheckedPrerelease = pre;
                 strongSelf.lastUpdateState = [res[@"has_update"] boolValue]
                     ? PAD_UPDATE_STATE_AVAILABLE : PAD_UPDATE_STATE_UP_TO_DATE;
-                [strongSelf rebuildMenu];
+                [strongSelf refreshAfterControlChange];
             } else {
                 [strongSelf presentUpdateResultWithTag:tag htmlUrl:url prerelease:pre currentVer:currentVer];
             }
@@ -3394,7 +2973,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     self.lastCheckedUrl = nil;
     self.lastCheckedPrerelease = NO;
     self.lastUpdateState = PAD_UPDATE_STATE_UNKNOWN;
-    [self rebuildMenu];
+    [self refreshAfterControlChange];
     if (!self.checkingUpdate) {
         [self checkUpdatesSilently:YES];
     }
@@ -3411,9 +2990,27 @@ static NSImage *PadCreateMenuBarIcon(void) {
 #pragma mark - CaihongStatusPopoverDelegate
 
 - (void)popoverRequestRefreshNow { [self refreshPopoverAndBar]; }
-- (void)popoverRequestShowClassicMenuFromView:(NSView *)anchorView { [self showClassicMenuAtView:anchorView]; }
 - (void)popoverToggleKeepAwake { [self actionToggleKeepAwake:nil]; }
 - (void)popoverToggleAutoRotate { [self actionToggleAutoRotate:nil]; }
+- (void)popoverSetRotateModeAuto:(BOOL)autoRotate degrees:(int)degrees {
+    if (autoRotate) {
+        PadSetAutoRotateMode(NO, -1);
+    } else if (opd2404_rotate_deg_is_valid(degrees)) {
+        PadSetAutoRotateMode(YES, degrees);
+    }
+    [self refreshAfterControlChange];
+}
+- (void)popoverToggleAutoFitRotatedWindows { [self actionToggleAutoFitWindows:nil]; }
+- (void)popoverFitRotatedWindowsNow { [self actionFitWindowsNow:nil]; }
+- (void)popoverSetOskLayoutMode:(NSString *)modeKey {
+    if (!modeKey.length) return;
+    self.oskLayoutMode = modeKey;
+    [[NSUserDefaults standardUserDefaults] setObject:modeKey forKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
+    PadPostOskLayoutMode(modeKey);
+    [self refreshAfterControlChange];
+}
+- (void)popoverOpenReleasesPage { [self actionOpenReleasesPage:nil]; }
+- (void)popoverQuitApp { [NSApp terminate:nil]; }
 - (void)popoverToggleOsk { [self actionToggleOsk:nil]; }
 - (void)popoverToggleOskFocusMode { [self actionToggleOskFocusMode:nil]; }
 - (void)popoverToggleMacKeys { [self actionToggleMacKeys:nil]; }
@@ -3430,6 +3027,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)popoverCheckUpdatesNow { [self actionCheckUpdates:nil]; }
 - (void)popoverOnlineUpgradeNow { [self actionOnlineUpgradeNow:nil]; }
 - (void)popoverShowUpdateWindow { [self actionShowUpdateWindow:nil]; }
+- (void)popoverShowMaintenanceGuide { [self actionShowMaintenanceGuide:nil]; }
 - (void)popoverExportDiagnostics { [self actionExportDiagnostics:nil]; }
 - (void)popoverClearNextBootTarget { [self actionClearNext:nil]; }
 - (void)popoverRequestShutdown { [self actionShutdownPad:nil]; }

@@ -122,8 +122,9 @@ struct Session {
     // OPLUS Type-C OTG / DRP / 5V VBUS boost state
     bool pumpIcl, pumpAck, restoreAck, pumpAttempt, pumpFailed, recovering, prepareSleep, sleepSafe;
     bool pumpPrepAck, pumpCandidate;
+    bool pumpStepDownSent, recoverStepDownSent, recoverFromExternalIclZero, chgEnableRetrySent;
     uint32_t pumpHoldUa;
-    uint64_t pollStart, pumpDeadline, retryAt, classifyUntil;
+    uint64_t pollStart, pumpDeadline, retryAt, classifyUntil, pumpStepDownDeadline, recoverDeadline;
     uint32_t pumpErrors, pumpGeneration;
     bool otgInitPending;
     bool otgRearmPending;
@@ -248,6 +249,12 @@ void resetFastChargeSession(Session *s) {
     s->weSuspendedCharger = false;
     s->bypassActive = false;
     s->fccInitialized = false;
+    s->chgEnableRetrySent = false;
+    s->pumpStepDownSent = false;
+    s->pumpStepDownDeadline = 0;
+    s->recoverStepDownSent = false;
+    s->recoverFromExternalIclZero = false;
+    s->recoverDeadline = 0;
     s->fastPollNeeded = false;
     s->fastPollMs = 2000u;
     s->chg.thermalSuspended = 0;
@@ -283,10 +290,16 @@ void pumpStop(Session *s) {
         s->chg.voocRetries < 2 && !s->prepareSleep)
         clock_interval_to_deadline(1000u << s->chg.voocRetries,kMillisecondScale,&s->retryAt);
     s->pumpPrepAck = false;
+    s->pumpStepDownSent = false;
+    s->pumpStepDownDeadline = 0;
     s->pumpFailed = true;
     s->pumpAck = false;
     s->pumpAttempt = false;
     s->recovering = s->pumpIcl;
+    s->recoverStepDownSent = false;
+    s->recoverFromExternalIclZero = false;
+    s->recoverDeadline = 0;
+    if (s->recovering) clock_interval_to_deadline(1500, kMillisecondScale, &s->recoverDeadline);
     s->changed = true;
 }
 
@@ -334,6 +347,11 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         if (s->pumpAttempt) pumpStop(s);
         s->pumpFailed = !opd2404_svooc_stopped(true);
         s->retryAt = 0;
+        s->pumpStepDownSent = false;
+        s->pumpStepDownDeadline = 0;
+        s->recoverStepDownSent = false;
+        s->recoverFromExternalIclZero = false;
+        s->recoverDeadline = 0;
         c.voocRetries = c.voocFault = c.voocPhase = c.voocModel = c.voocCode = 0;
     }
     // Fresh sink-only evidence is required for every sample, including after
@@ -374,6 +392,9 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         // An interrupted boot may have left the buck in input suspend.
         s->restoreAck = false;
         s->pumpIcl = s->recovering = true;
+        s->recoverStepDownSent = false;
+        s->recoverFromExternalIclZero = true;
+        clock_interval_to_deadline(1500, kMillisecondScale, &s->recoverDeadline);
         s->pumpFailed = true;
     }
     // Share this poll's sink and cell evidence with evaluateFastCharge, even
@@ -393,7 +414,16 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
     // 先回到 5 V，等待 UCSI 与电源类型稳定。禁止与升压请求共用一轮。
     if (!s->pumpAttempt && permitted && !s->recovering && !s->pumpFailed && restored) {
         if (!at5 || c.pdRequestedMv > 5000 || c.qcRequestedMv > 5000) {
-            if (idle) {
+            const bool purePdAtHv = valid(AdapterType) && v[AdapterType] >= 6 && v[AdapterType] <= 8 &&
+                valid(AdapterSubtype) && v[AdapterSubtype] == 0 &&
+                valid(UsbVoltage) && v[UsbVoltage] >= 7800000;
+            if (purePdAtHv && c.pdRequestedMv != 5000) {
+                s->pumpFailed = true;
+                s->pumpStepDownSent = false;
+                s->pumpStepDownDeadline = 0;
+                return false;
+            }
+            if (!s->pumpStepDownSent && idle) {
                 const bool pd = c.pdRequestedMv > 5000 || (v[AdapterType] >= 6 && v[AdapterType] <= 8);
                 const bool qc = c.qcRequestedMv > 5000 || v[AdapterType] == 2 || v[AdapterType] == 9 ||
                                 (valid(AdapterSubtype) && v[AdapterSubtype] == 4);
@@ -403,12 +433,21 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
                     if (pd) c.pdRequestedMv = 5000;
                     else c.qcRequestedMv = 5000;
                 }
+                s->pumpStepDownSent = true;
+                clock_interval_to_deadline(1500, kMillisecondScale, &s->pumpStepDownDeadline);
+            } else if (s->pumpStepDownSent && s->pumpStepDownDeadline && now >= s->pumpStepDownDeadline && !at5) {
+                s->pumpFailed = true;
+                s->pumpStepDownSent = false;
+                s->pumpStepDownDeadline = 0;
+                return false;
             }
             c.hvStage = kHvIdle;
             s->fastPollNeeded = true;
             s->fastPollMs = 250;
             return true;
         }
+        s->pumpStepDownSent = false;
+        s->pumpStepDownDeadline = 0;
         c.hvStage = kHvIdle;
         if (idle) {
             s->pumpHoldUa = padIdentifyIclUa(valid(UsbMax) ? v[UsbMax] : 0, v[UsbLimit]);
@@ -476,9 +515,16 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         const uint32_t fv = tempValid ? opd2404_charge_float_mv(v[Temperature]/10)*1000u : 4130000u;
         const bool fvOk = !s->pumpIcl || busOff || mustStop || (tempValid && valid(BatteryVoltageMax) &&
             v[BatteryVoltageMax] >= 4000000 && uint32_t(v[BatteryVoltageMax]) <= fv);
+        const bool buckSafeVbus = valid(UsbVoltage) && v[UsbVoltage] >= 4000000 && v[UsbVoltage] <= 9600000;
+        const bool recoverTimeout = s->recovering && !s->prepareSleep && buckSafeVbus &&
+            (s->recoverFromExternalIclZero || (s->recoverDeadline && now >= s->recoverDeadline));
+        const bool voltReady = at5 || busOff || recoverTimeout;
         // Do not reconnect a suspended buck to a high voltage pump input.
-        if (stopped && fvOk && (at5 || busOff) && (restored || (busOff && (!s->pumpIcl || s->restoreAck)))) {
+        if (stopped && fvOk && voltReady && (restored || (busOff && (!s->pumpIcl || s->restoreAck)))) {
             s->restoreAck = s->pumpIcl = s->recovering = false;
+            s->recoverStepDownSent = false;
+            s->recoverFromExternalIclZero = false;
+            s->recoverDeadline = 0;
             if (at5) {
                 c.hvStage = kHvIdle;
                 c.pdRequestedMv = c.qcRequestedMv = 0;
@@ -486,17 +532,18 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
             c.appliedIclUa = restored ? uint32_t(v[UsbLimit]) : 0;
             s->sleepSafe = s->prepareSleep && !s->cmdWaiting && s->cmdHead == s->cmdTail;
         } else if (!s->cmdWaiting && s->cmdHead == s->cmdTail) {
-            if (online && !at5 && !source && stopped) {
+            if (online && !at5 && !source && stopped && !s->recoverStepDownSent && !recoverTimeout) {
                 const bool pd = valid(AdapterType) && v[AdapterType] >= 6 && v[AdapterType] <= 8;
                 if (pd || c.pdRequestedMv > 5000) enqueueSetCmd(s,kBatterySet,kBattPropPdConfig,5000);
                 else if (c.qcRequestedMv > 5000 ||
                          (valid(AdapterType) && (v[AdapterType] == 2 || v[AdapterType] == 9)) ||
                          (valid(AdapterSubtype) && v[AdapterSubtype] == 4))
                     enqueueSetCmd(s,kBatterySet,kBattPropQcConfig,5000);
+                s->recoverStepDownSent = true;
             }
-            if (stopped && at5 && !fvOk && tempValid)
+            if (stopped && (at5 || recoverTimeout) && !fvOk && tempValid)
                 enqueueSetCmd(s,kBatterySet,kBattPropFv,fv);
-            else if (stopped && fvOk && (at5 || busOff) && s->pumpIcl && !restored)
+            else if (stopped && fvOk && voltReady && s->pumpIcl && !restored)
                 enqueueSetCmd(s,kUsbSet,kUsbPropIcl,500000);
         }
         s->fastPollNeeded = true;
@@ -667,9 +714,15 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
         return;
     }
 
-    if (s->weSuspendedCharger && (valid & (1u << ChargerEnabled)) && v[ChargerEnabled] == 0) {
+    if ((valid & (1u << ChargerEnabled)) && v[ChargerEnabled] == 1) {
+        s->chgEnableRetrySent = false;
+    }
+    if ((valid & (1u << ChargerEnabled)) && v[ChargerEnabled] == 0 &&
+        !s->bypassActive && !isFullOrTail &&
+        (s->weSuspendedCharger || !s->chgEnableRetrySent)) {
         enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 1u);
         s->weSuspendedCharger = false;
+        s->chgEnableRetrySent = true;
         s->fastPollNeeded = true;
     }
 
@@ -744,23 +797,32 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
             s->fastPollMs = 600u;
             return;
         } else if (s->chg.hvStage == kHvWait9V) {
-            ++s->hvWaitPolls;
-            if (s->hvWaitPolls < 2) {
-                s->fastPollNeeded = true;
-                s->fastPollMs = 600u;
-                return;
-            }
-            // Exact Android oplus_chg_8350_set_qc_config fallback: VBUS < 8000 mV -> reset request to 5000 mV.
-            if (isPdWall) {
-                enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
+            if (isPdWall && s->chg.lastSetOp == kBatterySet &&
+                s->chg.lastSetId == kBattPropPdConfig && s->chg.lastSetVal == 9000u &&
+                s->chg.lastSetRc != 0) {
+                s->chg.hvStage = kHvFallback5V;
                 s->chg.pdRequestedMv = 5000u;
+                s->fastPollNeeded = true;
+                s->fastPollMs = 1000u;
             } else {
-                enqueueSetCmd(s, kBatterySet, kBattPropQcConfig, 5000u);
-                s->chg.qcRequestedMv = 5000u;
+                ++s->hvWaitPolls;
+                if (s->hvWaitPolls < 3) {
+                    s->fastPollNeeded = true;
+                    s->fastPollMs = 600u;
+                    return;
+                }
+                // Exact Android oplus_chg_8350_set_qc_config fallback: VBUS < 8000 mV -> reset request to 5000 mV.
+                if (isPdWall) {
+                    enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
+                    s->chg.pdRequestedMv = 5000u;
+                } else {
+                    enqueueSetCmd(s, kBatterySet, kBattPropQcConfig, 5000u);
+                    s->chg.qcRequestedMv = 5000u;
+                }
+                s->chg.hvStage = kHvFallback5V;
+                s->fastPollNeeded = true;
+                s->fastPollMs = 1000u;
             }
-            s->chg.hvStage = kHvFallback5V;
-            s->fastPollNeeded = true;
-            s->fastPollMs = 1000u;
         }
     }
 
@@ -868,7 +930,9 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     s->chg.targetFccUa = targetFcc;
 
     // 4. Ramp ICL safely in +500 mA steps so weak cables never hard-collapse.
-    const uint32_t curIcl = (valid & (1u << UsbLimit)) && v[UsbLimit] > 0 ? static_cast<uint32_t>(v[UsbLimit]) : 500000u;
+    const bool hasLimit = (valid & (1u << UsbLimit)) && v[UsbLimit] >= 0;
+    const uint32_t hwIcl = hasLimit ? static_cast<uint32_t>(v[UsbLimit]) : 500000u;
+    const uint32_t curIcl = hwIcl > 0u ? hwIcl : 500000u;
     uint32_t stepIcl = targetIcl;
     if (stepIcl > curIcl + 500000u) {
         stepIcl = curIcl + 500000u;
@@ -881,8 +945,9 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
             s->fccInitialized = true;
         }
     }
+    const bool iclZeroRecover = hasLimit && hwIcl == 0u && stepIcl > 0u;
     const bool iclDrifted = !collapsed && ((curIcl + 100000u < stepIcl) || (stepIcl + 100000u < curIcl));
-    if (s->chg.appliedIclUa != stepIcl || iclDrifted) {
+    if (s->chg.appliedIclUa != stepIcl || iclDrifted || iclZeroRecover) {
         if (enqueueSetCmd(s, kUsbSet, kUsbPropIcl, stepIcl)) {
             s->chg.appliedIclUa = stepIcl;
             if (stepIcl < targetIcl) s->fastPollNeeded = true;

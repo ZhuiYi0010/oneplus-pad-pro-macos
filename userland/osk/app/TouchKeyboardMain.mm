@@ -108,7 +108,6 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     PadKeyCalloutPanel *_callout;
     PadVariantsPopoverPanel *_variantsPanel;
     PadModeMenuPanel *_modeMenu;
-    NSStatusItem *_statusItem;
 
     // 形态与状态
     PresentationMode _preferredMode;
@@ -125,6 +124,8 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     BOOL _inhibitedByOskAgent;
     BOOL _inhibitedByExternalKbd;
     BOOL _manualForceShow;
+    CFTimeInterval _lastManualShowSec;
+    CFTimeInterval _lastManualDismissSec;
     BOOL _isDark;
     __weak id _activeImkController;
 
@@ -203,7 +204,6 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     }
 
     [self setupPanels];
-    [self setupStatusItem];
     [self setupFocusMonitor];
     [self setupObservers];
     [self syncAppearanceAndInputSource];
@@ -265,16 +265,6 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     _modeMenu.onDismissKeyboard = ^{
         [weakSelf manualDismiss];
     };
-}
-
-- (void)setupStatusItem {
-    NSString *title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"On-Screen Keyboard";
-    _statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    NSImage *img = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:title];
-    _statusItem.button.image = img;
-    _statusItem.button.toolTip = title;
-    _statusItem.button.target = self;
-    _statusItem.button.action = @selector(toggleVisibility);
 }
 
 - (void)setupFocusMonitor {
@@ -379,6 +369,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             [self switchPresentationTo:PresentationMode::Docked animated:YES];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
+                _lastManualShowSec = CACurrentMediaTime();
                 [self showPanelAnimated:YES];
             }
             break;
@@ -386,6 +377,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             [self switchPresentationTo:PresentationMode::Floating animated:YES];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
+                _lastManualShowSec = CACurrentMediaTime();
                 [self showPanelAnimated:YES];
             }
             break;
@@ -393,6 +385,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             [self toggleLandscapeStyle];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
+                _lastManualShowSec = CACurrentMediaTime();
                 [self showPanelAnimated:YES];
             }
             break;
@@ -407,6 +400,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             [self switchPresentationTo:next animated:YES];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
+                _lastManualShowSec = CACurrentMediaTime();
                 [self showPanelAnimated:YES];
             }
             break;
@@ -708,6 +702,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)manualDismiss {
     _manualForceShow = NO;
+    _lastManualDismissSec = CACurrentMediaTime();
     [_focus notifyManualDismiss];
     [self hidePanelAnimated:YES];
 }
@@ -717,6 +712,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         [self manualDismiss];
     } else {
         _manualForceShow = YES;
+        _lastManualShowSec = CACurrentMediaTime();
         [self showPanelAnimated:YES];
     }
 }
@@ -755,6 +751,16 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     return [_hid isChineseInputSourceActive];
 }
 
+- (BOOL)focusMonitorIsKeyboardVisible:(PadFocusMonitor *)monitor {
+    (void)monitor;
+    return _shown;
+}
+
+- (BOOL)focusMonitorCanAutoDismissOnExternalTap:(PadFocusMonitor *)monitor {
+    (void)monitor;
+    return _shown && ((CACurrentMediaTime() - _lastManualShowSec) >= 0.35);
+}
+
 - (void)focusMonitorDidDetectCursorOrFocusInvalidation:(PadFocusMonitor *)monitor {
     (void)monitor;
     [self clearQuickTypeContext];
@@ -789,10 +795,16 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     }
 
     if (editable) {
+        if (!forceReopen && !_shown && (CACurrentMediaTime() - _lastManualDismissSec) < 0.65) {
+            return;
+        }
         if (forceReopen) _manualForceShow = NO;
         [self showPanelAnimated:YES];
-    } else if (!_manualForceShow) {
-        [self hidePanelAnimated:YES];
+    } else {
+        if (!_manualForceShow || (CACurrentMediaTime() - _lastManualShowSec) >= 0.35) {
+            _manualForceShow = NO;
+            [self hidePanelAnimated:YES];
+        }
     }
 }
 

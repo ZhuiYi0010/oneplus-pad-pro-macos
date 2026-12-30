@@ -35,12 +35,15 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
     NSString *_lastSignature;
     NSString *_lastAppearanceName;
     NSImage *_cachedImage;
+    NSCache<NSString *, NSImage *> *_tintedSymbolCache;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         memset(&_renderState, 0, sizeof(_renderState));
+        _tintedSymbolCache = [[NSCache alloc] init];
+        _tintedSymbolCache.countLimit = 64;
     }
     return self;
 }
@@ -50,6 +53,7 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
     _lastSignature = nil;
     _lastAppearanceName = nil;
     _cachedImage = nil;
+    [_tintedSymbolCache removeAllObjects];
 }
 
 - (NSImage *)symbolNamed:(NSString *)name pointSize:(CGFloat)ptSize weight:(NSFontWeight)weight {
@@ -61,12 +65,32 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
 
 - (void)drawTintedSymbol:(NSImage *)sym inRect:(NSRect)rect color:(NSColor *)color {
     if (!sym || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
-    NSImage *tinted = [sym copy];
-    tinted.template = NO;
-    [tinted lockFocus];
-    [color set];
-    NSRectFillUsingOperation(NSMakeRect(0.0, 0.0, tinted.size.width, tinted.size.height), NSCompositingOperationSourceAtop);
-    [tinted unlockFocus];
+    NSColor *resolved = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: color;
+    CGFloat r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+    BOOL canCache = NO;
+    if (resolved.colorSpace == [NSColorSpace sRGBColorSpace]) {
+        [resolved getRed:&r green:&g blue:&b alpha:&a];
+        canCache = YES;
+    }
+    NSString *key = canCache
+        ? [NSString stringWithFormat:@"%p|%.1fx%.1f|%.3f,%.3f,%.3f,%.3f|%@",
+           (__bridge const void *)sym, sym.size.width, sym.size.height, r, g, b, a,
+           [NSAppearance currentDrawingAppearance].name ?: @""]
+        : nil;
+    NSImage *tinted = key ? [_tintedSymbolCache objectForKey:key] : nil;
+    if (!tinted) {
+        NSSize symSize = sym.size;
+        tinted = [NSImage imageWithSize:symSize flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+            [sym drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+            [resolved set];
+            NSRectFillUsingOperation(dstRect, NSCompositingOperationSourceAtop);
+            return YES;
+        }];
+        tinted.template = NO;
+        if (key && tinted) {
+            [_tintedSymbolCache setObject:tinted forKey:key];
+        }
+    }
     [tinted drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
 }
 

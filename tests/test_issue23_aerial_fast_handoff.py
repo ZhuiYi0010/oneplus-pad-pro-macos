@@ -564,7 +564,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 10; ++i)
             CHECK(decodeFrame(gs, uuid1, i, i ? 'P' : 'K'));
         CHECK(send(gs, uuid1, cc("dfin"), {}, 2000));
-        CHECK(streamonCaptureQueued.load() == 2);
+        CHECK(streamonCaptureQueued.load() == 6);
         CHECK(maxCaptureSlotsSeen.load() == 6);
         CHECK(shown(gs) == 10);
 

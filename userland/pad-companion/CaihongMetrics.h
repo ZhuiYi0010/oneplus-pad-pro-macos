@@ -97,6 +97,9 @@ typedef struct {
     bool hasChargeLimit;
     int pogoMacKeys;
     bool hasPogoMacKeys;
+    bool hasCrashlog;
+    bool crashlogHasPanic;
+    char crashlogSummary[160];
     int gpuMaxLevel;
     bool hasGpuMaxLevel;
     uint64_t diskTotalBytes;
@@ -165,6 +168,13 @@ static inline NSString *CaihongReadSysctlString(const char *name, size_t maxByte
 
 static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     if (!ifname || !ifname[0]) return NO;
+    static char cachedIfName[32] = {0};
+    static BOOL cachedIsUsb = NO;
+    static double cachedAtSec = -1000.0;
+    double nowSec = CaihongMonotonicSeconds();
+    if (cachedIfName[0] != '\0' && strcmp(cachedIfName, ifname) == 0 && (nowSec - cachedAtSec) < 30.0) {
+        return cachedIsUsb;
+    }
     CFMutableDictionaryRef match = IOBSDNameMatching(kIOMainPortDefault, 0, ifname);
     if (!match) return NO;
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
@@ -190,6 +200,9 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     }
     if (cur != IO_OBJECT_NULL) IOObjectRelease(cur);
     IOObjectRelease(svc);
+    strlcpy(cachedIfName, ifname, sizeof(cachedIfName));
+    cachedIsUsb = isUsb;
+    cachedAtSec = nowSec;
     return isUsb;
 }
 
@@ -667,6 +680,7 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
 }
 
 - (void)sampleBarMetricsInto:(CaihongTelemetrySnapshot *)snap prefs:(CaihongBarDisplayPrefs)prefs {
+    @synchronized (self) {
     if (!snap) return;
     memset(snap, 0, sizeof(*snap));
     snap->cpuTotalPct = -1;
@@ -697,9 +711,11 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
         [self sampleThermalInto:snap];
     }
     [self copyHistoriesInto:snap];
+    }
 }
 
 - (void)sampleFullPanelInto:(CaihongTelemetrySnapshot *)snap includeExpanded:(BOOL)expanded {
+    @synchronized (self) {
     if (!snap) return;
     memset(snap, 0, sizeof(*snap));
     snap->cpuTotalPct = -1;
@@ -764,6 +780,44 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
         snap->panelHz = val;
     }
 
+    NSString *crashRaw = CaihongReadSysctlString(OPD2404_SYSCTL_CRASHLOG_STATUS, 512);
+    if (crashRaw.length > 0) {
+        snap->hasCrashlog = true;
+        const char *cs = crashRaw.UTF8String;
+        if (strstr(cs, "state=valid") != NULL || strstr(cs, "state=corrupt_") != NULL) {
+            snap->crashlogHasPanic = true;
+            const char *sumStart = strstr(cs, "summary=\"");
+            if (sumStart) {
+                sumStart += 9;
+                const char *sumEnd = strchr(sumStart, '"');
+                size_t copyLen = sumEnd ? (size_t)(sumEnd - sumStart) : strlen(sumStart);
+                if (copyLen >= sizeof(snap->crashlogSummary)) {
+                    copyLen = sizeof(snap->crashlogSummary) - 1;
+                }
+                if (copyLen > 0) {
+                    memcpy(snap->crashlogSummary, sumStart, copyLen);
+                    snap->crashlogSummary[copyLen] = '\0';
+                }
+            }
+            if (snap->crashlogSummary[0] == '\0') {
+                const char *reasonPtr = strstr(cs, "reboot_reason=");
+                const char *statePtr = strstr(cs, "state=corrupt_");
+                if (statePtr) {
+                    strlcpy(snap->crashlogSummary,
+                            strstr(cs, "corrupt_crc") ? "记录校验异常" : "记录长度异常",
+                            sizeof(snap->crashlogSummary));
+                } else if (reasonPtr) {
+                    char reasonBuf[32] = {0};
+                    size_t ri = 0;
+                    for (const char *p = reasonPtr + 14; *p && *p != ' ' && *p != '\n' && ri + 1 < sizeof(reasonBuf); ++p) {
+                        reasonBuf[ri++] = *p;
+                    }
+                    snprintf(snap->crashlogSummary, sizeof(snap->crashlogSummary), "重启原因 %s", reasonBuf);
+                }
+            }
+        }
+    }
+
     snap->panelAutoMode = -1;
     NSString *pacing = CaihongReadSysctlString("hw.opd2404_display_pacing", 2048);
     const char *mode = pacing ? strstr(pacing.UTF8String, "(auto=") : NULL;
@@ -772,12 +826,14 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     }
 
     if (expanded) {
-        /* 展开「全部硬件参数」抽屉时再采集较重或变化缓慢的硬件信息 */
-        NSScreen *mainScreen = [NSScreen mainScreen];
-        if (mainScreen.backingScaleFactor > 0.0) {
-            CGFloat scale = mainScreen.backingScaleFactor;
-            snap->screenWidthPx = (int)(mainScreen.frame.size.width * scale + 0.5);
-            snap->screenHeightPx = (int)(mainScreen.frame.size.height * scale + 0.5);
+        /* 展开「全部硬件参数」抽屉时再采集较重或变化缓慢的硬件信息；仅在主线程读取 AppKit 屏幕对象 */
+        if ([NSThread isMainThread]) {
+            NSScreen *mainScreen = [NSScreen mainScreen];
+            if (mainScreen.backingScaleFactor > 0.0) {
+                CGFloat scale = mainScreen.backingScaleFactor;
+                snap->screenWidthPx = (int)(mainScreen.frame.size.width * scale + 0.5);
+                snap->screenHeightPx = (int)(mainScreen.frame.size.height * scale + 0.5);
+            }
         }
         if (CaihongReadSysctlInt(OPD2404_SYSCTL_BRIGHTNESS, &val)) {
             snap->brightnessPct = opd2404_brightness_raw_to_percent(val, 2047);
@@ -830,6 +886,7 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     }
 
     [self copyHistoriesInto:snap];
+    }
 }
 
 @end

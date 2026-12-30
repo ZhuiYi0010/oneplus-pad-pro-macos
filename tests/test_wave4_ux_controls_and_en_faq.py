@@ -67,7 +67,10 @@ class Wave4UxControlsAndEnFaqTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
 
     def test_pad_companion_wave4_controls_and_diagnostics(self):
-        src = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        src = "\n".join(
+            (ROOT / "userland/pad-companion" / name).read_text(encoding="utf-8")
+            for name in ("PadCompanion.m", "CaihongStatusPopover.h", "CaihongMetrics.h")
+        )
         self.assertIn('#define OPD2404_SYSCTL_POGO_MAC_KEYS    "hw.opd2404_pogo_mac_mods"',
                       (ROOT / "userland/pad-companion/CompanionPolicy.h").read_text(encoding="utf-8"))
         for token in (
@@ -75,9 +78,10 @@ class Wave4UxControlsAndEnFaqTests(unittest.TestCase):
             "OPD2404_SYSCTL_PANEL_AUTO_MIN",
             "OPD2404_SYSCTL_TOUCH_ROTATION",
             "actionToggleMacKeys:",
-            "actionToggleIdleDrop:",
+            "popoverSetPanelAutoMinHz:",
+            "onSegPanelMinChanged:",
             "opd2404_sysctl_key_is_allowed_write",
-            "需新版键盘驱动",
+            "需更新键盘驱动",
             "[UX & Companion Summary]",
             "Thermal Pressure:",
             "Auto-Rotate Lock:",

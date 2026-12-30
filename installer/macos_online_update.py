@@ -222,6 +222,8 @@ def inherit_adt_from_previous(template_adt_bytes: bytes, previous_adt_bytes: byt
             _copy_prop(("chosen",), prop)
 
     # 3. 以最终 ECID 和已安装的 Wi-Fi 地址构造身份与 V3 NVRAM，再重新获取偏移。
+    from scripts.pad_adt_identity import clear_display_notch_properties
+    clear_display_notch_properties(adt)
     assemble.apply_board_identity(adt)
     final_nodes: dict = {}
     if assemble._walk_adt(adt, 0, (), final_nodes)[0] != len(adt):

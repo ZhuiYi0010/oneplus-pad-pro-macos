@@ -101,6 +101,10 @@
                 }
                 display->padArmVblank();
                 if (on) {
+                    if (display->vsyncTimer && display->vsyncWanted()) {
+                        display->vsyncNext = mach_absolute_time() + display->vsyncInterval;
+                        display->vsyncTimer->wakeAtTime(display->vsyncNext);
+                    }
                     if (!display->padPending && !display->gpuRequest && !display->latchRequest && !display->fenceSince) {
                         display->transferred = false;
                     }

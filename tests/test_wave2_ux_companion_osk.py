@@ -252,7 +252,10 @@ class Wave2UxCompanionOskTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
 
     def test_pad_companion_wave2_source_contracts(self):
-        src = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        src = "\n".join(
+            (ROOT / "userland/pad-companion" / name).read_text(encoding="utf-8")
+            for name in ("PadCompanion.m", "CaihongStatusPopover.h", "CaihongMetrics.h")
+        )
         for token in (
             "PadGithubCheckLatest",
             "ota-start",
@@ -261,8 +264,8 @@ class Wave2UxCompanionOskTests(unittest.TestCase):
             "opd2404_select_latest_release",
             "opd2404_compare_release_tag",
             "OPD2404_TORCH_BIN_PATH",
-            "actionToggleTorch:",
-            "actionSetTorchLevel:",
+            "popoverSetTorchPercent:",
+            "onSegTorchChanged:",
             "opd2404_torch_bucket_percent",
             "hw.opd2404_cpufreq_status",
             "opd2404_parse_cpufreq_summary",

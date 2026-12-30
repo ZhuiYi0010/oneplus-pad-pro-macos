@@ -131,6 +131,7 @@ static void padTouchHalfPeriod(bool bulk)
 }
 
 extern "C" bool opd2404_gop_asleep();
+extern "C" volatile uint32_t opd2404_panel_reset_gen __attribute__((weak_import));
 
 // 仅大块 SRAM 写省略逐位屏障，片选、读包和普通命令仍由原接口同步。
 static inline void padTouchPinWrite(PadTouchWire &w, unsigned pin, bool high, bool bulkWrite)
@@ -428,6 +429,9 @@ static void padRunTouchWire(const TouchTransport &s)
     uint64_t nextResume = 0;
     bool eventPage = true;
     bool displayAsleep = false;
+    uint32_t lastResetGen = &opd2404_panel_reset_gen
+        ? __atomic_load_n(&opd2404_panel_reset_gen, __ATOMIC_ACQUIRE) : 0u;
+    bool forceFullReload = false;
     bool wasHigh = (readRegister(wire.panel, 4096 + 4) & 1) != 0;
     for (;;) {
         const bool asleep = opd2404_gop_asleep();
@@ -441,6 +445,14 @@ static void padRunTouchWire(const TouchTransport &s)
             pendingModes = 0;
             resumeRound = 0;
             nextResume = nextReload = 0;
+            if (!asleep) {
+                const uint32_t curResetGen = &opd2404_panel_reset_gen
+                    ? __atomic_load_n(&opd2404_panel_reset_gen, __ATOMIC_ACQUIRE) : 0u;
+                // 若熄屏期间发生过面板共享复位/深睡，或未成功进入手势待机，强制走完整固件重载
+                if (curResetGen != lastResetGen || !gestureMode) {
+                    forceFullReload = true;
+                }
+            }
             if (routed && !forwarding) { padTouchForward(wire, true); forwarding = true; }
             if (asleep) {
                 // Keep the physical wake gesture available during display sleep.
@@ -455,16 +467,29 @@ static void padRunTouchWire(const TouchTransport &s)
                 memset(scratch, 0, sizeof(scratch));
             }
         }
+        // 亮屏期间若 DPU ESD 等路径触发了面板共享复位，立即主动重载触控固件。
+        if (!asleep && !resumePending && ready) {
+            const uint32_t curResetGen = &opd2404_panel_reset_gen
+                ? __atomic_load_n(&opd2404_panel_reset_gen, __ATOMIC_ACQUIRE) : 0u;
+            if (curResetGen != lastResetGen) {
+                ready = false;
+                resumePending = true;
+                forceFullReload = true;
+                nextResume = 0;
+            }
+        }
         if ((resumePending || pendingModes || !eventPage) && !asleep && mach_absolute_time() >= nextResume) {
             padTouchResumeLoading = true;
+            const uint32_t curResetGen = &opd2404_panel_reset_gen
+                ? __atomic_load_n(&opd2404_panel_reset_gen, __ATOMIC_ACQUIRE) : 0u;
             const bool init = !ready;
             bool light = false;
             if (init) {
                 uint8_t wstate = 0;
                 const bool running = !nvt_read(&chip, 0x125860, &wstate, 1) && wstate >= 0xa3 && wstate <= 0xaf;
                 __atomic_store_n(&padTouchWakeStatus, wstate, __ATOMIC_RELAXED);
-                // 手势模式也可能保留就绪码，不能仅凭该值跳过下载。
-                light = running && !gestureMode;
+                // 发生过共享复位/深睡、处于手势模式或此前轻量恢复失败时，禁止跳过固件下载
+                light = running && !gestureMode && !forceFullReload;
                 ready = light;
                 if (!light && !opd2404_gop_asleep()) {
                     if (forwarding) { padTouchForward(wire, false); forwarding = false; }
@@ -476,17 +501,24 @@ static void padRunTouchWire(const TouchTransport &s)
             }
             if (ready && (init || pendingModes) && !padTouchNormalModes(chip, appliedPower, pendingModes))
                 ready = false;
+            if (ready && light && pendingModes != 0u) {
+                // 芯片上报就绪态却拒答模式命令属于假就绪，立即升级为完整固件重载
+                ready = false;
+                forceFullReload = true;
+            }
             eventPage = !opd2404_gop_asleep() && !nvt_set_page(&chip, 0x125800);
             memset(scratch, 0, sizeof(scratch));
             padTouchResumeLoading = false;
             if (routed && !forwarding) { padTouchForward(wire, true); forwarding = true; }
             if (opd2404_gop_asleep()) continue;
-            if (resumePending && ready && eventPage) {
+            if (resumePending && ready && eventPage && pendingModes == 0u) {
                 if (light) __atomic_add_fetch(&padTouchLightResumes, 1u, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&padTouchResumes, 1u, __ATOMIC_RELAXED);
                 __atomic_store_n(&padTouchBusState, 3u, __ATOMIC_RELEASE);
                 __atomic_store_n(&padTouchRecoveryDeferred, 0u, __ATOMIC_RELAXED);
-                resumePending = gestureMode = false;
+                resumePending = gestureMode = forceFullReload = false;
+                resumeRound = 0;
+                lastResetGen = curResetGen;
                 consecutiveWdt = 0;
             }
             if (!ready || !eventPage || pendingModes) {

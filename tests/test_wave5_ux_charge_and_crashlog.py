@@ -107,7 +107,10 @@ class Wave5UxChargeAndCrashlogTests(unittest.TestCase):
 
     def test_companion_charge_limit_and_crashlog_contracts(self):
         hdr = (ROOT / "userland/pad-companion/CompanionPolicy.h").read_text(encoding="utf-8")
-        src = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        src = "\n".join(
+            (ROOT / "userland/pad-companion" / name).read_text(encoding="utf-8")
+            for name in ("PadCompanion.m", "CaihongStatusPopover.h", "CaihongMetrics.h")
+        )
         for sym in (
             "hw.opd2404_charge_limit_pct",
             "hw.opd2404_charge_policy_status",
@@ -118,12 +121,15 @@ class Wave5UxChargeAndCrashlogTests(unittest.TestCase):
             "OPD2404_SYSCTL_CHARGE_LIMIT_PCT",
             "OPD2404_SYSCTL_CHARGE_POLICY_STATUS",
             "OPD2404_SYSCTL_CRASHLOG_STATUS",
-            "actionSetChargeLimit:",
+            "popoverSetChargeLimitPercent:",
+            "onSegChargeLimitChanged:",
             "opd2404_charge_limit_bucket_pct",
             "opd2404_charge_limit_is_valid_preset",
             "opd2404_parse_charge_policy_summary",
+            "crashlogHasPanic",
+            "Crash Blackbox:",
+            "检测到上次异常重启崩溃记录",
             "电池养护上限",
-            "需新版充电驱动",
             "Charge Limit:",
         ):
             self.assertIn(token, src)

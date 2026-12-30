@@ -287,6 +287,7 @@ static struct {
 
 extern "C" volatile uint64_t opd2404_dpu_stuck_since_cnt = 0;
 extern "C" volatile uint32_t opd2404_dpu_unrecovered_fail = 0;
+extern "C" volatile uint32_t opd2404_panel_reset_gen = 0;
 
 static inline uint64_t padDpuRawCntpct(void)
 {

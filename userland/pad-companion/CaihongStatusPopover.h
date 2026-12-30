@@ -23,8 +23,12 @@ static const CGFloat kCaihongCardRadius = 12.0;
 typedef struct {
     BOOL keepAwake;
     BOOL autoRotateUnlocked;
+    BOOL rotateLocked;
+    int rotateDegrees;
+    BOOL autoFitRotatedWindows;
     BOOL oskFocusMode;
     BOOL oskVisible;
+    BOOL oskFloating;
     BOOL bootStatusKnown;
     BOOL reverseMouse;
     BOOL reverseTrackpad;
@@ -41,11 +45,14 @@ typedef struct {
 
 @protocol CaihongStatusPopoverDelegate <NSObject>
 - (void)popoverRequestRefreshNow;
-- (void)popoverRequestShowClassicMenuFromView:(NSView *)anchorView;
 - (void)popoverToggleKeepAwake;
 - (void)popoverToggleAutoRotate;
+- (void)popoverSetRotateModeAuto:(BOOL)autoRotate degrees:(int)degrees;
+- (void)popoverToggleAutoFitRotatedWindows;
+- (void)popoverFitRotatedWindowsNow;
 - (void)popoverToggleOsk;
 - (void)popoverToggleOskFocusMode;
+- (void)popoverSetOskLayoutMode:(NSString *)modeKey;
 - (void)popoverToggleMacKeys;
 - (void)popoverToggleReverseMouse;
 - (void)popoverToggleReverseTrackpad;
@@ -58,12 +65,15 @@ typedef struct {
 - (void)popoverCheckUpdatesNow;
 - (void)popoverOnlineUpgradeNow;
 - (void)popoverShowUpdateWindow;
+- (void)popoverShowMaintenanceGuide;
 - (void)popoverExportDiagnostics;
 - (void)popoverRestartToTarget:(NSString *)target;
 - (void)popoverClearNextBootTarget;
 - (void)popoverRequestShutdown;
 - (void)popoverSetExpandDetails:(BOOL)expanded;
 - (void)popoverUpdateBarPrefs:(CaihongBarDisplayPrefs)prefs refreshSec:(double)refreshSec;
+- (void)popoverOpenReleasesPage;
+- (void)popoverQuitApp;
 @end
 
 /* ============================================================================
@@ -122,6 +132,58 @@ static inline NSImage *CaihongSymbol(NSString *name, CGFloat pt, NSFontWeight we
     return [img imageWithSymbolConfiguration:cfg] ?: img;
 }
 
+/* 缓存着色后的 SF Symbol，避免滚动重绘时频繁 copy + lockFocus 触发离屏光栅化卡顿 */
+static inline NSImage *CaihongTintedSymbol(NSString *name, CGFloat pt, NSFontWeight weight,
+                                            NSColor *color, NSAppearance *appearance) {
+    if (!name.length || !color) return nil;
+    static NSCache<NSString *, NSImage *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 128;
+    });
+    NSAppearance *eff = appearance ?: [NSAppearance currentDrawingAppearance];
+    __block NSColor *resolved = nil;
+    if (eff) {
+        [eff performAsCurrentDrawingAppearance:^{
+            resolved = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+        }];
+    } else {
+        resolved = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    }
+    CGFloat r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+    BOOL canCache = (resolved != nil);
+    if (resolved) {
+        [resolved getRed:&r green:&g blue:&b alpha:&a];
+    } else {
+        resolved = color;
+    }
+    NSString *key = canCache
+        ? [NSString stringWithFormat:@"%@|%.1f|%.2f|%.3f,%.3f,%.3f,%.3f|%@",
+           name, (double)pt, (double)weight, (double)r, (double)g, (double)b, (double)a, eff.name ?: @""]
+        : nil;
+    if (key) {
+        NSImage *hit = [cache objectForKey:key];
+        if (hit) return hit;
+    }
+    NSImage *sym = CaihongSymbol(name, pt, weight);
+    if (!sym) return nil;
+    NSSize symSize = sym.size;
+    if (symSize.width <= 0.0 || symSize.height <= 0.0) return sym;
+    NSColor *drawColor = resolved;
+    NSImage *tinted = [NSImage imageWithSize:symSize flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        [sym drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        [drawColor set];
+        NSRectFillUsingOperation(dstRect, NSCompositingOperationSourceAtop);
+        return YES;
+    }];
+    tinted.template = NO;
+    if (key && tinted) {
+        [cache setObject:tinted forKey:key];
+    }
+    return tinted;
+}
+
 static inline NSTextField *CaihongMakeLabel(NSString *text, NSFont *font, NSColor *color, NSTextAlignment align) {
     NSTextField *lbl = [[NSTextField alloc] initWithFrame:NSZeroRect];
     lbl.stringValue = text ?: @"";
@@ -143,6 +205,14 @@ static inline NSTextField *CaihongMakeLabel(NSString *text, NSFont *font, NSColo
 @end
 
 @implementation CaihongBentoCardView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    }
+    return self;
+}
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
@@ -166,20 +236,24 @@ static inline NSTextField *CaihongMakeLabel(NSString *text, NSFont *font, NSColo
 @end
 
 @implementation CaihongSquircleIconView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    }
+    return self;
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9.0 yRadius:9.0];
     [[[NSColor controlAccentColor] colorWithAlphaComponent:0.16] setFill];
     [bg fill];
 
-    NSImage *sym = CaihongSymbol(self.symbolName ?: @"ipad.landscape", 16.0, NSFontWeightSemibold);
-    if (sym) {
-        NSImage *tinted = [sym copy];
-        tinted.template = NO;
-        [tinted lockFocus];
-        [[NSColor controlAccentColor] set];
-        NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height), NSCompositingOperationSourceAtop);
-        [tinted unlockFocus];
+    NSImage *tinted = CaihongTintedSymbol(self.symbolName ?: @"ipad.landscape", 16.0,
+                                          NSFontWeightSemibold, [NSColor controlAccentColor],
+                                          self.effectiveAppearance);
+    if (tinted) {
         CGFloat w = fmin(tinted.size.width, 22.0);
         CGFloat h = fmin(tinted.size.height, 22.0);
         [tinted drawInRect:NSMakeRect((self.bounds.size.width - w) * 0.5,
@@ -201,6 +275,8 @@ static inline NSTextField *CaihongMakeLabel(NSString *text, NSFont *font, NSColo
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         [self setButtonType:NSButtonTypeMomentaryPushIn];
         [self sendActionOn:NSEventMaskLeftMouseUp];
     }
@@ -238,15 +314,10 @@ static inline BOOL CaihongInteractionInProgress(void) {
     }
     [circle fill];
 
-    NSImage *sym = CaihongSymbol(self.symbolName ?: @"ellipsis", 12.5, NSFontWeightMedium);
-    if (sym) {
-        NSColor *tint = self.activeTint ? [NSColor controlAccentColor] : [NSColor labelColor];
-        NSImage *tinted = [sym copy];
-        tinted.template = NO;
-        [tinted lockFocus];
-        [tint set];
-        NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height), NSCompositingOperationSourceAtop);
-        [tinted unlockFocus];
+    NSColor *tint = self.activeTint ? [NSColor controlAccentColor] : [NSColor labelColor];
+    NSImage *tinted = CaihongTintedSymbol(self.symbolName ?: @"ellipsis", 12.5,
+                                          NSFontWeightMedium, tint, self.effectiveAppearance);
+    if (tinted) {
         CGFloat w = fmin(tinted.size.width, 15.0);
         CGFloat h = fmin(tinted.size.height, 15.0);
         [tinted drawInRect:NSMakeRect((self.bounds.size.width - w) * 0.5,
@@ -353,6 +424,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         _primaryColor = [NSColor systemBlueColor];
         _secondaryColor = [NSColor systemGreenColor];
         _maxFloor = 100.0;
@@ -456,6 +529,14 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 @end
 
 @implementation CaihongCapsuleBarView
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    }
+    return self;
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
@@ -517,16 +598,11 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     [bg setFill];
     [circle fill];
 
-    NSImage *sym = CaihongSymbol(self.symbolName ?: @"circle", 15.0, NSFontWeightMedium);
-    if (sym) {
-        NSColor *iconColor = self.tileActive ? [NSColor whiteColor] : [NSColor labelColor];
-        if (!self.isEnabled) iconColor = [NSColor tertiaryLabelColor];
-        NSImage *tinted = [sym copy];
-        tinted.template = NO;
-        [tinted lockFocus];
-        [iconColor set];
-        NSRectFillUsingOperation(NSMakeRect(0, 0, tinted.size.width, tinted.size.height), NSCompositingOperationSourceAtop);
-        [tinted unlockFocus];
+    NSColor *iconColor = self.tileActive ? [NSColor whiteColor] : [NSColor labelColor];
+    if (!self.isEnabled) iconColor = [NSColor tertiaryLabelColor];
+    NSImage *tinted = CaihongTintedSymbol(self.symbolName ?: @"circle", 15.0,
+                                          NSFontWeightMedium, iconColor, self.effectiveAppearance);
+    if (tinted) {
         CGFloat sw = fmin(tinted.size.width, 18.0);
         CGFloat sh = fmin(tinted.size.height, 18.0);
         [tinted drawInRect:NSMakeRect(NSMinX(cRect) + (circleD - sw) * 0.5,
@@ -610,6 +686,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
          hasPendingBootReq:(BOOL)hasPendingBoot;
 - (void)setCustomizeMode:(BOOL)customize;
 @property (nonatomic, assign) BOOL transitioning;
+@property (nonatomic, readonly) BOOL isLiveScrolling;
 - (CGFloat)preferredPopoverHeightForScreen:(NSScreen *)screen;
 @end
 
@@ -629,7 +706,35 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     BOOL _customizeMode;
     BOOL _layoutPending;
     BOOL _customizeRendered;
+    BOOL _liveScrolling;
+    uint64_t _scrollEndGen;
     CGFloat _lastContentHeight;
+    NSString *_lastLayoutKey;
+    NSMutableDictionary<NSString *, NSTextField *> *_detailValueLabels;
+    NSMutableArray<NSString *> *_detailRowKeys;
+
+    /* 动态遥测控件引用，支持结构未变时就地刷新，避免定时重建 NSSegmentedControl/NSButton */
+    CaihongPillButton *_verPill;
+    NSTextField *_cpuPctLbl;
+    CaihongSparklineView *_cpuSpark;
+    NSTextField *_cpuFreqLbl;
+    NSTextField *_cpuTempLbl;
+    NSTextField *_memPctLbl;
+    CaihongCapsuleBarView *_memBar;
+    NSTextField *_memFootLbl;
+    NSTextField *_memPressLbl;
+    NSTextField *_netTitleLbl;
+    NSTextField *_netSessLbl;
+    NSTextField *_netRxLbl;
+    NSTextField *_netTxLbl;
+    CaihongSparklineView *_netSpark;
+    NSTextField *_pwrTitleLbl;
+    CaihongPillButton *_pwrPill;
+    CaihongCapsuleBarView *_batBar;
+    NSTextField *_pwrFootLLbl;
+    NSTextField *_pwrFootRLbl;
+    CaihongCapsuleBarView *_otaBar;
+    NSTextField *_otaStageLbl;
 
     /* 复用的本地化辅助 */
     BOOL _zh;
@@ -654,6 +759,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     NSArray<NSString *> *langs = [NSLocale preferredLanguages];
     _zh = (langs.count > 0 && [langs[0] hasPrefix:@"zh"]);
     _lastContentHeight = 560.0;
+    _detailValueLabels = [NSMutableDictionary dictionary];
+    _detailRowKeys = [NSMutableArray array];
 
     _effectView = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, 560.0)];
     _effectView.material = NSVisualEffectMaterialPopover;
@@ -667,17 +774,57 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     _scrollView.autohidesScrollers = YES;
     _scrollView.borderType = NSNoBorder;
     _scrollView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _scrollView.wantsLayer = YES;
+    _scrollView.contentView.wantsLayer = YES;
 
     _contentView = [[CaihongFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, 560.0)];
+    _contentView.wantsLayer = YES;
+    _contentView.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
     _scrollView.documentView = _contentView;
     [_effectView addSubview:_scrollView];
 
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(handleWillStartLiveScroll:)
+               name:NSScrollViewWillStartLiveScrollNotification object:_scrollView];
+    [nc addObserver:self selector:@selector(handleDidEndLiveScroll:)
+               name:NSScrollViewDidEndLiveScrollNotification object:_scrollView];
+
     self.view = _effectView;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (BOOL)isLiveScrolling {
+    return _liveScrolling;
+}
+
+- (void)handleWillStartLiveScroll:(NSNotification *)notification {
+    (void)notification;
+    _liveScrolling = YES;
+    _scrollEndGen += 1u;
+}
+
+- (void)handleDidEndLiveScroll:(NSNotification *)notification {
+    (void)notification;
+    uint64_t gen = ++_scrollEndGen;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) owner = weakSelf;
+        if (!owner || owner->_scrollEndGen != gen) return;
+        owner->_liveScrolling = NO;
+        if (owner->_contentView.window.isVisible && owner->_layoutPending) {
+            owner->_layoutPending = NO;
+            [owner refreshLayoutWhenIdle];
+        }
+    });
 }
 
 - (void)setCustomizeMode:(BOOL)customize {
     _customizeMode = customize;
     _customizeRendered = NO;
+    _lastLayoutKey = nil;
 }
 
 - (CGFloat)preferredPopoverHeightForScreen:(NSScreen *)screen {
@@ -705,563 +852,175 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     if (!_customizeMode || !_customizeRendered) [self refreshLayoutWhenIdle];
 }
 
-- (void)refreshLayoutWhenIdle {
-    if (_layoutPending) return;
-    if (self.transitioning || (_contentView.window.isVisible && CaihongInteractionInProgress())) {
-        _layoutPending = YES;
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) owner = weakSelf;
-            if (!owner) return;
-            owner->_layoutPending = NO;
-            if (owner->_contentView.window.isVisible) [owner refreshLayoutWhenIdle];
-        });
-        return;
-    }
-    [self rebuildLayout];
+- (NSString *)currentLayoutKey {
+    return [NSString stringWithFormat:
+        @"c%d|e%d|b%d,%d,%@|o%d,%d,%d,%d,%@|k%d,%d,%d,%d,%d,%d,%d,%d,%d|r%d,%d,%d,%d|p%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|h%d,%d,%d|x%d",
+        _customizeMode ? 1 : 0,
+        _ctrl.expandDetails ? 1 : 0,
+        _ctrl.bootStatusKnown ? 1 : 0,
+        _hasPendingBoot ? 1 : 0,
+        _nextBootLabel ?: @"",
+        _ctrl.otaRunState,
+        _ctrl.updatingOnline ? 1 : 0,
+        _ctrl.checkingUpdate ? 1 : 0,
+        (int)_ctrl.updateState,
+        _checkedTag ?: @"",
+        _ctrl.autoRotateUnlocked ? 1 : 0,
+        _ctrl.keepAwake ? 1 : 0,
+        _snap.hasTorch ? 1 : 0,
+        _snap.hasNightShift ? 1 : 0,
+        _snap.hasChargeLimit ? 1 : 0,
+        _ctrl.oskVisible ? 1 : 0,
+        _ctrl.reverseMouse ? 1 : 0,
+        _ctrl.reverseTrackpad ? 1 : 0,
+        _ctrl.allowPrerelease ? 1 : 0,
+        _ctrl.rotateLocked ? 1 : 0,
+        _ctrl.rotateDegrees,
+        _ctrl.autoFitRotatedWindows ? 1 : 0,
+        _ctrl.oskFloating ? 1 : 0,
+        _snap.panelHz > 0 ? 1 : 0,
+        _snap.panelAutoMode,
+        _snap.panelAutoMode == 0 ? _snap.panelHz : 0,
+        _snap.hasPanelAutoMinHz ? 1 : 0,
+        _snap.panelAutoMinHz,
+        opd2404_torch_bucket_percent(_snap.torchPct),
+        opd2404_night_shift_bucket_kelvin(_snap.nightShiftKelvin),
+        opd2404_charge_limit_bucket_pct(_snap.chargeLimitPct),
+        _snap.hasPogoMacKeys ? 1 : 0,
+        _snap.pogoMacKeys ? 1 : 0,
+        _ctrl.oskFocusMode ? 1 : 0,
+        _snap.pencil.attached ? 1 : 0,
+        _snap.battery.external_power ? 1 : 0,
+        _snap.memory.valid ? 1 : 0,
+        _snap.crashlogHasPanic ? 1 : 0];
 }
 
-/* 添加折叠详情键值对行到卡片中 */
-- (CGFloat)addDetailRows:(NSArray<NSArray<NSString *> *> *)rows toCard:(NSView *)card startY:(CGFloat)y width:(CGFloat)w {
-    if (rows.count == 0) return y;
-    NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(10.0, y + 3.0, w - 20.0, 1.0)];
-    sep.boxType = NSBoxSeparator;
-    [card addSubview:sep];
-    y += 9.0;
-
-    NSFont *kFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
-    NSFont *vFont = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
-    for (NSArray<NSString *> *pair in rows) {
-        if (pair.count < 2) continue;
-        NSString *k = pair[0];
-        NSString *v = pair[1];
-        if (v.length == 0) continue;
-        NSTextField *kl = CaihongMakeLabel(k, kFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-        kl.frame = NSMakeRect(10.0, y, (w - 20.0) * 0.42, 15.0);
-        [card addSubview:kl];
-
-        NSTextField *vl = CaihongMakeLabel(v, vFont, [NSColor labelColor], NSTextAlignmentRight);
-        vl.frame = NSMakeRect(10.0 + (w - 20.0) * 0.42, y, (w - 20.0) * 0.58, 15.0);
-        [card addSubview:vl];
-        y += 17.0;
-    }
-    return y + 4.0;
+- (void)clearDynamicViewRefs {
+    _verPill = nil;
+    _cpuPctLbl = nil;
+    _cpuSpark = nil;
+    _cpuFreqLbl = nil;
+    _cpuTempLbl = nil;
+    _memPctLbl = nil;
+    _memBar = nil;
+    _memFootLbl = nil;
+    _memPressLbl = nil;
+    _netTitleLbl = nil;
+    _netSessLbl = nil;
+    _netRxLbl = nil;
+    _netTxLbl = nil;
+    _netSpark = nil;
+    _pwrTitleLbl = nil;
+    _pwrPill = nil;
+    _batBar = nil;
+    _pwrFootLLbl = nil;
+    _pwrFootRLbl = nil;
+    _otaBar = nil;
+    _otaStageLbl = nil;
+    [_detailValueLabels removeAllObjects];
+    [_detailRowKeys removeAllObjects];
 }
 
-- (void)rebuildLayout {
-    NSPoint savedOrigin = _scrollView ? _scrollView.contentView.bounds.origin : NSZeroPoint;
-    NSArray<NSView *> *oldSubs = [_contentView.subviews copy];
-    for (NSView *v in oldSubs) [v removeFromSuperview];
-
-    const CGFloat fullW = kCaihongPopoverWidth - kCaihongOuterPad * 2.0; /* 336 pt */
-    const CGFloat halfW = (fullW - kCaihongCardGap) * 0.5;               /* 164 pt */
-    CGFloat y = kCaihongOuterPad;
-
-    /* --------------------------------------------------------------------
-     * 1. 固定顶栏标题区（一加平板 Pro / 版本胶囊 / 刷新 / 自定义 / 更多 ⋯）
-     * -------------------------------------------------------------------- */
-    NSView *header = [[CaihongFlippedView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 38.0)];
-    CaihongSquircleIconView *badge = [[CaihongSquircleIconView alloc] initWithFrame:NSMakeRect(0.0, 2.0, 34.0, 34.0)];
-    badge.symbolName = @"ipad.landscape";
-    [header addSubview:badge];
-
-    NSString *titleStr = [self L:@"一加平板 Pro" en:@"OnePlus Pad Pro"];
-    NSTextField *titleLbl = CaihongMakeLabel(titleStr, [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
-                                             [NSColor labelColor], NSTextAlignmentLeft);
-    [titleLbl sizeToFit];
-    titleLbl.frame = NSMakeRect(42.0, 2.0, fmin(titleLbl.frame.size.width + 2.0, 120.0), 17.0);
-    [header addSubview:titleLbl];
-
-    BOOL hasUpdate = (_ctrl.updateState == PAD_UPDATE_STATE_AVAILABLE && _checkedTag.length > 0);
-    CaihongPillButton *verPill = [[CaihongPillButton alloc] initWithFrame:NSZeroRect];
-    verPill.bordered = NO;
-    verPill.pillStyle = hasUpdate ? CaihongPillAccentSolid : CaihongPillNeutral;
-    verPill.pillText = hasUpdate
-        ? [NSString stringWithFormat:@"↑ %@", _checkedTag]
-        : [NSString stringWithFormat:@"v%@", _currentVersion.length > 0 ? _currentVersion : @"0.6.65"];
-    verPill.target = self;
-    verPill.action = hasUpdate ? @selector(onOnlineUpgrade:) : @selector(onCheckUpdates:);
-    CGFloat pillW = fmax(52.0, verPill.pillText.length * 6.5 + 14.0);
-    verPill.frame = NSMakeRect(NSMaxX(titleLbl.frame) + 6.0, 2.5, fmin(pillW, 92.0), 16.0);
-    [header addSubview:verPill];
-
-    NSOperatingSystemVersion osv = [NSProcessInfo processInfo].operatingSystemVersion;
-    NSString *subStr = [NSString stringWithFormat:@"macOS %ld.%ld · SM8650",
-                        (long)osv.majorVersion, (long)osv.minorVersion];
-    NSTextField *subLbl = CaihongMakeLabel(subStr, [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
-                                           [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    subLbl.frame = NSMakeRect(42.0, 20.0, 196.0, 15.0);
-    [header addSubview:subLbl];
-
-    CaihongCircleIconButton *moreBtn = [[CaihongCircleIconButton alloc] initWithFrame:NSMakeRect(fullW - 28.0, 5.0, 28.0, 28.0)];
-    moreBtn.bordered = NO;
-    moreBtn.symbolName = @"ellipsis.circle";
-    moreBtn.showBadgeDot = hasUpdate;
-    moreBtn.toolTip = [self L:@"展开完整传统菜单" en:@"Open Classic Menu"];
-    moreBtn.target = self;
-    moreBtn.action = @selector(onShowClassicMenu:);
-    [header addSubview:moreBtn];
-
-    CaihongCircleIconButton *custBtn = [[CaihongCircleIconButton alloc] initWithFrame:NSMakeRect(fullW - 60.0, 5.0, 28.0, 28.0)];
-    custBtn.bordered = NO;
-    custBtn.symbolName = @"slider.horizontal.3";
-    custBtn.activeTint = _customizeMode;
-    custBtn.toolTip = [self L:@"自定义状态栏显示" en:@"Customize Menu Bar"];
-    custBtn.target = self;
-    custBtn.action = @selector(onToggleCustomize:);
-    [header addSubview:custBtn];
-
-    CaihongCircleIconButton *refBtn = [[CaihongCircleIconButton alloc] initWithFrame:NSMakeRect(fullW - 92.0, 5.0, 28.0, 28.0)];
-    refBtn.bordered = NO;
-    refBtn.symbolName = @"arrow.clockwise";
-    refBtn.toolTip = [self L:@"立即刷新硬件遥测" en:@"Refresh Telemetry Now"];
-    refBtn.target = self;
-    refBtn.action = @selector(onRefreshNow:);
-    [header addSubview:refBtn];
-
-    [_contentView addSubview:header];
-    y += 44.0;
-
-    if (_customizeMode) {
-        _customizeRendered = YES;
-        y = [self buildCustomizeSectionAtY:y width:fullW];
-        _lastContentHeight = y + kCaihongOuterPad;
-        _contentView.frame = NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, _lastContentHeight);
-        return;
-    }
-
-    /* --------------------------------------------------------------------
-     * 2. 第一排双列 Bento 指标卡片：处理器与温控 + 内存压力
-     * -------------------------------------------------------------------- */
-    CaihongBentoCardView *cpuCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, halfW, 92.0)];
-    NSTextField *cpuTitle = CaihongMakeLabel([self L:@"处理器与温控" en:@"CPU & Thermal"],
-                                             [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    cpuTitle.frame = NSMakeRect(10.0, 8.0, 92.0, 15.0);
-    [cpuCard addSubview:cpuTitle];
-
-    NSString *cpuPctStr = (_snap.cpuTotalPct >= 0) ? [NSString stringWithFormat:@"%d%%", _snap.cpuTotalPct] : @"--%";
-    NSTextField *cpuBig = CaihongMakeLabel(cpuPctStr,
-                                           [NSFont monospacedDigitSystemFontOfSize:17.0 weight:NSFontWeightBold],
-                                           [NSColor labelColor], NSTextAlignmentRight);
-    cpuBig.frame = NSMakeRect(halfW - 64.0, 5.0, 54.0, 20.0);
-    [cpuCard addSubview:cpuBig];
-
-    CaihongSparklineView *cpuSpark = [[CaihongSparklineView alloc] initWithFrame:NSMakeRect(10.0, 30.0, halfW - 20.0, 34.0)];
-    cpuSpark.primaryColor = [NSColor systemBlueColor];
-    cpuSpark.maxFloor = 100.0;
-    [cpuSpark setPrimaryValues:_snap.cpuHistory count:_snap.cpuHistoryCount];
-    [cpuCard addSubview:cpuSpark];
-
-    NSString *freqShort = @"SM8650";
-    if (_snap.cpuFreq.valid && _snap.cpuFreq.max_mhz > 0) {
-        if (_snap.cpuFreq.min_mhz > 0 && _snap.cpuFreq.min_mhz < _snap.cpuFreq.max_mhz) {
-            freqShort = [NSString stringWithFormat:@"%.2f·%.2fG",
-                         _snap.cpuFreq.min_mhz / 1000.0, _snap.cpuFreq.max_mhz / 1000.0];
-        } else {
-            freqShort = [NSString stringWithFormat:@"%.2f GHz", _snap.cpuFreq.max_mhz / 1000.0];
-        }
-    }
-    NSTextField *cpuFootL = CaihongMakeLabel(freqShort,
-                                             [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
-                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    cpuFootL.frame = NSMakeRect(10.0, 70.0, 92.0, 14.0);
-    [cpuCard addSubview:cpuFootL];
-
+- (NSArray<NSArray<NSString *> *> *)cpuDetailRows {
     char tBuf[24] = {0};
-    NSString *cpuTempStr = _snap.thermal.has_cpu
-        ? [NSString stringWithUTF8String:opd2404_format_temp_deci_c(_snap.thermal.cpu_deci_c, tBuf, sizeof(tBuf))]
-        : @"--°C";
-    NSColor *cpuTempColor = _snap.thermal.has_cpu
-        ? CaihongColorForTempLevel(_snap.cpuTempLevel)
-        : [NSColor secondaryLabelColor];
-    NSTextField *cpuFootR = CaihongMakeLabel(cpuTempStr,
-                                             [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold],
-                                             cpuTempColor, NSTextAlignmentRight);
-    cpuFootR.frame = NSMakeRect(halfW - 60.0, 70.0, 50.0, 14.0);
-    [cpuCard addSubview:cpuFootR];
-
-    CGFloat cpuH = 90.0;
-    if (_ctrl.expandDetails) {
-        NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
-        if (_snap.cpuUserPct >= 0 && _snap.cpuSysPct >= 0) {
-            [rows addObject:@[[self L:@"用户 / 系统" en:@"User / Sys"],
-                              [NSString stringWithFormat:@"%d%% / %d%%", _snap.cpuUserPct, _snap.cpuSysPct]]];
-        }
-        if (_snap.cpuFreq.valid) {
-            if (_snap.cpuFreq.domain_mhz[0] > 0)
-                [rows addObject:@[[self L:@"2E 能效核" en:@"2E Eff"], [NSString stringWithFormat:@"%d MHz", _snap.cpuFreq.domain_mhz[0]]]];
-            if (_snap.cpuFreq.domain_mhz[3] > 0)
-                [rows addObject:@[[self L:@"1X 超大核" en:@"1X Prime"], [NSString stringWithFormat:@"%d MHz", _snap.cpuFreq.domain_mhz[3]]]];
-            if (_snap.cpuFreq.l3_mhz > 0)
-                [rows addObject:@[@"L3", [NSString stringWithFormat:@"%d MHz", _snap.cpuFreq.l3_mhz]]];
-        }
-        if (_snap.thermal.has_gpu) {
-            opd2404_format_temp_deci_c(_snap.thermal.gpu_deci_c, tBuf, sizeof(tBuf));
-            [rows addObject:@[[self L:@"GPU 温度" en:@"GPU Temp"], [NSString stringWithUTF8String:tBuf]]];
-        }
-        if (_snap.hasLoadAvg) {
-            [rows addObject:@[[self L:@"负载" en:@"Load"],
-                              [NSString stringWithFormat:@"%.1f %.1f %.1f",
-                               _snap.loadAvg[0], _snap.loadAvg[1], _snap.loadAvg[2]]]];
-        }
-        cpuH = [self addDetailRows:rows toCard:cpuCard startY:88.0 width:halfW];
+    NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
+    if (_snap.cpuUserPct >= 0 && _snap.cpuSysPct >= 0) {
+        [rows addObject:@[[self L:@"用户 / 系统" en:@"User / Sys"],
+                          [NSString stringWithFormat:@"%d%% / %d%%", _snap.cpuUserPct, _snap.cpuSysPct]]];
     }
-
-    /* 内存压力卡片 */
-    CaihongBentoCardView *memCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad + halfW + kCaihongCardGap, y, halfW, 92.0)];
-    NSTextField *memTitle = CaihongMakeLabel([self L:@"内存压力" en:@"Memory"],
-                                             [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    memTitle.frame = NSMakeRect(10.0, 8.0, 82.0, 15.0);
-    [memCard addSubview:memTitle];
-
-    NSColor *memColor = _snap.memory.valid ? CaihongColorForMemPressure(_snap.memory.pressure_level) : [NSColor secondaryLabelColor];
-    NSString *memPctStr = _snap.memory.valid ? [NSString stringWithFormat:@"%d%%", _snap.memory.used_percent] : @"--%";
-    NSTextField *memBig = CaihongMakeLabel(memPctStr,
-                                           [NSFont monospacedDigitSystemFontOfSize:17.0 weight:NSFontWeightBold],
-                                           memColor, NSTextAlignmentRight);
-    memBig.frame = NSMakeRect(halfW - 64.0, 5.0, 54.0, 20.0);
-    [memCard addSubview:memBig];
-
-    CaihongCapsuleBarView *memBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, 40.0, halfW - 20.0, 10.0)];
-    memBar.primaryColor = memColor;
-    memBar.secondaryColor = [memColor colorWithAlphaComponent:0.38];
-    if (_snap.memory.valid && _snap.memory.total_bytes > 0u) {
-        double activeWired = (double)(_snap.memory.app_bytes + _snap.memory.wired_bytes) / (double)_snap.memory.total_bytes;
-        double comp = (double)_snap.memory.compressed_bytes / (double)_snap.memory.total_bytes;
-        memBar.primaryFraction = activeWired;
-        memBar.secondaryFraction = comp;
+    if (_snap.cpuFreq.valid) {
+        if (_snap.cpuFreq.domain_mhz[0] > 0)
+            [rows addObject:@[[self L:@"2E 能效核" en:@"2E Eff"], [NSString stringWithFormat:@"%d MHz", _snap.cpuFreq.domain_mhz[0]]]];
+        if (_snap.cpuFreq.domain_mhz[3] > 0)
+            [rows addObject:@[[self L:@"1X 超大核" en:@"1X Prime"], [NSString stringWithFormat:@"%d MHz", _snap.cpuFreq.domain_mhz[3]]]];
+        if (_snap.cpuFreq.l3_mhz > 0)
+            [rows addObject:@[@"L3", [NSString stringWithFormat:@"%d MHz", _snap.cpuFreq.l3_mhz]]];
     }
-    [memCard addSubview:memBar];
-
-    char usedGb[24] = {0}, totGb[24] = {0};
-    NSString *memFootLStr = _snap.memory.valid
-        ? [NSString stringWithFormat:@"%s / %s",
-           opd2404_format_memory_gb(_snap.memory.used_bytes, usedGb, sizeof(usedGb)),
-           opd2404_format_memory_gb(_snap.memory.total_bytes, totGb, sizeof(totGb))]
-        : @"-- / -- GB";
-    NSTextField *memFootL = CaihongMakeLabel(memFootLStr,
-                                             [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
-                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    memFootL.frame = NSMakeRect(10.0, 70.0, 102.0, 14.0);
-    [memCard addSubview:memFootL];
-
-    NSString *pressStr = _snap.memory.valid ? [self L:@"正常" en:@"Normal"] : @"--";
-    if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_WARN) pressStr = [self L:@"偏高" en:@"Warn"];
-    else if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_CRITICAL) pressStr = [self L:@"吃紧" en:@"High"];
-    NSTextField *memFootR = CaihongMakeLabel([@"● " stringByAppendingString:pressStr],
-                                             [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold],
-                                             memColor, NSTextAlignmentRight);
-    memFootR.frame = NSMakeRect(halfW - 58.0, 70.0, 48.0, 14.0);
-    [memCard addSubview:memFootR];
-
-    CGFloat memH = 90.0;
-    if (_ctrl.expandDetails && _snap.memory.valid) {
-        char b1[24] = {0}, b2[24] = {0}, b3[24] = {0}, b4[24] = {0};
-        NSArray *rows = @[
-            @[[self L:@"应用" en:@"App"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.app_bytes, b1, sizeof(b1))]],
-            @[[self L:@"常驻内存" en:@"Wired"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.wired_bytes, b2, sizeof(b2))]],
-            @[[self L:@"压缩" en:@"Compressed"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.compressed_bytes, b3, sizeof(b3))]],
-            @[[self L:@"交换" en:@"Swap"], _snap.memory.has_swap_usage ? [NSString stringWithUTF8String:opd2404_format_bytes_short(_snap.memory.swap_used_bytes, b4, sizeof(b4))] : @"--"],
-        ];
-        memH = [self addDetailRows:rows toCard:memCard startY:88.0 width:halfW];
+    if (_snap.thermal.has_gpu) {
+        opd2404_format_temp_deci_c(_snap.thermal.gpu_deci_c, tBuf, sizeof(tBuf));
+        [rows addObject:@[[self L:@"GPU 温度" en:@"GPU Temp"], [NSString stringWithUTF8String:tBuf]]];
     }
-
-    CGFloat row1H = fmax(cpuH, memH);
-    cpuCard.frame = NSMakeRect(kCaihongOuterPad, y, halfW, row1H);
-    memCard.frame = NSMakeRect(kCaihongOuterPad + halfW + kCaihongCardGap, y, halfW, row1H);
-    [_contentView addSubview:cpuCard];
-    [_contentView addSubview:memCard];
-    y += row1H + kCaihongCardGap;
-
-    /* --------------------------------------------------------------------
-     * 3. 第二排实时网络速率卡片（getifaddrs 差分 + 双曲线波形）
-     * -------------------------------------------------------------------- */
-    CaihongBentoCardView *netCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 76.0)];
-    NSString *netTitleStr = [self L:@"网络 · 离线" en:@"Network · Offline"];
-    if (_snap.netKind == CaihongNetLinkWifi) netTitleStr = [self L:@"Wi-Fi 实时速率" en:@"Wi-Fi Network"];
-    else if (_snap.netKind == CaihongNetLinkUsb) netTitleStr = [self L:@"USB 网络速率" en:@"USB Network"];
-    else if (_snap.netKind == CaihongNetLinkEthernet) netTitleStr = [self L:@"有线网络速率" en:@"Ethernet"];
-
-    NSTextField *netTitle = CaihongMakeLabel(netTitleStr, [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    netTitle.frame = NSMakeRect(10.0, 8.0, 150.0, 15.0);
-    [netCard addSubview:netTitle];
-
-    char sRx[24] = {0}, sTx[24] = {0};
-    NSString *sessStr = [NSString stringWithFormat:@"↓ %s  ↑ %s",
-                         opd2404_format_bytes_short(_snap.sessionRxBytes, sRx, sizeof(sRx)),
-                         opd2404_format_bytes_short(_snap.sessionTxBytes, sTx, sizeof(sTx))];
-    NSTextField *netSess = CaihongMakeLabel(sessStr, [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
-                                            [NSColor secondaryLabelColor], NSTextAlignmentRight);
-    netSess.frame = NSMakeRect(fullW - 172.0, 8.0, 162.0, 14.0);
-    [netCard addSubview:netSess];
-
-    char rxBuf[24] = {0}, txBuf[24] = {0};
-    opd2404_format_net_rate(_snap.rxBytesPerSec, rxBuf, sizeof(rxBuf));
-    opd2404_format_net_rate(_snap.txBytesPerSec, txBuf, sizeof(txBuf));
-
-    NSTextField *rxLbl = CaihongMakeLabel([NSString stringWithFormat:@"↓ %s", rxBuf],
-                                          [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightBold],
-                                          [NSColor systemTealColor], NSTextAlignmentLeft);
-    rxLbl.frame = NSMakeRect(10.0, 30.0, 118.0, 18.0);
-    [netCard addSubview:rxLbl];
-
-    NSTextField *txLbl = CaihongMakeLabel([NSString stringWithFormat:@"↑ %s", txBuf],
-                                          [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightSemibold],
-                                          [NSColor systemGreenColor], NSTextAlignmentLeft);
-    txLbl.frame = NSMakeRect(10.0, 50.0, 118.0, 16.0);
-    [netCard addSubview:txLbl];
-
-    CaihongSparklineView *netSpark = [[CaihongSparklineView alloc] initWithFrame:NSMakeRect(fullW - 122.0, 29.0, 112.0, 36.0)];
-    netSpark.primaryColor = [NSColor systemTealColor];
-    netSpark.secondaryColor = [NSColor systemGreenColor];
-    netSpark.maxFloor = 64.0 * 1024.0;
-    [netSpark setPrimaryValues:_snap.rxHistory count:_snap.rxHistoryCount];
-    [netSpark setSecondaryValues:_snap.txHistory count:_snap.txHistoryCount];
-    [netCard addSubview:netSpark];
-
-    CGFloat netH = 74.0;
-    if (_ctrl.expandDetails) {
-        NSMutableArray *rows = [NSMutableArray array];
-        if (_snap.primaryIfName[0] != '\0') {
-            [rows addObject:@[[self L:@"活动接口" en:@"Interface"], [NSString stringWithUTF8String:_snap.primaryIfName]]];
-        }
-        if (_snap.primaryIpv4[0] != '\0') {
-            [rows addObject:@[[self L:@"本机 IPv4" en:@"Local IPv4"], [NSString stringWithUTF8String:_snap.primaryIpv4]]];
-        }
-        if (_snap.wifiLink.channel > 0) {
-            int mhz = _snap.wifiLink.frequency_mhz;
-            NSString *band = mhz < 2500 ? @"2.4 GHz" : (mhz < 5955 ? @"5 GHz" : @"6 GHz");
-            [rows addObject:@[[self L:@"Wi-Fi 频段 / 信道" en:@"Wi-Fi Band / Channel"],
-                              [NSString stringWithFormat:@"%@ · Ch %d", band, _snap.wifiLink.channel]]];
-            int rate = _snap.wifiLink.tx_deci_mbps;
-            NSString *rssi = _snap.wifiLink.rssi_dbm < 0
-                ? [NSString stringWithFormat:@"%d dBm", _snap.wifiLink.rssi_dbm] : @"--";
-            NSString *tx = rate > 0 ? [NSString stringWithFormat:@"%.1f Mbps", rate / 10.0] : @"--";
-            [rows addObject:@[[self L:@"信号 / 发送速率" en:@"RSSI / TX Rate"],
-                              [NSString stringWithFormat:@"%@ · %@", rssi, tx]]];
-        }
-        [rows addObject:@[[self L:@"收 / 发 / 错包" en:@"Pkts Rx/Tx/Err"],
-                          [NSString stringWithFormat:@"%llu / %llu / %llu",
-                           (unsigned long long)_snap.totalRxPackets,
-                           (unsigned long long)_snap.totalTxPackets,
-                           (unsigned long long)_snap.totalNetErrors]]];
-        netH = [self addDetailRows:rows toCard:netCard startY:72.0 width:fullW];
+    if (_snap.hasLoadAvg) {
+        [rows addObject:@[[self L:@"负载" en:@"Load"],
+                          [NSString stringWithFormat:@"%.1f %.1f %.1f",
+                           _snap.loadAvg[0], _snap.loadAvg[1], _snap.loadAvg[2]]]];
     }
-    netCard.frame = NSMakeRect(kCaihongOuterPad, y, fullW, netH);
-    [_contentView addSubview:netCard];
-    y += netH + kCaihongCardGap;
-
-    /* --------------------------------------------------------------------
-     * 4. 第三排整机功耗与充电卡片（含 SUPERVOOC / VOOC 闪充高亮徽章）
-     * -------------------------------------------------------------------- */
-    CaihongBentoCardView *pwrCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 82.0)];
-    NSString *batTitleStr = [self L:@"电源与功耗" en:@"Power & Battery"];
-    if (_snap.battery.percent >= 0) {
-        if (_snap.power.bypass_active) {
-            batTitleStr = [NSString stringWithFormat:[self L:@"旁路直供 · %d%%" en:@"Bypass Power · %d%%"], _snap.battery.percent];
-        } else if (_snap.battery.fully_charged && _snap.battery.external_power) {
-            batTitleStr = [NSString stringWithFormat:[self L:@"已充满 · %d%%" en:@"Fully Charged · %d%%"], _snap.battery.percent];
-        } else if (_snap.battery.is_charging) {
-            batTitleStr = [NSString stringWithFormat:
-                (_snap.power.supervooc_active ? [self L:@"闪充中 · %d%%" en:@"Flash Charging · %d%%"]
-                                              : (_snap.power.fast_charging
-                                                 ? [self L:@"快充中 · %d%%" en:@"Fast Charging · %d%%"]
-                                                 : [self L:@"充电中 · %d%%" en:@"Charging · %d%%"])),
-                _snap.battery.percent];
-        } else {
-            batTitleStr = [NSString stringWithFormat:[self L:@"电池供电 · %d%%" en:@"Battery · %d%%"], _snap.battery.percent];
-        }
-    }
-    NSTextField *pwrTitle = CaihongMakeLabel(batTitleStr, [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
-                                             [NSColor labelColor], NSTextAlignmentLeft);
-    pwrTitle.frame = NSMakeRect(10.0, 9.0, 140.0, 16.0);
-    [pwrCard addSubview:pwrTitle];
-
-    /* 功率与协议胶囊徽章 */
-    char wBuf[24] = {0};
-    NSString *badgeText = @"";
-    CaihongPillStyle badgeStyle = CaihongPillNeutral;
-    if (_snap.battery.external_power) {
-        const char *protoName = opd2404_charger_protocol_label(_snap.charger.protocol, _zh ? true : false);
-        int showDw = (_snap.power.input_deci_w > 0) ? _snap.power.input_deci_w : _snap.power.battery_deci_w;
-        if (showDw > 0) {
-            opd2404_format_watts_compact(showDw, wBuf, sizeof(wBuf));
-            badgeText = [NSString stringWithFormat:@"⚡ %s · %s", protoName, wBuf];
-        } else {
-            badgeText = [NSString stringWithFormat:@"⚡ %s", protoName];
-        }
-        if (_snap.power.supervooc_active) badgeStyle = CaihongPillSupervooc;
-        else if (_snap.power.fast_charging) badgeStyle = CaihongPillFastCharge;
-        else badgeStyle = CaihongPillAccentSubtle;
-    } else if (_snap.power.load_deci_w > 0) {
-        opd2404_format_watts_compact(_snap.power.load_deci_w, wBuf, sizeof(wBuf));
-        badgeText = [NSString stringWithFormat:[self L:@"整机功耗 %s" en:@"Load %s"], wBuf];
-        badgeStyle = CaihongPillNeutral;
-    } else {
-        badgeText = [self L:@"待采样" en:@"Sampling"];
-    }
-    CaihongPillButton *pwrPill = [[CaihongPillButton alloc] initWithFrame:NSZeroRect];
-    pwrPill.bordered = NO;
-    pwrPill.enabled = NO;
-    pwrPill.pillStyle = badgeStyle;
-    pwrPill.pillText = badgeText;
-    CGFloat pPillW = fmin(fmax(82.0, badgeText.length * 7.2 + 16.0), 188.0);
-    pwrPill.frame = NSMakeRect(fullW - 10.0 - pPillW, 7.5, pPillW, 19.0);
-    [pwrCard addSubview:pwrPill];
-
-    CaihongCapsuleBarView *batBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, 35.0, fullW - 20.0, 9.0)];
-    batBar.primaryFraction = (_snap.battery.percent >= 0) ? ((double)_snap.battery.percent / 100.0) : 0.0;
-    if (_snap.power.supervooc_active) batBar.primaryColor = [NSColor systemTealColor];
-    else if (_snap.battery.is_charging) batBar.primaryColor = [NSColor systemGreenColor];
-    else if (_snap.battery.percent >= 0 && _snap.battery.percent <= 20) batBar.primaryColor = [NSColor systemRedColor];
-    else batBar.primaryColor = [NSColor systemBlueColor];
-    [pwrCard addSubview:batBar];
-
-    /* 电源卡底行左：充放电详情 / 手写笔吸附 / 上次充电记录 */
-    NSMutableArray<NSString *> *pwrSubParts = [NSMutableArray array];
-    if (_snap.battery.external_power) {
-        if (_snap.chargerEx.pump_vbus_mv > 0 && _snap.chargerEx.pump_ibus_ma > 0) {
-            [pwrSubParts addObject:[NSString stringWithFormat:@"%.1fV %.2fA",
-                                    _snap.chargerEx.pump_vbus_mv / 1000.0,
-                                    _snap.chargerEx.pump_ibus_ma / 1000.0]];
-        } else if (_snap.charger.usb_voltage_mv > 0 && _snap.charger.usb_current_ma > 0) {
-            [pwrSubParts addObject:[NSString stringWithFormat:@"%.1fV %.2fA",
-                                    _snap.charger.usb_voltage_mv / 1000.0,
-                                    _snap.charger.usb_current_ma / 1000.0]];
-        }
-        if (_snap.power.rated_watts > 0) {
-            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"额定 %dW" en:@"Rated %dW"], _snap.power.rated_watts]];
-        }
-        if (_snap.chargePolicy.valid && _snap.chargePolicy.holding && _snap.chargePolicy.limit_pct > 0) {
-            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"已达 %d%% 养护上限" en:@"%d%% Cap Hold"],
-                                    _snap.chargePolicy.limit_pct]];
-        }
-    } else if (_snap.chargePolicy.valid &&
-               (_snap.chargePolicy.last_proto[0] != '\0' || _snap.chargePolicy.last_peak_deci_w > 0)) {
-        NSString *lp = _snap.chargePolicy.last_proto[0] != '\0'
-            ? [NSString stringWithUTF8String:_snap.chargePolicy.last_proto] : @"";
-        if (_snap.chargePolicy.last_peak_deci_w > 0) {
-            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"上次 %@ %.1fW" en:@"Last %@ %.1fW"],
-                                    lp, _snap.chargePolicy.last_peak_deci_w / 10.0]];
-        } else if (lp.length > 0) {
-            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"上次 %@" en:@"Last %@"], lp]];
-        }
-    }
-    if (_snap.pencil.attached) {
-        [pwrSubParts addObject:(_snap.pencil.soc_percent >= 0)
-            ? [NSString stringWithFormat:[self L:@"✎ 手写笔 %d%%" en:@"✎ Stylus %d%%"], _snap.pencil.soc_percent]
-            : [self L:@"✎ 手写笔磁吸充电" en:@"✎ Stylus Charging"]];
-    }
-    NSString *pwrFootLText = pwrSubParts.count > 0
-        ? [pwrSubParts componentsJoinedByString:@" · "]
-        : (_snap.batteryHealthPct > 0
-           ? [NSString stringWithFormat:[self L:@"电池健康 %d%%" en:@"Health %d%%"], _snap.batteryHealthPct]
-           : [self L:@"实时电源监控" en:@"Live Power Telemetry"]);
-    NSTextField *pwrFootL = CaihongMakeLabel(pwrFootLText, [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
-                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    pwrFootL.frame = NSMakeRect(10.0, 54.0, 214.0, 15.0);
-    [pwrCard addSubview:pwrFootL];
-
-    NSString *batTempStr = (_snap.battery.temp_deci_c > -400 && _snap.battery.temp_deci_c < 1200)
-        ? [NSString stringWithFormat:[self L:@"● 电池 %s" en:@"● Bat %s"],
-           opd2404_format_temp_deci_c(_snap.battery.temp_deci_c, tBuf, sizeof(tBuf))]
-        : [self L:@"● 温控正常" en:@"● Thermal OK"];
-    NSTextField *pwrFootR = CaihongMakeLabel(batTempStr, [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightSemibold],
-                                             CaihongColorForTempLevel(_snap.battTempLevel), NSTextAlignmentRight);
-    pwrFootR.frame = NSMakeRect(fullW - 112.0, 54.0, 102.0, 15.0);
-    [pwrCard addSubview:pwrFootR];
-
-    CGFloat pwrH = 76.0;
-    if (_ctrl.expandDetails) {
-        NSMutableArray *rows = [NSMutableArray array];
-        if (_snap.battery.voltage_mv > 0) {
-            [rows addObject:@[[self L:@"电芯电压 / 电流" en:@"Cell V / I"],
-                              [NSString stringWithFormat:@"%.2f V · %@",
-                               _snap.battery.voltage_mv / 1000.0, _snap.hasBatteryCurrent
-                                ? [NSString stringWithFormat:@"%d mA", _snap.battery.current_ma] : @"--"]]];
-        }
-        if (_snap.chargerEx.pump_vbus_mv > 0 || _snap.chargerEx.pump_ibus_ma > 0) {
-            [rows addObject:@[[self L:@"电荷泵输入" en:@"Charge Pump"],
-                              [NSString stringWithFormat:@"%.2f V · %.2f A",
-                               _snap.chargerEx.pump_vbus_mv / 1000.0, _snap.chargerEx.pump_ibus_ma / 1000.0]]];
-        }
-        if (_snap.power.rated_watts > 0) {
-            [rows addObject:@[[self L:@"适配器额定功率" en:@"Adapter Rated"],
-                              [NSString stringWithFormat:@"%d W", _snap.power.rated_watts]]];
-        }
-        if (_snap.batteryHealthPct > 0) {
-            [rows addObject:@[[self L:@"电池健康度" en:@"Battery Health"],
-                              [NSString stringWithFormat:@"%d%%", _snap.batteryHealthPct]]];
-        }
-        if (_snap.batteryCycleCount >= 0) {
-            [rows addObject:@[[self L:@"循环次数" en:@"Cycle Count"],
-                              [NSString stringWithFormat:@"%d", _snap.batteryCycleCount]]];
-        }
-        if (_snap.hasChargeLimit) {
-            [rows addObject:@[[self L:@"养护充电上限" en:@"Charge Limit"],
-                              [NSString stringWithFormat:@"%d%%", _snap.chargeLimitPct]]];
-        }
-        pwrH = [self addDetailRows:rows toCard:pwrCard startY:74.0 width:fullW];
-    }
-    pwrCard.frame = NSMakeRect(kCaihongOuterPad, y, fullW, pwrH);
-    [_contentView addSubview:pwrCard];
-    y += pwrH + kCaihongCardGap;
-
-    /* --------------------------------------------------------------------
-     * 5. 可折叠展开的「全部硬件参数」抽屉按钮与硬件总览卡片
-     * -------------------------------------------------------------------- */
-    if (_ctrl.expandDetails) {
-        y = [self buildHardwareSummaryCardAtY:y width:fullW];
-    }
-
-    CaihongActionButton *expandBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 26.0)];
-    expandBtn.bordered = NO;
-    expandBtn.buttonText = _ctrl.expandDetails
-        ? [self L:@"⌃ 收起全部硬件参数" en:@"⌃ Hide Full Hardware Specs"]
-        : [self L:@"⌄ 展开全部硬件参数" en:@"⌄ Show Full Hardware Specs"];
-    expandBtn.target = self;
-    expandBtn.action = @selector(onToggleExpandDetails:);
-    [_contentView addSubview:expandBtn];
-    y += 26.0 + kCaihongCardGap;
-
-    /* --------------------------------------------------------------------
-     * 6. 快捷控制中心磁贴与多档分段控制条
-     * -------------------------------------------------------------------- */
-    y = [self buildQuickControlsCardAtY:y width:fullW];
-
-    /* --------------------------------------------------------------------
-     * 7. 系统更新与维护卡片（保留 Beta 预览版渠道开关与 GitHub OTA 实时进度条）
-     * -------------------------------------------------------------------- */
-    y = [self buildUpdateCardAtY:y width:fullW];
-
-    /* --------------------------------------------------------------------
-     * 8. 系统切换卡片（Android / UEFI 启动菜单 / Fastboot / 关机）
-     * -------------------------------------------------------------------- */
-    y = [self buildBootSwitchCardAtY:y width:fullW];
-
-    _lastContentHeight = y + kCaihongOuterPad;
-    _contentView.frame = NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, _lastContentHeight);
-    if (_scrollView) {
-        CGFloat viewH = _scrollView.contentView.bounds.size.height;
-        CGFloat maxScrollY = fmax(0.0, _lastContentHeight - viewH);
-        CGFloat clampedY = fmin(fmax(0.0, savedOrigin.y), maxScrollY);
-        [_scrollView.contentView scrollToPoint:NSMakePoint(0.0, clampedY)];
-        [_scrollView reflectScrolledClipView:_scrollView.contentView];
-    }
+    return rows;
 }
 
-- (CGFloat)buildHardwareSummaryCardAtY:(CGFloat)y width:(CGFloat)fullW {
-    CaihongBentoCardView *hwCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 120.0)];
-    NSTextField *hdr = CaihongMakeLabel([self L:@"全部硬件与系统参数" en:@"Hardware & System Specs"],
-                                        [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                                        [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-    hdr.frame = NSMakeRect(10.0, 8.0, fullW - 20.0, 15.0);
-    [hwCard addSubview:hdr];
+- (NSArray<NSArray<NSString *> *> *)memDetailRows {
+    if (!_snap.memory.valid) return @[];
+    char b1[24] = {0}, b2[24] = {0}, b3[24] = {0}, b4[24] = {0};
+    return @[
+        @[[self L:@"应用" en:@"App"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.app_bytes, b1, sizeof(b1))]],
+        @[[self L:@"常驻内存" en:@"Wired"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.wired_bytes, b2, sizeof(b2))]],
+        @[[self L:@"压缩" en:@"Compressed"], [NSString stringWithUTF8String:opd2404_format_memory_gb(_snap.memory.compressed_bytes, b3, sizeof(b3))]],
+        @[[self L:@"交换" en:@"Swap"], _snap.memory.has_swap_usage ? [NSString stringWithUTF8String:opd2404_format_bytes_short(_snap.memory.swap_used_bytes, b4, sizeof(b4))] : @"--"],
+    ];
+}
 
-    NSMutableArray *rows = [NSMutableArray array];
+- (NSArray<NSArray<NSString *> *> *)netDetailRows {
+    NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
+    if (_snap.primaryIfName[0] != '\0') {
+        [rows addObject:@[[self L:@"活动接口" en:@"Interface"], [NSString stringWithUTF8String:_snap.primaryIfName]]];
+    }
+    if (_snap.primaryIpv4[0] != '\0') {
+        [rows addObject:@[[self L:@"本机 IPv4" en:@"Local IPv4"], [NSString stringWithUTF8String:_snap.primaryIpv4]]];
+    }
+    if (_snap.wifiLink.channel > 0) {
+        int mhz = _snap.wifiLink.frequency_mhz;
+        NSString *band = mhz < 2500 ? @"2.4 GHz" : (mhz < 5955 ? @"5 GHz" : @"6 GHz");
+        [rows addObject:@[[self L:@"Wi-Fi 频段 / 信道" en:@"Wi-Fi Band / Channel"],
+                          [NSString stringWithFormat:@"%@ · Ch %d", band, _snap.wifiLink.channel]]];
+        int rate = _snap.wifiLink.tx_deci_mbps;
+        NSString *rssi = _snap.wifiLink.rssi_dbm < 0
+            ? [NSString stringWithFormat:@"%d dBm", _snap.wifiLink.rssi_dbm] : @"--";
+        NSString *tx = rate > 0 ? [NSString stringWithFormat:@"%.1f Mbps", rate / 10.0] : @"--";
+        [rows addObject:@[[self L:@"信号 / 发送速率" en:@"RSSI / TX Rate"],
+                          [NSString stringWithFormat:@"%@ · %@", rssi, tx]]];
+    }
+    [rows addObject:@[[self L:@"收 / 发 / 错包" en:@"Pkts Rx/Tx/Err"],
+                      [NSString stringWithFormat:@"%llu / %llu / %llu",
+                       (unsigned long long)_snap.totalRxPackets,
+                       (unsigned long long)_snap.totalTxPackets,
+                       (unsigned long long)_snap.totalNetErrors]]];
+    return rows;
+}
+
+- (NSArray<NSArray<NSString *> *> *)pwrDetailRows {
+    NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
+    if (_snap.battery.voltage_mv > 0) {
+        [rows addObject:@[[self L:@"电芯电压 / 电流" en:@"Cell V / I"],
+                          [NSString stringWithFormat:@"%.2f V · %@",
+                           _snap.battery.voltage_mv / 1000.0, _snap.hasBatteryCurrent
+                            ? [NSString stringWithFormat:@"%d mA", _snap.battery.current_ma] : @"--"]]];
+    }
+    if (_snap.chargerEx.pump_vbus_mv > 0 || _snap.chargerEx.pump_ibus_ma > 0) {
+        [rows addObject:@[[self L:@"电荷泵输入" en:@"Charge Pump"],
+                          [NSString stringWithFormat:@"%.2f V · %.2f A",
+                           _snap.chargerEx.pump_vbus_mv / 1000.0, _snap.chargerEx.pump_ibus_ma / 1000.0]]];
+    }
+    if (_snap.power.rated_watts > 0) {
+        [rows addObject:@[[self L:@"适配器额定功率" en:@"Adapter Rated"],
+                          [NSString stringWithFormat:@"%d W", _snap.power.rated_watts]]];
+    }
+    if (_snap.batteryHealthPct > 0) {
+        [rows addObject:@[[self L:@"电池健康度" en:@"Battery Health"],
+                          [NSString stringWithFormat:@"%d%%", _snap.batteryHealthPct]]];
+    }
+    if (_snap.batteryCycleCount >= 0) {
+        [rows addObject:@[[self L:@"循环次数" en:@"Cycle Count"],
+                          [NSString stringWithFormat:@"%d", _snap.batteryCycleCount]]];
+    }
+    if (_snap.hasChargeLimit) {
+        [rows addObject:@[[self L:@"养护充电上限" en:@"Charge Limit"],
+                          [NSString stringWithFormat:@"%d%%", _snap.chargeLimitPct]]];
+    }
+    return rows;
+}
+
+- (NSArray<NSArray<NSString *> *> *)hwDetailRows {
+    NSMutableArray<NSArray<NSString *> *> *rows = [NSMutableArray array];
     [rows addObject:@[@"SoC", @"Snapdragon 8 Gen 3 (SM8650)"]];
     NSString *modelStr = (_snap.hwModel[0] != '\0')
         ? [NSString stringWithFormat:@"OPD2404 (%s)", _snap.hwModel]
@@ -1333,8 +1092,780 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         [rows addObject:@[[self L:@"内核版本" en:@"Kernel"],
                           [NSString stringWithFormat:@"XNU %s", _snap.kernelRelease]]];
     }
+    return rows;
+}
 
-    CGFloat h = [self addDetailRows:rows toCard:hwCard startY:24.0 width:fullW];
+- (BOOL)updateExpandedDetailLabelsInPlace {
+    if (!_ctrl.expandDetails) return YES;
+    NSArray<NSDictionary *> *groups = @[
+        @{ @"g": @"cpu", @"rows": [self cpuDetailRows] },
+        @{ @"g": @"mem", @"rows": [self memDetailRows] },
+        @{ @"g": @"net", @"rows": [self netDetailRows] },
+        @{ @"g": @"pwr", @"rows": [self pwrDetailRows] },
+        @{ @"g": @"hw",  @"rows": [self hwDetailRows] },
+    ];
+    NSMutableArray<NSString *> *newKeys = [NSMutableArray arrayWithCapacity:_detailRowKeys.count];
+    NSMutableDictionary<NSString *, NSString *> *newVals = [NSMutableDictionary dictionaryWithCapacity:_detailRowKeys.count];
+    for (NSDictionary *entry in groups) {
+        NSString *g = entry[@"g"];
+        NSArray<NSArray<NSString *> *> *rows = entry[@"rows"];
+        for (NSArray<NSString *> *pair in rows) {
+            if (pair.count < 2 || pair[1].length == 0) continue;
+            NSString *fullKey = [NSString stringWithFormat:@"%@|%@", g, pair[0]];
+            [newKeys addObject:fullKey];
+            newVals[fullKey] = pair[1];
+        }
+    }
+    if (![newKeys isEqualToArray:_detailRowKeys]) {
+        return NO;
+    }
+    for (NSString *fullKey in newKeys) {
+        NSTextField *lbl = _detailValueLabels[fullKey];
+        if (!lbl) return NO;
+        NSString *val = newVals[fullKey] ?: @"";
+        if (![lbl.stringValue isEqualToString:val]) {
+            lbl.stringValue = val;
+        }
+    }
+    return YES;
+}
+
+- (void)updateDynamicViewsInPlace {
+    if (_cpuPctLbl) {
+        _cpuPctLbl.stringValue = (_snap.cpuTotalPct >= 0) ? [NSString stringWithFormat:@"%d%%", _snap.cpuTotalPct] : @"--%";
+    }
+    if (_cpuSpark) {
+        [_cpuSpark setPrimaryValues:_snap.cpuHistory count:_snap.cpuHistoryCount];
+    }
+    if (_cpuFreqLbl) {
+        NSString *freqShort = @"SM8650";
+        if (_snap.cpuFreq.valid && _snap.cpuFreq.max_mhz > 0) {
+            if (_snap.cpuFreq.min_mhz > 0 && _snap.cpuFreq.min_mhz < _snap.cpuFreq.max_mhz) {
+                freqShort = [NSString stringWithFormat:@"%.2f·%.2fG",
+                             _snap.cpuFreq.min_mhz / 1000.0, _snap.cpuFreq.max_mhz / 1000.0];
+            } else {
+                freqShort = [NSString stringWithFormat:@"%.2f GHz", _snap.cpuFreq.max_mhz / 1000.0];
+            }
+        }
+        _cpuFreqLbl.stringValue = freqShort;
+    }
+    char tBuf[24] = {0};
+    if (_cpuTempLbl) {
+        _cpuTempLbl.stringValue = _snap.thermal.has_cpu
+            ? [NSString stringWithUTF8String:opd2404_format_temp_deci_c(_snap.thermal.cpu_deci_c, tBuf, sizeof(tBuf))]
+            : @"--°C";
+        _cpuTempLbl.textColor = _snap.thermal.has_cpu
+            ? CaihongColorForTempLevel(_snap.cpuTempLevel)
+            : [NSColor secondaryLabelColor];
+    }
+
+    NSColor *memColor = _snap.memory.valid ? CaihongColorForMemPressure(_snap.memory.pressure_level) : [NSColor secondaryLabelColor];
+    if (_memPctLbl) {
+        _memPctLbl.stringValue = _snap.memory.valid ? [NSString stringWithFormat:@"%d%%", _snap.memory.used_percent] : @"--%";
+        _memPctLbl.textColor = memColor;
+    }
+    if (_memBar) {
+        _memBar.primaryColor = memColor;
+        _memBar.secondaryColor = [memColor colorWithAlphaComponent:0.38];
+        if (_snap.memory.valid && _snap.memory.total_bytes > 0u) {
+            double activeWired = (double)(_snap.memory.app_bytes + _snap.memory.wired_bytes) / (double)_snap.memory.total_bytes;
+            double comp = (double)_snap.memory.compressed_bytes / (double)_snap.memory.total_bytes;
+            _memBar.primaryFraction = activeWired;
+            _memBar.secondaryFraction = comp;
+        } else {
+            _memBar.primaryFraction = 0.0;
+            _memBar.secondaryFraction = 0.0;
+        }
+        [_memBar setNeedsDisplay:YES];
+    }
+    if (_memFootLbl) {
+        char usedGb[24] = {0}, totGb[24] = {0};
+        _memFootLbl.stringValue = _snap.memory.valid
+            ? [NSString stringWithFormat:@"%s / %s",
+               opd2404_format_memory_gb(_snap.memory.used_bytes, usedGb, sizeof(usedGb)),
+               opd2404_format_memory_gb(_snap.memory.total_bytes, totGb, sizeof(totGb))]
+            : @"-- / -- GB";
+    }
+    if (_memPressLbl) {
+        NSString *pressStr = _snap.memory.valid ? [self L:@"正常" en:@"Normal"] : @"--";
+        if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_WARN) pressStr = [self L:@"偏高" en:@"Warn"];
+        else if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_CRITICAL) pressStr = [self L:@"吃紧" en:@"High"];
+        _memPressLbl.stringValue = [@"● " stringByAppendingString:pressStr];
+        _memPressLbl.textColor = memColor;
+    }
+
+    if (_netTitleLbl) {
+        NSString *netTitleStr = [self L:@"网络 · 离线" en:@"Network · Offline"];
+        if (_snap.netKind == CaihongNetLinkWifi) netTitleStr = [self L:@"Wi-Fi 实时速率" en:@"Wi-Fi Network"];
+        else if (_snap.netKind == CaihongNetLinkUsb) netTitleStr = [self L:@"USB 网络速率" en:@"USB Network"];
+        else if (_snap.netKind == CaihongNetLinkEthernet) netTitleStr = [self L:@"有线网络速率" en:@"Ethernet"];
+        _netTitleLbl.stringValue = netTitleStr;
+    }
+    if (_netSessLbl) {
+        char sRx[24] = {0}, sTx[24] = {0};
+        _netSessLbl.stringValue = [NSString stringWithFormat:@"↓ %s  ↑ %s",
+                                   opd2404_format_bytes_short(_snap.sessionRxBytes, sRx, sizeof(sRx)),
+                                   opd2404_format_bytes_short(_snap.sessionTxBytes, sTx, sizeof(sTx))];
+    }
+    if (_netRxLbl || _netTxLbl) {
+        char rxBuf[24] = {0}, txBuf[24] = {0};
+        opd2404_format_net_rate(_snap.rxBytesPerSec, rxBuf, sizeof(rxBuf));
+        opd2404_format_net_rate(_snap.txBytesPerSec, txBuf, sizeof(txBuf));
+        if (_netRxLbl) _netRxLbl.stringValue = [NSString stringWithFormat:@"↓ %s", rxBuf];
+        if (_netTxLbl) _netTxLbl.stringValue = [NSString stringWithFormat:@"↑ %s", txBuf];
+    }
+    if (_netSpark) {
+        [_netSpark setPrimaryValues:_snap.rxHistory count:_snap.rxHistoryCount];
+        [_netSpark setSecondaryValues:_snap.txHistory count:_snap.txHistoryCount];
+    }
+
+    if (_pwrTitleLbl) {
+        NSString *batTitleStr = [self L:@"电源与功耗" en:@"Power & Battery"];
+        if (_snap.battery.percent >= 0) {
+            if (_snap.power.bypass_active) {
+                batTitleStr = [NSString stringWithFormat:[self L:@"旁路直供 · %d%%" en:@"Bypass Power · %d%%"], _snap.battery.percent];
+            } else if (_snap.battery.fully_charged && _snap.battery.external_power) {
+                batTitleStr = [NSString stringWithFormat:[self L:@"已充满 · %d%%" en:@"Fully Charged · %d%%"], _snap.battery.percent];
+            } else if (_snap.battery.is_charging) {
+                batTitleStr = [NSString stringWithFormat:
+                    (_snap.power.supervooc_active ? [self L:@"闪充中 · %d%%" en:@"Flash Charging · %d%%"]
+                                                  : (_snap.power.fast_charging
+                                                     ? [self L:@"快充中 · %d%%" en:@"Fast Charging · %d%%"]
+                                                     : [self L:@"充电中 · %d%%" en:@"Charging · %d%%"])),
+                    _snap.battery.percent];
+            } else {
+                batTitleStr = [NSString stringWithFormat:[self L:@"电池供电 · %d%%" en:@"Battery · %d%%"], _snap.battery.percent];
+            }
+        }
+        _pwrTitleLbl.stringValue = batTitleStr;
+    }
+    if (_pwrPill) {
+        char wBuf[24] = {0};
+        NSString *badgeText = @"";
+        CaihongPillStyle badgeStyle = CaihongPillNeutral;
+        if (_snap.battery.external_power) {
+            const char *protoName = opd2404_charger_protocol_label(_snap.charger.protocol, _zh ? true : false);
+            int showDw = (_snap.power.input_deci_w > 0) ? _snap.power.input_deci_w : _snap.power.battery_deci_w;
+            if (showDw > 0) {
+                opd2404_format_watts_compact(showDw, wBuf, sizeof(wBuf));
+                badgeText = [NSString stringWithFormat:@"⚡ %s · %s", protoName, wBuf];
+            } else {
+                badgeText = [NSString stringWithFormat:@"⚡ %s", protoName];
+            }
+            if (_snap.power.supervooc_active) badgeStyle = CaihongPillSupervooc;
+            else if (_snap.power.fast_charging) badgeStyle = CaihongPillFastCharge;
+            else badgeStyle = CaihongPillAccentSubtle;
+        } else if (_snap.power.load_deci_w > 0) {
+            opd2404_format_watts_compact(_snap.power.load_deci_w, wBuf, sizeof(wBuf));
+            badgeText = [NSString stringWithFormat:[self L:@"整机功耗 %s" en:@"Load %s"], wBuf];
+        } else {
+            badgeText = [self L:@"待采样" en:@"Sampling"];
+        }
+        _pwrPill.pillStyle = badgeStyle;
+        _pwrPill.pillText = badgeText;
+        [_pwrPill setNeedsDisplay:YES];
+    }
+    if (_batBar) {
+        _batBar.primaryFraction = (_snap.battery.percent >= 0) ? ((double)_snap.battery.percent / 100.0) : 0.0;
+        if (_snap.power.supervooc_active) _batBar.primaryColor = [NSColor systemTealColor];
+        else if (_snap.battery.is_charging) _batBar.primaryColor = [NSColor systemGreenColor];
+        else if (_snap.battery.percent >= 0 && _snap.battery.percent <= 20) _batBar.primaryColor = [NSColor systemRedColor];
+        else _batBar.primaryColor = [NSColor systemBlueColor];
+        [_batBar setNeedsDisplay:YES];
+    }
+    if (_pwrFootLLbl) {
+        NSMutableArray<NSString *> *pwrSubParts = [NSMutableArray array];
+        if (_snap.battery.external_power) {
+            if (_snap.chargerEx.pump_vbus_mv > 0 && _snap.chargerEx.pump_ibus_ma > 0) {
+                [pwrSubParts addObject:[NSString stringWithFormat:@"%.1fV %.2fA",
+                                        _snap.chargerEx.pump_vbus_mv / 1000.0,
+                                        _snap.chargerEx.pump_ibus_ma / 1000.0]];
+            } else if (_snap.charger.usb_voltage_mv > 0 && _snap.charger.usb_current_ma > 0) {
+                [pwrSubParts addObject:[NSString stringWithFormat:@"%.1fV %.2fA",
+                                        _snap.charger.usb_voltage_mv / 1000.0,
+                                        _snap.charger.usb_current_ma / 1000.0]];
+            }
+            if (_snap.power.rated_watts > 0) {
+                [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"额定 %dW" en:@"Rated %dW"], _snap.power.rated_watts]];
+            }
+            if (_snap.chargePolicy.valid && _snap.chargePolicy.holding && _snap.chargePolicy.limit_pct > 0) {
+                [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"已达 %d%% 养护上限" en:@"%d%% Cap Hold"],
+                                        _snap.chargePolicy.limit_pct]];
+            }
+        } else if (_snap.chargePolicy.valid &&
+                   (_snap.chargePolicy.last_proto[0] != '\0' || _snap.chargePolicy.last_peak_deci_w > 0)) {
+            NSString *lp = _snap.chargePolicy.last_proto[0] != '\0'
+                ? [NSString stringWithUTF8String:_snap.chargePolicy.last_proto] : @"";
+            if (_snap.chargePolicy.last_peak_deci_w > 0) {
+                [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"上次 %@ %.1fW" en:@"Last %@ %.1fW"],
+                                        lp, _snap.chargePolicy.last_peak_deci_w / 10.0]];
+            } else if (lp.length > 0) {
+                [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"上次 %@" en:@"Last %@"], lp]];
+            }
+        }
+        if (_snap.pencil.attached) {
+            [pwrSubParts addObject:(_snap.pencil.soc_percent >= 0)
+                ? [NSString stringWithFormat:[self L:@"✎ 手写笔 %d%%" en:@"✎ Stylus %d%%"], _snap.pencil.soc_percent]
+                : [self L:@"✎ 手写笔磁吸充电" en:@"✎ Stylus Charging"]];
+        }
+        _pwrFootLLbl.stringValue = pwrSubParts.count > 0
+            ? [pwrSubParts componentsJoinedByString:@" · "]
+            : (_snap.batteryHealthPct > 0
+               ? [NSString stringWithFormat:[self L:@"电池健康 %d%%" en:@"Health %d%%"], _snap.batteryHealthPct]
+               : [self L:@"实时电源监控" en:@"Live Power Telemetry"]);
+    }
+    if (_pwrFootRLbl) {
+        _pwrFootRLbl.stringValue = (_snap.battery.temp_deci_c > -400 && _snap.battery.temp_deci_c < 1200)
+            ? [NSString stringWithFormat:[self L:@"● 电池 %s" en:@"● Bat %s"],
+               opd2404_format_temp_deci_c(_snap.battery.temp_deci_c, tBuf, sizeof(tBuf))]
+            : [self L:@"● 温控正常" en:@"● Thermal OK"];
+        _pwrFootRLbl.textColor = CaihongColorForTempLevel(_snap.battTempLevel);
+    }
+    if (_otaBar) {
+        _otaBar.primaryFraction = (_ctrl.otaRunState == 2) ? 1.0 : fmax(0.04, fmin(1.0, (double)_ctrl.otaPercent / 100.0));
+        [_otaBar setNeedsDisplay:YES];
+    }
+    if (_otaStageLbl) {
+        _otaStageLbl.stringValue = (_otaStage.length > 0)
+            ? _otaStage
+            : [NSString stringWithFormat:[self L:@"正在更新 (%d%%)…" en:@"Updating (%d%%)…"], _ctrl.otaPercent];
+    }
+}
+
+- (void)refreshLayoutWhenIdle {
+    if (_layoutPending) return;
+    if (self.transitioning || _liveScrolling || (_contentView.window.isVisible && CaihongInteractionInProgress())) {
+        _layoutPending = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner || owner->_liveScrolling) return;
+            owner->_layoutPending = NO;
+            if (owner->_contentView.window.isVisible) [owner refreshLayoutWhenIdle];
+        });
+        return;
+    }
+    NSString *layoutKey = [self currentLayoutKey];
+    if (!_customizeMode &&
+        _contentView.subviews.count > 0 &&
+        [_lastLayoutKey isEqualToString:layoutKey]) {
+        if ([self updateExpandedDetailLabelsInPlace]) {
+            [self updateDynamicViewsInPlace];
+            return;
+        }
+    }
+    [self rebuildLayout];
+}
+
+/* 添加折叠详情键值对行到卡片中，并记录值标签引用供展开态就地更新 */
+- (CGFloat)addDetailRows:(NSArray<NSArray<NSString *> *> *)rows groupKey:(NSString *)groupKey toCard:(NSView *)card startY:(CGFloat)y width:(CGFloat)w {
+    if (rows.count == 0) return y;
+    NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(10.0, y + 3.0, w - 20.0, 1.0)];
+    sep.boxType = NSBoxSeparator;
+    [card addSubview:sep];
+    y += 9.0;
+
+    NSFont *kFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
+    NSFont *vFont = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    for (NSArray<NSString *> *pair in rows) {
+        if (pair.count < 2) continue;
+        NSString *k = pair[0];
+        NSString *v = pair[1];
+        if (v.length == 0) continue;
+        NSTextField *kl = CaihongMakeLabel(k, kFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+        kl.frame = NSMakeRect(10.0, y, (w - 20.0) * 0.42, 15.0);
+        [card addSubview:kl];
+
+        NSTextField *vl = CaihongMakeLabel(v, vFont, [NSColor labelColor], NSTextAlignmentRight);
+        vl.frame = NSMakeRect(10.0 + (w - 20.0) * 0.42, y, (w - 20.0) * 0.58, 15.0);
+        [card addSubview:vl];
+        if (groupKey.length > 0) {
+            NSString *fullKey = [NSString stringWithFormat:@"%@|%@", groupKey, k];
+            [_detailRowKeys addObject:fullKey];
+            _detailValueLabels[fullKey] = vl;
+        }
+        y += 17.0;
+    }
+    return y + 4.0;
+}
+
+- (void)rebuildLayout {
+    NSPoint savedOrigin = _scrollView ? _scrollView.contentView.bounds.origin : NSZeroPoint;
+    [self clearDynamicViewRefs];
+    NSArray<NSView *> *oldSubs = [_contentView.subviews copy];
+    for (NSView *v in oldSubs) [v removeFromSuperview];
+    _lastLayoutKey = [self currentLayoutKey];
+
+    const CGFloat fullW = kCaihongPopoverWidth - kCaihongOuterPad * 2.0; /* 336 pt */
+    const CGFloat halfW = (fullW - kCaihongCardGap) * 0.5;               /* 164 pt */
+    CGFloat y = kCaihongOuterPad;
+
+    /* --------------------------------------------------------------------
+     * 1. 固定顶栏标题区（一加平板 Pro / 版本胶囊 / 刷新 / 自定义 / 更多 ⋯）
+     * -------------------------------------------------------------------- */
+    NSView *header = [[CaihongFlippedView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 38.0)];
+    CaihongSquircleIconView *badge = [[CaihongSquircleIconView alloc] initWithFrame:NSMakeRect(0.0, 2.0, 34.0, 34.0)];
+    badge.symbolName = @"ipad.landscape";
+    [header addSubview:badge];
+
+    NSString *titleStr = [self L:@"一加平板 Pro" en:@"OnePlus Pad Pro"];
+    NSTextField *titleLbl = CaihongMakeLabel(titleStr, [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
+                                             [NSColor labelColor], NSTextAlignmentLeft);
+    [titleLbl sizeToFit];
+    titleLbl.frame = NSMakeRect(42.0, 2.0, fmin(titleLbl.frame.size.width + 2.0, 120.0), 17.0);
+    [header addSubview:titleLbl];
+
+    BOOL hasUpdate = (_ctrl.updateState == PAD_UPDATE_STATE_AVAILABLE && _checkedTag.length > 0);
+    CaihongPillButton *verPill = [[CaihongPillButton alloc] initWithFrame:NSZeroRect];
+    verPill.bordered = NO;
+    verPill.pillStyle = hasUpdate ? CaihongPillAccentSolid : CaihongPillNeutral;
+    verPill.pillText = hasUpdate
+        ? [NSString stringWithFormat:@"↑ %@", _checkedTag]
+        : [NSString stringWithFormat:@"v%@", _currentVersion.length > 0 ? _currentVersion : @"0.6.65"];
+    verPill.target = self;
+    verPill.action = hasUpdate ? @selector(onOnlineUpgrade:) : @selector(onCheckUpdates:);
+    CGFloat pillW = fmax(52.0, verPill.pillText.length * 6.5 + 14.0);
+    verPill.frame = NSMakeRect(NSMaxX(titleLbl.frame) + 6.0, 2.5, fmin(pillW, 92.0), 16.0);
+    [header addSubview:verPill];
+    _verPill = verPill;
+
+    NSOperatingSystemVersion osv = [NSProcessInfo processInfo].operatingSystemVersion;
+    NSString *subStr = [NSString stringWithFormat:@"macOS %ld.%ld · SM8650",
+                        (long)osv.majorVersion, (long)osv.minorVersion];
+    NSTextField *subLbl = CaihongMakeLabel(subStr, [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
+                                           [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    subLbl.frame = NSMakeRect(42.0, 20.0, 224.0, 15.0);
+    [header addSubview:subLbl];
+
+    CaihongCircleIconButton *custBtn = [[CaihongCircleIconButton alloc] initWithFrame:NSMakeRect(fullW - 28.0, 5.0, 28.0, 28.0)];
+    custBtn.bordered = NO;
+    custBtn.symbolName = @"slider.horizontal.3";
+    custBtn.activeTint = _customizeMode;
+    custBtn.showBadgeDot = hasUpdate && !_customizeMode;
+    custBtn.toolTip = [self L:@"自定义状态栏显示" en:@"Customize Menu Bar"];
+    custBtn.target = self;
+    custBtn.action = @selector(onToggleCustomize:);
+    [header addSubview:custBtn];
+
+    CaihongCircleIconButton *refBtn = [[CaihongCircleIconButton alloc] initWithFrame:NSMakeRect(fullW - 60.0, 5.0, 28.0, 28.0)];
+    refBtn.bordered = NO;
+    refBtn.symbolName = @"arrow.clockwise";
+    refBtn.toolTip = [self L:@"立即刷新硬件遥测" en:@"Refresh Telemetry Now"];
+    refBtn.target = self;
+    refBtn.action = @selector(onRefreshNow:);
+    [header addSubview:refBtn];
+
+    [_contentView addSubview:header];
+    y += 44.0;
+
+    if (_customizeMode) {
+        _customizeRendered = YES;
+        y = [self buildCustomizeSectionAtY:y width:fullW];
+        _lastContentHeight = y + kCaihongOuterPad;
+        _contentView.frame = NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, _lastContentHeight);
+        return;
+    }
+
+    if (_snap.crashlogHasPanic) {
+        CaihongBentoCardView *crashCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 56.0)];
+        crashCard.customFillColor = [[NSColor systemOrangeColor] colorWithAlphaComponent:0.16];
+        NSTextField *crashTitle = CaihongMakeLabel(
+            [self L:@"检测到上次异常重启崩溃记录" en:@"Previous Unexpected Restart Detected"],
+            [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+            [NSColor systemOrangeColor], NSTextAlignmentLeft);
+        crashTitle.frame = NSMakeRect(10.0, 8.0, fullW - 110.0, 15.0);
+        [crashCard addSubview:crashTitle];
+
+        NSString *sumStr = (_snap.crashlogSummary[0] != '\0')
+            ? [NSString stringWithUTF8String:_snap.crashlogSummary]
+            : [self L:@"可导出诊断报告查看详情" en:@"Export diagnostics for details"];
+        NSTextField *crashSub = CaihongMakeLabel(
+            sumStr,
+            [NSFont systemFontOfSize:10.0 weight:NSFontWeightRegular],
+            [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+        crashSub.frame = NSMakeRect(10.0, 26.0, fullW - 110.0, 16.0);
+        [crashCard addSubview:crashSub];
+
+        CaihongActionButton *crashExportBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(fullW - 92.0, 14.0, 82.0, 26.0)];
+        crashExportBtn.bordered = NO;
+        crashExportBtn.buttonText = [self L:@"导出诊断" en:@"Diagnostics"];
+        crashExportBtn.target = self;
+        crashExportBtn.action = @selector(onExportDiagnostics:);
+        [crashCard addSubview:crashExportBtn];
+
+        [_contentView addSubview:crashCard];
+        y += 56.0 + kCaihongCardGap;
+    }
+
+    /* --------------------------------------------------------------------
+     * 2. 第一排双列 Bento 指标卡片：处理器与温控 + 内存压力
+     * -------------------------------------------------------------------- */
+    CaihongBentoCardView *cpuCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, halfW, 92.0)];
+    NSTextField *cpuTitle = CaihongMakeLabel([self L:@"处理器与温控" en:@"CPU & Thermal"],
+                                             [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    cpuTitle.frame = NSMakeRect(10.0, 8.0, 92.0, 15.0);
+    [cpuCard addSubview:cpuTitle];
+
+    NSString *cpuPctStr = (_snap.cpuTotalPct >= 0) ? [NSString stringWithFormat:@"%d%%", _snap.cpuTotalPct] : @"--%";
+    NSTextField *cpuBig = CaihongMakeLabel(cpuPctStr,
+                                           [NSFont monospacedDigitSystemFontOfSize:17.0 weight:NSFontWeightBold],
+                                           [NSColor labelColor], NSTextAlignmentRight);
+    cpuBig.frame = NSMakeRect(halfW - 64.0, 5.0, 54.0, 20.0);
+    [cpuCard addSubview:cpuBig];
+    _cpuPctLbl = cpuBig;
+
+    CaihongSparklineView *cpuSpark = [[CaihongSparklineView alloc] initWithFrame:NSMakeRect(10.0, 30.0, halfW - 20.0, 34.0)];
+    cpuSpark.primaryColor = [NSColor systemBlueColor];
+    cpuSpark.maxFloor = 100.0;
+    [cpuSpark setPrimaryValues:_snap.cpuHistory count:_snap.cpuHistoryCount];
+    [cpuCard addSubview:cpuSpark];
+    _cpuSpark = cpuSpark;
+
+    NSString *freqShort = @"SM8650";
+    if (_snap.cpuFreq.valid && _snap.cpuFreq.max_mhz > 0) {
+        if (_snap.cpuFreq.min_mhz > 0 && _snap.cpuFreq.min_mhz < _snap.cpuFreq.max_mhz) {
+            freqShort = [NSString stringWithFormat:@"%.2f·%.2fG",
+                         _snap.cpuFreq.min_mhz / 1000.0, _snap.cpuFreq.max_mhz / 1000.0];
+        } else {
+            freqShort = [NSString stringWithFormat:@"%.2f GHz", _snap.cpuFreq.max_mhz / 1000.0];
+        }
+    }
+    NSTextField *cpuFootL = CaihongMakeLabel(freqShort,
+                                             [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    cpuFootL.frame = NSMakeRect(10.0, 70.0, 92.0, 14.0);
+    [cpuCard addSubview:cpuFootL];
+    _cpuFreqLbl = cpuFootL;
+
+    char tBuf[24] = {0};
+    NSString *cpuTempStr = _snap.thermal.has_cpu
+        ? [NSString stringWithUTF8String:opd2404_format_temp_deci_c(_snap.thermal.cpu_deci_c, tBuf, sizeof(tBuf))]
+        : @"--°C";
+    NSColor *cpuTempColor = _snap.thermal.has_cpu
+        ? CaihongColorForTempLevel(_snap.cpuTempLevel)
+        : [NSColor secondaryLabelColor];
+    NSTextField *cpuFootR = CaihongMakeLabel(cpuTempStr,
+                                             [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold],
+                                             cpuTempColor, NSTextAlignmentRight);
+    cpuFootR.frame = NSMakeRect(halfW - 60.0, 70.0, 50.0, 14.0);
+    [cpuCard addSubview:cpuFootR];
+    _cpuTempLbl = cpuFootR;
+
+    CGFloat cpuH = 90.0;
+    if (_ctrl.expandDetails) {
+        cpuH = [self addDetailRows:[self cpuDetailRows] groupKey:@"cpu" toCard:cpuCard startY:88.0 width:halfW];
+    }
+
+    /* 内存压力卡片 */
+    CaihongBentoCardView *memCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad + halfW + kCaihongCardGap, y, halfW, 92.0)];
+    NSTextField *memTitle = CaihongMakeLabel([self L:@"内存压力" en:@"Memory"],
+                                             [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    memTitle.frame = NSMakeRect(10.0, 8.0, 82.0, 15.0);
+    [memCard addSubview:memTitle];
+
+    NSColor *memColor = _snap.memory.valid ? CaihongColorForMemPressure(_snap.memory.pressure_level) : [NSColor secondaryLabelColor];
+    NSString *memPctStr = _snap.memory.valid ? [NSString stringWithFormat:@"%d%%", _snap.memory.used_percent] : @"--%";
+    NSTextField *memBig = CaihongMakeLabel(memPctStr,
+                                           [NSFont monospacedDigitSystemFontOfSize:17.0 weight:NSFontWeightBold],
+                                           memColor, NSTextAlignmentRight);
+    memBig.frame = NSMakeRect(halfW - 64.0, 5.0, 54.0, 20.0);
+    [memCard addSubview:memBig];
+    _memPctLbl = memBig;
+
+    CaihongCapsuleBarView *memBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, 40.0, halfW - 20.0, 10.0)];
+    memBar.primaryColor = memColor;
+    memBar.secondaryColor = [memColor colorWithAlphaComponent:0.38];
+    if (_snap.memory.valid && _snap.memory.total_bytes > 0u) {
+        double activeWired = (double)(_snap.memory.app_bytes + _snap.memory.wired_bytes) / (double)_snap.memory.total_bytes;
+        double comp = (double)_snap.memory.compressed_bytes / (double)_snap.memory.total_bytes;
+        memBar.primaryFraction = activeWired;
+        memBar.secondaryFraction = comp;
+    }
+    [memCard addSubview:memBar];
+    _memBar = memBar;
+
+    char usedGb[24] = {0}, totGb[24] = {0};
+    NSString *memFootLStr = _snap.memory.valid
+        ? [NSString stringWithFormat:@"%s / %s",
+           opd2404_format_memory_gb(_snap.memory.used_bytes, usedGb, sizeof(usedGb)),
+           opd2404_format_memory_gb(_snap.memory.total_bytes, totGb, sizeof(totGb))]
+        : @"-- / -- GB";
+    NSTextField *memFootL = CaihongMakeLabel(memFootLStr,
+                                             [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    memFootL.frame = NSMakeRect(10.0, 70.0, 102.0, 14.0);
+    [memCard addSubview:memFootL];
+    _memFootLbl = memFootL;
+
+    NSString *pressStr = _snap.memory.valid ? [self L:@"正常" en:@"Normal"] : @"--";
+    if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_WARN) pressStr = [self L:@"偏高" en:@"Warn"];
+    else if (_snap.memory.pressure_level == PAD_MEM_PRESSURE_CRITICAL) pressStr = [self L:@"吃紧" en:@"High"];
+    NSTextField *memFootR = CaihongMakeLabel([@"● " stringByAppendingString:pressStr],
+                                             [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold],
+                                             memColor, NSTextAlignmentRight);
+    memFootR.frame = NSMakeRect(halfW - 58.0, 70.0, 48.0, 14.0);
+    [memCard addSubview:memFootR];
+    _memPressLbl = memFootR;
+
+    CGFloat memH = 90.0;
+    if (_ctrl.expandDetails && _snap.memory.valid) {
+        memH = [self addDetailRows:[self memDetailRows] groupKey:@"mem" toCard:memCard startY:88.0 width:halfW];
+    }
+
+    CGFloat row1H = fmax(cpuH, memH);
+    cpuCard.frame = NSMakeRect(kCaihongOuterPad, y, halfW, row1H);
+    memCard.frame = NSMakeRect(kCaihongOuterPad + halfW + kCaihongCardGap, y, halfW, row1H);
+    [_contentView addSubview:cpuCard];
+    [_contentView addSubview:memCard];
+    y += row1H + kCaihongCardGap;
+
+    /* --------------------------------------------------------------------
+     * 3. 第二排实时网络速率卡片（getifaddrs 差分 + 双曲线波形）
+     * -------------------------------------------------------------------- */
+    CaihongBentoCardView *netCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 76.0)];
+    NSString *netTitleStr = [self L:@"网络 · 离线" en:@"Network · Offline"];
+    if (_snap.netKind == CaihongNetLinkWifi) netTitleStr = [self L:@"Wi-Fi 实时速率" en:@"Wi-Fi Network"];
+    else if (_snap.netKind == CaihongNetLinkUsb) netTitleStr = [self L:@"USB 网络速率" en:@"USB Network"];
+    else if (_snap.netKind == CaihongNetLinkEthernet) netTitleStr = [self L:@"有线网络速率" en:@"Ethernet"];
+
+    NSTextField *netTitle = CaihongMakeLabel(netTitleStr, [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    netTitle.frame = NSMakeRect(10.0, 8.0, 150.0, 15.0);
+    [netCard addSubview:netTitle];
+    _netTitleLbl = netTitle;
+
+    char sRx[24] = {0}, sTx[24] = {0};
+    NSString *sessStr = [NSString stringWithFormat:@"↓ %s  ↑ %s",
+                         opd2404_format_bytes_short(_snap.sessionRxBytes, sRx, sizeof(sRx)),
+                         opd2404_format_bytes_short(_snap.sessionTxBytes, sTx, sizeof(sTx))];
+    NSTextField *netSess = CaihongMakeLabel(sessStr, [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+                                            [NSColor secondaryLabelColor], NSTextAlignmentRight);
+    netSess.frame = NSMakeRect(fullW - 172.0, 8.0, 162.0, 14.0);
+    [netCard addSubview:netSess];
+    _netSessLbl = netSess;
+
+    char rxBuf[24] = {0}, txBuf[24] = {0};
+    opd2404_format_net_rate(_snap.rxBytesPerSec, rxBuf, sizeof(rxBuf));
+    opd2404_format_net_rate(_snap.txBytesPerSec, txBuf, sizeof(txBuf));
+
+    NSTextField *rxLbl = CaihongMakeLabel([NSString stringWithFormat:@"↓ %s", rxBuf],
+                                          [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightBold],
+                                          [NSColor systemTealColor], NSTextAlignmentLeft);
+    rxLbl.frame = NSMakeRect(10.0, 30.0, 118.0, 18.0);
+    [netCard addSubview:rxLbl];
+    _netRxLbl = rxLbl;
+
+    NSTextField *txLbl = CaihongMakeLabel([NSString stringWithFormat:@"↑ %s", txBuf],
+                                          [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                                          [NSColor systemGreenColor], NSTextAlignmentLeft);
+    txLbl.frame = NSMakeRect(10.0, 50.0, 118.0, 16.0);
+    [netCard addSubview:txLbl];
+    _netTxLbl = txLbl;
+
+    CaihongSparklineView *netSpark = [[CaihongSparklineView alloc] initWithFrame:NSMakeRect(fullW - 122.0, 29.0, 112.0, 36.0)];
+    netSpark.primaryColor = [NSColor systemTealColor];
+    netSpark.secondaryColor = [NSColor systemGreenColor];
+    netSpark.maxFloor = 64.0 * 1024.0;
+    [netSpark setPrimaryValues:_snap.rxHistory count:_snap.rxHistoryCount];
+    [netSpark setSecondaryValues:_snap.txHistory count:_snap.txHistoryCount];
+    [netCard addSubview:netSpark];
+    _netSpark = netSpark;
+
+    CGFloat netH = 74.0;
+    if (_ctrl.expandDetails) {
+        netH = [self addDetailRows:[self netDetailRows] groupKey:@"net" toCard:netCard startY:72.0 width:fullW];
+    }
+    netCard.frame = NSMakeRect(kCaihongOuterPad, y, fullW, netH);
+    [_contentView addSubview:netCard];
+    y += netH + kCaihongCardGap;
+
+    /* --------------------------------------------------------------------
+     * 4. 第三排整机功耗与充电卡片（含 SUPERVOOC / VOOC 闪充高亮徽章）
+     * -------------------------------------------------------------------- */
+    CaihongBentoCardView *pwrCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 82.0)];
+    NSString *batTitleStr = [self L:@"电源与功耗" en:@"Power & Battery"];
+    if (_snap.battery.percent >= 0) {
+        if (_snap.power.bypass_active) {
+            batTitleStr = [NSString stringWithFormat:[self L:@"旁路直供 · %d%%" en:@"Bypass Power · %d%%"], _snap.battery.percent];
+        } else if (_snap.battery.fully_charged && _snap.battery.external_power) {
+            batTitleStr = [NSString stringWithFormat:[self L:@"已充满 · %d%%" en:@"Fully Charged · %d%%"], _snap.battery.percent];
+        } else if (_snap.battery.is_charging) {
+            batTitleStr = [NSString stringWithFormat:
+                (_snap.power.supervooc_active ? [self L:@"闪充中 · %d%%" en:@"Flash Charging · %d%%"]
+                                              : (_snap.power.fast_charging
+                                                 ? [self L:@"快充中 · %d%%" en:@"Fast Charging · %d%%"]
+                                                 : [self L:@"充电中 · %d%%" en:@"Charging · %d%%"])),
+                _snap.battery.percent];
+        } else {
+            batTitleStr = [NSString stringWithFormat:[self L:@"电池供电 · %d%%" en:@"Battery · %d%%"], _snap.battery.percent];
+        }
+    }
+    NSTextField *pwrTitle = CaihongMakeLabel(batTitleStr, [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
+                                             [NSColor labelColor], NSTextAlignmentLeft);
+    pwrTitle.frame = NSMakeRect(10.0, 9.0, 140.0, 16.0);
+    [pwrCard addSubview:pwrTitle];
+    _pwrTitleLbl = pwrTitle;
+
+    /* 功率与协议胶囊徽章 */
+    char wBuf[24] = {0};
+    NSString *badgeText = @"";
+    CaihongPillStyle badgeStyle = CaihongPillNeutral;
+    if (_snap.battery.external_power) {
+        const char *protoName = opd2404_charger_protocol_label(_snap.charger.protocol, _zh ? true : false);
+        int showDw = (_snap.power.input_deci_w > 0) ? _snap.power.input_deci_w : _snap.power.battery_deci_w;
+        if (showDw > 0) {
+            opd2404_format_watts_compact(showDw, wBuf, sizeof(wBuf));
+            badgeText = [NSString stringWithFormat:@"⚡ %s · %s", protoName, wBuf];
+        } else {
+            badgeText = [NSString stringWithFormat:@"⚡ %s", protoName];
+        }
+        if (_snap.power.supervooc_active) badgeStyle = CaihongPillSupervooc;
+        else if (_snap.power.fast_charging) badgeStyle = CaihongPillFastCharge;
+        else badgeStyle = CaihongPillAccentSubtle;
+    } else if (_snap.power.load_deci_w > 0) {
+        opd2404_format_watts_compact(_snap.power.load_deci_w, wBuf, sizeof(wBuf));
+        badgeText = [NSString stringWithFormat:[self L:@"整机功耗 %s" en:@"Load %s"], wBuf];
+        badgeStyle = CaihongPillNeutral;
+    } else {
+        badgeText = [self L:@"待采样" en:@"Sampling"];
+    }
+    CaihongPillButton *pwrPill = [[CaihongPillButton alloc] initWithFrame:NSZeroRect];
+    pwrPill.bordered = NO;
+    pwrPill.enabled = NO;
+    pwrPill.pillStyle = badgeStyle;
+    pwrPill.pillText = badgeText;
+    CGFloat pPillW = fmin(fmax(82.0, badgeText.length * 7.2 + 16.0), 188.0);
+    pwrPill.frame = NSMakeRect(fullW - 10.0 - pPillW, 7.5, pPillW, 19.0);
+    [pwrCard addSubview:pwrPill];
+    _pwrPill = pwrPill;
+
+    CaihongCapsuleBarView *batBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, 35.0, fullW - 20.0, 9.0)];
+    batBar.primaryFraction = (_snap.battery.percent >= 0) ? ((double)_snap.battery.percent / 100.0) : 0.0;
+    if (_snap.power.supervooc_active) batBar.primaryColor = [NSColor systemTealColor];
+    else if (_snap.battery.is_charging) batBar.primaryColor = [NSColor systemGreenColor];
+    else if (_snap.battery.percent >= 0 && _snap.battery.percent <= 20) batBar.primaryColor = [NSColor systemRedColor];
+    else batBar.primaryColor = [NSColor systemBlueColor];
+    [pwrCard addSubview:batBar];
+    _batBar = batBar;
+
+    /* 电源卡底行左：充放电详情 / 手写笔吸附 / 上次充电记录 */
+    NSMutableArray<NSString *> *pwrSubParts = [NSMutableArray array];
+    if (_snap.battery.external_power) {
+        if (_snap.chargerEx.pump_vbus_mv > 0 && _snap.chargerEx.pump_ibus_ma > 0) {
+            [pwrSubParts addObject:[NSString stringWithFormat:@"%.1fV %.2fA",
+                                    _snap.chargerEx.pump_vbus_mv / 1000.0,
+                                    _snap.chargerEx.pump_ibus_ma / 1000.0]];
+        } else if (_snap.charger.usb_voltage_mv > 0 && _snap.charger.usb_current_ma > 0) {
+            [pwrSubParts addObject:[NSString stringWithFormat:@"%.1fV %.2fA",
+                                    _snap.charger.usb_voltage_mv / 1000.0,
+                                    _snap.charger.usb_current_ma / 1000.0]];
+        }
+        if (_snap.power.rated_watts > 0) {
+            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"额定 %dW" en:@"Rated %dW"], _snap.power.rated_watts]];
+        }
+        if (_snap.chargePolicy.valid && _snap.chargePolicy.holding && _snap.chargePolicy.limit_pct > 0) {
+            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"已达 %d%% 养护上限" en:@"%d%% Cap Hold"],
+                                    _snap.chargePolicy.limit_pct]];
+        }
+    } else if (_snap.chargePolicy.valid &&
+               (_snap.chargePolicy.last_proto[0] != '\0' || _snap.chargePolicy.last_peak_deci_w > 0)) {
+        NSString *lp = _snap.chargePolicy.last_proto[0] != '\0'
+            ? [NSString stringWithUTF8String:_snap.chargePolicy.last_proto] : @"";
+        if (_snap.chargePolicy.last_peak_deci_w > 0) {
+            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"上次 %@ %.1fW" en:@"Last %@ %.1fW"],
+                                    lp, _snap.chargePolicy.last_peak_deci_w / 10.0]];
+        } else if (lp.length > 0) {
+            [pwrSubParts addObject:[NSString stringWithFormat:[self L:@"上次 %@" en:@"Last %@"], lp]];
+        }
+    }
+    if (_snap.pencil.attached) {
+        [pwrSubParts addObject:(_snap.pencil.soc_percent >= 0)
+            ? [NSString stringWithFormat:[self L:@"✎ 手写笔 %d%%" en:@"✎ Stylus %d%%"], _snap.pencil.soc_percent]
+            : [self L:@"✎ 手写笔磁吸充电" en:@"✎ Stylus Charging"]];
+    }
+    NSString *pwrFootLText = pwrSubParts.count > 0
+        ? [pwrSubParts componentsJoinedByString:@" · "]
+        : (_snap.batteryHealthPct > 0
+           ? [NSString stringWithFormat:[self L:@"电池健康 %d%%" en:@"Health %d%%"], _snap.batteryHealthPct]
+           : [self L:@"实时电源监控" en:@"Live Power Telemetry"]);
+    NSTextField *pwrFootL = CaihongMakeLabel(pwrFootLText, [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+                                             [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    pwrFootL.frame = NSMakeRect(10.0, 54.0, 214.0, 15.0);
+    [pwrCard addSubview:pwrFootL];
+    _pwrFootLLbl = pwrFootL;
+
+    NSString *batTempStr = (_snap.battery.temp_deci_c > -400 && _snap.battery.temp_deci_c < 1200)
+        ? [NSString stringWithFormat:[self L:@"● 电池 %s" en:@"● Bat %s"],
+           opd2404_format_temp_deci_c(_snap.battery.temp_deci_c, tBuf, sizeof(tBuf))]
+        : [self L:@"● 温控正常" en:@"● Thermal OK"];
+    NSTextField *pwrFootR = CaihongMakeLabel(batTempStr, [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightSemibold],
+                                             CaihongColorForTempLevel(_snap.battTempLevel), NSTextAlignmentRight);
+    pwrFootR.frame = NSMakeRect(fullW - 112.0, 54.0, 102.0, 15.0);
+    [pwrCard addSubview:pwrFootR];
+    _pwrFootRLbl = pwrFootR;
+
+    CGFloat pwrH = 76.0;
+    if (_ctrl.expandDetails) {
+        pwrH = [self addDetailRows:[self pwrDetailRows] groupKey:@"pwr" toCard:pwrCard startY:74.0 width:fullW];
+    }
+    pwrCard.frame = NSMakeRect(kCaihongOuterPad, y, fullW, pwrH);
+    [_contentView addSubview:pwrCard];
+    y += pwrH + kCaihongCardGap;
+
+    /* --------------------------------------------------------------------
+     * 5. 可折叠展开的「全部硬件参数」抽屉按钮与硬件总览卡片
+     * -------------------------------------------------------------------- */
+    if (_ctrl.expandDetails) {
+        y = [self buildHardwareSummaryCardAtY:y width:fullW];
+    }
+
+    CaihongActionButton *expandBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 26.0)];
+    expandBtn.bordered = NO;
+    expandBtn.buttonText = _ctrl.expandDetails
+        ? [self L:@"⌃ 收起全部硬件参数" en:@"⌃ Hide Full Hardware Specs"]
+        : [self L:@"⌄ 展开全部硬件参数" en:@"⌄ Show Full Hardware Specs"];
+    expandBtn.target = self;
+    expandBtn.action = @selector(onToggleExpandDetails:);
+    [_contentView addSubview:expandBtn];
+    y += 26.0 + kCaihongCardGap;
+
+    /* --------------------------------------------------------------------
+     * 6. 快捷控制中心磁贴与多档分段控制条
+     * -------------------------------------------------------------------- */
+    y = [self buildQuickControlsCardAtY:y width:fullW];
+
+    /* --------------------------------------------------------------------
+     * 7. 系统更新与维护卡片（保留 Beta 预览版渠道开关与 GitHub OTA 实时进度条）
+     * -------------------------------------------------------------------- */
+    y = [self buildUpdateCardAtY:y width:fullW];
+
+    /* --------------------------------------------------------------------
+     * 8. 系统切换卡片（Android / UEFI 启动菜单 / Fastboot / 关机）
+     * -------------------------------------------------------------------- */
+    y = [self buildBootSwitchCardAtY:y width:fullW];
+
+    _lastContentHeight = y + kCaihongOuterPad;
+    _contentView.frame = NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, _lastContentHeight);
+    if (_scrollView) {
+        CGFloat viewH = _scrollView.contentView.bounds.size.height;
+        CGFloat maxScrollY = fmax(0.0, _lastContentHeight - viewH);
+        CGFloat clampedY = fmin(fmax(0.0, savedOrigin.y), maxScrollY);
+        [_scrollView.contentView scrollToPoint:NSMakePoint(0.0, clampedY)];
+        [_scrollView reflectScrolledClipView:_scrollView.contentView];
+    }
+}
+
+- (CGFloat)buildHardwareSummaryCardAtY:(CGFloat)y width:(CGFloat)fullW {
+    CaihongBentoCardView *hwCard = [[CaihongBentoCardView alloc] initWithFrame:NSMakeRect(kCaihongOuterPad, y, fullW, 120.0)];
+    NSTextField *hdr = CaihongMakeLabel([self L:@"全部硬件与系统参数" en:@"Hardware & System Specs"],
+                                        [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+                                        [NSColor secondaryLabelColor], NSTextAlignmentLeft);
+    hdr.frame = NSMakeRect(10.0, 8.0, fullW - 20.0, 15.0);
+    [hwCard addSubview:hdr];
+
+    CGFloat h = [self addDetailRows:[self hwDetailRows] groupKey:@"hw" toCard:hwCard startY:24.0 width:fullW];
     hwCard.frame = NSMakeRect(kCaihongOuterPad, y, fullW, h);
     [_contentView addSubview:hwCard];
     return y + h + kCaihongCardGap;
@@ -1413,6 +1944,48 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     }
     cy += 2.0 * (tileH + 4.0) + 4.0;
 
+    /* 屏幕方向锁定与手动切换分段条（自动 / 0° / 90° / 180° / 270°） */
+    {
+        NSInteger rotSel = 0;
+        if (_ctrl.rotateLocked) {
+            if (_ctrl.rotateDegrees == 0) rotSel = 1;
+            else if (_ctrl.rotateDegrees == 90) rotSel = 2;
+            else if (_ctrl.rotateDegrees == 180) rotSel = 3;
+            else if (_ctrl.rotateDegrees == 270) rotSel = 4;
+            else rotSel = 1;
+        }
+        cy = [self addSegmentRowTitle:[self L:@"屏幕方向" en:@"Orientation"]
+                               labels:@[[self L:@"自动" en:@"Auto"], @"0°", @"90°", @"180°", @"270°"]
+                             selected:rotSel
+                               action:@selector(onSegRotateChanged:)
+                               toCard:card atY:cy width:fullW];
+    }
+
+    /* 键盘形态切换分段条（停靠 / 悬浮） */
+    cy = [self addSegmentRowTitle:[self L:@"键盘形态" en:@"Keyboard"]
+                           labels:@[[self L:@"停靠" en:@"Docked"], [self L:@"悬浮" en:@"Floating"]]
+                         selected:(_ctrl.oskFloating ? 1 : 0)
+                           action:@selector(onSegOskModeChanged:)
+                           toCard:card atY:cy width:fullW];
+
+    /* 旋屏自动收拢越界窗口与立即整理 */
+    {
+        NSButton *fitChk = [NSButton checkboxWithTitle:[self L:@"旋屏自动收拢窗口" en:@"Auto-fit windows on rotate"]
+                                                target:self action:@selector(onToggleAutoFitWindows:)];
+        fitChk.state = _ctrl.autoFitRotatedWindows ? NSControlStateValueOn : NSControlStateValueOff;
+        fitChk.font = [NSFont systemFontOfSize:11.0];
+        fitChk.frame = NSMakeRect(10.0, cy + 3.0, fullW - 96.0, 18.0);
+        [card addSubview:fitChk];
+
+        CaihongActionButton *fitNowBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(fullW - 82.0, cy, 72.0, 22.0)];
+        fitNowBtn.bordered = NO;
+        fitNowBtn.buttonText = [self L:@"立即整理" en:@"Fit Now"];
+        fitNowBtn.target = self;
+        fitNowBtn.action = @selector(onFitWindowsNow:);
+        [card addSubview:fitNowBtn];
+        cy += 26.0;
+    }
+
     /* 固定刷新率写 panel_hz，写 0 恢复自适应。空闲下限只接受三档。 */
     if (_snap.panelHz > 0) {
         NSInteger selected = -1;
@@ -1468,10 +2041,15 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     }
 
     /* 磁吸键盘 Mac 键位与软键盘焦点联动开关行 */
-    if (_snap.hasPogoMacKeys) {
-        NSButton *macChk = [NSButton checkboxWithTitle:[self L:@"磁吸键盘 Mac 键位归位 (Cmd/Opt)" en:@"Mac Keyboard Layout (Cmd/Opt)"]
+    {
+        NSString *macTitle = _snap.hasPogoMacKeys
+            ? [self L:@"磁吸键盘 Mac 键位归位 (Cmd/Opt)" en:@"Mac Keyboard Layout (Cmd/Opt)"]
+            : [self L:@"磁吸键盘 Mac 键位归位（需更新键盘驱动）" en:@"Mac Keyboard Layout (Driver Update Required)"];
+        NSButton *macChk = [NSButton checkboxWithTitle:macTitle
                                                 target:self action:@selector(onToggleMacKeys:)];
-        macChk.state = (_snap.pogoMacKeys != 0) ? NSControlStateValueOn : NSControlStateValueOff;
+        macChk.state = (_snap.hasPogoMacKeys && _snap.pogoMacKeys != 0)
+            ? NSControlStateValueOn : NSControlStateValueOff;
+        macChk.enabled = _snap.hasPogoMacKeys ? YES : NO;
         macChk.font = [NSFont systemFontOfSize:11.0];
         macChk.frame = NSMakeRect(10.0, cy + 2.0, fullW - 20.0, 18.0);
         [card addSubview:macChk];
@@ -1557,6 +2135,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
             : ((_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4)
                ? [NSColor systemOrangeColor] : [NSColor controlAccentColor]);
         [card addSubview:otaBar];
+        _otaBar = otaBar;
         cy += 12.0;
 
         NSString *stageTxt = (_otaStage.length > 0)
@@ -1566,6 +2145,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                                  [NSColor secondaryLabelColor], NSTextAlignmentLeft);
         stageLbl.frame = NSMakeRect(10.0, cy, fullW - 20.0, 15.0);
         [card addSubview:stageLbl];
+        _otaStageLbl = stageLbl;
         cy += 20.0;
     }
 
@@ -1602,13 +2182,37 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     diagBtn.action = @selector(onExportDiagnostics:);
     [card addSubview:diagBtn];
     cy += 34.0;
+    PadMaintenancePreflight maintPf = {
+        .state = _ctrl.updateState,
+        .has_remote_tag = (_checkedTag.length > 0),
+        .remote_is_prerelease = _ctrl.allowPrerelease,
+        .can_reboot_to_menu = true
+    };
+    NSString *maintLabel = opd2404_maintenance_should_suggest_upgrade(&maintPf)
+        ? [self L:@"重装 / 升级维护指引（有新版）" en:@"Upgrade Guide (New)"]
+        : [self L:@"重装 / 升级维护指引" en:@"Upgrade & Maintenance Guide"];
     if (!hasBoardState) {
-        CaihongActionButton *dashboard = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 26.0)];
+        CaihongActionButton *dashboard = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
         dashboard.bordered = NO;
         dashboard.buttonText = [self L:@"打开更新看板" en:@"Open Update Dashboard"];
         dashboard.target = self;
         dashboard.action = @selector(onShowUpdateWindow:);
         [card addSubview:dashboard];
+
+        CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+        guideBtn.bordered = NO;
+        guideBtn.buttonText = maintLabel;
+        guideBtn.target = self;
+        guideBtn.action = @selector(onShowMaintenanceGuide:);
+        [card addSubview:guideBtn];
+        cy += 34.0;
+    } else {
+        CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 26.0)];
+        guideBtn.bordered = NO;
+        guideBtn.buttonText = maintLabel;
+        guideBtn.target = self;
+        guideBtn.action = @selector(onShowMaintenanceGuide:);
+        [card addSubview:guideBtn];
         cy += 34.0;
     }
 
@@ -1768,7 +2372,24 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     doneBtn.target = self;
     doneBtn.action = @selector(onToggleCustomize:);
     [card addSubview:doneBtn];
-    cy += 36.0;
+    cy += 34.0;
+
+    CGFloat footBtnW = (fullW - 20.0 - 8.0) * 0.5;
+    CaihongActionButton *relBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, footBtnW, 25.0)];
+    relBtn.bordered = NO;
+    relBtn.buttonText = [self L:@"项目发布页" en:@"Releases Page"];
+    relBtn.target = self;
+    relBtn.action = @selector(onOpenReleases:);
+    [card addSubview:relBtn];
+
+    CaihongActionButton *quitBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + footBtnW + 8.0, cy, footBtnW, 25.0)];
+    quitBtn.bordered = NO;
+    quitBtn.destructiveStyle = YES;
+    quitBtn.buttonText = [self L:@"退出面板" en:@"Quit Panel"];
+    quitBtn.target = self;
+    quitBtn.action = @selector(onQuitApp:);
+    [card addSubview:quitBtn];
+    cy += 34.0;
 
     card.frame = NSMakeRect(kCaihongOuterPad, y, fullW, cy);
     [_contentView addSubview:card];
@@ -1780,10 +2401,31 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
  * ============================================================================ */
 
 - (void)onRefreshNow:(id)sender { (void)sender; [self.delegate popoverRequestRefreshNow]; }
-- (void)onShowClassicMenu:(NSView *)sender { [self.delegate popoverRequestShowClassicMenuFromView:sender]; }
 - (void)onToggleCustomize:(id)sender { (void)sender; [self setCustomizeMode:!_customizeMode]; [self.delegate popoverRequestRefreshNow]; }
 - (void)onToggleExpandDetails:(id)sender { (void)sender; [self.delegate popoverSetExpandDetails:!_ctrl.expandDetails]; }
 - (void)onTileAutoRotate:(id)sender { (void)sender; [self.delegate popoverToggleAutoRotate]; }
+- (void)onToggleAutoFitWindows:(id)sender { (void)sender; [self.delegate popoverToggleAutoFitRotatedWindows]; }
+- (void)onFitWindowsNow:(id)sender { (void)sender; [self.delegate popoverFitRotatedWindowsNow]; }
+- (void)onOpenReleases:(id)sender { (void)sender; [self.delegate popoverOpenReleasesPage]; }
+- (void)onQuitApp:(id)sender { (void)sender; [self.delegate popoverQuitApp]; }
+- (void)onSegRotateChanged:(NSSegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegment;
+    if (idx == 0) {
+        [self.delegate popoverSetRotateModeAuto:YES degrees:-1];
+    } else if (idx == 1) {
+        [self.delegate popoverSetRotateModeAuto:NO degrees:0];
+    } else if (idx == 2) {
+        [self.delegate popoverSetRotateModeAuto:NO degrees:90];
+    } else if (idx == 3) {
+        [self.delegate popoverSetRotateModeAuto:NO degrees:180];
+    } else if (idx == 4) {
+        [self.delegate popoverSetRotateModeAuto:NO degrees:270];
+    }
+}
+- (void)onSegOskModeChanged:(NSSegmentedControl *)sender {
+    NSString *modeKey = (sender.selectedSegment == 1) ? @"floating" : @"docked";
+    [self.delegate popoverSetOskLayoutMode:modeKey];
+}
 - (void)onTileKeepAwake:(id)sender { (void)sender; [self.delegate popoverToggleKeepAwake]; }
 - (void)onTileOsk:(id)sender { (void)sender; [self.delegate popoverToggleOsk]; }
 - (void)onTileReverseMouse:(id)sender { (void)sender; [self.delegate popoverToggleReverseMouse]; }
@@ -1794,6 +2436,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 - (void)onCheckUpdates:(id)sender { (void)sender; [self.delegate popoverCheckUpdatesNow]; }
 - (void)onOnlineUpgrade:(id)sender { (void)sender; [self.delegate popoverOnlineUpgradeNow]; }
 - (void)onShowUpdateWindow:(id)sender { (void)sender; [self.delegate popoverShowUpdateWindow]; }
+- (void)onShowMaintenanceGuide:(id)sender { (void)sender; [self.delegate popoverShowMaintenanceGuide]; }
 - (void)onExportDiagnostics:(id)sender { (void)sender; [self.delegate popoverExportDiagnostics]; }
 - (void)onBootAndroid:(id)sender { (void)sender; [self.delegate popoverRestartToTarget:@"android"]; }
 - (void)onBootMenu:(id)sender { (void)sender; [self.delegate popoverRestartToTarget:@"menu"]; }

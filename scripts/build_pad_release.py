@@ -57,10 +57,13 @@ def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_pol
                          (root_policies, "root-policies.bin")):
         _copy(source, boot / name)
     _audit_adt(boot)
+    adt_path = boot / "kernel.macho.adt"
+    adt_buf = bytearray(adt_path.read_bytes())
+    adt_changed = bool(pad_adt_identity.clear_display_notch_properties(adt_buf))
     if version:
-        adt_path = boot / "kernel.macho.adt"
-        adt_buf = bytearray(adt_path.read_bytes())
         pad_adt_identity.add_board_project_version(adt_buf, version=version)
+        adt_changed = True
+    if adt_changed:
         new_offsets = pad_adt_identity.recompute_identity_offsets(adt_buf)
         adt_path.write_bytes(bytes(adt_buf))
         (boot / "identity-offsets.json").write_text(

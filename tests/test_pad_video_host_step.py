@@ -76,6 +76,7 @@ class HostStep(unittest.TestCase):
                 "opd2404-step-decode.patch",
                 "opd2404-aerial-fast-handoff.patch",
                 "opd2404-upstream-vt-hardening.patch",
+                "opd2404-aerial-direct-stability.patch",
             ),
         )
         with ThreadPoolExecutor(8) as pool:

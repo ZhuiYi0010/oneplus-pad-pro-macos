@@ -2721,14 +2721,14 @@ def execute_push_macos(args) -> dict:
                 _REMOTE_MOUNT_UNIXNU_SH
                 + f"\nmkdir -p {shlex.quote(remote_dir + '/pull')}\n"
                 + "IFS=$(printf '\\t') read -r DEV MNT DID_MNT <<EOF\n$(find_boot_dev)\nEOF\n"
-                + "for f in kernel.macho.adt kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.vroot; do\n"
+                + "for f in kernel.macho kernel.macho.adt kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.vroot; do\n"
                 + f"  cp \"$MNT/EFI/UniXNU/Payloads/$f\" {shlex.quote(remote_dir + '/pull')}/\"$f\"\n"
                 + "done\n"
                 + "if [ \"$DID_MNT\" = \"1\" ]; then /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true; fi\n"
             )
             subprocess.run([*ssh_base, remote_target, "sh -s"], input=pull_script, text=True, check=True)
             try:
-                for fname in ("kernel.macho.adt", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
+                for fname in ("kernel.macho", "kernel.macho.adt", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
                     subprocess.run(
                         [*scp_base, f"{remote_target}:{remote_dir}/pull/{fname}", str(pull_dir / fname)],
                         check=True,
@@ -2812,11 +2812,39 @@ echo "OPD2404_PUSH_MACOS_OK"
                 [*scp_base, "-r", str(upload_dir), str(apply_path), f"{remote_target}:{remote_dir}/"],
                 check=True,
             )
-            _log("正在平板端校验 SHA-256、备份 EFI/PREV 并原子替换 EFI/UniXNU（若提示密码请输入平板 macOS 管理员密码）...")
-            remote_cmd = f"sudo /bin/sh {shlex.quote(remote_dir + '/apply.sh')}"
-            if args.reboot:
-                remote_cmd += " && sudo /sbin/shutdown -r now"
-            subprocess.run([*ssh_base, "-t", remote_target, remote_cmd], check=True)
+            _log("正在平板端校验 SHA-256、备份 EFI/PREV 并原子替换 EFI/UniXNU（若分区不可写或需重启将请求管理员密码）...")
+            probe_writable_sh = (
+                _REMOTE_MOUNT_UNIXNU_SH
+                + "\nINFO=$(find_boot_dev)\n"
+                + "DEV=$(printf '%s' \"$INFO\" | cut -f1)\n"
+                + "MNT=$(printf '%s' \"$INFO\" | cut -f2)\n"
+                + "DID_MNT=$(printf '%s' \"$INFO\" | cut -f3)\n"
+                + "W=0\n"
+                + "if [ -w \"$MNT/EFI\" ] && [ -w \"$MNT/EFI/UniXNU\" ]; then W=1; fi\n"
+                + "if [ \"$DID_MNT\" = \"1\" ]; then /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true; fi\n"
+                + "echo \"WRITABLE=$W\"\n"
+            )
+            probe_res = subprocess.run(
+                [*ssh_base, remote_target, "sh -s"],
+                input=probe_writable_sh,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            direct_writable = (probe_res.returncode == 0 and "WRITABLE=1" in (probe_res.stdout or ""))
+            apply_remote = shlex.quote(remote_dir + "/apply.sh")
+            if direct_writable and not args.reboot:
+                subprocess.run([*ssh_base, remote_target, f"/bin/sh {apply_remote}"], check=True)
+            elif direct_writable and args.reboot:
+                subprocess.run(
+                    [*ssh_base, "-t", remote_target, f"/bin/sh {apply_remote} && sudo /sbin/shutdown -r now"],
+                    check=True,
+                )
+            else:
+                remote_cmd = f"sudo /bin/sh {apply_remote}"
+                if args.reboot:
+                    remote_cmd += " && sudo /sbin/shutdown -r now"
+                subprocess.run([*ssh_base, "-t", remote_target, remote_cmd], check=True)
         finally:
             subprocess.run(
                 [*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"],

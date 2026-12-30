@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stage the OPD2404 ADT using the same ECID-based identity as install and OTA."""
+from __future__ import annotations
 import json
 import re
 import struct
@@ -9,7 +10,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from installer.assemble import APPLE_BASE32, apply_board_identity, derive_device_identity
-from scripts.pad_device_identity import resolve_serial
 
 
 def bound_board_serial(device_path=None):
@@ -17,6 +17,7 @@ def bound_board_serial(device_path=None):
         info = json.loads(Path(device_path).read_bytes())
         raw_val = info.get("adb_serial")
     else:
+        from scripts.pad_device_identity import resolve_serial
         raw_val = resolve_serial("adb", autodetect=False)
     if not raw_val:
         raise ValueError("No local tablet serial configured; run scripts/detect_pad_device.py --save or set OPD2404_SERIAL")
@@ -33,20 +34,32 @@ def encode_iodt_serial_number(serial):
 
 
 def _walk_adt(data, start, path=(), nodes=None):
+    if start < 0 or start + 8 > len(data):
+        raise ValueError("Truncated board ADT")
     count, children = struct.unpack_from("<II", data, start)
     pos = start + 8
     properties = {}
     for _ in range(count):
+        if pos + 36 > len(data):
+            raise ValueError("Truncated board ADT")
         key, length = struct.unpack_from("<32sI", data, pos)
         length &= 0x7FFFFFFF
         pos += 36
-        if pos + length > len(data):
+        padded = (length + 3) & ~3
+        if pos + padded > len(data):
             raise ValueError("Truncated board ADT")
-        properties[key.rstrip(b"\0").decode()] = (pos, length)
-        pos += (length + 3) & ~3
+        try:
+            key_name = key.rstrip(b"\0").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Invalid board ADT") from exc
+        properties[key_name] = (pos, length)
+        pos += padded
     props_end = pos
     name_prop = properties.get("name")
-    name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0").decode() if name_prop else ""
+    try:
+        name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0").decode("utf-8") if name_prop else ""
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid board ADT") from exc
     cur_path = (*path, name) if path or name != "device-tree" else ()
     for _ in range(children):
         pos = _walk_adt(data, pos, cur_path, nodes)[0]
@@ -159,22 +172,33 @@ def add_board_serial_number(data, *, serial=None):
 
 def _walk_adt_all(data, start, path=(), nodes=None):
     """Walk all ADT nodes regardless of depth, recording (start, count, props_end, props)."""
+    if start < 0 or start + 8 > len(data):
+        raise ValueError("Truncated board ADT")
     count, children = struct.unpack_from("<II", data, start)
     pos = start + 8
     properties = {}
     for _ in range(count):
+        if pos + 36 > len(data):
+            raise ValueError("Truncated board ADT")
         key_raw, length = struct.unpack_from("<32sI", data, pos)
         length &= 0x7FFFFFFF
         prop_start = pos
         pos += 36
-        if pos + length > len(data):
-            raise ValueError("Truncated board ADT")
         padded = (length + 3) & ~3
-        properties[key_raw.rstrip(b"\0").decode()] = (pos, length, prop_start, 36 + padded)
+        if pos + padded > len(data):
+            raise ValueError("Truncated board ADT")
+        try:
+            key_name = key_raw.rstrip(b"\0").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Invalid board ADT") from exc
+        properties[key_name] = (pos, length, prop_start, 36 + padded)
         pos += padded
     props_end = pos
     name_prop = properties.get("name")
-    name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0").decode() if name_prop else ""
+    try:
+        name = bytes(data[name_prop[0]:name_prop[0] + name_prop[1]]).rstrip(b"\0").decode("utf-8") if name_prop else ""
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid board ADT") from exc
     cur_path = (*path, name) if path or name != "device-tree" else ()
     if nodes is not None:
         nodes[cur_path] = (start, count, props_end, properties)
@@ -183,18 +207,50 @@ def _walk_adt_all(data, start, path=(), nodes=None):
     return pos
 
 
-def strip_occluded_display(data):
-    """移除继承自 MacBook Pro 刘海屏的残留属性 partially-occluded-display，恢复平板全宽状态栏区域。"""
+NOTCH_PRODUCT_U32_PROPS = (
+    "partially-occluded-display",
+    "has-round-cornered-mac-display",
+    "artwork-device-subtype",
+)
+
+
+def clear_display_notch_properties(data):
+    """原地清零 /product 下的 MacBook 刘海屏残留三键（以及非 /product 下的遮挡标志），保持 ADT 总长度和身份偏移不变。"""
     if not isinstance(data, bytearray):
         raise TypeError("Expected mutable bytearray ADT")
-    removed = 0
+    nodes = {}
+    end = _walk_adt_all(data, 0, (), nodes)
+    if end != len(data):
+        raise ValueError("Unexpected ADT length during display notch cleanup")
+    zero4 = b"\x00\x00\x00\x00"
+    cleared = 0
+    for path, (_start, _count, _props_end, props) in nodes.items():
+        targets = NOTCH_PRODUCT_U32_PROPS if path == ("product",) else ("partially-occluded-display",)
+        for prop_name in targets:
+            if prop_name in props:
+                off, length, _ps, _span = props[prop_name]
+                if length == 4 and bytes(data[off:off + 4]) != zero4:
+                    data[off:off + 4] = zero4
+                    cleared += 1
+    if _walk_adt(data, 0)[0] != len(data):
+        raise ValueError("Corrupted ADT after clearing display notch properties")
+    return cleared
+
+
+def strip_occluded_display(data):
+    """清零 /product 下的刘海屏残留三键，并移除非 /product 节点下的 partially-occluded-display。"""
+    if not isinstance(data, bytearray):
+        raise TypeError("Expected mutable bytearray ADT")
+    removed = clear_display_notch_properties(data)
     while True:
         nodes = {}
         end = _walk_adt_all(data, 0, (), nodes)
         if end != len(data):
             raise ValueError("Unexpected ADT length during partially-occluded-display scan")
         target = None
-        for node_start, count, _props_end, props in nodes.values():
+        for path, (node_start, count, _props_end, props) in nodes.items():
+            if path == ("product",):
+                continue
             if "partially-occluded-display" in props:
                 _, _, prop_start, prop_span = props["partially-occluded-display"]
                 target = (node_start, count, prop_start, prop_span)

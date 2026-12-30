@@ -36,7 +36,7 @@ RUNTIME = {
                   "macos_seed", "maintenance",
                   "nvram_store", "prebuilt", "root_policy", "state",
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
-    "scripts": ("pad_device_identity", "pad_install", "prelink_pad_kernel",
+    "scripts": ("pad_adt_identity", "pad_device_identity", "pad_install", "prelink_pad_kernel",
                 "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion",
                 "build_pad_osk", "build_pad_wifi_service", "build_pad_powerd", "build_pad_torch",
                 "build_pad_rotated", "build_pad_audio_hal", "build_pad_video_service"),

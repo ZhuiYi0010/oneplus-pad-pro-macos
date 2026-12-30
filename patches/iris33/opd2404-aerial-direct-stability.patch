@@ -1,0 +1,59 @@
+--- a/kernel/VtHost.cpp
++++ b/kernel/VtHost.cpp
+@@ -957,7 +957,7 @@
+ }
+ 
+ // 直通模式首帧启动时仅同步预取少量 surface，其余槽位由 workerMain 在后续 Dqbuf 事件中按需补齐。
+-constexpr unsigned InitialDirectSurfaces = 2;
++constexpr unsigned InitialDirectSurfaces = 6;
+ 
+ // The CAPTURE slots in direct mode: query every slot's length first, prefetch InitialDirectSurfaces
+ // so STREAMON starts fast, and let workerMain lazily fill the rest. Slot 0 decides whether direct mode works.
+@@ -1478,10 +1478,12 @@
+ }
+ 
+ void requeueCapture(Session *s, unsigned index) {
++    if (s->capture[index].queued) return;
+     V4l2Buffer b = {};
+     b.index = index; b.type = TypeCaptureMplane;
+     const int r = queueBuffer(s, b, s->capture[index]);
+-    if (r) failed(54, r);
++    if (r == 16) s->capture[index].queued = true; // EBUSY: 驱动已持有该槽位，避免重复计错
++    else if (r) failed(54, r);
+     else s->capture[index].queued = true;
+ }
+ 
+@@ -1835,7 +1837,7 @@
+                 changeCapture(s);
+             } else if (!s->direct) {
+                 requeueCapture(s, e.index);
+-            } else {
++            } else if (!s->draining && !s->streamChange) {
+                 // Every slot without a surface (this one, or one an earlier Dbuf failed for) takes one and goes back.
+                 for (unsigned i = 0; i < s->captureCount; ++i) {
+                     if (s->capture[i].queued) continue;
+@@ -3233,9 +3235,21 @@
+         IOLockUnlock(s->lock);
+         s->stopping = false;
+     }
+-    // 主线程仍持有有效 Client *，此时归还直通 surfaces（只发送 Dfub 通知，微秒级完成）。
+-    if (s->open && s->direct) giveSurfacesBack(s);
+-    if (s->open) unregisterSession(s);
++    // 先停硬件 DMA 流再归还直通 surfaces，避免固件在表面回到池中后继续写入。
++    if (s->open) {
++        if (s->outputStreaming) {
++            uint32_t typeOut = TypeOutputMplane;
++            (void)ioctl(s, IocStreamoff, &typeOut, 4, 0);
++            s->outputStreaming = false;
++        }
++        if (s->captureStreaming) {
++            uint32_t typeCap = TypeCaptureMplane;
++            (void)ioctl(s, IocStreamoff, &typeCap, 4, 0);
++            s->captureStreaming = false;
++        }
++        if (s->direct) giveSurfacesBack(s);
++        unregisterSession(s);
++    }
+ 
+     ReapJob *job = static_cast<ReapJob *>(IOMallocZero(sizeof(ReapJob)));
+     if (!job) {

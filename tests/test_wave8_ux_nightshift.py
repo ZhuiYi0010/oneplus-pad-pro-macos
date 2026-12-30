@@ -97,21 +97,24 @@ class Wave8UxNightShiftTests(unittest.TestCase):
 
     def test_companion_night_shift_source_contracts(self):
         hdr = (ROOT / "userland/pad-companion/CompanionPolicy.h").read_text(encoding="utf-8")
-        src = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        src = "\n".join(
+            (ROOT / "userland/pad-companion" / name).read_text(encoding="utf-8")
+            for name in ("PadCompanion.m", "CaihongStatusPopover.h", "CaihongMetrics.h")
+        )
         self.assertIn("hw.opd2404_night_shift_kelvin", hdr)
         for token in (
             "OPD2404_SYSCTL_NIGHT_SHIFT_K",
-            "actionSetNightShift:",
+            "popoverSetNightShiftKelvin:",
+            "onSegNightShiftChanged:",
             "opd2404_night_shift_bucket_kelvin",
             "opd2404_night_shift_is_valid_preset",
             "夜览护眼",
-            "需新版显示驱动",
             "Night Shift:",
             "opd2404_classify_priv_exec_ex",
             "PAD_PRIV_VERIFY_READ_FAILED",
             "last_proto",
             "last_peak_deci_w",
-            "上次充电：",
+            "上次 ",
         ):
             self.assertIn(token, src)
 

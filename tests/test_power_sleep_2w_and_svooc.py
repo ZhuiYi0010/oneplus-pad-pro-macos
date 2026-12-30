@@ -566,6 +566,26 @@ int main() {
     assert(!s.pumpIcl && !s.recovering);
     s={}; r=wall(); r.value[UsbLimit]=0; s.pollStart=100;
     assert(pumpControl(&s,r,false) && s.recovering && s.cmdQueue[0].value==500000);
+    // 纯 PD 9V 不强制打回 5V 盲试 VOOC
+    s={}; r=wall(); s.pollStart=100;
+    r.value[AdapterType]=6; r.value[AdapterSubtype]=0; r.value[UsbVoltage]=9000000; r.value[UsbMax]=3000000;
+    assert(!pumpControl(&s,r,false) && s.pumpFailed && !s.cmdTail);
+    // 外部 iclZero + 9V（安全窗 <=9600mV）不锁死 ICL=0（0.1W）
+    s={}; r=wall(); s.pollStart=100;
+    r.value[AdapterType]=6; r.value[AdapterSubtype]=0; r.value[UsbVoltage]=9000000; r.value[UsbLimit]=0;
+    assert(pumpControl(&s,r,false) && s.recovering && s.recoverFromExternalIclZero);
+    assert(s.cmdTail==1 && s.cmdQueue[0].id==kUsbPropIcl && s.cmdQueue[0].value==500000);
+    // evaluateFastCharge 对 hwIcl==0 主动补发 ICL，并对 ChargerEnabled==0 自动恢复一次
+    s={}; r=wall(); s.pollStart=100; s.pumpFailed=true; s.chg.appliedIclUa=2000000;
+    r.value[AdapterType]=6; r.value[UsbVoltage]=9000000; r.value[UsbLimit]=0; r.value[UsbMax]=2000000;
+    r.value[ChargerEnabled]=0;
+    evaluateFastCharge(&s,r);
+    bool sawChgEn=false, sawIcl=false;
+    for (unsigned i=s.cmdHead; i<s.cmdTail; ++i) {
+        if (s.cmdQueue[i].id==kBattPropChgEnable && s.cmdQueue[i].value==1u) sawChgEn=true;
+        if (s.cmdQueue[i].id==kUsbPropIcl && s.cmdQueue[i].value>0u) sawIcl=true;
+    }
+    assert(sawChgEn && sawIcl);
 }
 """
 

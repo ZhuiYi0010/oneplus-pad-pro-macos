@@ -78,6 +78,7 @@ constexpr uint32_t kSnsSuidEventMsgId = 768u;
 constexpr uint32_t kSnsStdSensorCfgMsgId = 513u;
 constexpr uint32_t kSnsStdOnChangeCfgMsgId = 514u;
 constexpr uint32_t kSnsStdSensorEventMsgId = 1025u;
+constexpr uint32_t kSnsHallEventMsgId = 1026u;
 
 constexpr uint32_t kRxRingSlots = 32u;
 constexpr uint32_t kMaxRemoteSvcs = 48u;
@@ -182,6 +183,8 @@ struct SensorsState {
     uint32_t hallDebounce = 0;
     uint32_t hallClosed = 0;
     uint32_t hallChanges = 0;
+    uint32_t hallSeeCloseStreak = 0;
+    uint32_t hallLastMsgId = 0;
     volatile int32_t hallSleepEnabled = 1;
 
     // QRTR state
@@ -544,8 +547,8 @@ void subscribeSensor(unsigned idx, bool forceStream)
     if (onChange) {
         (void)sendSscRequest(s.suidLo, s.suidHi, kSnsStdOnChangeCfgMsgId, nullptr, 0u, 0u);
     } else {
-        // Streaming sensor config: sample_rate (IEEE-754 float32): 2.0 Hz (0x40000000) for ALS, 5.0 Hz (0x40a00000) for IMU/Mag
-        const uint32_t rateBits = (idx == kSensAls) ? 0x40000000u : 0x40a00000u;
+        // Streaming sensor config: sample_rate (IEEE-754 float32): 2.0 Hz (0x40000000) for ALS/Hall, 5.0 Hz (0x40a00000) for IMU/Mag
+        const uint32_t rateBits = (idx == kSensAls || idx == kSensHall) ? 0x40000000u : 0x40a00000u;
         uint8_t inner[16];
         PbWriter wi{inner, 0, sizeof(inner), false};
         wi.putVarint((1u << 3) | 5u);
@@ -626,6 +629,8 @@ void decodeSuidEvent(const uint8_t *buf, uint32_t len)
     }
 }
 
+void applyHallState(bool closed);
+
 void decodeStdSensorEvent(unsigned idx, const uint8_t *buf, uint32_t len)
 {
     auto &s = gSens.sens[idx];
@@ -676,7 +681,70 @@ void decodeStdSensorEvent(unsigned idx, const uint8_t *buf, uint32_t len)
                 lastPushedMlux = cur;
                 lastPushMs = s.lastMs;
             }
+        } else if (idx == kSensHall) {
+            // bu52053nvx 上报 1.0 表示磁铁靠近（合盖），0.0 表示开盖。
+            const bool closed = s.valMilli[0] >= 500;
+            if (closed) {
+                if (++gSens.hallSeeCloseStreak >= 2u) {
+                    gSens.hallStableRaw = 0u;
+                    applyHallState(true);
+                }
+            } else {
+                gSens.hallSeeCloseStreak = 0u;
+                gSens.hallStableRaw = 1u;
+                applyHallState(false);
+            }
         }
+    }
+}
+
+void decodeHallEvent(const uint8_t *buf, uint32_t len)
+{
+    auto &s = gSens.sens[kSensHall];
+    PbReader r{buf, 0, len};
+    bool gotState = false;
+    int32_t valMilli = 0;
+    uint32_t st = s.status;
+    while (r.pos < r.len) {
+        uint64_t tag = 0;
+        if (!r.readVarint(tag)) return;
+        const uint32_t field = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wire = static_cast<uint32_t>(tag & 7u);
+        if (field == 1u && wire == 0u) {
+            uint64_t v = 0;
+            if (!r.readVarint(v)) return;
+            // 高通 SEE sns_hall_event: 0 = FAR/开盖, 1 = NEAR/合盖
+            valMilli = (v != 0u) ? 1000 : 0;
+            gotState = true;
+        } else if (field == 1u && wire == 5u) {
+            uint32_t bits = 0;
+            if (!r.readFixed32(bits)) return;
+            valMilli = ieee754ToMilli(bits);
+            gotState = true;
+        } else if (field == 2u && wire == 0u) {
+            uint64_t v = 0;
+            if (!r.readVarint(v)) return;
+            st = static_cast<uint32_t>(v);
+        } else {
+            if (!r.skip(wire)) return;
+        }
+    }
+    if (!gotState) return;
+    s.valMilli[0] = valMilli;
+    s.status = st;
+    s.dataCount = 1u;
+    s.events++;
+    s.lastMs = nowMs();
+    const bool closed = s.valMilli[0] >= 500;
+    if (closed) {
+        // on-change 单次合盖事件（msgid=1026）直接生效，避免合盖只上报一次时漏触发。
+        gSens.hallSeeCloseStreak = 0u;
+        gSens.hallStableRaw = 0u;
+        applyHallState(true);
+    } else {
+        gSens.hallSeeCloseStreak = 0u;
+        gSens.hallStableRaw = 1u;
+        applyHallState(false);
     }
 }
 
@@ -740,6 +808,15 @@ void decodeClientEvent(const uint8_t *pb, uint32_t len)
                 if (suidLo == kSuidLookupLo && suidHi == kSuidLookupHi &&
                     (msgId == kSnsSuidEventMsgId || msgId == 1024u)) {
                     decodeSuidEvent(payload, payLen);
+                } else if (gSens.sens[kSensHall].hasSuid &&
+                           gSens.sens[kSensHall].suidLo == suidLo &&
+                           gSens.sens[kSensHall].suidHi == suidHi) {
+                    gSens.hallLastMsgId = msgId;
+                    if (msgId == kSnsHallEventMsgId) {
+                        decodeHallEvent(payload, payLen);
+                    } else if (msgId == kSnsStdSensorEventMsgId) {
+                        decodeStdSensorEvent(kSensHall, payload, payLen);
+                    }
                 } else if (msgId == kSnsStdSensorEventMsgId) {
                     for (unsigned i = 0; i < kSensCount; ++i) {
                         if (gSens.sens[i].hasSuid && gSens.sens[i].suidLo == suidLo && gSens.sens[i].suidHi == suidHi) {
@@ -889,6 +966,25 @@ void publishClamshell(bool closed)
     }
 }
 
+void applyHallState(bool closed)
+{
+    const uint32_t nextClosed = closed ? 1u : 0u;
+    if (nextClosed == gSens.hallClosed) return;
+    gSens.hallClosed = nextClosed;
+    gSens.hallChanges++;
+    const int sleepEn = __atomic_load_n(&gSens.hallSleepEnabled, __ATOMIC_ACQUIRE);
+    IOLog("OPD2404 Hall: %s (chg=%u sleep_en=%d)\n",
+          closed ? "closed" : "open", gSens.hallChanges, sleepEn);
+    publishClamshell(closed);
+    if (sleepEn) {
+        if (&opd2404_handle_lid_state) {
+            opd2404_handle_lid_state(closed);
+        } else if (opd2404_display_sleep_request) {
+            opd2404_display_sleep_request(closed);
+        }
+    }
+}
+
 void initHallGpio()
 {
     IODeviceMemory *mem = IODeviceMemory::withRange(kTlmmBase + static_cast<uint64_t>(kHallGpio) * 0x1000ULL, 0x1000ULL);
@@ -897,6 +993,9 @@ void initHallGpio()
     mem->release();
     if (!gSens.hallMap) return;
     gSens.hallVa = static_cast<uintptr_t>(gSens.hallMap->getVirtualAddress());
+    // func=0 (GPIO), pull=3 (上拉，适配开漏有源低 bu52053nvx), drv=0, oe=0 (输入)
+    *reinterpret_cast<volatile uint32_t *>(gSens.hallVa + 0x00u) = 3u;
+    __asm__ volatile("dsb sy" ::: "memory");
     gSens.hallCfg = *reinterpret_cast<volatile uint32_t *>(gSens.hallVa + 0x00u);
     const uint32_t raw = *reinterpret_cast<volatile uint32_t *>(gSens.hallVa + 0x04u) & 1u;
     gSens.hallBootRaw = raw;
@@ -932,21 +1031,8 @@ void pollHallGpio()
     if (++gSens.hallDebounce < needSamples) return;
     gSens.hallDebounce = 0u;
     gSens.hallStableRaw = raw;
-    gSens.hallChanges++;
     // ROHM bu52053nvx is active-low open-drain (1=open, 0=magnet near/closed)
-    const bool closed = (raw == 0u);
-    gSens.hallClosed = closed ? 1u : 0u;
-    const int sleepEn = __atomic_load_n(&gSens.hallSleepEnabled, __ATOMIC_ACQUIRE);
-    IOLog("OPD2404 Hall: %s (chg=%u sleep_en=%d)\n",
-          closed ? "closed" : "open", gSens.hallChanges, sleepEn);
-    publishClamshell(closed);
-    if (sleepEn) {
-        if (&opd2404_handle_lid_state) {
-            opd2404_handle_lid_state(closed);
-        } else if (opd2404_display_sleep_request) {
-            opd2404_display_sleep_request(closed);
-        }
-    }
+    applyHallState(raw == 0u);
 }
 
 bool sensorsPaused;
@@ -1064,6 +1150,10 @@ void sensorsThread(void *, wait_result_t)
                         gSens.sens[kSensAls].subFallback = true;
                         subscribeSensor(kSensAls, true);
                     }
+                    if (gSens.sens[kSensHall].hasSuid && !gSens.sens[kSensHall].events && !gSens.sens[kSensHall].subFallback) {
+                        gSens.sens[kSensHall].subFallback = true;
+                        subscribeSensor(kSensHall, true);
+                    }
                     if (opd2404_adsp_qrtr_set_active) opd2404_adsp_qrtr_set_active(false);
                 }
             } else if (gSens.triedAltMsgId && now > gSens.suidQueryMs + 15000ULL) {
@@ -1156,7 +1246,7 @@ extern "C" unsigned opd2404_sensors_report(char *out, size_t room)
         "  accel(icm4x607): suid=%u ev=%u m_s2_milli=(%d,%d,%d) st=%u\n"
         "  gyro(icm4x607): suid=%u ev=%u rad_s_milli=(%d,%d,%d) st=%u\n"
         "  mag(mmc56x3x): suid=%u ev=%u uT_milli=(%d,%d,%d) st=%u\n"
-        "  hall_see(bu52053): suid=%u ev=%u val=%d st=%u\n",
+        "  hall_see(bu52053): suid=%u ev=%u val=%d st=%u msg=%u\n",
         st, gSens.hallCfg, gSens.hallBootRaw, gSens.hallRaw, gSens.hallClosed, gSens.hallChanges,
         __atomic_load_n(&gSens.hallSleepEnabled, __ATOMIC_ACQUIRE),
         gSens.linkUps, gSens.linkDowns, gSens.helloSent ? 1u : 0u, gSens.helloReceived ? 1u : 0u,
@@ -1178,7 +1268,7 @@ extern "C" unsigned opd2404_sensors_report(char *out, size_t room)
         gSens.sens[kSensMag].hasSuid ? 1u : 0u, gSens.sens[kSensMag].events,
         gSens.sens[kSensMag].valMilli[0], gSens.sens[kSensMag].valMilli[1], gSens.sens[kSensMag].valMilli[2], gSens.sens[kSensMag].status,
         gSens.sens[kSensHall].hasSuid ? 1u : 0u, gSens.sens[kSensHall].events,
-        gSens.sens[kSensHall].valMilli[0], gSens.sens[kSensHall].status);
+        gSens.sens[kSensHall].valMilli[0], gSens.sens[kSensHall].status, gSens.hallLastMsgId);
     if (n <= 0 || static_cast<size_t>(n) >= room) return 0;
     size_t pos = static_cast<size_t>(n);
     if (opd2404_als_hid_stats && pos + 64 < room) {

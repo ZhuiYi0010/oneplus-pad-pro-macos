@@ -63,14 +63,19 @@ class Wave3UxDocsCompanionTests(unittest.TestCase):
             subprocess.run([str(exe)], check=True)
 
     def test_companion_maintenance_and_scroll_permission_guide(self):
-        src = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        src = "\n".join(
+            (ROOT / "userland/pad-companion" / name).read_text(encoding="utf-8")
+            for name in ("PadCompanion.m", "CaihongStatusPopover.h", "CaihongMetrics.h")
+        )
         for token in (
             "PadMaintenancePreflight",
             "opd2404_classify_update_state",
             "opd2404_maintenance_should_suggest_upgrade",
             "actionOpenReleasesPage:",
             "actionShowMaintenanceGuide:",
-            "重装 / 升级维护引导",
+            "popoverShowMaintenanceGuide",
+            "onShowMaintenanceGuide:",
+            "重装 / 升级维护指引",
             "当前已安装版本",
             "操作步骤：",
             "/private/var/ngpu/bin/pad-companion",

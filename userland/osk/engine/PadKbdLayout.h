@@ -423,6 +423,13 @@ public:
                     TopBarActionKind::TogglePresentation,
                     0, 0, "", false, false, 34.0
                 });
+                items.push_back({
+                    "ctrl_dismiss",
+                    "",
+                    "keyboard.chevron.compact.down",
+                    TopBarActionKind::DismissKeyboard,
+                    0, 0, "", false, false, 34.0
+                });
             }
         };
 

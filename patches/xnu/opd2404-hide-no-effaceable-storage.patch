@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Portions of the modified files carry Apple Public Source License Version 2.0 (APSL-2.0) headers.
+# Hide /defaults/no-effaceable-storage from IODeviceTree at boot by default while keeping the
+# property in board.toml / template ADT so existing v0.6.66-v0.6.70 online updaters keep passing.
+# APFS checks property presence (not value) via IORegistryEntry::fromPath("/defaults", gIODTPlane)
+# -> copyProperty("no-effaceable-storage"), and enabling it triggers the ~23s boot stall/reset.
+diff --git a/iokit/Kernel/IODeviceTreeSupport.cpp b/iokit/Kernel/IODeviceTreeSupport.cpp
+--- a/iokit/Kernel/IODeviceTreeSupport.cpp
++++ b/iokit/Kernel/IODeviceTreeSupport.cpp
+@@ -312,6 +312,20 @@ IODeviceTreeAlloc( void * dtTop )
+ 		    (OSObject *) gIODTNWInterruptMappingKey );
+ 	}
+ 
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	{
++		uint32_t allowNoEffaceable = 0;
++		if (!PE_parse_boot_argn("opd2404-apfs-no-effaceable", &allowNoEffaceable, sizeof(allowNoEffaceable)) ||
++		    allowNoEffaceable == 0) {
++			IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
++			if (defaults != NULL) {
++				defaults->removeProperty("no-effaceable-storage");
++				defaults->release();
++			}
++		}
++	}
++#endif
++
+ 	return parent;
+ }
+ #endif

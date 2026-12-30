@@ -22,8 +22,8 @@ extern "C" {
 #define OPD2404_ROTATE_NOTIFY        "org.opd2404.rotated.prefs"
 #define OPD2404_ROTATE_DID_CHANGE    "org.opd2404.rotated.didChange"
 
-#define OPD2404_ROTATE_SETTLE_MS     380ULL
-#define OPD2404_ROTATE_INTERVAL_MS   1000ULL
+#define OPD2404_ROTATE_SETTLE_MS     240ULL
+#define OPD2404_ROTATE_INTERVAL_MS   550ULL
 #define OPD2404_ROTATE_DETACH_MS     1500ULL
 #define OPD2404_ACCEL_STALE_MS       3000ULL
 
@@ -31,8 +31,8 @@ extern "C" {
 #define OPD2404_ACCEL_G_MILLI        9810
 #define OPD2404_ACCEL_NORM_MIN_MILLI 6867   /* 0.70g：过滤失重/自由落体 */
 #define OPD2404_ACCEL_NORM_MAX_MILLI 13244  /* 1.35g：过滤剧烈摇晃/撞击 */
-#define OPD2404_ACCEL_FLAT_Z_MILLI   7000   /* 接近水平时，即使桌面敲击增大平面分量也不旋转 */
-#define OPD2404_ACCEL_MIN_AXIS_MILLI 7000   /* 静止时需从水平抬起约 46°，主轴才足以触发 */
+#define OPD2404_ACCEL_FLAT_Z_MILLI   7800   /* 接近水平时，即使桌面敲击增大平面分量也不旋转 */
+#define OPD2404_ACCEL_MIN_AXIS_MILLI 5800   /* 倾斜约 36° 以上即触发主轴旋转，改善手持跟手度 */
 #define OPD2404_ACCEL_HYST_RATIO_NUM 14     /* 主轴需大于次轴的 1.4 倍（45° 对角死区防抖） */
 #define OPD2404_ACCEL_HYST_RATIO_DEN 10
 

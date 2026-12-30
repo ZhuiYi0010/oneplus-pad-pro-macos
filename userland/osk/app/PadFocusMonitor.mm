@@ -166,9 +166,12 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     InputContextKind _currentContext;
     NSRect _lastFocusedFrameInScreen;
 
-    // 已聚焦框双击重唤起检测
+    // 已聚焦框双击重唤起检测与手动收起防反弹时间记录
     CFTimeInterval _lastTapSec;
     NSPoint _lastTapPt;
+    CFTimeInterval _lastManualDismissSec;
+    CFTimeInterval _lastImkActivateSec;
+    CFTimeInterval _lastExternalTapUpSec;
 }
 
 - (instancetype)init {
@@ -282,6 +285,13 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
         return;
     }
     if (takesText) {
+        const CFTimeInterval now = CACurrentMediaTime();
+        _lastImkActivateSec = now;
+        // 手动点击收起键后的短窗口内忽略残余 IMK 回调，避免键盘刚收起立即反弹
+        if ((now - _lastManualDismissSec) < 0.65) {
+            [self probeFocusedElementAsyncForceReopen:NO];
+            return;
+        }
         _manuallyDismissed = NO;
         _suppressedElementHash = 0;
         const BOOL zh = [self.delegate focusMonitorIsChineseInputActive:self];
@@ -312,6 +322,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 - (void)notifyManualDismiss {
     _manuallyDismissed = YES;
     _suppressedElementHash = _lastElementHash;
+    _lastManualDismissSec = CACurrentMediaTime();
 }
 
 - (void)refreshContextAsync {
@@ -356,6 +367,10 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 }
 
 - (void)handleBackgroundDirectTouch {
+    // 手动收起后的短窗口内跳过补发激活事件，防止触控余波把键盘重新顶出
+    if (_manuallyDismissed && (CACurrentMediaTime() - _lastManualDismissSec) < 0.85) {
+        return;
+    }
     // 无 AX 权限且默认关闭合成鼠标时，后台触控事件可零 TCC 感知用户点击屏幕
     [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
     __weak __typeof__(self) weakSelf = self;
@@ -409,6 +424,22 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 - (void)handleExternalPointerUpAt:(NSPoint)loc {
     if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
+    const CFTimeInterval tapSec = CACurrentMediaTime();
+    _lastExternalTapUpSec = tapSec;
+    if (!AXIsProcessTrusted() && [self.delegate focusMonitorCanAutoDismissOnExternalTap:self]) {
+        __weak __typeof__(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) strong = weakSelf;
+            if (!strong || !strong->_started) return;
+            if (strong->_lastExternalTapUpSec != tapSec) return;
+            if (strong->_lastImkActivateSec >= tapSec) return;
+            if ([strong syncSecureEventInputForceReopen:NO]) return;
+            if (![strong.delegate focusMonitorCanAutoDismissOnExternalTap:strong]) return;
+            strong->_imkEditable = NO;
+            [strong scheduleBlankHideDebounce];
+        });
+    }
     [self probeFocusedElementAsyncForceReopen:NO];
 }
 
@@ -461,6 +492,8 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
                                 context:fallbackCtx
                            focusedFrame:_lastFocusedFrameInScreen
                             forceReopen:forceReopen];
+        } else if (!secureNow && !_imkEditable) {
+            [self scheduleBlankHideDebounce];
         }
         return;
     }

@@ -35,7 +35,9 @@ bool opd2404_ufs_sleep_unpark() __attribute__((weak_import));
 bool opd2404_gpu_system_sleep(bool) __attribute__((weak_import));
 bool opd2404_gpu_sleep_ready() __attribute__((weak_import));
 bool opd2404_glink_system_sleep(bool);
-void opd2404_sensors_system_sleep(bool);
+extern "C" void opd2404_sensors_system_sleep(bool);
+extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
+bool opd2404_clamshell_eligible(void);
 void opd2404_pencil_system_sleep(bool);
 bool opd2404_smem_sleep_item(volatile uint8_t *, uint16_t, uint16_t, uint32_t *, uint32_t *);
 }
@@ -511,14 +513,18 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (&opd2404_cpu_idle_set_sleep_pause) {
             opd2404_cpu_idle_set_sleep_pause(false);
         }
-        if (&opd2404_display_sleep_request && (!&opd2404_gop_asleep || opd2404_gop_asleep())) {
+        const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
+        const bool lidClosed = (&opd2404_sensors_hall_closed != nullptr) &&
+                               opd2404_sensors_hall_closed() != 0;
+        const bool keepDark = lidClosed && !opd2404_clamshell_eligible() &&
+                              src != kWakeHall && src != kWakePower;
+        if (!keepDark && &opd2404_display_sleep_request && (!&opd2404_gop_asleep || opd2404_gop_asleep())) {
             opd2404_display_sleep_request(false);
         }
         if (&opd2404_wifi_system_did_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
             opd2404_wifi_system_did_wake(true);
         }
-        if (root) {
-            const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
+        if (root && !keepDark) {
             root->requestUserActive(root, src == kWakeHall ? "OPD2404 Hall Lid" :
                                          (src == kWakeCharger ? "OPD2404 Charger Plug" :
                                          (src == kWakePower ? "OPD2404 Power Button" : "OPD2404 PlatformWake")));

@@ -1,0 +1,46 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -49157,6 +49157,32 @@
+ // Invoke Apple's MTLCompiler.framework codegen service (e.g. request 13 MSL->MTLB, request 14 DAG stitching).
+ // Each NMV2LargeStackPool worker slot owns its own lazily created MTLCodeGenService handle so multi-threaded
+ // shader compilers (e.g. Chromium Skia Graphite / Dawn worker pools) compile cold shaders in parallel.
++// 外部进程自带 LLVM/OSL（如 Blender liboslexec.dylib 或静态链接 LLVM）时，进程内 MTLCompiler
++// 会绑定到外部同名 LLVM 符号而崩溃；此类进程改为绕过进程内加载并回退至 XPC 编译服务。
++static bool nm_v2_should_bypass_inprocess_mtlcompiler(void) {
++    const char *forceXpc = getenv("NATIVE_METAL_FORCE_XPC_COMPILER");
++    if (forceXpc && forceXpc[0] == '1') {
++        return true;
++    }
++    if (dlsym(RTLD_DEFAULT, "LLVMContextCreate") != nullptr) {
++        return true;
++    }
++    const uint32_t count = _dyld_image_count();
++    for (uint32_t i = 0; i < count; ++i) {
++        const char *img = _dyld_get_image_name(i);
++        if (!img || strncmp(img, "/System/", 8) == 0 || strncmp(img, "/usr/lib/", 9) == 0) {
++            continue;
++        }
++        const char *base = strrchr(img, '/');
++        base = base ? (base + 1) : img;
++        if (strstr(base, "liboslexec") || strstr(base, "liboslcomp") || strstr(base, "liboslquery") ||
++            strstr(base, "libLLVM") || strstr(base, "libclang") || strstr(base, "libLTO")) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
+                                          const std::vector<uint8_t> &request,
+                                          NSString **outWarnings,
+@@ -49167,6 +49193,10 @@
+     static std::mutex sSvcInitLock;
+     static dispatch_once_t sOnce;
+     dispatch_once(&sOnce, ^{
++        if (nm_v2_should_bypass_inprocess_mtlcompiler()) {
++            nm_v2_diag_logf("MTLCompiler in-process bypassed (external LLVM image detected); falling back to XPC");
++            return;
++        }
+         for (uint32_t i = 0; i < kNMV2MaxCompilerWorkers; ++i) {
+             sServices[i].store(nullptr, std::memory_order_relaxed);
+         }

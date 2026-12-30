@@ -57,6 +57,8 @@ _UPDATE_BUNDLE_FILES = (
     "scripts/build_pad_torch.py",
     "scripts/build_pad_video_service.py",
     "scripts/build_pad_wifi_service.py",
+    "scripts/pad_adt_identity.py",
+    "scripts/pad_device_identity.py",
     "scripts/prelink_pad_kernel.py",
     "scripts/stage_pad_dualmode.py",
     "tools/__init__.py",

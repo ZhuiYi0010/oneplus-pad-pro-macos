@@ -1887,6 +1887,16 @@ bool padColdBringup(bool pulseReset) {
     padPanelDiag.failure = 0;
     padDmaInited = false;
     padInitDmaPipes();
+    padVblankMisses = 0;
+    padHealthFrames[0] = padHealthFrames[1] = 0;
+    padStalledSamples = 0;
+    padResetAttempts = 0;
+    if (padVblank.lock) {
+        const auto st = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+        padVblank.failed = false;
+        padVblank.active = false;
+        IOSimpleLockUnlockEnableInterrupt(padVblank.lock, st);
+    }
     padSuspendIrqs(false);
     if (padVblankSource && padVblank.lock) {
         const auto st = IOSimpleLockLockDisableInterrupt(padVblank.lock);
@@ -2317,6 +2327,12 @@ bool padBlankForSleep() {
         if (pendingSwapRequest() == orphan) break;
     }
     if (!padPending && !gpuRequest && !latchRequest) transferred = false;
+    padActiveRequest = nullptr;
+    padVblankMisses = 0;
+    padHealthFrames[0] = padHealthFrames[1] = 0;
+    padStalledSamples = 0;
+    padRecoveryStage = 0;
+    padResetAttempts = 0;
     padUpdateLiveDiag(24u);
     return true;
 }

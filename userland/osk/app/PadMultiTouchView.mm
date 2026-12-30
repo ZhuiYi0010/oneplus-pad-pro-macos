@@ -66,16 +66,13 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     std::vector<KeyCell> _cells;
     FloatingSubRegions _floatingRegions;
 
-    // 静态键面单张 CGImage 图集 + 每个键帽 CALayer contentsRect 零重绘切片
+    // 采纳 PR #47 键面直绘方案：兜底形态/旋转切换时的图集切片裂段与错位边界问题。
+    // 平时打字按压仅更新独立高亮层（_highlightPool, zPosition=10），不重绘整个键面。
     CALayer *_keyplaneContainer;
-    NSMutableArray<CALayer *> *_keySlicePool;
     NSMutableDictionary<NSString *, CALayer *> *_highlightPool;
     NSMutableDictionary<NSString *, NSNumber *> *_highlightDownTime;
     CALayer *_footerLayer;
     CALayer *_trackpadHudLayer;
-    CGImageRef _staticAtlas;
-    NSSize _atlasSize;
-    CGFloat _atlasScale;
 
     // 多点手指身份映射
     NSMutableDictionary<id<NSCopying>, NSNumber *> *_touchIdMap;
@@ -132,17 +129,16 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
         _contextKind = InputContextKind::Normal;
         _nextTouchId = 1;
         _touchIdMap = [NSMutableDictionary dictionary];
-        _keySlicePool = [NSMutableArray array];
         _highlightPool = [NSMutableDictionary dictionary];
         _highlightDownTime = [NSMutableDictionary dictionary];
 
         self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         self.allowedTouchTypes = NSTouchTypeMaskDirect;
         self.layer.actions = [PadMultiTouchView noImplicitActions];
 
         _keyplaneContainer = [CALayer layer];
         _keyplaneContainer.actions = [PadMultiTouchView noImplicitActions];
-        _keyplaneContainer.geometryFlipped = YES;
         [self.layer addSublayer:_keyplaneContainer];
 
         _footerLayer = [CALayer layer];
@@ -170,10 +166,6 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     if (_tickTimer) {
         dispatch_source_cancel(_tickTimer);
         _tickTimer = nil;
-    }
-    if (_staticAtlas) {
-        CGImageRelease(_staticAtlas);
-        _staticAtlas = NULL;
     }
 }
 
@@ -295,57 +287,9 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     _cells = LayoutBuilder::layoutKeyCells(rows, keyplaneRect, isFloating);
 
     _keyplaneContainer.frame = self.bounds;
-    // 修复裂段/错位：图集 contentsRect 切片在形态切换后残留旧切片叠加（空格被切段）。
-    // 改为键面直接 drawRect 绘制，彻底不用切片池；高亮层仍走 CALayer。
-    for (CALayer *slice in _keySlicePool) slice.hidden = YES;
     [self setNeedsDisplay:YES];
     [self renderFloatingFooterIfNeeded];
     [self updateTrackpadVisual:_engine.isCursorTrackpadActive() selection:_engine.isTrackpadSelectionActive()];
-}
-
-// 绘制单张高分静默键面 CGImage 图集，后续按键切片仅用 CALayer contentsRect 零重绘复用
-- (void)renderStaticAtlasForSize:(NSSize)sz keyplaneRect:(pad::osk::Rect)keyplaneRect {
-    (void)keyplaneRect;
-    const CGFloat scale = MAX(1.0, self.window.backingScaleFactor ?: 2.0);
-    const size_t pxW = (size_t)std::max(1.0, std::round(sz.width * scale));
-    const size_t pxH = (size_t)std::max(1.0, std::round(sz.height * scale));
-
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(
-        NULL, pxW, pxH, 8, 0, cs,
-        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-    CGColorSpaceRelease(cs);
-    if (!ctx) return;
-
-    CGContextScaleCTM(ctx, scale, scale);
-    CGContextTranslateCTM(ctx, 0, sz.height);
-    CGContextScaleCTM(ctx, 1.0, -1.0);
-    CGContextSetAllowsAntialiasing(ctx, true);
-    CGContextSetShouldAntialias(ctx, true);
-    CGContextSetShouldSmoothFonts(ctx, true);
-
-    [NSGraphicsContext saveGraphicsState];
-    [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES]];
-
-    const BOOL isFloating = (_presentationMode == PresentationMode::Floating);
-    const KbdPalette pal = KbdPalette::resolve(_isDarkAppearance, isFloating);
-    const uint8_t effMods = _engine.modifiers.effectiveMask();
-    const BOOL shiftOn = (effMods & HidMod::kShift) != 0;
-    const BOOL cmdOn = (effMods & HidMod::kCmd) != 0;
-
-    for (const auto &cell : _cells) {
-        [self drawCell:cell palette:pal isFloating:isFloating shiftOn:shiftOn cmdOn:cmdOn];
-    }
-
-    [NSGraphicsContext restoreGraphicsState];
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    if (!img) return;
-
-    if (_staticAtlas) CGImageRelease(_staticAtlas);
-    _staticAtlas = img;
-    _atlasSize = sz;
-    _atlasScale = scale;
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -484,38 +428,6 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
         withAttributes:attrs];
 }
 
-// 为每个键帽分配池化 CALayer，以 contentsRect 从单张静态 CGImage 零重绘切片
-- (void)syncKeySliceLayers {
-    if (!_staticAtlas || _atlasSize.width <= 1.0 || _atlasSize.height <= 1.0) return;
-
-    while (_keySlicePool.count < _cells.size()) {
-        CALayer *slice = [CALayer layer];
-        slice.actions = [PadMultiTouchView noImplicitActions];
-        slice.contentsGravity = kCAGravityResize;
-        [_keyplaneContainer addSublayer:slice];
-        [_keySlicePool addObject:slice];
-    }
-
-    const CGFloat invW = 1.0 / _atlasSize.width;
-    const CGFloat invH = 1.0 / _atlasSize.height;
-    id atlasObj = (__bridge id)_staticAtlas;
-
-    for (size_t i = 0; i < _keySlicePool.count; ++i) {
-        CALayer *slice = _keySlicePool[i];
-        if (i >= _cells.size()) {
-            slice.hidden = YES;
-            continue;
-        }
-        const pad::osk::Rect &vr = _cells[i].visualRect;
-        slice.hidden = NO;
-        slice.frame = CGRectMake(vr.x, vr.y, vr.width, vr.height);
-        slice.contents = atlasObj;
-        slice.contentsScale = _atlasScale;
-        // flipped 坐标系下 contentsRect 映射单张静态图集切片
-        slice.contentsRect = CGRectMake(vr.x * invW, vr.y * invH, vr.width * invW, vr.height * invH);
-    }
-}
-
 // 渲染悬浮迷你态底部 78 pt 控制区（居中三圆点 Grabber + 两侧 Globe / 收起 SF Symbol）
 - (void)renderFloatingFooterIfNeeded {
     if (_presentationMode != PresentationMode::Floating) {
@@ -608,6 +520,7 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
             hl = [CALayer layer];
             hl.actions = [PadMultiTouchView noImplicitActions];
             hl.cornerCurve = kCACornerCurveContinuous;
+            hl.zPosition = 10.0;
             [_keyplaneContainer addSublayer:hl];
             _highlightPool[key] = hl;
         }

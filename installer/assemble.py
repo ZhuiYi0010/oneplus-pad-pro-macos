@@ -993,6 +993,8 @@ def _stamp(plan, stage, *, verified_fw=None):
         # 升级不改根窗口，保留与当前窗口匹配的策略。
         policy = previous / "UniXNU/Payloads/kernel.macho.vroot"
     if valid_adt:
+        from scripts.pad_adt_identity import clear_display_notch_properties
+        clear_display_notch_properties(adt)
         codes = apply_board_identity(adt)
         audit_adt_runtime(adt)
     (stage / "board.adt").write_bytes(adt)

@@ -20,7 +20,10 @@ struct LaidOutTopItem {
 @property (nonatomic, copy, nullable) void (^onUp)(NSPoint pt, BOOL cancelled);
 @end
 
-@implementation PadTopBarDirectTouchGR
+@implementation PadTopBarDirectTouchGR {
+    NSPoint _lastTouchPoint;
+    BOOL _hasLastTouchPoint;
+}
 
 - (instancetype)initWithTarget:(id)target action:(SEL)action {
     self = [super initWithTarget:target action:action];
@@ -34,18 +37,37 @@ struct LaidOutTopItem {
 - (void)touchesBeganWithEvent:(NSEvent *)event {
     NSTouch *t = [event touchesMatchingPhase:NSTouchPhaseBegan inView:self.view].anyObject;
     if (!t) return;
-    if (self.onDown) self.onDown([t locationInView:self.view]);
+    _lastTouchPoint = [t locationInView:self.view];
+    _hasLastTouchPoint = YES;
+    if (self.onDown) self.onDown(_lastTouchPoint);
     if (self.state == NSGestureRecognizerStatePossible) self.state = NSGestureRecognizerStateBegan;
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event {
+    NSTouch *t = [event touchesMatchingPhase:NSTouchPhaseMoved inView:self.view].anyObject;
+    if (!t) return;
+    _lastTouchPoint = [t locationInView:self.view];
+    _hasLastTouchPoint = YES;
 }
 
 - (void)touchesEndedWithEvent:(NSEvent *)event {
     NSTouch *t = [event touchesMatchingPhase:NSTouchPhaseEnded inView:self.view].anyObject;
-    if (self.onUp) self.onUp(t ? [t locationInView:self.view] : NSZeroPoint, t == nil);
+    if (t) {
+        _lastTouchPoint = [t locationInView:self.view];
+        _hasLastTouchPoint = YES;
+        if (self.onUp) self.onUp(_lastTouchPoint, NO);
+    } else if (_hasLastTouchPoint && [event touchesMatchingPhase:NSTouchPhaseTouching inView:self.view].count == 0) {
+        if (self.onUp) self.onUp(_lastTouchPoint, NO);
+    } else {
+        if (self.onUp) self.onUp(NSZeroPoint, YES);
+    }
+    _hasLastTouchPoint = NO;
     self.state = NSGestureRecognizerStateEnded;
 }
 
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
     (void)event;
+    _hasLastTouchPoint = NO;
     if (self.onUp) self.onUp(NSZeroPoint, YES);
     self.state = NSGestureRecognizerStateCancelled;
 }

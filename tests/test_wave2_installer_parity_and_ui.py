@@ -40,14 +40,19 @@ class AdtEnhancementsTests(unittest.TestCase):
         })
         chosen = _pack_adt_node({"name": b"chosen\0"})
         cpus = _pack_adt_node({"name": b"cpus\0"})
-        product = _pack_adt_node({"name": b"product\0"})
+        product = _pack_adt_node({
+            "name": b"product\0",
+            "partially-occluded-display": struct.pack("<I", 1),
+            "has-round-cornered-mac-display": struct.pack("<I", 1),
+            "artwork-device-subtype": struct.pack("<I", 1986),
+        })
         root = _pack_adt_node({"name": b"device-tree\0"}, [chosen, cpus, product, disp])
         return bytearray(root)
 
     def test_strip_occluded_inject_version_and_cpu_topology(self):
         adt = self._sample_adt()
         result = pad_adt_identity.apply_board_adt_enhancements(adt)
-        self.assertEqual(result["removed_occluded"], 1)
+        self.assertEqual(result["removed_occluded"], 5)
         self.assertEqual(result["project_version"], (ROOT / "VERSION").read_text(encoding="utf-8").strip().removeprefix("v"))
         self.assertEqual(result["cpu_topology"]["clusters"], (2, 3, 2, 1))
         self.assertEqual(result["cpu_topology"]["eff_cores"], 2)
@@ -57,6 +62,11 @@ class AdtEnhancementsTests(unittest.TestCase):
         end = pad_adt_identity._walk_adt_all(adt, 0, (), nodes)
         self.assertEqual(end, len(adt))
         self.assertNotIn("partially-occluded-display", nodes[("disp0",)][3])
+        prod_props = nodes[("product",)][3]
+        for key in pad_adt_identity.NOTCH_PRODUCT_U32_PROPS:
+            off, length, _, _ = prod_props[key]
+            self.assertEqual(length, 4)
+            self.assertEqual(struct.unpack("<I", adt[off:off + 4])[0], 0)
 
         chosen_props = nodes[("chosen",)][3]
         v_off, v_len, _, _ = chosen_props["opd2404-project-version"]
@@ -65,6 +75,24 @@ class AdtEnhancementsTests(unittest.TestCase):
         self.assertEqual(struct.unpack("<4I", adt[c_off:c_off + c_len]), (2, 3, 2, 1))
         cpus_props = nodes[("cpus",)][3]
         self.assertIn("cluster-core-counts", cpus_props)
+
+    def test_adt_bounds_and_packaging_whitelists(self):
+        for bad in (b"", b"\x01\x00\x00", b"\x01\x00\x00\x00\x00\x00\x00\x00" + b"x" * 10, b"private" + bytes(121)):
+            with self.assertRaises(ValueError):
+                pad_adt_identity.clear_display_notch_properties(bytearray(bad))
+            with self.assertRaises(ValueError):
+                pad_adt_identity.strip_occluded_display(bytearray(bad))
+        # 验证属性内容对齐 padding 越界同样抛出 ValueError
+        bad_pad = bytearray(struct.pack("<II32sI", 1, 0, b"name", 1) + b"a")
+        with self.assertRaises(ValueError):
+            pad_adt_identity.clear_display_notch_properties(bad_pad)
+
+        from scripts import build_pad_companion
+        from tools import build_installer_img
+        self.assertIn("scripts/pad_adt_identity.py", build_pad_companion._UPDATE_BUNDLE_FILES)
+        self.assertIn("scripts/pad_device_identity.py", build_pad_companion._UPDATE_BUNDLE_FILES)
+        self.assertIn("pad_adt_identity", build_installer_img.RUNTIME["scripts"])
+        self.assertIn("pad_device_identity", build_installer_img.RUNTIME["scripts"])
 
 
 class PrelinkRootsAndMacosSeedTests(unittest.TestCase):

@@ -55,6 +55,7 @@ typedef struct {
     SEL canChange;
     SEL getOrient;
     SEL setOrient;
+    SEL notifyReconfig;
 } MonitorPanelBackend;
 
 typedef struct {
@@ -91,8 +92,18 @@ static PadRotateState gState;
 static bool gAllowUnrotatedTouch = false;
 static bool gTouchSyncReady = false;
 static int gLastSyncedTouchDeg = -1;
+static bool gRotationInFlight = false;
+static volatile uint32_t gReconfigSeq = 0;
 static PadAccelFreshness gAccelFresh;
 static PadAccelFilter gAccelFilter;
+
+static void display_reconfig_cb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
+    (void)display;
+    (void)userInfo;
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) {
+        __atomic_add_fetch(&gReconfigSeq, 1u, __ATOMIC_RELEASE);
+    }
+}
 
 static IONotificationPortRef gIoPort = NULL;
 static io_iterator_t gCoverMatchIter = IO_OBJECT_NULL;
@@ -149,6 +160,7 @@ static void init_monitor_panel_backend(void) {
     gMp.canChange = sel_registerName("canChangeOrientation");
     gMp.getOrient = sel_registerName("orientation");
     gMp.setOrient = sel_registerName("setOrientation:");
+    gMp.notifyReconfig = sel_registerName("notifyReconfigure");
 
     const char *missing = NULL;
     if (!gMp.mgrClass) missing = "MPDisplayMgr 类";
@@ -163,8 +175,19 @@ static void init_monitor_panel_backend(void) {
         snprintf(gMp.reason, sizeof(gMp.reason), "MonitorPanel 缺少或签名不匹配：%s", missing);
         return;
     }
+    if (!method_encoding_matches(class_getInstanceMethod(gMp.mgrClass, gMp.notifyReconfig), "v@:")) {
+        gMp.notifyReconfig = NULL;
+    }
     gMp.ready = true;
     snprintf(gMp.reason, sizeof(gMp.reason), "已就绪");
+}
+
+static void refresh_monitor_panel_cache(void) {
+    if (!gMp.ready || !gMp.notifyReconfig) return;
+    id mgr = ((id (*)(Class, SEL))objc_msgSend)(gMp.mgrClass, gMp.sharedMgr);
+    if (!mgr) return;
+    /* macOS 27 arm64e 下私有方法 -[MPDisplayMgr _refreshDisplays] 会触发 EXC_ARM_PAC_FAIL，仅使用安全的 notifyReconfigure。 */
+    ((void (*)(id, SEL))objc_msgSend)(mgr, gMp.notifyReconfig);
 }
 
 static CGDirectDisplayID builtin_panel_display(void) {
@@ -179,6 +202,15 @@ static CGDirectDisplayID builtin_panel_display(void) {
 
 static int read_display_degrees(CGDirectDisplayID d) {
     if (!d) return -1;
+    /* 优先读取 MonitorPanel 实时方向角：macOS 27 下 CGDisplayRotation(d) 在无硬件旋转属性时恒返回 0° */
+    if (gMp.ready) {
+        id mgr = ((id (*)(Class, SEL))objc_msgSend)(gMp.mgrClass, gMp.sharedMgr);
+        id disp = mgr ? ((id (*)(id, SEL, int))objc_msgSend)(mgr, gMp.displayWithID, (int)d) : nil;
+        if (disp) {
+            int orient = ((int (*)(id, SEL))objc_msgSend)(disp, gMp.getOrient);
+            if (opd2404_rot_valid_deg(orient)) return orient;
+        }
+    }
     int deg = (((int)(CGDisplayRotation(d) + 0.5)) % 360 + 360) % 360;
     return opd2404_rot_valid_deg(deg) ? deg : -1;
 }
@@ -218,10 +250,9 @@ static void snapshot_display_mode(CGDirectDisplayID d, PadDisplayModeSnapshot *o
     }
 }
 
-/* 旋转后检测并重绑与旋转前等效缩放和刷新率最匹配的 HiDPI 高刷显示模式；
- * 当发生同宽高比 180° 翻转（0°<->180° / 90°<->270°）时强制提交一次显示配置以刷新 SkyLight 触控矩阵。 */
+/* 旋转后检测并重绑与旋转前等效缩放和刷新率最匹配的 HiDPI 高刷显示模式（避免无意义二次提交打断 WindowServer）。 */
 static void restore_display_hidpi_mode(CGDirectDisplayID d, const PadDisplayModeSnapshot *snap,
-                                       int actualDeg, int prevDeg) {
+                                       int actualDeg) {
     if (!d || !snap || !snap->valid || snap->eff_scale <= 0.5) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(d);
     if (!cur) return;
@@ -244,9 +275,7 @@ static void restore_display_hidpi_mode(CGDirectDisplayID d, const PadDisplayMode
     bool curIsHiDpi = (cw > 0 && cpw == cw * 2);
     double curDiff = fabs((double)cw - (double)tw) + fabs((double)ch - (double)th);
     bool hzMatches = (desiredHz <= 0.0) || (curHz > 0.0 && isfinite(curHz) && fabs(curHz - desiredHz) <= 0.5);
-    const bool sameAspectFlip = (prevDeg >= 0 && actualDeg != prevDeg &&
-                                 ((prevDeg % 180) == (actualDeg % 180)));
-    if (!sameAspectFlip && (!snap->is_hidpi || curIsHiDpi) && curDiff <= 4.0 && hzMatches) {
+    if ((!snap->is_hidpi || curIsHiDpi) && curDiff <= 4.0 && hzMatches) {
         return;
     }
 
@@ -402,26 +431,49 @@ static void guard_external_displays(const PadExternalDisplaysSnapshot *snap) {
 }
 
 static bool apply_display_rotation(CGDirectDisplayID d, int deg, char *errBuf, size_t errCap) {
-    const int prevDeg = read_display_degrees(d);
+    if (gRotationInFlight) {
+        snprintf(errBuf, errCap, "已有旋转事务正在进行");
+        return false;
+    }
+    gRotationInFlight = true;
+    const uint32_t seqBefore = __atomic_load_n(&gReconfigSeq, __ATOMIC_ACQUIRE);
     PadDisplayModeSnapshot modeSnap;
     PadExternalDisplaysSnapshot extSnap;
     snapshot_display_mode(d, &modeSnap);
     snapshot_external_displays(&extSnap);
 
     if (!apply_display_rotation_raw(d, deg, errBuf, errCap)) {
+        gRotationInFlight = false;
         return false;
     }
 
-    /* 等待 WindowServer 完成方向切换后再重绑 HiDPI 高刷模式与核查外接显示器 */
-    int actual = read_display_degrees(d);
-    for (int i = 0; i < 6 && actual != deg; ++i) {
-        usleep(25000);
+    /* 通过泵 RunLoop 并刷新 MonitorPanel 缓存等待 WindowServer 异步完成方向切换 */
+    int actual = -1;
+    for (int i = 0; i < 24; ++i) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+        refresh_monitor_panel_cache();
+        actual = read_display_degrees(d);
+        const uint32_t seqNow = __atomic_load_n(&gReconfigSeq, __ATOMIC_ACQUIRE);
+        if (actual == deg && seqNow != seqBefore) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+            refresh_monitor_panel_cache();
+            actual = read_display_degrees(d);
+            break;
+        }
+        if (actual == deg && i >= 6) {
+            break;
+        }
+    }
+    for (int retry = 0; actual != deg && retry < 3; ++retry) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+        refresh_monitor_panel_cache();
         actual = read_display_degrees(d);
     }
     if (actual == deg) {
-        restore_display_hidpi_mode(d, &modeSnap, actual, prevDeg);
+        restore_display_hidpi_mode(d, &modeSnap, actual);
     }
     guard_external_displays(&extSnap);
+    gRotationInFlight = false;
     return true;
 }
 
@@ -609,6 +661,7 @@ static void release_cover_watch(void) {
 }
 
 static void step_rotation_once(bool forceReadSensor) {
+    if (gRotationInFlight) return;
     uint64_t now = monotonic_ms();
     CGDirectDisplayID disp = builtin_panel_display();
     if (!disp || CGDisplayIsAsleep(disp) || !session_is_on_console()) {
@@ -881,6 +934,7 @@ int main(int argc, char **argv) {
         opd2404_accel_filter_init(&gAccelFilter);
         init_skylight_backend();
         init_monitor_panel_backend();
+        CGDisplayRegisterReconfigurationCallback(display_reconfig_cb, NULL);
 
         if (probe) return run_probe();
         if (setDeg >= 0) return run_set_degrees(setDeg);
@@ -914,7 +968,7 @@ int main(int argc, char **argv) {
         install_signal_source(SIGTERM, &sigTerm);
         install_signal_source(SIGINT, &sigInt);
 
-        NSTimer *pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+        NSTimer *pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.10
                                                              repeats:YES
                                                                block:^(NSTimer * _Nonnull t) {
             (void)t;
@@ -925,6 +979,7 @@ int main(int argc, char **argv) {
         CFRunLoopRun();
 
         [pollTimer invalidate];
+        CGDisplayRemoveReconfigurationCallback(display_reconfig_cb, NULL);
         if (sigTerm) dispatch_source_cancel(sigTerm);
         if (sigInt) dispatch_source_cancel(sigInt);
         if (prefsToken != NOTIFY_TOKEN_INVALID) notify_cancel(prefsToken);

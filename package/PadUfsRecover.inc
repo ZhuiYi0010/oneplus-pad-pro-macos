@@ -125,7 +125,7 @@ bool PadUfsResetPort::crypto ()
     if (tries >= 100U) return false;
     IODelay (50);
   }
-  if (read32 (ice, kPadIceRegBist)) return false;
+  if (read32 (ice, kPadIceRegBist) & 0xf0000000U) return false;
   bool good = true;
   IOLockLock (gPadIce.lock);
   for (unsigned s = 0; s < gPadIce.numKeyslots; ++s) {

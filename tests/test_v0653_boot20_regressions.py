@@ -261,6 +261,23 @@ class Boot20RegressionTests(unittest.TestCase):
             self.assertIn("uptime_ms=95000", parsed["halt"]["text"])
             self.assertIn("desktop=1", parsed["live"]["text"])
 
+    def test_hide_no_effaceable_storage_and_ufs_bist_mask(self):
+        series = (ROOT / "patches/xnu/series").read_text(encoding="utf-8").splitlines()
+        self.assertIn("opd2404-hide-no-effaceable-storage.patch", series)
+        patch = (ROOT / "patches/xnu/opd2404-hide-no-effaceable-storage.patch").read_text(encoding="utf-8")
+        self.assertIn('removeProperty("no-effaceable-storage")', patch)
+        self.assertIn("opd2404-apfs-no-effaceable", patch)
+        self.assertIn("#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS", patch)
+        # Preserve template ADT compatibility for existing v0.6.66-v0.6.70 online updaters.
+        board = (ROOT / "board.toml").read_text(encoding="utf-8")
+        self.assertIn("no-effaceable-storage = 1", board)
+        self.assertIn("aks-data-identity = 1", board)
+        recover = (ROOT / "package/PadUfsRecover.inc").read_text(encoding="utf-8")
+        self.assertIn("read32 (ice, kPadIceRegBist) & 0xf0000000U", recover)
+        trace = (ROOT / "package/PadUfsBootTrace.inc").read_text(encoding="utf-8")
+        self.assertIn("if (!padNvramLayoutValid() || !gHost.ready || gHost.poisoned || gSlotCount < 2) return;", trace)
+        self.assertIn("if (opd2404_nvram_panic_write(&sample) == 0)", trace)
+
 
 if __name__ == "__main__":
     unittest.main()
