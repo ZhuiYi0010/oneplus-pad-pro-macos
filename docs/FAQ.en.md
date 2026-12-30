@@ -48,13 +48,12 @@ This guide answers common questions for **OnePlus Pad Pro (`OPD2404`)** and glob
 - Host-assisted installation uses **online lossless F2FS shrinking** to carve space from the end of `userdata` without formatting.
 - If free space is insufficient for macOS volumes, the installer notifies you safely instead of forcing a broken partition layout. Always keep external backups of irreplaceable photos and files before repartitioning.
 
-### 2. Touch Wizard (`fastboot boot installer.img`) vs. Host-Assisted Bootstrap (`install-windows.bat`) — which should I pick?
-- **Touch Wizard (`fastboot boot installer.img`)**: Simplest path (no repo clone or Python needed), but because offline Fastboot cannot decrypt Android 15/16 FBE `userdata`, a fresh install erases Android data. On-device upgrades and stock restore work directly on the 3K touch screen.
-- **Host-Assisted Bootstrap (`install-windows.bat` / `pad_install.py bootstrap`)**: Preserves existing Android data via online F2FS shrink (requires Magisk / KernelSU / APatch root in booted Android) and lets your computer cache & push downloads over USB.
+### 2. Does Host-Assisted USB Bootstrap (`install-windows.bat` / `host-usb`) preserve Android data? Do I need a proxy?
+- **Host-Assisted Bootstrap (`install-windows.bat` / `pad_install.py bootstrap`)**: Currently the single supported flashing method. It preserves existing Android data by default via online F2FS shrink (requires Magisk / KernelSU / APatch root in booted Android) and lets your computer cache & push downloads over USB; if you prefer a fresh layout without keeping Android data, pass `-EraseAndroidData` (`--erase-userdata`).
 - **Proxy**: Not required in general. Direct download from Apple's official CDN works out of the box; only set a proxy if your network has trouble reaching GitHub Releases (~140 MiB board archive).
 
 ### 3. Will a power loss or USB disconnect mid-flash brick the tablet?
-- The installer uses a transactional state machine, dual GPT backups, and pre-commit verification. If interrupted mid-transaction, rebooting into `installer.img` detects the pending state and offers safe recovery rather than blindly overwriting partitions.
+- The installer uses a transactional state machine, dual GPT backups, and pre-commit verification. If interrupted mid-transaction, reconnecting via the host installer or running `recover-gpt` detects the pending state and guides safe recovery rather than blindly overwriting partitions.
 - Holding **Volume Down** during power-on triggers `Stage 0` direct passthrough to stock Android, and UEFI includes an `EFI/PREV/` automatic rollback slot.
 
 ---
@@ -101,11 +100,11 @@ Click the tablet icon in the top-right menu bar:
 3. **Hardware keys on boot**: Hold **Volume Down** to boot stock Android directly via `Stage 0`; hold **Volume Up** to enter the 3K bilingual UEFI boot menu.
 
 ### 2. Do upgrades erase my macOS or Android data? Are pure-macOS or macOS-only reinstall options supported?
-- **No**. Upgrading via the touch wizard's **Upgrade** option or `scripts/pad_install.py bootstrap --action upgrade` (`scripts\win_install.ps1 -Action upgrade`) updates only the bootloader, kernel, drivers, and companion services while preserving both macOS and Android user data.
+- **No**. Upgrading via `PadCompanion`'s in-macOS live updater or `scripts/pad_install.py bootstrap --action upgrade` (`scripts\win_install.ps1 -Action upgrade`) updates only the bootloader, kernel, drivers, and companion services while preserving both macOS and Android user data.
 - The installer also supports a **pure-macOS single-OS maximized layout** for fresh installs and a **clean macOS reinstall while preserving Android data** maintenance option on existing dual-boot devices.
 
 ### 3. How do I completely restore stock Android?
-Run the one-click restore flow (preview first) or select **Restore Stock** in the touch wizard:
+Run the one-click restore flow (preview first):
 ```sh
 python3 scripts/pad_install.py bootstrap --action restore --dry-run
 python3 scripts/pad_install.py bootstrap --action restore

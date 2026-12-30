@@ -35,8 +35,7 @@
 2. **平板型号与配置**：国行一加平板 Pro（`OPD2404`）或海外版 OnePlus Pad 2（`OPD2403`），内存与闪存容量（如 16 GB + 512 GB）。
 3. **当前 Android 系统与解锁状态**：是否已解锁 Bootloader；当前为 ColorOS 15 / 16 还是第三方 ROM；是否已开启 USB 调试及是否有 Root（Magisk / KernelSU / APatch）。
 4. **联网与代理方式**：
-   - 推荐 **电脑端 `host-usb` 模式**：由电脑复用系统代理或指定代理缓存镜像，经 USB 推送给平板组装；
-   - 或 **平板独立 `Wi-Fi` 模式**：平板进入内存安装器后自行连接 Wi-Fi（可选局域网代理）拉取组装。
+   - 当前统一采用 **电脑端 `host-usb` 线刷模式**：由电脑直连（或按需复用系统代理 / `-Proxy` 指定代理）缓存镜像，经 USB 推送给平板组装。
 5. **空间与数据备份确认**：确认用户已对平板内重要照片、聊天记录与文档做好外部备份；涉及清空数据时必须获得明确书面同意。
 
 ---
@@ -80,17 +79,7 @@ python3 scripts/pad_install.py baseline-check --ota <payload.bin-or-img-dir>
 
 > **网络说明**：Apple 官方服务器国内直连即可满速，安装器默认全程直连，**不强制要求配置代理**；仅当用户网络直连 GitHub Releases 超时受阻且本机备有代理时，才按需附加 `-Proxy` / `--proxy`。
 
-### 方式 A：纯 `fastboot` 启动平板 3K 触控安装界面（仅限用户明确同意清空平板数据或执行平板端升级/恢复）
-
-从本仓库对应版本的 GitHub Release 下载 `installer.img` 并校验 `PREBUILT-SHA256SUMS`，将平板切入原生 Bootloader Fastboot（`is-userspace: no`）后执行（此命令仅在内存中运行安装环境，不写盘）：
-
-```sh
-fastboot -s <DEVICE_SERIAL> boot installer.img
-```
-
-引导后请用户在平板 3K 触控屏幕上核对容量分配、管理员账户与 Wi-Fi 连接并亲自确认开始。
-
-### 方式 B：Windows 主机一键引导（支持保留原有 Android 数据在线无损缩容 & 电脑网络 USB 推送）
+### 方式 A：Windows 主机一键引导（支持保留原有 Android 数据在线无损缩容 & 电脑网络 USB 推送）
 
 ```powershell
 # 1. 只读预览（默认直连或自动读取系统代理，host-usb 模式）
@@ -98,12 +87,9 @@ powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install
 
 # 2. 向用户展示预览要点并获得同意后，去掉 -DryRun 执行
 powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install
-
-# 若用户选择由电脑完成预检/在线预缩容后交由平板 Wi-Fi 独立拉取：
-powershell -ExecutionPolicy Bypass -File scripts\win_install.ps1 -Action install -TabletWifi -DryRun
 ```
 
-### 方式 C：跨平台统一命令行（Linux / macOS / Windows）
+### 方式 B：跨平台统一命令行（Linux / macOS / Windows）
 
 ```sh
 # 安装预览与执行
@@ -123,7 +109,7 @@ python3 scripts/pad_install.py bootstrap --action restore
 
 ## 五、第 3 步：异常中断与收尾核对
 
-- **安装中途断线或断电**：切勿手动格式化或清空分区。重新引导进内存安装器后，系统会自动识别上次中断的事务状态并提示安全核对或恢复步骤。
+- **安装中途断线或断电**：切勿手动格式化或清空分区。请保持设备当前状态，参照 [INSTALL.md](INSTALL.md) 中的 `recover-gpt` 或 `export-undo` 流程进行只读核对与安全恢复。
 - **无法进入 macOS 时快速回到 Android**：开机长按 **音量下键** 可通过 `Stage 0` 直接跳过 UEFI 启动原厂 Android。
 - **首次进入 macOS 后的基础核对**：
   1. 无外接键盘时确认屏幕软键盘（`pad-osk`）在登录框正常弹出；

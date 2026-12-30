@@ -13,7 +13,7 @@ Choose the path that matches your goal so you do not have to read low-level buil
 
 | Audience | Recommended Sections | Goal |
 | --- | --- | --- |
-| **Regular Users (Simple Guided Flashing)** | [1. Device & Host Requirements](#1-device--host-requirements) → [2. Unlock & Baseline Checks](#2-stock-baseline-unlocking--safe-downgrade) → [3. One-Click Install, Upgrade & Restore](#3-one-click-install-upgrade--restore) → [5. Dual-Boot Switching](#5-dual-boot-switching--uefi-boot-menu) → [7. Brick Protection & Stock Restore](#7-three-layer-brick-protection--restore-to-stock) | Flash with `fastboot boot installer.img` (touch wizard) or `install-windows.bat` / `pad_install.py bootstrap`, switch between macOS & Android, and upgrade or restore safely |
+| **Regular Users (Simple Guided Flashing)** | [1. Device & Host Requirements](#1-device--host-requirements) → [2. Unlock & Baseline Checks](#2-stock-baseline-unlocking--safe-downgrade) → [3. One-Click Install, Upgrade & Restore](#3-one-click-install-upgrade--restore) → [5. Dual-Boot Switching](#5-dual-boot-switching--uefi-boot-menu) → [7. Brick Protection & Stock Restore](#7-three-layer-brick-protection--restore-to-stock) | Flash over USB with `install-windows.bat` / `pad_install.py bootstrap`, update in-place from macOS, switch between macOS & Android, or restore safely |
 | **Developers & Maintainers (Manual / Source Build)** | [4. Advanced Manual Recovery Transaction Mode](#4-advanced-manual-installation-local-images--recovery-mode) → [6. Manual Data-Preserving Update](#6-manual-data-preserving-update) → [8. Maintainer Packaging & Source Builds](#8-maintainer-prebuilt-packaging--installerimg-builds) | Cross-compile the native 16 KiB kernel on Linux, run manual GPT/Recovery transactions, audit zero-Apple compliance, and build `installer.img` |
 
 ---
@@ -36,8 +36,7 @@ The reference unit verified end-to-end by maintainers is `OPD2404` 16 GB + 512 G
 
 ### Host Computer Requirements
 
-- **Path A — Standalone On-Device Touch Wizard (`fastboot` only, erases Android userdata)**: Any Windows, macOS, or Linux machine with Google Platform-Tools (`fastboot`). **No repository clone and no Python installation required.** The tablet connects to Wi-Fi and downloads/assembles everything itself.
-- **Path B — Host-Assisted Bootstrap (recommended to preserve Android data via lossless F2FS shrink, or to cache & push over USB)**: Windows 10/11 (or macOS/Linux) + Python 3.11+ (`python -m pip install cryptography zstandard`; on Python 3.14+ or with system `zstd`, only `cryptography` is required) + Google Platform-Tools (`adb`, `fastboot`). Windows 10/11 uses its built-in `usbser.sys` driver natively — no Linux, WSL2, or third-party serial drivers required.
+- **Host-Assisted USB Bootstrap (currently supported flashing method)**: Windows 10/11 (or macOS/Linux) + Python 3.11+ (`python -m pip install cryptography zstandard`; on Python 3.14+ or with system `zstd`, only `cryptography` is required) + Google Platform-Tools (`adb`, `fastboot`). Windows 10/11 uses its built-in `usbser.sys` driver natively — no Linux, WSL2, or third-party serial drivers required.
 - Use a reliable USB-C cable plugged directly into a native host USB port (avoid unpowered hubs).
 
 ---
@@ -87,46 +86,46 @@ Disable automatic OTA download and overnight installation in Android Settings so
 
 1. **No Apple Files Distributed**: This repository and its GitHub Releases contain only open-source bootloaders, unlinked native 16 KiB kernel components, and board drivers (enforced by [scripts/pad_prebuilt.py](../scripts/pad_prebuilt.py)).
 2. **Direct Apple CDN Fetch**: The installer fetches only the required members from Apple's official `UniversalMac_27.3_26C62_Restore.ipsw` via HTTP Range requests with per-file `SHA-256` verification (or accepts a local `-Ipsw` file in host mode).
-3. **On-Device RAM Assembly**: `fastboot boot installer.img` boots a minimal ARM64 Linux installer purely in RAM (disk remains read-only until you confirm). Kernel prelinking, per-device serial/MAC derivation, read-only stock firmware extraction, and APFS initialization happen locally on the tablet.
+3. **On-Device RAM Assembly**: The host bootstrap script automatically invokes `fastboot boot installer.img` to launch a minimal ARM64 Linux installer purely in RAM and pushes required files over USB (disk remains read-only until confirmed). Kernel prelinking, per-device serial/MAC derivation, read-only stock firmware extraction, and APFS initialization happen locally on the tablet.
 
-### 2. Choosing Between Path A and Path B
+### 2. Host-Assisted USB Flashing (Install, Upgrade & Restore)
 
-- **Path A — Standalone Touch Wizard (`fastboot boot installer.img`, erases Android userdata)**:
-  ```sh
-  fastboot -s <DEVICE_SERIAL> boot installer.img
-  ```
-  Because offline Fastboot cannot decrypt Android 15/16 file-based encrypted `userdata`, choose **Erase & Repartition** on the 3K touch screen, connect to Wi-Fi (optional LAN HTTP proxy supported), and let the tablet download and install independently. This same `installer.img` also supports **data-preserving upgrades** and **stock Android restore** directly on screen.
-- **Path B — Host-Assisted Bootstrap (preserves Android data via online F2FS shrink + USB push)**:
-  Keep the tablet booted in **Android (unlocked screen, USB debugging on, Magisk / KernelSU / APatch root for online shrink)**:
-  ```powershell
-  # Windows interactive launcher
-  .\install-windows.bat
+Keep the tablet booted in **Android (unlocked screen, USB debugging on; Magisk / KernelSU / APatch root is required to preserve encrypted Android data via online F2FS shrink)**:
 
-  # Windows CLI dry-run, then execute
-  pwsh -File scripts\win_install.ps1 -Action install -DryRun
-  pwsh -File scripts\win_install.ps1 -Action install
+```powershell
+# Windows interactive launcher
+.\install-windows.bat
 
-  # Data-preserving upgrade or stock Android restore
-  pwsh -File scripts\win_install.ps1 -Action upgrade
-  pwsh -File scripts\win_install.ps1 -Action restore
-  ```
-  ```sh
-  # macOS / Linux unified CLI
-  python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
-  python3 scripts/pad_install.py bootstrap --action install --mode host-usb
-  python3 scripts/pad_install.py bootstrap --action upgrade
-  python3 scripts/pad_install.py bootstrap --action restore
-  ```
+# Windows CLI dry-run, then execute
+pwsh -File scripts\win_install.ps1 -Action install -DryRun
+pwsh -File scripts\win_install.ps1 -Action install
+
+# Erase Android userdata and repartition explicitly (when not keeping Android data)
+pwsh -File scripts\win_install.ps1 -Action install -EraseAndroidData -AndroidGib 128
+
+# Data-preserving upgrade or stock Android restore
+pwsh -File scripts\win_install.ps1 -Action upgrade
+pwsh -File scripts\win_install.ps1 -Action restore
+```
+```sh
+# macOS / Linux unified CLI
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb
+python3 scripts/pad_install.py bootstrap --action upgrade
+python3 scripts/pad_install.py bootstrap --action restore
+```
+
+> After installation, routine kernel/driver/userspace updates can be checked and applied directly in-place from **PadCompanion** in the macOS menu bar without switching back to Android.
 
 ### 3. First Boot & Default Account
 
-The confirmation screen lets you customize the initial macOS admin account (default username `pad`, password `oneplus`, auto-login enabled). Bare tablets without a physical keyboard automatically launch the native on-screen keyboard (`pad-osk`) across LoginWindow, Lock Screen, and Aqua desktop.
+The initial macOS admin account defaults to username `pad` and password `oneplus` with auto-login enabled (customizable via installer CLI flags). Bare tablets without a physical keyboard automatically launch the native on-screen keyboard (`pad-osk`) across LoginWindow, Lock Screen, and Aqua desktop.
 
 ---
 
 ## 4. Advanced Manual Installation (Local Images / Recovery Mode)
 
-> **Developer / Advanced Path**: Skip this section if you use Path A or Path B above.
+> **Developer / Advanced Path**: Skip this section if you use the host-assisted USB installer above.
 
 All manual commands in [scripts/pad_install.py](../scripts/pad_install.py) default to **read-only preview**; append `--execute` only after verifying partition ranges.
 
@@ -170,7 +169,7 @@ python3 scripts/pad_install.py export-undo --serial <DEVICE_SERIAL> out/upgrade-
 
 ## 5. Dual-Boot Switching & UEFI Boot Menu
 
-Daily OS switching uses PMK8550 PMIC SDAM2 one-shot flags without rewriting `boot_a`/`boot_b` (zero flash wear). The 3K bilingual UEFI menu is navigated with **Volume keys / Power button or an attached keyboard** (the `NT36532` touch IC has no onboard flash and requires firmware upload after OS boot, so full multitouch activates in the Linux installer and macOS).
+Daily OS switching uses PMK8550 PMIC SDAM2 one-shot flags without rewriting `boot_a`/`boot_b` (zero flash wear). The 3K bilingual UEFI menu is navigated with **Volume keys / Power button or an attached keyboard** (the `NT36532` touch IC has no onboard flash and requires firmware upload after OS boot, so full multitouch activates once booted into macOS).
 
 | Hardware Key Combo | Behavior |
 | --- | --- |
@@ -186,7 +185,7 @@ Daily OS switching uses PMK8550 PMIC SDAM2 one-shot flags without rewriting `boo
 
 ## 6. Manual Data-Preserving Update
 
-> **Developer / Advanced Path**: Regular users can simply select **Upgrade** in the touch wizard or run `-Action upgrade`.
+> **Developer / Advanced Path**: Regular users can simply update in-place from `PadCompanion` in macOS or run `-Action upgrade`.
 
 ```sh
 python3 scripts/pad_install.py update \
@@ -212,7 +211,7 @@ python3 scripts/pad_maint_prepare.py --arm-handoff <EFI/MAINT-dir> --action upgr
 - **Automatic Rollback Guard**: After **2 consecutive failed boots** to the macOS desktop, UEFI automatically falls back to `EFI/PREV/`. After 2 more failures, UEFI pauses on the bilingual menu instead of boot-looping.
 - **Instant Android Escape Hatch**: Hold **Volume Down** during power-on to bypass UEFI straight into stock Android.
 - **Qualcomm `900E` Soft Reset**: If a kernel panic drops to `900E` with no ADB/Fastboot, connect USB and run `python3 scripts/pad_sahara_recover.py`.
-- **Full Stock Android Restore**: Use the touch wizard's **Restore Stock** option, `pwsh -File scripts\win_install.ps1 -Action restore`, or manual Recovery mode:
+- **Full Stock Android Restore**: Use `pwsh -File scripts\win_install.ps1 -Action restore` (or `python3 scripts/pad_install.py bootstrap --action restore`), or manual Recovery mode:
   ```sh
   python3 scripts/pad_install.py restore-android \
     --work out/restore-run \

@@ -13,7 +13,7 @@
 
 | 读者角色 | 推荐阅读章节 | 目标与典型操作 |
 | --- | --- | --- |
-| **普通玩家（极简刷机 / 日常使用）** | [一、设备与环境要求](#一设备与环境要求) → [二、基线解锁与降级](#二原厂系统基线解锁与安全降级路线) → [三、一键安装、升级与恢复](#三一键安装升级与恢复平板触控直刷--电脑端引导) → [五、多系统切换](#五多系统切换与-uefi-双语大卡片启动菜单) → [七、防变砖与一键恢复](#七三层防变砖机制与一键恢复原厂-android) | 直接下载 Release 中的 `installer.img` 跑 `fastboot boot installer.img` 平板触控刷机，或用 `install-windows.bat` 保留数据安装/无损升级/恢复原厂，日常通过状态栏 `PadCompanion` 切系统 |
+| **普通玩家（极简刷机 / 日常使用）** | [一、设备与环境要求](#一设备与环境要求) → [二、基线解锁与降级](#二原厂系统基线解锁与安全降级路线) → [三、电脑端一键引导安装、升级与恢复](#三电脑端一键引导安装升级与恢复) → [五、多系统切换](#五多系统切换与-uefi-双语大卡片启动菜单) → [七、防变砖与一键恢复](#七三层防变砖机制与一键恢复原厂-android) | 使用 `install-windows.bat` 或 `pad_install.py bootstrap` 完成电脑端线刷安装（支持保留原厂 Android 数据）、无损升级与恢复原厂，安装完成后支持在 macOS 内直接在线更新，日常通过状态栏 `PadCompanion` 切系统 |
 | **开发者 / 维护者（底层编译与手动事务）** | [四、高级手动安装](#四高级手动安装本地镜像--recovery-事务模式) → [六、手动无损升级](#六保留数据无损升级) → [八、预编译包与 `installer.img` 构建](#八维护者预编译包与-installerimg-自动化构建) | 在 Linux 主机交叉编译原生 16 KiB 内核、执行本地 Recovery 事务命令、导出中断应急包（`export-undo`）及零 Apple 合规打包 |
 
 ---
@@ -36,8 +36,7 @@
 
 ### 主机条件
 
-- **仅用 `fastboot` 平板触控直刷（最简，清空平板数据安装）**：任意 Windows / macOS / Linux 电脑安装 Google Platform-Tools（`fastboot`）即可，**无需克隆本仓库，也无需安装 Python**；平板连 Wi-Fi 自行从 Apple 官方服务器与本仓库 Release 下载组装。
-- **电脑端一键引导（推荐用于保留原有 Android 数据无损缩容，或借用电脑网络 USB 推送）**：Windows 10 / 11（或 macOS / Linux）+ Python 3.11+（执行 `python -m pip install cryptography zstandard`；Python 3.14+ 或系统已装 `zstd` 时仅需 `cryptography`）+ Google Platform-Tools（`adb`、`fastboot`，可加入系统 `PATH` 或直接解压到仓库 `.cache\platform-tools\`）。Windows 10 / 11 内置 `usbser.sys` 原生识别平板内存安装器 USB 串口，无需安装 Linux、WSL2 或第三方串口驱动。
+- **电脑端一键引导（当前支持的线刷方式）**：Windows 10 / 11（或 macOS / Linux）+ Python 3.11+（执行 `python -m pip install cryptography zstandard`；Python 3.14+ 或系统已装 `zstd` 时仅需 `cryptography`）+ Google Platform-Tools（`adb`、`fastboot`，可加入系统 `PATH` 或直接解压到仓库 `.cache\platform-tools\`）。Windows 10 / 11 内置 `usbser.sys` 原生识别平板内存安装环境 USB 串口，无需安装 Linux、WSL2 或第三方串口驱动。
 - 一根稳定的 USB-C 数据线，直接连接主机原生 USB 口，避免经由供电不稳的扩展坞刷写。
 
 ---
@@ -89,41 +88,28 @@ python3 scripts/pad_install.py inspect
 
 ---
 
-## 三、一键安装、升级与恢复（平板触控直刷 & 电脑端引导）
+## 三、电脑端一键引导安装、升级与恢复
 
-无需安装 Linux 主机或第三方 APFS 驱动，本项目同时提供 **纯 `fastboot` 平板触控直刷** 以及通过 [install-windows.bat](../install-windows.bat) / [scripts/win_install.ps1](../scripts/win_install.ps1)（跨平台对应 [scripts/pad_install.py](../scripts/pad_install.py)）驱动的 **电脑端一键引导**。
+无需安装 Linux 主机或第三方 APFS 驱动，当前通过 [install-windows.bat](../install-windows.bat) / [scripts/win_install.ps1](../scripts/win_install.ps1)（跨平台对应 [scripts/pad_install.py](../scripts/pad_install.py)）提供的 **电脑端一键引导（线刷）** 完成安装、无损升级与恢复；安装完成后日常升级可直接通过 macOS 状态栏在线无损更新。
 
 ### 1. 工作原理与网络说明
 
 1. **零 Apple 文件分发**：仓库与预编译发布包只包含开源的板级引导、未预链接原生 16 KiB 内核与开源驱动组件，通过 [scripts/pad_prebuilt.py](../scripts/pad_prebuilt.py) 强制拦截任何 Apple 文件、已链接内核集合或单机私有配置。
 2. **按需拉取苹果官方原版系统**：安装器通过 HTTP Range 仅从苹果官方 CDN 拉取 `UniversalMac_27.3_26C62_Restore.ipsw` 中实际需要的成员并逐项校验 `SHA-256`，无需手动下载完整 16 GB 压缩包（电脑端模式也支持通过 `-Ipsw` 指定本地已有 `.ipsw` 文件）。
-3. **关于网络连接与代理**：苹果官方固件服务器在国内拥有 CDN 节点，**家庭宽带直连即可满速下载，不强制要求准备代理**。仅当所处网络直连 GitHub Releases（约 140 MiB 板级驱动归档）超时缓慢时，才需按需开启电脑系统代理或在平板触控向导中选填局域网 HTTP 代理；未配置代理时全程默认直连。
-4. **平板内存环境本机组装**：通过 `fastboot boot installer.img` 将精简 ARM64 Linux 内存安装器纯内存启动到平板（未确认写入前磁盘始终处于硬件只读锁定状态），所有内核预链接、单机序列号/MAC 派生、原厂私有固件只读提取与 APFS 数据卷初始化均在平板端自动完成；大型系统镜像直接流式写入目标分区窗口，避免占用平板内存。
+3. **关于网络连接与代理**：苹果官方固件服务器在国内拥有 CDN 节点，**家庭宽带直连即可满速下载，不强制要求准备代理**。仅当所处网络直连 GitHub Releases（约 140 MiB 板级驱动归档）超时缓慢时，才需按需开启电脑系统代理或通过 `-Proxy` 指定代理；未配置代理时全程默认直连。
+4. **平板内存环境本机组装**：电脑端引导脚本会自动通过 `fastboot boot installer.img` 将精简 ARM64 Linux 内存安装环境纯内存启动到平板并经 USB 推送所需文件（未确认写入前磁盘始终处于硬件只读锁定状态），所有内核预链接、单机序列号/MAC 派生、原厂私有固件只读提取与 APFS 数据卷初始化均在平板端自动完成；大型系统镜像直接流式写入目标分区窗口，避免占用平板内存。
 
-### 2. 两种装机路线选择与数据保留规则
+### 2. 电脑端线刷流程与数据保留规则
 
-请务必确保电脑端脚本、`installer.img` 与云端 Release 发布包版本配套一致：
+请务必确保电脑端脚本与云端 Release 发布包版本配套一致：
 
-- **路线 A：纯 `fastboot` + 平板 3K 触控界面独立安装（最简，清空 Android 数据）**
-  - 无需克隆代码仓库或安装 Python，仅从本仓库最新 Release 下载 `installer.img`，将平板进入原生 Bootloader Fastboot 模式后执行：
-    ```sh
-    fastboot -s <设备序列号> boot installer.img
-    ```
-  - 由于 Android 15 / 16 的 `userdata` 分区默认开启硬件文件级加密，纯离线 Fastboot 启动时无法在未解锁 Android 系统的前提下离线缩小加密卷，因此在触控界面需选择 **“清空重分盘”**（清除平板原有用户数据），连接 Wi-Fi 后由平板独立完成全部下载、组装与刷写。
-  - 适合后续做**平板端无损升级**（用新版 `installer.img` 引导后在触控界面直接点“无损升级”，保留全部 macOS 与 Android 文件）或**一键恢复原厂 Android**。
-- **路线 B：电脑端一键引导（默认保留原有 Android 数据在线无损缩容 + USB 缓存推送）**
-  - 当你希望**保留平板上原有的 Android 数据不清空**时，保持平板处于 **Android 开机解锁且已获 Root（Magisk / KernelSU / APatch）** 状态连接电脑运行引导脚本。脚本会在改盘前先校验电量、活动槽、OTA 快照状态、设备树与必需固件，将原厂分区表与引导三件套备份至电脑，再在 Android 系统内安全执行 F2FS 在线无损缩容并生成校验凭证，随后自动重启进入安装环境。
-  - 默认采用 **电脑端缓存 + USB 推送（`host-usb`）**：电脑完成预编译包和苹果镜像成员的断点续传缓存与公钥签名核验后，经 USB 高速流式推送至平板组装；也可加 `-LaunchWizard` 在完成在线预缩容后交由平板 3K 触控屏幕继续操作。
-  - 无论选择保留还是清空数据，调整分区表均存在断电或意外中断风险，**动手前请务必将重要个人文件备份至电脑或云端**。
+- **保留原有 Android 数据（默认）**：保持平板处于 **Android 开机解锁且已获 Root（Magisk / KernelSU / APatch）** 状态连接电脑运行引导脚本。脚本会先校验电量、活动槽、OTA 快照状态、设备树与必需固件，将原厂分区表与引导三件套备份至电脑，再在 Android 内安全执行 F2FS 在线无损缩容并经 **电脑端缓存 + USB 推送（`host-usb`）** 推送至平板完成组装。
+- **清空 Android 数据重分盘**：若不需保留原有 Android 数据或未获取 Root，可在命令行附加 `-EraseAndroidData`（跨平台脚本为 `--erase-userdata`）重新分配分区容量。
+- 无论选择保留还是清空数据，调整分区表均存在断电或意外中断风险，**动手前请务必将重要个人文件备份至电脑或云端**。
 
-### 3. 平板端 3K 触控向导与电脑端常用命令
+### 3. 电脑端常用命令与首次启动默认配置
 
-平板启动 `installer.img` 后，会在 3K 屏幕上直接呈现深色中英双语触控安装向导（支持手指直接触控，同时兼容音量键/电源键）：
-
-- **欢迎与设备概览**：自动展示机型、内存/闪存、当前 A/B 活动槽、电量与分区状态，一键选择安装、无损升级、恢复原厂或重启；
-- **存储与数据策略**：支持切换“保留原有 Android 数据（需已完成在线预缩容）”或“清空重分盘”，并直观调节 Android 与 macOS 各自容量；
-- **网络与内置触控虚拟键盘**：支持扫描周边 Wi-Fi 列表（自动识别开放网络、WPA2 与 WPA3-SAE；暂不支持企业级 802.1X 与 OWE 网络）、通过内置全字符与符号软键盘输入密码及可选局域网 HTTP 代理，或一键切至“等待电脑 USB 推送”。首次装机填写的个人 Wi-Fi 凭据会在首次进入 macOS 桌面（10 分钟窗口内且未手动改网前）一次性导入系统钥匙串并立即擦除明文（可在终端通过 `sudo /private/var/ngpu/bin/pad-wifi-service status` 查看只读迁移状态）；
-- **无实体键盘裸机首启与初始账户配置**：确认页内置初始 macOS 管理员账户设置卡片（默认用户名 `pad`、密码 `oneplus`、默认开启自动登录），可直接用触控软键盘修改账户名/密码或切换登录方式；安装器自动跳过首次开机设置助理，预置简体中文界面、北京时间与简体中文拼音输入法，并在登录界面与桌面会话默认启用自动屏幕软键盘（`pad-osk`）。
+默认创建 macOS 管理员账户（用户名 `pad`、密码 `oneplus`，支持命令行参数自定义，默认开启自动登录），自动跳过首次开机设置助理、预置简体中文界面、北京时间与简体中文拼音输入法，并在登录界面与桌面会话默认启用自动屏幕软键盘（`pad-osk`）。
 
 电脑端 Windows 引导脚本常用命令示例：
 
@@ -140,17 +126,18 @@ pwsh -File scripts\win_install.ps1 -Action install -AccountUser pad -AccountPass
 
 # 4. 显式清空 Android 数据并指定分配给 Android 的容量（单位 GiB）
 pwsh -File scripts\win_install.ps1 -Action install -EraseAndroidData -AndroidGib 128
+```
 
-# 5. 在 Android 下完成加密分区在线无损预缩容后，直接启动平板 3K 触控向导在屏幕上继续操作
-pwsh -File scripts\win_install.ps1 -LaunchWizard
+macOS / Linux 跨平台引导脚本常用命令示例：
 
-# 6. 由电脑交接 Wi-Fi 配置后让平板独立拉取与修补（可选配局域网代理 -TabletProxy）
-pwsh -File scripts\win_install.ps1 -Action install -TabletWifi -WifiSsid "你的WiFi"
+```sh
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
+python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 ```
 
 ### 4. 无损升级与一键恢复原厂 Android
 
-- **平板触控直接升级 / 恢复**：将新版 `installer.img` 通过 `fastboot -s <设备序列号> boot installer.img` 启动，直接在触控欢迎页选择 **无损升级**（自动将旧版启动槽备份至 `EFI/PREV/`，保留 macOS 与 Android 全部用户文件）或 **恢复原厂**。
+- **macOS 内直接在线更新（免电脑、推荐）**：安装完成后，联网状态下点击右上角状态栏 `PadCompanion` → **“检查 GitHub 更新…”** → **“立即在线升级…”**，自动备份旧版至 `EFI/PREV/` 并保留全部个人数据；也可在 macOS 打开“远程登录”后由电脑执行 `python3 scripts/pad_install.py push-macos --host <平板局域网IP> --reboot` 推送更新。
 - **免电脑维护包预检与单次交接 CLI（[scripts/pad_maint_prepare.py](../scripts/pad_maint_prepare.py)）**：支持对启动分区 `EFI/MAINT` 中的维护镜像与桌面端下载的新版本发布包执行离线完整性及防降级校验，并写入带 CRC32 的单次重启维护交接请求：
   ```sh
   python3 scripts/pad_maint_prepare.py --verify-manifest <EFI/MAINT目录>
@@ -230,7 +217,7 @@ python3 scripts/pad_install.py install \
 - **电脑端自动留存原厂恢复包**：使用电脑在线预缩容或 `host-usb` 模式时，每次写盘前都会在 `.cache/pad-installer/recovery/<事务编号>/` 下独立保存原厂主备 GPT、当前活动槽引导三件套（`boot`、`init_boot`、`vendor_boot`）与 `manifest.json` 校验清单。请妥善保存该本地备份目录（切勿上传至公开仓库）。
 - **主备分区表提交中途断电自愈**：
   - 全新安装与恢复原厂在切换主备 GPT 前，均会先将包含目标摘要与原厂备份的检查点写入启动分区（`EFI/CAIHONG/backup/`）并完成回读校验；
-  - 若恰好在备表已更新、主表尚未提交的极短窗口内遭遇断电，重新通过 `fastboot boot installer.img` 进入同版本内存安装器，触控向导会自动识别待收尾检查点并提供 **“恢复分区表”** 选项（或在同槽位 Root Recovery 下先只读预览 `python scripts/pad_install.py recover-gpt --serial <设备序列号> --backup <本次USB备份目录>`，核对全部摘要吻合后再附加 `--execute` 补齐提交）。
+  - 若恰好在备表已更新、主表尚未提交的极短窗口内遭遇断电，请在同槽位 Root Recovery 下先只读预览 `python scripts/pad_install.py recover-gpt --serial <设备序列号> --backup <本次USB备份目录>`，核对全部摘要吻合后再附加 `--execute` 补齐提交。
   - 若出现主备表冲突、未知 OTA 快照或锁盘异常，安装器会主动阻断写入以防扩大损坏，此时切勿强行执行切槽命令。
 - **无损升级中断后的内存备份应急导出（`export-undo`）**：
   - 升级改写引导与启动槽位前，内存安装器会先校验既有 17 GiB 系统根卷完整性，并在内存中完整暂存旧版 ESP、启动计数区与原活动槽 `boot` 镜像；普通写入错误会自动逆序回滚并回读确认。
@@ -248,7 +235,7 @@ python3 scripts/pad_install.py install \
 
 UEFI 启动菜单已集成 3K 高分屏暗色极简双语大卡片图形界面（支持 `macOS` 含回退槽提示、`Android`、`进入 Fastboot`、`关机` 与中英文实时切换），日常可通过**平板音量键切换、电源键确认，或直接用磁吸/USB 键盘操作**。
 
-> **关于 UEFI 阶段触控的硬件说明**：一加平板 Pro 采用的联咏 `NT36532` 触控芯片属于无内置闪存架构，上电在 UEFI 引导阶段芯片内部不含固件，必须由系统经高通 SPI 总线灌入约 200 KB 触控固件后才能上报坐标；因此 UEFI 短暂选单阶段采用实体按键/键盘操作（已预留标准 EFI 触控接口），进入 Linux 平板内存安装向导及 macOS 桌面后则完整支持全屏多点触控。
+> **关于 UEFI 阶段触控的硬件说明**：一加平板 Pro 采用的联咏 `NT36532` 触控芯片属于无内置闪存架构，上电在 UEFI 引导阶段芯片内部不含固件，必须由系统经高通 SPI 总线灌入约 200 KB 触控固件后才能上报坐标；因此 UEFI 短暂选单阶段采用实体按键/键盘操作（已预留标准 EFI 触控接口），进入 macOS 桌面后则完整支持全屏多点触控。
 
 ### 1. 开机物理按键直选
 

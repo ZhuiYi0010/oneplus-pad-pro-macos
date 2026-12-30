@@ -45,7 +45,7 @@ The hardware variant fully verified end-to-end on real silicon is the **OnePlus 
 | ✅ | Storage | Direct UFS 4.0 (MCQ multi-queue + ICE inline crypto); APFS data persists across reboots |
 | ✅ | Apple Account & Services | Full software keybag support: Apple Account login, App Store, basic iCloud sync, push notifications, and Apple Music (including DRM streaming); Advanced Data Protection (requires Apple Secure Enclave) is not supported |
 | ✅ | Dual-Boot & Brick Protection | Coexists with stock Android; includes `Stage 0` Volume-Down passthrough to Android, 3K bilingual UEFI boot menu (Volume/Power/external keyboard navigation), `EFI/PREV/` automatic rollback guard, active-slot boot-success persistence, and one-click switching from the macOS menu bar (`PadCompanion`) |
-| ✅ | Install, Upgrade & Restore | Supports standalone on-device 3K touch wizard via `fastboot boot installer.img` over Wi-Fi (including dual-boot, pure-macOS single-OS maximized layout, and clean macOS reinstall while preserving Android data), plus host-assisted bootstrap (Windows/macOS/Linux without requiring a Linux host) with lossless online F2FS shrinking, USB cache push, automatic A/B slot tracking, unmerged OTA snapshot safety blocking, data-preserving upgrades, and one-click stock Android restore |
+| ✅ | Install, Upgrade & Restore | Host-assisted USB bootstrap (Windows/macOS/Linux without requiring a Linux host) supporting dual-boot and pure-macOS single-OS maximized layouts, lossless online F2FS shrinking to preserve stock Android data, USB cache push, and clean macOS reinstall while preserving Android data; after installation, supports direct in-macOS live lossless updates (no reboot to Android required, automatic backup to `EFI/PREV/`), automatic A/B slot tracking, unmerged OTA snapshot safety blocking, and one-click stock Android restore |
 | ❌ | macOS OTA, FileVault, x86 Apps | Apple online system updates (invalid update badge suppressed by default), FileVault full-disk encryption, and Rosetta x86 translation are not supported |
 
 ### Display & Input
@@ -109,27 +109,11 @@ Please read https://raw.githubusercontent.com/xin1104/oneplus-pad-pro-macos/main
 ### Prerequisites
 
 - **OnePlus Pad Pro (`OPD2404`)** 128 GB / 256 GB / 512 GB (or third-party 1 TB upgraded, minimum 100 GiB usable storage; **8 GB / 12 GB / 16 GB** or **24 GB** upgraded RAM) with an unlocked bootloader; global **OnePlus Pad 2 (`OPD2403`)** has experimental recognition with automatic model and project-ID verification in the installer
-- A host computer (Windows, macOS, or Linux — no Linux host required) with Google Platform-Tools (`fastboot` / `adb`) and a reliable USB-C cable
-- Internet-connected Wi-Fi: the tablet downloads ~13 GiB of macOS system files directly from Apple's official servers plus ~140 MiB of board drivers from this repository's GitHub Releases
+- A host computer (Windows, macOS, or Linux — no Linux host required) with Google Platform-Tools (`fastboot` / `adb`), **Python 3.11+**, and a reliable USB-C cable
+- Internet access: the bootstrap script downloads ~13 GiB of official macOS system files on demand from Apple's servers plus ~140 MiB of board drivers from this repository's latest GitHub Release, and installed macOS systems support direct in-place online updates
 - Charger: flashing is blocked below **30%** battery when unplugged (or below **15%** when plugged in); see [docs/INSTALL.en.md](docs/INSTALL.en.md) for full details
-- `installer.img` from this repository's [**Releases**](https://github.com/xin1104/oneplus-pad-pro-macos/releases)
 
-> **Choosing an Installation Method**:
-> - **Method 1 (On-Device Touch Wizard)** requires neither cloning this repo nor installing Python, but because offline recovery cannot decrypt Android 15/16 hardware-encrypted userdata, **a fresh install erases existing Android user data** — back up first. Choosing "Upgrade (Preserve Data)" in the touch wizard preserves both macOS and Android data.
-> - To **keep your existing Android data on a first-time install (online lossless F2FS shrink)**, or if your tablet's Wi-Fi cannot reliably reach GitHub and you want to cache/push over USB from a computer, use **Method 2 (Host-Assisted Bootstrap)**.
-
-### Method 1: Standalone On-Device Touch Wizard via `fastboot` (Simplest)
-
-Boot the tablet into stock Bootloader `fastboot` mode and connect it via USB (`DEVICE_SERIAL` from `fastboot devices`):
-
-1. **Boot the in-memory installer**: runs purely in RAM without writing to flash.
-   ```sh
-   fastboot -s DEVICE_SERIAL boot installer.img
-   ```
-2. **Complete setup on the tablet screen**: use the 3K touch UI to configure partition sizes, initial macOS admin account, language/timezone, and Wi-Fi (optional LAN proxy supported). Review the summary and confirm. Before modifying partitions, the installer backs up the stock GPT and active-slot boot image to the boot partition.
-3. **First boot & OS switching**: by default the tablet shows the 3K bilingual boot menu and boots into macOS (default account `pad`, password `oneplus`, auto-login enabled; on-screen keyboard appears automatically when no physical keyboard is attached). Use the menu bar icon (`PadCompanion`) to reboot into Android, or hold **Volume Down** during power-on to boot directly into stock Android.
-
-### Method 2: Host-Assisted Bootstrap (Lossless Android F2FS Shrink / USB Push)
+### Installation Steps: Host-Assisted USB Bootstrap (Lossless Android F2FS Shrink / USB Push)
 
 Keep the tablet booted into **Android (unlocked screen)** with USB debugging enabled (preserving encrypted Android data via online shrink requires Magisk / KernelSU / APatch root):
 
@@ -146,6 +130,8 @@ pwsh -File scripts\win_install.ps1 -Action install -DryRun
 python3 scripts/pad_install.py bootstrap --action install --mode host-usb --dry-run
 python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 ```
+
+> After installation, future kernel, driver, and userspace updates **do not require re-running the installer or rebooting back to Android** — check and apply live lossless updates directly from the `PadCompanion` menu bar app in macOS.
 
 ### First Boot in macOS: Default Account, Switching Back to Android & Live Updates
 
@@ -166,13 +152,12 @@ python3 scripts/pad_install.py bootstrap --action install --mode host-usb
 
 Updating the kernel, drivers, and userspace components **does not require booting back into Android**; every upgrade automatically backs up the previous working boot slot to `EFI/PREV/` and preserves all macOS and Android user data:
 
-- **One-click in-macOS live upgrade (no computer needed)**: While online, click `PadCompanion` in the menu bar → **Check GitHub Updates…** → **Upgrade Now…** when a new stable release is available; it automatically bootstraps the signed Python runtime on demand, prelinks locally, backs up `EFI/PREV/`, and takes effect after restart.
+- **One-click in-macOS live upgrade (no computer needed, recommended)**: While online, click `PadCompanion` in the menu bar → **Check GitHub Updates…** → **Upgrade Now…** when a new release is available (supports both stable and preview channels); it automatically bootstraps the signed Python runtime on demand, prelinks locally, backs up `EFI/PREV/`, preserves all personal data, and takes effect after restart.
 - **Direct push from a computer to running macOS**: Enable **Remote Login** in macOS (**System Settings → General → Sharing**), then run on your computer:
   ```sh
   # macOS / Linux (on Windows: pwsh -File scripts\win_install.ps1 -Action upgrade -MacosHost <TABLET_IP>)
   python3 scripts/pad_install.py push-macos --host <TABLET_LAN_IP> --reboot
   ```
-- **Fastboot touch wizard upgrade**: Reboot into `bootloader fastboot`, run `fastboot boot installer.img`, and tap **Upgrade (Preserve Data)** on the tablet.
 
 ### Further Documentation & Building from Source
 
