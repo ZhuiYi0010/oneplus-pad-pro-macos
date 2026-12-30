@@ -295,8 +295,10 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     _cells = LayoutBuilder::layoutKeyCells(rows, keyplaneRect, isFloating);
 
     _keyplaneContainer.frame = self.bounds;
-    [self renderStaticAtlasForSize:sz keyplaneRect:keyplaneRect];
-    [self syncKeySliceLayers];
+    // 修复裂段/错位：图集 contentsRect 切片在形态切换后残留旧切片叠加（空格被切段）。
+    // 改为键面直接 drawRect 绘制，彻底不用切片池；高亮层仍走 CALayer。
+    for (CALayer *slice in _keySlicePool) slice.hidden = YES;
+    [self setNeedsDisplay:YES];
     [self renderFloatingFooterIfNeeded];
     [self updateTrackpadVisual:_engine.isCursorTrackpadActive() selection:_engine.isTrackpadSelectionActive()];
 }
@@ -344,6 +346,18 @@ constexpr CFTimeInterval kDismissLongPressSec = 0.42;
     _staticAtlas = img;
     _atlasSize = sz;
     _atlasScale = scale;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    const BOOL isFloating = (_presentationMode == PresentationMode::Floating);
+    const KbdPalette pal = KbdPalette::resolve(_isDarkAppearance, isFloating);
+    const uint8_t effMods = _engine.modifiers.effectiveMask();
+    const BOOL shiftOn = (effMods & HidMod::kShift) != 0;
+    const BOOL cmdOn = (effMods & HidMod::kCmd) != 0;
+    for (const auto &cell : _cells) {
+        [self drawCell:cell palette:pal isFloating:isFloating shiftOn:shiftOn cmdOn:cmdOn];
+    }
 }
 
 - (void)drawCell:(const KeyCell &)cell
