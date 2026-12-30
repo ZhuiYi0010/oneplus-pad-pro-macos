@@ -14,6 +14,7 @@ static thread_t gPadResetThread = nullptr;
 static volatile uint32_t gPadLostMask = 0;   // slots whose command the controller forgot in a reset and whose sender still waits
 static PadUfsReset::Unsaved gPadUnsaved;
 static uint64_t gPadFlushMark[kSlots] = {};
+static volatile uint8_t gSlotFua[kSlots] = {};
 
 extern "C" bool padUfsWriteRefused (uint8_t opcode);   // PadUfsMcq.inc
 extern "C" bool padUfsFlushed (unsigned slot);
@@ -21,10 +22,10 @@ extern "C" bool padUfsIssueWait (unsigned slot);
 extern "C" int padUfsRecover (unsigned slot);   // 0 give up, 1 look again, 2 send again, -1 a command of the reset itself
 
 // MCQ sees this at CQ drain, legacy slots when their owner reads the response.
-static void padUfsObserveResponse (uint8_t opcode, const uint8_t *rsp)
+static void padUfsObserveResponse (uint8_t opcode, const uint8_t *rsp, bool fua = false)
 {
   if (PadUfsRetry::cacheGone (rsp)) gPadUnsaved.lose ();
-  else if (opcode == 0x2aU && rsp[0] == 0x21 && !rsp[6] && !rsp[7]) gPadUnsaved.wrote ();
+  else if (!fua && opcode == 0x2aU && rsp[0] == 0x21 && !rsp[6] && !rsp[7]) gPadUnsaved.wrote ();
 }
 
 static bool padUfsResetOwner (void)

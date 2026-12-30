@@ -348,6 +348,15 @@ int main (int argc, char **argv)
   padUfsRecoverInit ();
   for (unsigned i = 0; i < 1000 && !padUfsRecoverReady (); ++i) IOSleep (1);
   CHECK (padUfsRecoverReady ());
+  {
+    const uint8_t okRsp[64] = { 0x21 };
+    const uint64_t markBefore = gPadUnsaved.mark ();
+    padUfsObserveResponse (0x2aU, okRsp, true);
+    CHECK (gPadUnsaved.mark () == markBefore);
+    padUfsObserveResponse (0x2aU, okRsp, false);
+    CHECK (gPadUnsaved.mark () == markBefore + 1);
+    gPadUnsaved.flushed (gPadUnsaved.mark ());
+  }
   std::vector<std::thread> workers;
   for (unsigned i = 0; i < 10; ++i) workers.emplace_back (worker, i);
   // Somebody who reads the statistics all the time.

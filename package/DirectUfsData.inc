@@ -784,7 +784,7 @@ static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
       status = hostResponseHeader (slot, 0x21, 0, tag);
       if (status == kIOReturnSuccess) {
         const uint8_t *rsp = slot.ucd + kRspOffset;
-        if (!padMcqActive ()) padUfsObserveResponse (gSlotOpcode[slotIdx], rsp);
+        if (!padMcqActive ()) padUfsObserveResponse (gSlotOpcode[slotIdx], rsp, gSlotFua[slotIdx] != 0U);
         scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
         gRootDiagnostic.scsi = scsi;
         gRootDiagnostic.residual = loadBe32 (rsp + 12);
@@ -1433,6 +1433,7 @@ extern "C" int opd2404_nvram_panic_write (const void *page4k)
   return opd2404_nvram_slot_write (3U, page4k, true);
 }
 
+static volatile uint32_t gPadDataTransportReady = 0;
 static void padUfsRecoverInit (void);
 extern "C" bool native_ufs_pad_start_data (IOService *provider)
 {
@@ -1463,6 +1464,7 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
   padUfsAsyncInit ();
   padUfsParkInit ();
   padUfsRecoverInit ();
+  __atomic_store_n (&gPadDataTransportReady, 1U, __ATOMIC_RELEASE);
 
   NativeUfsBlock *disk = OSTypeAlloc (NativeUfsBlock);
   if (!disk) return false;

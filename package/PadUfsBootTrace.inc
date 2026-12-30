@@ -765,7 +765,8 @@ extern "C" void opd2404_nvram_halt_trace(unsigned int type)
 
 static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
 {
-    if (!padNvramLayoutValid() || !gHost.ready || gHostPanic) return;
+    if (!padNvramLayoutValid() || !gHost.ready || gHostPanic ||
+        !__atomic_load_n(&gPadDataTransportReady, __ATOMIC_ACQUIRE)) return;
     opd2404_refresh_desktop_session();
     auto &sample = padLiveSample;
     memset(&sample, 0, sizeof(sample));
@@ -782,7 +783,7 @@ static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
 #endif
     size_t used = static_cast<size_t>(snprintf(sample.text, sizeof(sample.text),
         "OPD2404 LIVE: seq=%u uptime_ms=%llu desktop=%u client_pid=%d frames=%u copies=%llu "
-        "aks=%u/%u gpu_ready=%u gpu_fence=%u:%u wdtd_ext=%u boot_stage=%d\n",
+        "aks=%u/%u gpu_ready=%u gpu_fence=%u:%u wdtd_ext=%u boot_stage=%d ufs_p=%u ufs_l=%u\n",
         sample.sequence, static_cast<unsigned long long>(uptimeMs),
         opd2404_desktop_processes_running() ? 1u : 0u,
         &native_legacy_client_pid ? native_legacy_client_pid : 0,
@@ -797,7 +798,9 @@ static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
 #endif
         gpuSub, gpuDone,
         __atomic_load_n(&opd2404_watchdog_extend_count, __ATOMIC_RELAXED),
-        __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED)));
+        __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED),
+        gHost.poisoned ? 1u : 0u,
+        __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) ? 1u : 0u));
     if (used + 128 < sizeof(sample.text)) {
         used += opd2404_copy_display_wait_samples(sample.text + used, sizeof(sample.text) - used);
     }
@@ -2553,6 +2556,22 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                             }
                         }
                     }
+                }
+            }
+
+            // 6. Early-boot storage health: if UFS is poisoned/not ready or permanently refuses
+            //    writes before desktop processes come up, reset cleanly instead of hanging forever.
+            {
+                static uint32_t padWatchdogUfsDeadTicks = 0;
+                const bool ufsLost = __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) != 0;
+                if (!opd2404_desktop_processes_running() && (gHost.poisoned || !gHost.ready || ufsLost)) {
+                    if (++padWatchdogUfsDeadTicks >= 3u) { // 3 * 4s = 12s dead storage before desktop
+                        padWatchdogDumpAndReset(ufsLost ? "ufs-write-refused-boot" : "ufs-poisoned-boot",
+                                                0, 0, padWatchdogUfsDeadTicks * 4000ULL);
+                        break;
+                    }
+                } else {
+                    padWatchdogUfsDeadTicks = 0;
                 }
             }
 

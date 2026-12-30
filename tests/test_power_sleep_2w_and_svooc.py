@@ -908,6 +908,9 @@ class PowerSleepTest(unittest.TestCase):
                 self.assertRegex(added, r"arm64_platform_sleep_hook\s*!=\s*NULL")
                 self.assertIn("opd2404_sleep_ready", added)
                 self.assertIn("opd2404-no-sleep", added)
+                self.assertRegex(added, r"uint32_t\s+platformSleep\s*=\s*0")
+                self.assertIn("hasPlatformSleep && platformSleep != 0 && noSleep == 0", added)
+                self.assertIn("cpu_reset_handler = (uintptr_t)start_cpu_paddr", added)
                 self.assertRegex(added, r"gSleepDisabledFlag\s*=\s*0")
             else:
                 self.assertIn("opd2404_sleep_can_wait", added)

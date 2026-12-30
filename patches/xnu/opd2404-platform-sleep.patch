@@ -17,18 +17,38 @@ OPD2404 IOPMrootDomain platform sleep hooks (Stage C1):
  boolean_t (*arm64_platform_idle_hook)(int cpu_num, uint64_t delta_ns) = NULL;
  void (*arm64_platform_idle_resume_hook)(int cpu_num, boolean_t from_reset) = NULL;
  boolean_t opd2404_want_specres = FALSE;
-@@ -1170,6 +1171,10 @@
+@@ -1170,6 +1171,30 @@
  #if CONFIG_CPU_COUNTERS
  		mt_sleep();
  #endif /* CONFIG_CPU_COUNTERS */
 +		if (arm64_platform_sleep_hook != NULL) {
++			extern boot_args const_boot_args;
++			extern pmap_paddr_t cpu_ttep;
++			const uintptr_t prev_reset_handler = cpu_data_ptr->cpu_reset_handler;
++#if !CONFIG_SPTM
++			if (start_cpu_paddr != 0) {
++				cpu_data_ptr->cpu_reset_handler = (uintptr_t)start_cpu_paddr;
++			}
++#endif
++			clean_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++			clean_dcache((vm_offset_t)&LowResetVectorBase, 0x10000, FALSE);
++			clean_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
++			clean_dcache((vm_offset_t)&const_boot_args, sizeof(const_boot_args), FALSE);
++			clean_dcache((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries), FALSE);
++			clean_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
++#if HAS_NATIVE_PAC
++			extern uint64_t native_pac_keys[];
++			clean_dcache((vm_offset_t)native_pac_keys, 11 * sizeof(uint64_t), FALSE);
++#endif
++			__asm__ volatile("dsb sy; isb" ::: "memory");
 +			arm64_platform_sleep_hook(TRUE);
++			cpu_data_ptr->cpu_reset_handler = prev_reset_handler;
 +			arm_init_cpu(cpu_data_ptr, 0);
 +		}
  		/* ARM64-specific preparation */
  #if APPLEVIRTUALPLATFORM
  		extern bool test_sleep_in_vm;
-@@ -1212,6 +1217,9 @@
+@@ -1212,6 +1237,9 @@
  			*(volatile uint32_t *)(cpu_data_ptr->coresight_base[CORESIGHT_ED] + ARM_DEBUG_OFFSET_DBGPRCR) = 0;
  		}
  
@@ -83,10 +103,10 @@ OPD2404 IOPMrootDomain platform sleep hooks (Stage C1):
 +	if (arm64_platform_sleep_hook != NULL &&
 +	    __atomic_load_n(&opd2404_sleep_ready, __ATOMIC_ACQUIRE) != 0) {
 +		if (gSleepDisabledFlag) {
-+			uint32_t platformSleep = 1, noSleep = 0;
++			uint32_t platformSleep = 0, noSleep = 0;
 +			PE_parse_boot_argn("opd2404-no-sleep", &noSleep, sizeof(noSleep));
-+			PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep));
-+			if (platformSleep != 0 && noSleep == 0) {
++			const bool hasPlatformSleep = PE_parse_boot_argn("platform-sleep", &platformSleep, sizeof(platformSleep));
++			if (hasPlatformSleep && platformSleep != 0 && noSleep == 0) {
 +				gSleepDisabledFlag = 0;
 +				IOLog("PMRD: sleep enabled by OPD2404 platform-sleep\n");
 +			}
