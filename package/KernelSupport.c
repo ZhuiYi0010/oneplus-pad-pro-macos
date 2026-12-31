@@ -877,6 +877,18 @@ pad_button_inject SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_button_inject, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_button_inject, "I", "OPD2404 volume button HID pulse test (1=VolUp, 2=VolDown, root only)");
 
+extern unsigned opd2404_boot_health_report(char *, size_t) __attribute__((weak_import));
+static int
+pad_boot_health SYSCTL_HANDLER_ARGS
+{
+    char text[192];
+    if (!opd2404_boot_health_report) return ENODEV;
+    if (!opd2404_boot_health_report(text, sizeof(text))) return EIO;
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_boot_health, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_boot_health, "A", "OPD2404 startup display, session and storage evidence");
+
 static int
 pad_watchdog_status SYSCTL_HANDLER_ARGS
 {
@@ -2432,6 +2444,14 @@ static char pad_authd_exit[160];
 static char pad_securityagent_exit[160];
 static char pad_user_account_updater_exit[160];
 static bool pad_desktop_processes_ready;
+static unsigned pad_session_flags;
+
+unsigned opd2404_boot_session_flags(void);
+unsigned
+opd2404_boot_session_flags(void)
+{
+    return __atomic_load_n(&pad_session_flags, __ATOMIC_ACQUIRE);
+}
 
 bool opd2404_desktop_processes_running(void);
 bool
@@ -2446,8 +2466,10 @@ opd2404_note_desktop_exit(const char *name, int pid, int status, unsigned reason
 {
     if (!name)
         return;
-    if (!strcmp(name, "WindowServer") || !strcmp(name, "loginwindow"))
+    if (!strcmp(name, "WindowServer") || !strcmp(name, "loginwindow")) {
+        __atomic_store_n(&pad_session_flags, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&pad_desktop_processes_ready, false, __ATOMIC_RELEASE);
+    }
     if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE))
         return;
     char *line = pad_loginwindow_exit;
@@ -2588,6 +2610,9 @@ opd2404_refresh_desktop_session(void)
     proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, padCountDisplayProcessFast, &snapshot, NULL, NULL);
     const bool ready = snapshot.windowserver && snapshot.loginwindow &&
         ((snapshot.finder && snapshot.dock) || snapshot.setup);
+    __atomic_store_n(&pad_session_flags,
+        (snapshot.windowserver ? 1u : 0u) | (snapshot.loginwindow ? 2u : 0u) | (ready ? 4u : 0u),
+        __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
         return;

@@ -8,6 +8,7 @@
 #include "PadGunyahWatchdog.h"
 #include "PadQualcommScm.h"
 #include "PadA750Progress.h"
+#include "PadBootHealth.h"
 
 extern "C" struct msgbuf *msgbufp;
 extern "C" int opd2404_nvram_slot_write(unsigned slot, const void *page4k, bool emergency);
@@ -602,6 +603,8 @@ static void padWatchdogBarkIrq(void *)
 }
 extern "C" void opd2404_display_wait_snapshot(bool);
 extern "C" void opd2404_refresh_desktop_session(void);
+extern "C" unsigned opd2404_boot_session_flags(void);
+extern "C" uint32_t opd2404_boot_confirmed __attribute__((weak_import));
 extern "C" bool opd2404_desktop_processes_running();
 extern "C" unsigned opd2404_copy_display_wait_samples(char *, size_t);
 extern "C" unsigned opd2404_framebuffer_mode_report(char *, size_t) __attribute__((weak_import));
@@ -840,11 +843,49 @@ extern "C" void opd2404_nvram_halt_trace(unsigned int type)
     }
 }
 
+static PadBootHealth padBootSnapshot()
+{
+    PadBootHealth state{};
+    state.frames = &native_legacy_frame_count ? native_legacy_frame_count : 0u;
+    state.latches = &opd2404_direct_latches ?
+        __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) : 0u;
+    state.copies = &native_legacy_copy_n ? native_legacy_copy_n : 0;
+#if defined(XNU_PAD_A750_GRAPHICS)
+    state.gpu = __atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE) ? 1u : 0u;
+#endif
+    state.ready = gHost.ready ? 1u : 0u;
+    state.poisoned = gHost.poisoned ? 1u : 0u;
+    state.lost = __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    state.data = opd2404_ufs_data_stage();
+    state.session = opd2404_boot_session_flags();
+    return state;
+}
+
+extern "C" unsigned opd2404_boot_health_report(char *out, size_t cap)
+{
+    const auto h = padBootSnapshot();
+    const int n = snprintf(out, cap, "phase=%u frames=%u gpu_ready=%u ufs_ready=%u ufs_p=%u "
+        "ufs_l=%u data_stage=%u latches=%u copies=%llu",
+        h.phase(), h.frames, h.gpu, h.ready, h.poisoned, h.lost, h.data, h.latches,
+        static_cast<unsigned long long>(h.copies));
+    return n > 0 && static_cast<size_t>(n) < cap ? static_cast<unsigned>(n) : 0;
+}
+
+// Old firmware may lack a sequence. Never mark a stale sector as current.
+static void padBootSequenceSuffix(char *out, size_t cap)
+{
+    uint32_t seq = 0;
+    if (PE_parse_boot_argn("pad-guard-seq", &seq, sizeof(seq)))
+        snprintf(out, cap, " guard_seq=%u", seq);
+}
+
 static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
 {
-    if (!padNvramLayoutValid() || !gHost.ready || gHostPanic ||
+    if (!padNvramLayoutValid() || !gHost.ready || gHost.poisoned || gHostPanic ||
         !__atomic_load_n(&gPadDataTransportReady, __ATOMIC_ACQUIRE)) return;
-    opd2404_refresh_desktop_session();
+    const auto health = padBootSnapshot();
+    char sequenceSuffix[32] = {};
+    padBootSequenceSuffix(sequenceSuffix, sizeof(sequenceSuffix));
     auto &sample = padLiveSample;
     memset(&sample, 0, sizeof(sample));
     memcpy(sample.magic, "PADBTLIV", 8);
@@ -860,24 +901,19 @@ static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
 #endif
     size_t used = static_cast<size_t>(snprintf(sample.text, sizeof(sample.text),
         "OPD2404 LIVE: seq=%u uptime_ms=%llu desktop=%u client_pid=%d frames=%u copies=%llu "
-        "aks=%u/%u gpu_ready=%u gpu_fence=%u:%u wdtd_ext=%u boot_stage=%d ufs_p=%u ufs_l=%u\n",
+        "aks=%u/%u gpu_ready=%u gpu_fence=%u:%u wdtd_ext=%u boot_stage=%d ufs_p=%u ufs_l=%u "
+        "latches=%u data_stage=%u phase=%u%s\n",
         sample.sequence, static_cast<unsigned long long>(uptimeMs),
         opd2404_desktop_processes_running() ? 1u : 0u,
         &native_legacy_client_pid ? native_legacy_client_pid : 0,
-        &native_legacy_frame_count ? native_legacy_frame_count : 0,
-        static_cast<unsigned long long>(&native_legacy_copy_n ? native_legacy_copy_n : 0ULL),
+        health.frames, static_cast<unsigned long long>(health.copies),
         &native_aks_opens ? __atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED) : 0u,
         &native_aks_calls ? __atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED) : 0u,
-#if defined(XNU_PAD_A750_GRAPHICS)
-        __atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE),
-#else
-        0u,
-#endif
+        health.gpu,
         gpuSub, gpuDone,
         __atomic_load_n(&opd2404_watchdog_extend_count, __ATOMIC_RELAXED),
         __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED),
-        gHost.poisoned ? 1u : 0u,
-        __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) ? 1u : 0u));
+        health.poisoned, health.lost, health.latches, health.data, health.phase(), sequenceSuffix));
     if (used + 128 < sizeof(sample.text)) {
         used += opd2404_copy_display_wait_samples(sample.text + used, sizeof(sample.text) - used);
     }
@@ -897,7 +933,7 @@ static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
             }
         }
     }
-    sample.textBytes = static_cast<uint32_t>(used);
+    sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
     (void)opd2404_nvram_slot_write(9u, &sample, false);
 }
 #if defined(XNU_PAD_A750_GRAPHICS)
@@ -2087,9 +2123,11 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
         uint64_t uptimeMs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeMs);
         uptimeMs /= 1000000ULL;
+        char sequenceSuffix[32] = {};
+        padBootSequenceSuffix(sequenceSuffix, sizeof(sequenceSuffix));
         size_t used = snprintf(sample.text, sizeof(sample.text) - 512,
             "OPD2404 WATCHDOG RESET: reason=%s uptime_ms=%llu gpu_fence=%u:%u wdtd_ext=%u wdtd_age_ms=%llu "
-            "wdtd_dis=%u refreshes=%u boot_stage=%d\n",
+            "wdtd_dis=%u refreshes=%u boot_stage=%d%s\n",
             reason ? reason : "unknown",
             static_cast<unsigned long long>(uptimeMs),
             gpuSub, gpuDone,
@@ -2097,7 +2135,7 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
             static_cast<unsigned long long>(wdtdAgeMs),
             __atomic_load_n(&opd2404_watchdog_disable_count, __ATOMIC_RELAXED),
             __atomic_load_n(&padWatchdogRefreshes, __ATOMIC_RELAXED),
-            __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED));
+            __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED), sequenceSuffix);
         if (used < sizeof(sample.text)) {
             used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
         }
@@ -2475,6 +2513,9 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
         __atomic_store_n(&armcpu_wdt_armed, 1u, __ATOMIC_RELEASE);
     }
     if ((window || keepForever) && frequency && frequency <= UINT32_MAX) {
+        PadBootFaultWindow dpuFault{}, storageFault{};
+        bool startupComplete = false;
+        uint64_t lastPanelSleep = 0;
         const uint64_t deadline = PadGunyahWatchdog::counter() + window * frequency;
         while (keepForever || PadGunyahWatchdog::counter() < deadline ||
             __atomic_load_n(&padDesktopKeepalive, __ATOMIC_ACQUIRE)) {
@@ -2600,29 +2641,32 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
             }
             // Wi-Fi can be intentionally off or out of range. Only the radio
             // worker owns link recovery; network availability is not liveness.
+            uint64_t liveUptimeMs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &liveUptimeMs);
+            liveUptimeMs /= 1000000ULL;
             // 5. Check DPU unrecoverable panel/latch stall (awake only; >= 24s continuous stall
             //    or >= 12s after both padRestorePanel and padColdBringup failed)
             {
                 const bool dispAsleep = (&opd2404_gop_asleep != nullptr) && opd2404_gop_asleep();
-                if (!dispAsleep) {
-                    static uint32_t padWatchdogDpuFailTicks = 0;
-                    if (&opd2404_dpu_unrecovered_fail &&
-                        __atomic_load_n(&opd2404_dpu_unrecovered_fail, __ATOMIC_ACQUIRE) != 0u) {
-                        if (++padWatchdogDpuFailTicks >= 3u) { // 3 * 4s = 12s unrecovered panel/DPU fail
-                            uint32_t s = 0, d = 0;
+                if (dispAsleep) {
+                    lastPanelSleep = now;
+                    dpuFault.expired(false, liveUptimeMs);
+                } else {
+                    const bool failed = &opd2404_dpu_unrecovered_fail &&
+                        __atomic_load_n(&opd2404_dpu_unrecovered_fail, __ATOMIC_ACQUIRE) != 0u;
+                    if (dpuFault.expired(failed, liveUptimeMs)) {
+                        uint32_t s = 0, d = 0;
 #if defined(XNU_PAD_A750_GRAPHICS)
-                            if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) (void)native_adreno_fences(&s, &d);
+                        if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) (void)native_adreno_fences(&s, &d);
 #endif
-                            padWatchdogDumpAndReset("dpu-recovery-failed", s, d, padWatchdogDpuFailTicks * 4000ULL);
-                            break;
-                        }
-                    } else {
-                        padWatchdogDpuFailTicks = 0;
+                        padWatchdogDumpAndReset("dpu-recovery-failed", s, d, liveUptimeMs - dpuFault.first);
+                        break;
                     }
                     if (&opd2404_dpu_stuck_since_cnt) {
                         const uint64_t stuckSince = __atomic_load_n(&opd2404_dpu_stuck_since_cnt, __ATOMIC_ACQUIRE);
                         if (stuckSince && now > stuckSince) {
-                            const uint64_t stuckMs = (now - stuckSince) * 1000ULL / frequency;
+                            const uint64_t since = stuckSince > lastPanelSleep ? stuckSince : lastPanelSleep;
+                            const uint64_t stuckMs = now > since ? (now - since) * 1000ULL / frequency : 0;
                             if (stuckMs >= 24000ULL) {
                                 uint32_t s = 0, d = 0;
 #if defined(XNU_PAD_A750_GRAPHICS)
@@ -2639,16 +2683,23 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
             // 6. Early-boot storage health: if UFS is poisoned/not ready or permanently refuses
             //    writes before desktop processes come up, reset cleanly instead of hanging forever.
             {
-                static uint32_t padWatchdogUfsDeadTicks = 0;
+                // Refresh independently of NVRAM writes (legacy layouts have no slot 9).
+                if (__atomic_load_n(&gPadDataTransportReady, __ATOMIC_ACQUIRE) &&
+                    (!startupComplete || liveUptimeMs <= 180000ULL))
+                    opd2404_refresh_desktop_session();
                 const bool ufsLost = __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) != 0;
-                if (!opd2404_desktop_processes_running() && (gHost.poisoned || !gHost.ready || ufsLost)) {
-                    if (++padWatchdogUfsDeadTicks >= 3u) { // 3 * 4s = 12s dead storage before desktop
-                        padWatchdogDumpAndReset(ufsLost ? "ufs-write-refused-boot" : "ufs-poisoned-boot",
-                                                0, 0, padWatchdogUfsDeadTicks * 4000ULL);
-                        break;
-                    }
-                } else {
-                    padWatchdogUfsDeadTicks = 0;
+                if (!startupComplete) {
+                    const auto h = padBootSnapshot();
+                    startupComplete = (&opd2404_boot_confirmed &&
+                        __atomic_load_n(&opd2404_boot_confirmed, __ATOMIC_ACQUIRE)) ||
+                        (opd2404_desktop_processes_running() && (h.copies || h.latches) &&
+                         h.ready && !h.poisoned && !h.lost && !(h.data & 0x80u));
+                }
+                if (storageFault.expired(!startupComplete && (gHost.poisoned || !gHost.ready || ufsLost),
+                                         liveUptimeMs)) {
+                    padWatchdogDumpAndReset(ufsLost ? "ufs-write-refused-boot" : "ufs-poisoned-boot",
+                                            0, 0, liveUptimeMs - storageFault.first);
+                    break;
                 }
             }
 
@@ -2690,9 +2741,6 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                 }
             }
             // 启动前 180 秒内每 4 秒将存活里程碑与最新内核日志尾部持久化至 macos_nvram 扇区 9。
-            uint64_t liveUptimeMs = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &liveUptimeMs);
-            liveUptimeMs /= 1000000ULL;
             if (liveUptimeMs <= 180000ULL) {
                 padWriteNvramLiveHeartbeat(liveUptimeMs);
             }
