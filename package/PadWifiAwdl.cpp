@@ -124,6 +124,17 @@ IOSimpleLock *gRxLock;
 bool gRxOpen, gDesired, gRunning;
 bool radioWanted() { return __atomic_load_n(&gDesired, __ATOMIC_ACQUIRE); }
 uint64_t gTsfSample, gTsfTicks, gRetryAt, gNextPsf, gNextMif, gNextStatus;
+// Only the Wi-Fi worker changes the retry budget. Avoid repeated WMI
+// creation and station power-save changes while the vdev is unavailable.
+struct AwdlRetry {
+    unsigned delayMs = 0;
+    void reset() { delayMs = 0; }
+    unsigned failed() {
+        if (delayMs < 4000u) delayMs = delayMs ? delayMs * 2u : 250u;
+        return delayMs;
+    }
+};
+AwdlRetry gAwdlRetry;
 uint32_t gFrequency;
 AwdlEngineState gEngine;
 
@@ -632,10 +643,14 @@ extern "C" int opd2404_ath12k_awdl_rx(const uint8_t *raw, size_t len, uint32_t f
 }
 
 extern "C" void opd2404_ath12k_awdl_tsf(uint64_t tsf) {
-    if (!tsf || !started()) return;
+    if (!tsf || !started() || !radioWanted()) return;
     IOSimpleLockLock(gRxLock);
-    gTsfTicks = counterTicks();
-    gTsfSample = tsf;
+    // The first TSF request is issued inside ath12k start, before RX opens.
+    // Check intent again under the lock in case cancellation raced the event.
+    if (radioWanted()) {
+        gTsfTicks = counterTicks();
+        gTsfSample = tsf;
+    }
     IOSimpleLockUnlock(gRxLock);
 }
 
@@ -646,6 +661,7 @@ extern "C" bool opd2404_wifi_awdl_step(uint64_t now) {
     if (!started()) return false;
     if (!radioWanted()) {
         if (gRunning || gRetryAt) stopRadio(true);
+        gAwdlRetry.reset();
         return false;
     }
     if (now < gRetryAt) return false;
@@ -668,6 +684,7 @@ extern "C" bool opd2404_wifi_awdl_step(uint64_t now) {
     IOLockUnlock(gAwdlLock);
     if (!want) {
         if (gRunning || gRetryAt) stopRadio(true);
+        gAwdlRetry.reset();
         return false;
     }
     // 国家码变化后，即使信道号相同也重新校验监管限制与发射功率。
@@ -692,9 +709,10 @@ extern "C" bool opd2404_wifi_awdl_step(uint64_t now) {
     if (channel && (freq != gFrequency || !gRunning)) {
         if (!freq || opd2404_ath12k_awdl_start(mac, freq)) {
             stopRadio(true);
-            gRetryAt = now + 250;
+            gRetryAt = now + gAwdlRetry.failed();
             return false;
         }
+        gAwdlRetry.reset();
         gFrequency = freq;
         gRetryAt = gNextPsf = gNextMif = 0;
         IOSimpleLockLock(gRxLock);
@@ -742,6 +760,7 @@ extern "C" void opd2404_wifi_awdl_sleep_quiesce(bool hardware) {
         drainAwdlNodes();
     }
     stopRadio(hardware);
+    gAwdlRetry.reset();
 }
 
 extern "C" void opd2404_wifi_awdl_radio_power(int on) {
