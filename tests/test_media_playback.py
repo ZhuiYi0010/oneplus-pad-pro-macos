@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Run board media code on a Linux host without IOKit or a DSP."""
+"""Run board media code on a host without IOKit or a DSP."""
 from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sysconfig
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HAL = ROOT / "drivers/PadAudioHal/PadAudioPlugIn.c"
 CC = shutil.which("clang") or shutil.which("cc")
+CXX = shutil.which("c++") or shutil.which("clang++")
 
 
 @unittest.skipUnless(CC, "C compiler required")
@@ -73,6 +75,43 @@ class PlaybackTests(unittest.TestCase):
             }
         """)
 
+    def test_only_enumerate_mapped_inputs(self):
+        src = HAL.read_text(encoding="utf-8")
+        ids = src[src.index("enum {\n    kPlugIn"):src.index("kMaxObject     = 21,")]
+        avail = src[src.index("static int dpAvailable("):src.index("static void *dpWatchThread(")]
+        objects = src[src.index("static UInt32 objects("):src.index("static CFStringRef dpDeviceName(")]
+        self.run_c(r"""
+            #include <assert.h>
+            #include <stdatomic.h>
+            typedef unsigned UInt32, AudioObjectID, AudioObjectPropertyScope;
+            enum { kAudioObjectPlugInObject=1, kAudioObjectPropertyScopeInput,
+                   kAudioObjectPropertyScopeOutput, ShengAudioInputReady=8 };
+            static atomic_int gMicAdvertised, gDpAdvertised, gHphAdvertised;
+            static struct Control { unsigned state; } control;
+            static _Atomic(struct Control *) gControl;
+            static int *gIn;
+        """ + ids + "};\n" + avail + objects + r"""
+            int main(void) {
+                AudioObjectID devices[4] = {0};
+                int ring = 0;
+                for (unsigned flags = 0; flags < 32; ++flags) {
+                    gControl = (flags & 1) ? &control : 0;
+                    gIn = (flags & 2) ? &ring : 0;
+                    control.state = (flags & 4) ? ShengAudioInputReady : 0;
+                    gDpAdvertised = !!(flags & 8);
+                    gHphAdvertised = !!(flags & 16);
+                    gMicAdvertised = micMapped();
+                    unsigned n = objects(kPlugIn, 0, devices);
+                    unsigned i = 0;
+                    assert(devices[i++] == kDevice);
+                    if ((flags & 7) == 7) assert(devices[i++] == kMicDevice);
+                    if (flags & 8) assert(devices[i++] == kDpDevice);
+                    if (flags & 16) assert(devices[i++] == kHphDevice);
+                    assert(i == n);
+                }
+            }
+        """)
+
     def test_hal_late_attach_multiple_clients_and_restart(self):
         # Compile the actual callbacks. Only CoreAudio types, hardware calls,
         # and the Mach counter are substituted.
@@ -82,14 +121,22 @@ class PlaybackTests(unittest.TestCase):
         selector = src.index(" && a->mSelector == kAudioStreamPropertyIsActive)")
         setter = src[src.rindex("    if (", 0, selector):src.index("static OSStatus SetPropertyData(", selector)]
         getter = src[src.index("case kAudioStreamPropertyIsActive:"):src.index("case kAudioStreamPropertyDirection:")]
-        flags = ["-pthread"]
-        if platform.machine().lower() in ("x86_64", "amd64"):
+        flags = [] if platform.system() == "Windows" else ["-pthread"]
+        if sysconfig.get_platform() == "win-amd64" or platform.machine().lower() in ("x86_64", "amd64"):
             flags.append("-mcx16")
         if platform.system() == "Linux":
             flags.append("-latomic")
         self.run_c(r"""
             #include <assert.h>
+            #ifdef _WIN32
+            #include <windows.h>
+            typedef SRWLOCK pthread_mutex_t;
+            #define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+            #define pthread_mutex_lock AcquireSRWLockExclusive
+            #define pthread_mutex_unlock ReleaseSRWLockExclusive
+            #else
             #include <pthread.h>
+            #endif
             #include <stdbool.h>
             #include <stdatomic.h>
             #include "PadAudioClock.h"
@@ -176,6 +223,8 @@ class PlaybackTests(unittest.TestCase):
                 assert(GetZeroTimeStamp(NULL,kDevice,2,&sample,&host,&seed) == kAudioHardwareNotRunningError);
 
                 // 独立麦克风设备 kMicDevice 启动绝不触发 ShengAudioStartOutput
+                assert(StartIO(NULL,kMicDevice,10) == kAudioHardwareNotRunningError);
+                assert(!gMicIoUsers && !calls[ShengAudioStartInput]);
                 int16_t input[2];
                 gIn = input;
                 assert(!isActive(kInStream) && isActive(kOutStream));
@@ -214,7 +263,7 @@ class PlaybackTests(unittest.TestCase):
             }
         """, *flags)
 
-    @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
+    @unittest.skipUnless(CXX, "C++ compiler required")
     def test_kernel_dma_publisher_uses_current_epoch_and_recovers_after_gap(self):
         src = (ROOT / "package/PadAudio.cpp").read_text(encoding="utf-8")
         state = src[src.index("    struct OutStreamSync {"):src.index("    uint32_t token = 100")]
@@ -268,7 +317,7 @@ class PlaybackTests(unittest.TestCase):
         """
         self.run_cpp(code)
 
-    @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
+    @unittest.skipUnless(CXX, "C++ compiler required")
     def test_lost_speaker_completions_and_external_ring_relatch(self):
         src = (ROOT / "package/PadAudio.cpp").read_text(encoding="utf-8")
         state = src[src.index("    struct OutStreamSync {"):src.index("    int64_t baseLead")]
@@ -356,7 +405,6 @@ class PlaybackTests(unittest.TestCase):
             }
         """)
 
-    @unittest.skipUnless(shutil.which("cc"), "C compiler required")
     def test_audio_dsp_auto_spin_premute_silence_and_mic_12db_gain(self):
         harness = r"""
             #include <assert.h>
@@ -444,7 +492,7 @@ class PlaybackTests(unittest.TestCase):
             exe = Path(tmp) / "dsp_test"
             src = Path(tmp) / "dsp_test.c"
             src.write_text(harness, encoding="utf-8")
-            subprocess.run(["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
+            subprocess.run([CC, "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
                             "-I", ROOT / "package", src, ROOT / "package/PadAudioDsp.c", "-o", exe],
                            check=True)
             subprocess.run([exe], check=True, timeout=5)
@@ -452,7 +500,7 @@ class PlaybackTests(unittest.TestCase):
     def run_cpp(self, code):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "publisher"
-            subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
+            subprocess.run([CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
                             "-I", ROOT / "package", "-x", "c++", "-", "-o", exe],
                            input=code, text=True, check=True)
             subprocess.run([exe], check=True, timeout=5)

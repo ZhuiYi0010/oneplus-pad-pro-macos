@@ -512,7 +512,8 @@ static inline int pad_bt_soft_ret_len(uint16_t op) {
     case 0x0c26u: case 0x0c31u: case 0x0c33u: case 0x0c3au: case 0x0c43u: case 0x0c45u:
     case 0x0c47u: case 0x0c52u: case 0x0c56u: case 0x0c58u: case 0x0c5bu: case 0x0c63u:
     case 0x0c6du: case 0x0c79u: case 0x0c7au: case 0x0c81u: case 0x0c82u:
-    case 0x2001u: case 0x2005u: case 0x2006u: case 0x2008u: case 0x2009u: case 0x200au:
+    /* Never synthesize success for 0x2005: address selection depends on the actual result. */
+    case 0x2001u: case 0x2006u: case 0x2008u: case 0x2009u: case 0x200au:
     case 0x200bu: case 0x200cu: case 0x2010u: case 0x2011u: case 0x2012u: case 0x2022u:
     case 0x2024u: case 0x2027u: case 0x2028u: case 0x202bu: case 0x202du: case 0x202eu:
     case 0x2031u: case 0x2035u: case 0x2036u: case 0x2037u: case 0x2038u: case 0x2039u:
@@ -1315,17 +1316,24 @@ static inline bool pad_bt_pop_chip_cmd(PadBtEngine *e, uint32_t now_ms, uint8_t 
     if (!e || !out || !out_len) return false;
     if (e->host_cmd_inflight_cnt > 0u && (uint32_t)(now_ms - e->host_cmd_inflight_ms) >= 500u) {
         e->host_cmd_inflight_cnt = 0u;
+        // Expired scan completions cannot keep subsequent host commands
+        // waiting on an otherwise empty in-flight queue.
+        e->host_scan_q_cnt = 0u;
+        e->host_scan_q_bits = 0u;
     }
     if (e->intern_inflight_op != 0u && (uint32_t)(now_ms - e->intern_inflight_ms) >= 500u) {
         const uint16_t expired_op = e->intern_inflight_op;
         e->intern_inflight_op = 0u;
         e->intern_inflight_len = 0u;
         e->madv_scan_paused = 0u;
-        if (expired_op == 0x2005u || e->host_rand_addr_inflight != 0u) {
-            e->host_rand_addr_inflight = 0u;
-            e->host_rand_addr_pend = 0u;
-            e->host_rand_addr_queued = 0u;
-            e->host_rand_addr_retries = 0u;
+        if (expired_op == 0x2005u) {
+            if (e->host_rand_addr_inflight) {
+                // pop has no host emitter. Let the next tick return the
+                // existing terminal failure instead of losing the request.
+                e->host_rand_addr_inflight = 0u;
+                e->host_rand_addr_queued = 0u;
+                e->host_rand_addr_retries = 3u;
+            }
             e->hw_rand_addr_valid = 0u;
         }
         if (expired_op == 0x2027u || expired_op == 0x2028u || expired_op == 0x2029u ||
@@ -1478,10 +1486,6 @@ static inline void pad_bt_madv_program_slot(PadBtEngine *e, int slot_idx) {
 static inline void pad_bt_host_rand_addr_tick(PadBtEngine *e, uint32_t now_ms,
                                               PadBtEmitFn emit_to_host, void *ctx) {
     if (!e || !e->host_rand_addr_pend || e->host_rand_addr_queued || e->host_rand_addr_inflight) return;
-    if (e->chip_q_count > 0u || e->intern_inflight_op != 0u ||
-        e->host_cmd_inflight_cnt > 0u || e->host_scan_q_cnt > 0u) {
-        return;
-    }
     if (e->host_rand_addr_retries >= 3u || (uint32_t)(now_ms - e->host_rand_addr_ms) >= 1500u) {
         e->host_rand_addr_pend = 0u;
         e->host_rand_addr_queued = 0u;
@@ -1491,6 +1495,10 @@ static inline void pad_bt_host_rand_addr_tick(PadBtEngine *e, uint32_t now_ms,
         pad_bt_record_chip_err(e, 0x2005u, 0x0cu, false);
         const uint8_t cc[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x05u, 0x20u, 0x0cu };
         if (emit_to_host) emit_to_host(ctx, cc, (uint32_t)sizeof(cc));
+        return;
+    }
+    if (e->chip_q_count > 0u || e->intern_inflight_op != 0u ||
+        e->host_cmd_inflight_cnt > 0u || e->host_scan_q_cnt > 0u) {
         return;
     }
     if ((e->le_conn_creating || e->le_conn_cancelling) &&
@@ -2396,6 +2404,18 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
             const uint8_t st = p[3];
             const uint16_t op = pad_bt_rd16(p + 5u);
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
+                if (op == 0x2005u && e->host_rand_addr_inflight) {
+                    if (st == 0u) return;  // Wait for the actual Command Complete.
+                    e->intern_inflight_op = 0u;
+                    e->intern_inflight_len = 0u;
+                    e->host_rand_addr_inflight = 0u;
+                    e->host_rand_addr_queued = 0u;
+                    e->host_rand_addr_pend = 0u;
+                    e->host_rand_addr_retries = 0u;
+                    pad_bt_record_chip_err(e, op, st, false);
+                    if (emit_to_host) emit_to_host(ctx, p, n);
+                    return;
+                }
                 e->intern_inflight_op = 0u;
                 e->intern_inflight_len = 0u;
                 if (st != 0x00u) {
@@ -2408,6 +2428,10 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                 return;
             }
             if (op != 0u && e->host_cmd_inflight_cnt > 0u) e->host_cmd_inflight_cnt--;
+            if (op == 0x200cu && st != 0u && e->host_scan_q_cnt) {
+                e->host_scan_q_bits >>= 1u;
+                e->host_scan_q_cnt--;
+            }
             if ((op == 0x200du || op == 0x2043u) && st != 0x00u) e->le_conn_creating = false;
             if (op == 0x043du && e->sco_enh_pending) {
                 /* 将控制器对 0x043D 的 Command Status 原地改写回 0x0428 上送 bluetoothd */
