@@ -969,8 +969,7 @@ void publishClamshell(bool closed)
 void applyHallState(bool closed)
 {
     const uint32_t nextClosed = closed ? 1u : 0u;
-    if (nextClosed == gSens.hallClosed) return;
-    gSens.hallClosed = nextClosed;
+    if (nextClosed == __atomic_exchange_n(&gSens.hallClosed, nextClosed, __ATOMIC_ACQ_REL)) return;
     gSens.hallChanges++;
     const int sleepEn = __atomic_load_n(&gSens.hallSleepEnabled, __ATOMIC_ACQUIRE);
     IOLog("OPD2404 Hall: %s (chg=%u sleep_en=%d)\n",
@@ -1001,7 +1000,8 @@ void initHallGpio()
     gSens.hallBootRaw = raw;
     gSens.hallRaw = raw;
     gSens.hallStableRaw = raw;
-    gSens.hallClosed = 0u; // Never force-sleep at boot; only transition away from boot-open state
+    // Never force-sleep at boot. Wait for a debounced transition.
+    __atomic_store_n(&gSens.hallClosed, 0u, __ATOMIC_RELEASE);
     publishClamshell(false);
 }
 
@@ -1218,7 +1218,7 @@ extern "C" int32_t opd2404_sensors_get_lux_mlux(void)
 
 extern "C" int opd2404_sensors_hall_closed(void)
 {
-    return static_cast<int>(gSens.hallClosed);
+    return static_cast<int>(__atomic_load_n(&gSens.hallClosed, __ATOMIC_ACQUIRE));
 }
 
 extern "C" int opd2404_sensors_get_hall_sleep(void)
@@ -1247,7 +1247,8 @@ extern "C" unsigned opd2404_sensors_report(char *out, size_t room)
         "  gyro(icm4x607): suid=%u ev=%u rad_s_milli=(%d,%d,%d) st=%u\n"
         "  mag(mmc56x3x): suid=%u ev=%u uT_milli=(%d,%d,%d) st=%u\n"
         "  hall_see(bu52053): suid=%u ev=%u val=%d st=%u msg=%u\n",
-        st, gSens.hallCfg, gSens.hallBootRaw, gSens.hallRaw, gSens.hallClosed, gSens.hallChanges,
+        st, gSens.hallCfg, gSens.hallBootRaw, gSens.hallRaw,
+        __atomic_load_n(&gSens.hallClosed, __ATOMIC_ACQUIRE), gSens.hallChanges,
         __atomic_load_n(&gSens.hallSleepEnabled, __ATOMIC_ACQUIRE),
         gSens.linkUps, gSens.linkDowns, gSens.helloSent ? 1u : 0u, gSens.helloReceived ? 1u : 0u,
         gSens.helloReceived ? static_cast<int>(gSens.remoteNode) : -1,

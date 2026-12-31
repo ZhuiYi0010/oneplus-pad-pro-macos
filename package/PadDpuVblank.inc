@@ -283,6 +283,7 @@ static struct {
     IOMemoryMap *registerMap;
     uint64_t absolute, continuous;
     bool registered, active, failed, suspended;
+    bool penInRange;
 } padVblank;
 
 extern "C" volatile uint64_t opd2404_dpu_stuck_since_cnt = 0;
@@ -321,7 +322,7 @@ extern "C" void opd2404_display_input_activity(uint32_t sourceMask)
     const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
     if (!mode) return;
     const int cur = __atomic_load_n(&opd2404_panel_active_hz, __ATOMIC_ACQUIRE);
-    const int wantMax = (mode >= 2) ? 144 : 120;
+    const int wantMax = (mode >= 2 && !__atomic_load_n(&padVblank.penInRange, __ATOMIC_ACQUIRE)) ? 144 : 120;
     if (isHumanInput) {
         if (cur >= wantMax) return;
     } else {
@@ -749,6 +750,10 @@ extern "C" int opd2404_dpu_set_dim_run(uint32_t argb) {
     return padIssuePanelCommand(PadSetDim, argb);
 }
 extern "C" void opd2404_panel_pen_activity(bool inRange) {
+    // Only the display gate acknowledges an edge. If the display hasn't
+    // started yet, the next valid packet can still deliver a missed entry.
+    inRange = inRange && __atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&padVblank.penInRange, __ATOMIC_ACQUIRE) == inRange) return;
     (void)padIssuePanelCommand(PadPenActivity, inRange ? 1u : 0u);
 }
 static bool padRmReleaseDpCb(void) {

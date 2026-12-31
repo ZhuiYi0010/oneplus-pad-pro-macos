@@ -240,6 +240,20 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *);
 extern "C" void opd2404_pen_frame(const uint8_t *);
 extern "C" void opd2404_digitizer_reset(void);
 extern "C" bool opd2404_digitizer_wake_gesture(void);
+extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
+extern "C" int opd2404_sensors_get_hall_sleep(void) __attribute__((weak_import));
+
+// A closed, debounced lid can precede the internal panel power transition
+// or leave the desktop active on DP. Keep draining controller events but
+// release outstanding HID contacts and suppress the cover's wake gestures.
+static bool padTouchLidBlocked(bool &wasBlocked)
+{
+    const bool blocked = opd2404_sensors_hall_closed && opd2404_sensors_get_hall_sleep &&
+        opd2404_sensors_hall_closed() != 0 && opd2404_sensors_get_hall_sleep() != 0;
+    if (blocked && !wasBlocked) opd2404_digitizer_reset();
+    wasBlocked = blocked;
+    return blocked;
+}
 extern "C" unsigned opd2404_digitizer_report(char *, size_t);
 
 static bool padTouchValidFirmware(const uint8_t *info)
@@ -429,17 +443,20 @@ static void padRunTouchWire(const TouchTransport &s)
     uint64_t nextResume = 0;
     bool eventPage = true;
     bool displayAsleep = false;
+    bool lidBlocked = false;
     uint32_t lastResetGen = &opd2404_panel_reset_gen
         ? __atomic_load_n(&opd2404_panel_reset_gen, __ATOMIC_ACQUIRE) : 0u;
     bool forceFullReload = false;
     bool wasHigh = (readRegister(wire.panel, 4096 + 4) & 1) != 0;
     for (;;) {
         const bool asleep = opd2404_gop_asleep();
+        const bool wasBlocked = lidBlocked;
+        const bool covered = padTouchLidBlocked(lidBlocked);
         if (displayAsleep != asleep) {
             displayAsleep = asleep;
             failedReloads = 0;
             consecutiveWdt = 0;
-            opd2404_digitizer_reset();
+            if (!covered && !wasBlocked) opd2404_digitizer_reset();
             resumePending = !asleep;
             ready = false;
             pendingModes = 0;
@@ -570,7 +587,7 @@ static void padRunTouchWire(const TouchTransport &s)
             for (unsigned i = 0; i < 65 && idle; ++i) idle = packet[i] == 0xff;
             // The 14-byte pen subreport has its own checksum. Finger data may
             // be idle or corrupt while the pen is in range.
-            if (!asleep && !heartbeat && !wdt) opd2404_pen_frame(packet + 65);
+            if (!covered && !asleep && !heartbeat && !wdt) opd2404_pen_frame(packet + 65);
             consecutiveWdt = wdt ? consecutiveWdt + (consecutiveWdt < 4) : 0;
             // 熄屏时触控芯片先于显示睡眠标志约 180 ms 停机，先短时等待确认避免冗余重载。
             if (consecutiveWdt == 4 && !asleep && !resumePending) {
@@ -646,6 +663,7 @@ static void padRunTouchWire(const TouchTransport &s)
                 failedReloads = 0;
                 nextReload = 0;
                 if (routed && !forwarding) { padTouchForward(wire, true); forwarding = true; }
+                if (covered) continue;
                 if (asleep) {
                     unsigned id = packet[0] >> 3;
                     if (id == 30 && packet[1] == 1) id = packet[2];

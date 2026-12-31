@@ -10,9 +10,10 @@ unsigned padAsyncConfirmTarget = 0;
 unsigned padAsyncConfirmFrames = 0;
 uint64_t padAutoResLastAbs = 0;
 pad_timed_present::PeriodEstimator padPeriodByHz[7]{};
-bool padPenInRange = false;
 uint64_t padPenLastLiftAbs = 0;
 unsigned padPenSavedHz = 0;
+unsigned padPenTargetHz = 0, padPenAttempts = 0;
+static constexpr unsigned kPadPenAttempts = 8;
 static constexpr uint64_t kPadPenLiftHoldNs = 1500000000ULL; // 抬笔后 1.5s 防掉帧缓冲窗
 
 static unsigned padResolveIdleMinHz() {
@@ -25,7 +26,7 @@ static unsigned padResolveIdleMinHz() {
 unsigned padResolvePenCapHz(unsigned maxHz, uint64_t nowAbs) const {
     if (maxHz <= 120u) return maxHz;
     if (__atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) == 0) return maxHz;
-    if (__atomic_load_n(&padPenInRange, __ATOMIC_ACQUIRE)) return 120u;
+    if (__atomic_load_n(&padVblank.penInRange, __ATOMIC_ACQUIRE)) return 120u;
     const uint64_t liftAbs = __atomic_load_n(&padPenLastLiftAbs, __ATOMIC_ACQUIRE);
     if (liftAbs && nowAbs >= liftAbs) {
         uint64_t liftAgeNs = 0;
@@ -35,29 +36,55 @@ unsigned padResolvePenCapHz(unsigned maxHz, uint64_t nowAbs) const {
     return maxHz;
 }
 
-void padObservePenActivity(bool inRange) {
-    const uint64_t nowAbs = mach_absolute_time();
-    const bool wasInRange = __atomic_exchange_n(&padPenInRange, inRange, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) == 0 || padBlanked || padDcsAsleep) {
-        return;
+// Serialized by the display workloop. A pending entry/restore owns the idle
+// timer until it completes. Never wait synchronously for a latch on this loop.
+void padTryPenRefresh() {
+    if (!padPenTargetHz || !padPenAttempts || padBlanked || padDcsAsleep || padDeepAsleep) return;
+    --padPenAttempts;
+    const auto rc = padSwitchPanelHzAsync(padPenTargetHz, 1u);
+    if (rc == kIOReturnSuccess) {
+        padPenTargetHz = 0;
+        if (!__atomic_load_n(&padVblank.penInRange, __ATOMIC_ACQUIRE)) padPenSavedHz = 0;
+    } else if (rc == kIOReturnBusy || rc == kIOReturnNotReady) {
+        if (padPenAttempts && padAutoHzTimer) padAutoHzTimer->setTimeoutMS(16);
+        // Stop polling after the budget, but a delayed frame can still retire
+        // later. Reserve one last attempt for its actual latch callback.
+        else if (!padPenAttempts && padPending && rc == kIOReturnBusy) padPenAttempts = 1;
+    } else {
+        padPenAttempts = 0;
     }
+}
+
+// A long capture or sleep can outlive the bounded retry window.
+void padResumePenRefresh() {
+    if (!padPenTargetHz || padBlanked || padDcsAsleep || padDeepAsleep) return;
+    padPenAttempts = kPadPenAttempts;
+    if (padAutoHzTimer) padAutoHzTimer->setTimeoutMS(1);
+    else padTryPenRefresh();
+}
+
+void padObservePenActivity(bool inRange) {
+    if (__atomic_exchange_n(&padVblank.penInRange, inRange, __ATOMIC_ACQ_REL) == inRange) return;
+    const int autoMode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+    padPenTargetHz = 0;
     if (inRange) {
-        if (!wasInRange && padPenSavedHz == 0u) {
+        // Re-entry while a restore is pending must keep the original fixed rate.
+        if (!autoMode && !padPenSavedHz) {
             padPenSavedHz = padActivePanelHz ? padActivePanelHz : 120u;
         }
-        /* 入笔即刻切至 120Hz（兼容从 30/60Hz 升频与从 144Hz 降频防断触） */
         if (padActivePanelHz != 120u) {
-            (void)padSwitchPanelHzAsync(120u, 1u);
+            padPenTargetHz = 120u;
         }
-    } else if (wasInRange) {
-        __atomic_store_n(&padPenLastLiftAbs, nowAbs, __ATOMIC_RELEASE);
-        /* 非自动模式下抬笔恢复原固定刷新率，自动模式交由 padAutoHzTimer 保持窗后自然恢复 */
-        const int autoMode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
-        if (autoMode == 0 && padPenSavedHz != 0u && padPenSavedHz != padActivePanelHz) {
-            (void)padSwitchPanelHzAsync(padPenSavedHz, 1u);
+    } else {
+        __atomic_store_n(&padPenLastLiftAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        if (!autoMode) {
+            padPenTargetHz = padPenSavedHz;
+        } else if (!padBlanked && padAutoHzTimer) {
+            padAutoHzTimer->setTimeoutMS(500);
         }
-        padPenSavedHz = 0u;
     }
+    padPenAttempts = padPenTargetHz ? kPadPenAttempts : 0;
+    if (padPenTargetHz) padTryPenRefresh();
 }
 
 static unsigned padHzIndex(unsigned hz) {
@@ -431,12 +458,33 @@ IOReturn padSwitchPanelHzAsync(unsigned targetHz, unsigned reason) {
     return kIOReturnSuccess;
 }
 
-IOReturn padSwitchPanelHz(unsigned targetHz) {
+// Commit an explicit user choice only after the hardware accepted it. This
+// also supersedes any rate saved on pen entry, including a queued restore.
+void padCommitRefreshPolicy(unsigned targetHz, int autoMode) {
+    padPenTargetHz = padPenSavedHz = padPenAttempts = 0;
+    __atomic_store_n(&opd2404_panel_auto_hz, autoMode, __ATOMIC_RELEASE);
+    if (padAutoHzTimer) {
+        if (autoMode) padAutoHzTimer->setTimeoutMS(500);
+        else padAutoHzTimer->cancelTimeout();
+    }
+    if (targetHz != padActivePanelHz) {
+        padUpdateRefresh(targetHz);
+    } else {
+        // A same-rate auto/fixed transition still changes the advertised interval.
+        setProperty("DPTimingModeId", padTimingId(targetHz), 32);
+        native_legacy_set_refresh_properties(this);
+    }
+}
+
+IOReturn padSwitchPanelHz(unsigned targetHz, int autoMode) {
     const auto *m = padTiming(targetHz), *old = padTiming(padActivePanelHz);
     if (!m || !old) return kIOReturnBadArgument;
-    if (!padDsiHost[0] || !padDsiHost[1] || !padDpu || padBlanked || padDcsAsleep ||
+    if (!padDsiHost[0] || !padDsiHost[1] || !padDpu || padBlanked || padDcsAsleep || padDeepAsleep ||
         opd2404_panel_mode[1] != 120u) return kIOReturnNotReady;
-    if (m == old) return kIOReturnSuccess;
+    if (m == old) {
+        padCommitRefreshPolicy(targetHz, autoMode);
+        return kIOReturnSuccess;
+    }
     if (padChangingMode || padWbArmed || padWbBusy) return kIOReturnBusy;
     // The workloop owns the pending request. Waiting for the software
     // timer here would deadlock it. Observe both hardware latch edges,
@@ -465,7 +513,7 @@ IOReturn padSwitchPanelHz(unsigned targetHz) {
         padApplyPeriods(*old);
         if (!padConfirmPeriods(*old) || !restored) ++padPanelDiag.rollbackFailures;
     } else {
-        padUpdateRefresh(targetHz);
+        padCommitRefreshPolicy(targetHz, autoMode);
         __atomic_fetch_add(&opd2404_panel_hz_switches, 1u, __ATOMIC_RELAXED);
         padUpdateDpuPerf(false);
     }

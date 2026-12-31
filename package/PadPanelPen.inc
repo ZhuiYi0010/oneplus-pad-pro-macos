@@ -119,13 +119,13 @@ extern "C" void opd2404_pen_frame(const uint8_t *p)
         panelPen->leaveRange();
         return;
     }
-    __atomic_store_n(&gPenInRange, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPenLastContactAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-    if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(true);
     const unsigned x = (unsigned(p[1]) << 8) | p[2], y = (unsigned(p[3]) << 8) | p[4];
     const int tiltX = int8_t(p[7]), tiltY = int8_t(p[8]);
     if (x >= 21200 || y >= 30000 || pressure >= 16384 ||
         tiltX < -60 || tiltX > 60 || tiltY < -60 || tiltY > 60) return;
+    __atomic_store_n(&gPenInRange, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPenLastContactAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(true);
     if (&opd2404_touch_get_rotation) {
         const int reqDeg = opd2404_touch_get_rotation();
         if (reqDeg >= 0) (void)opd2404_touch_rot_request(&panelPenRot, static_cast<uint32_t>(reqDeg));

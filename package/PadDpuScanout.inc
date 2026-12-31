@@ -904,6 +904,8 @@ void padStopVblank() {
     padVblank.fenceDisplay = nullptr;
     padVblank.hzGate = nullptr;
     padVblank.hzDisplay = nullptr;
+    __atomic_store_n(&padVblank.penInRange, false, __ATOMIC_RELEASE);
+    padPenTargetHz = padPenSavedHz = padPenAttempts = 0;
     padVblank.autoWakeSource = nullptr;
     padVblank.source = nullptr;
     padVblank.irqSource = nullptr;
@@ -1671,7 +1673,7 @@ void padSelectRefresh() {
 static void padAutoWakeFired(OSObject *owner, IOInterruptEventSource *, int) {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
     const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
-    if (!mode || self->padBlanked) return;
+    if (!mode || self->padBlanked || self->padPenTargetHz) return;
     const unsigned maxHz = self->padResolvePenCapHz((mode >= 2) ? 144u : 120u, mach_absolute_time());
     if (self->padActivePanelHz < maxHz) {
         const IOReturn rc = self->padSwitchPanelHzAsync(maxHz, 1u);
@@ -1685,8 +1687,10 @@ static void padAutoWakeFired(OSObject *owner, IOInterruptEventSource *, int) {
     }
 }
 void padAutoHzObserveSwap(uint64_t nowAbs) {
+    // A latch just retired, so the pending-frame guard can now be clear.
+    if (padPenTargetHz && !padWbBusy && !padWbArmed) padTryPenRefresh();
     const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
-    if (!mode || padBlanked) return;
+    if (!mode || padBlanked || __atomic_load_n(&padVblank.penInRange, __ATOMIC_ACQUIRE)) return;
     const unsigned maxHz = padResolvePenCapHz((mode >= 2) ? 144u : 120u, nowAbs);
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
@@ -1756,6 +1760,11 @@ void padAutoHzObserveSwap(uint64_t nowAbs) {
 }
 static void padAutoHzIdleFired(OSObject *owner, IOTimerEventSource *) {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
+    if (self->padPenTargetHz) {
+        self->padTryPenRefresh();
+        return;
+    }
+    if (__atomic_load_n(&padVblank.penInRange, __ATOMIC_ACQUIRE)) return;
     const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
     if (!mode || self->padBlanked) return;
     const uint64_t nowAbs = mach_absolute_time();
@@ -1995,23 +2004,12 @@ static IOReturn padHzAction(OSObject *owner, void *arg0, void *operation, void *
         if (self->padDcsAsleep || self->padChangingMode || self->padBlanked) return kIOReturnNotReady;
         return self->padSetCabc(reqHz);
     }
-    if (reqHz == 0u) {
-        const int aMode = (self->padActivePanelHz == 144u) ? 2 : 1;
-        __atomic_store_n(&opd2404_panel_auto_hz, aMode, __ATOMIC_RELEASE);
-        if (self->padActivePanelHz != (aMode >= 2 ? 144u : 120u)) {
-            IOReturn status = self->padSwitchPanelHz(aMode >= 2 ? 144u : 120u);
-            if (status != kIOReturnSuccess) return status;
-        } else {
-            native_legacy_set_refresh_properties(self);
-        }
-        if (self->padAutoHzTimer)
-            self->padAutoHzTimer->setTimeoutMS(500);
-        return kIOReturnSuccess;
-    }
-    __atomic_store_n(&opd2404_panel_auto_hz, 0, __ATOMIC_RELEASE);
-    const auto rc = self->padSwitchPanelHz(reqHz);
-    if (rc != kIOReturnSuccess) return rc;
-    return kIOReturnSuccess;
+    if (reqHz) return self->padSwitchPanelHz(reqHz, 0);
+    // A pen or idle transition can temporarily hide a 144 Hz preference.
+    const int current = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+    const int mode = (current >= 2 || self->padPenSavedHz == 144u || self->padActivePanelHz == 144u) ? 2 : 1;
+    const unsigned hz = self->padResolvePenCapHz(mode == 2 ? 144u : 120u, mach_absolute_time());
+    return self->padSwitchPanelHz(hz, mode);
 }
 bool padInitialize() {
     if (padReady) return true;
